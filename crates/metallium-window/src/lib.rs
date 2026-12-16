@@ -121,6 +121,29 @@ impl Connection {
         check(t.call([word0(op::LIST_COMMIT, w.0, flags), 0, 0])).map(|_| ())
     }
 
+    /// Give the window an image (`0x00RRGGBB` pixels, `w` x `h`) that its command lists can name as `ImageId(id)`. Big images take many requests: do it once, at the start.
+    pub fn upload_image(&mut self, t: &mut dyn Transport, win: Window, id: u32, w: i32, h: i32, pixels: &[u32]) -> Result<(), Error> {
+        if w <= 0 || h <= 0 || pixels.len() != (w as usize) * (h as usize) {
+            return Err(Error(E_INVAL as i64));
+        }
+        check(t.call([word0(op::IMAGE_BEGIN, win.0, id as u64), w as u64, h as u64]))?;
+        let per = session::SCRATCH_BYTES / 4;
+        let mut bytes = Vec::with_capacity(session::SCRATCH_BYTES);
+        for chunk in pixels.chunks(per) {
+            bytes.clear();
+            for p in chunk {
+                bytes.extend_from_slice(&p.to_le_bytes());
+            }
+            t.page(self.page).map(|p| ring::scratch_write(p, &bytes));
+            check(t.call([word0(op::IMAGE_CHUNK, win.0, bytes.len() as u64), 0, 0]))?;
+        }
+        check(t.call([word0(op::IMAGE_COMMIT, win.0, 0), 0, 0])).map(|_| ())
+    }
+
+    pub fn drop_image(&mut self, t: &mut dyn Transport, win: Window, id: u32) -> Result<(), Error> {
+        check(t.call([word0(op::IMAGE_DROP, win.0, id as u64), 0, 0])).map(|_| ())
+    }
+
     /// Mark a rectangle of the window (`x, y, w, h` in its own coordinates) as glass number `index` (`0..MAX_GLASS`): the service blurs and bends what is behind it.
     /// The window's own list is drawn over the glass, so it normally leaves that area empty or translucent, and draws the pane's content there.
     pub fn set_glass(&mut self, t: &mut dyn Transport, w: Window, index: usize, rect: (i32, i32, i32, i32), spec: GlassSpec) -> Result<(), Error> {

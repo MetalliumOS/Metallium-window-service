@@ -1,0 +1,20 @@
+[package]
+name = "metallium-window-service-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The window service on Metallium-OS: session pages in shared memory, the endpoint, the display driver, the input driver"
+
+[dependencies]
+metallium-window-service = { path = "../metallium-window-service" }
+metallium-window-proto = { path = "../metallium-window-proto" }
+metallium-gfx.workspace = true
+metallium-surface = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "f751fdc" }
+metallium-driver-rt = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "145692e" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

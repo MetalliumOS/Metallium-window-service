@@ -77,14 +77,20 @@ pub trait WindowContext {
 
 impl WindowContext for AppContext {
     fn window(&self) -> Option<Windows> {
-        let mut g = STATE.lock();
-        if g.is_none() {
-            let mut t = OsTransport::default();
-            let conn = Connection::connect(&mut t).ok()?;
-            *g = Some(State { conn, t });
-        }
-        Some(Windows(()))
+        connect()
     }
+}
+
+/// Connect to the window service (once; later calls give the same connection). `None` when it is not there (yet): a program that starts with the session may be up before the
+/// service is, so try again a little later.
+pub fn connect() -> Option<Windows> {
+    let mut g = STATE.lock();
+    if g.is_none() {
+        let mut t = OsTransport::default();
+        let conn = Connection::connect(&mut t).ok()?;
+        *g = Some(State { conn, t });
+    }
+    Some(Windows(()))
 }
 
 /// A handle to the application's connection. Cheap to copy; every call takes the connection for the moment it needs.
@@ -115,6 +121,10 @@ impl Windows {
     }
     pub fn draw(&self, w: Window, list: &CommandList, frame: bool) -> Result<(), Error> {
         self.with(|c, t| c.draw(t, w, list, frame))
+    }
+    /// Give a window an image its lists can name (see [`Connection::upload_image`]); `pixels` are `0x00RRGGBB`.
+    pub fn upload_image(&self, w: Window, id: u32, width: i32, height: i32, pixels: &[u32]) -> Result<(), Error> {
+        self.with(|c, t| c.upload_image(t, w, id, width, height, pixels))
     }
     pub fn set_glass(&self, w: Window, index: usize, rect: (i32, i32, i32, i32), spec: GlassSpec) -> Result<(), Error> {
         self.with(|c, t| c.set_glass(t, w, index, rect, spec))

@@ -16,7 +16,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use metallium_draw::{wire, Frame, NoImages};
+use metallium_draw::{wire, Frame, ImageId, ImageRef, Images};
 use metallium_draw_soft::{render_at, SoftMeasure};
 use metallium_gfx::{Canvas, Rect};
 use metallium_glass::{Glass, Scratch};
@@ -38,8 +38,9 @@ pub trait Pages {
     fn create(&mut self, client: u32) -> bool;
     fn get(&mut self, client: u32) -> Option<&mut [u32]>;
     fn release(&mut self, client: u32);
-    /// What the client is told in HELLO: the capability slot (or a handle) it finds the page under.
-    fn slot(&self, client: u32) -> u64;
+    /// What the client is told in HELLO: the capability slot (or a handle) it finds the page under. The OS gives the page to the client here, the first time. A negative
+    /// number (as an `i64`) means that could not be done: HELLO then fails.
+    fn slot(&mut self, client: u32) -> u64;
 }
 
 #[derive(Default)]
@@ -59,7 +60,7 @@ impl Pages for HeapPages {
     fn release(&mut self, client: u32) {
         self.pages.retain(|p| p.0 != client);
     }
-    fn slot(&self, client: u32) -> u64 {
+    fn slot(&mut self, client: u32) -> u64 {
         client as u64
     }
 }
@@ -70,7 +71,29 @@ struct Client {
     hello: bool,
 }
 
+/// The images a window uploaded.
+#[derive(Default)]
+struct Pics {
+    done: Vec<(u32, i32, i32, Vec<u32>)>,
+    /// (id, w, h, pixels so far, a byte left over from a chunk)
+    up: Option<(u32, i32, i32, Vec<u32>)>,
+}
+
+impl Pics {
+    fn pixels(&self) -> usize {
+        self.done.iter().map(|d| d.3.len()).sum::<usize>() + self.up.as_ref().map_or(0, |u| u.3.len())
+    }
+}
+
+impl Images for Pics {
+    fn image(&self, id: ImageId) -> Option<ImageRef<'_>> {
+        let d = self.done.iter().find(|d| d.0 == id.0)?;
+        Some(ImageRef { px: &d.3, w: d.1, h: d.2, stride: d.1 })
+    }
+}
+
 struct Win {
+    pics: Pics,
     id: u32,
     client: u32,
     num: u8,
@@ -123,7 +146,19 @@ impl Damage {
     }
 }
 
+/// Where the time of `compose` went since the last [`WindowService::take_stats`] (nanoseconds from the clock the system gave, and pixels).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stats {
+    pub frames: u32,
+    pub glass_ns: u64,
+    pub glass_px: u64,
+    pub draw_ns: u64,
+    pub draw_px: u64,
+}
+
 pub struct WindowService<P: Pages> {
+    clock: Option<fn() -> u64>,
+    stats: Stats,
     screen: (i32, i32),
     pages: P,
     clients: Vec<Client>,
@@ -147,6 +182,8 @@ fn rect_of(x: i32, y: i32, w: i32, h: i32) -> Rect {
 impl<P: Pages> WindowService<P> {
     pub fn new(screen_w: i32, screen_h: i32, pages: P) -> WindowService<P> {
         WindowService {
+            clock: None,
+            stats: Stats::default(),
             screen: (screen_w.max(1), screen_h.max(1)),
             pages,
             clients: Vec::new(),
@@ -162,8 +199,31 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
+    /// Time `compose` with this clock (nanoseconds): [`take_stats`](Self::take_stats) then says how long glass and drawing took.
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = Some(clock);
+    }
+
+    pub fn take_stats(&mut self) -> Stats {
+        core::mem::take(&mut self.stats)
+    }
+
     pub fn screen(&self) -> (i32, i32) {
         self.screen
+    }
+
+    /// Every connected client (the system checks that their programs still exist and disconnects those that do not).
+    pub fn client_ids(&self) -> Vec<u32> {
+        self.clients.iter().map(|c| c.id).collect()
+    }
+
+    pub fn is_connected(&self, client: u32) -> bool {
+        self.clients.iter().any(|c| c.id == client)
+    }
+
+    /// Draw everything again on the next `compose` (the display driver restarted, or the buffer cannot be trusted).
+    pub fn damage_all(&mut self) {
+        self.all_dirty = true;
     }
 
     pub fn pages(&mut self) -> &mut P {
@@ -231,7 +291,11 @@ impl<P: Pages> WindowService<P> {
             }
             self.clients[ci].hello = true;
             let (sw, sh) = self.screen;
-            return [0, self.pages.slot(client), size_word(sw as u32, sh as u32)];
+            let slot = self.pages.slot(client);
+            if (slot as i64) < 0 {
+                return [E_NOSPC, 0, 0];
+            }
+            return [0, slot, size_word(sw as u32, sh as u32)];
         }
         if !self.clients[ci].hello {
             return [E_PERM, 0, 0];
@@ -327,6 +391,49 @@ impl<P: Pages> WindowService<P> {
                 }
                 self.show(wi, &buf, arg & COMMIT_FRAME != 0)
             }
+            op::IMAGE_BEGIN => {
+                let (iw, ih) = (w[1] as i64, w[2] as i64);
+                self.wins[wi].pics.up = None;
+                let n = iw.saturating_mul(ih);
+                let held = self.wins[wi].pics.pixels();
+                if iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192 || n as usize + held > MAX_IMAGE_PIXELS {
+                    return [E_NOSPC, 0, 0];
+                }
+                self.wins[wi].pics.up = Some((arg as u32, iw as i32, ih as i32, Vec::with_capacity(n as usize)));
+                [0, 0, 0]
+            }
+            op::IMAGE_CHUNK => {
+                let n = arg as usize;
+                if n == 0 || n % 4 != 0 || n > session::SCRATCH_BYTES {
+                    return [E_INVAL, 0, 0];
+                }
+                let mut buf = alloc::vec![0u8; n];
+                let got = self.pages.get(client).map_or(0, |p| ring::scratch_read(p, n, &mut buf));
+                let Some(up) = self.wins[wi].pics.up.as_mut() else { return [E_INVAL, 0, 0] };
+                let total = (up.1 as usize) * (up.2 as usize);
+                if got != n || up.3.len() + n / 4 > total {
+                    self.wins[wi].pics.up = None;
+                    return [E_INVAL, 0, 0];
+                }
+                up.3.extend(buf.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0x00FF_FFFF));
+                [0, 0, 0]
+            }
+            op::IMAGE_COMMIT => {
+                let Some(up) = self.wins[wi].pics.up.take() else { return [E_INVAL, 0, 0] };
+                if up.3.len() != (up.1 as usize) * (up.2 as usize) {
+                    return [E_INVAL, 0, 0];
+                }
+                let pics = &mut self.wins[wi].pics;
+                pics.done.retain(|d| d.0 != up.0);
+                pics.done.push(up);
+                self.redraw_window(wi);
+                [0, 0, 0]
+            }
+            op::IMAGE_DROP => {
+                self.wins[wi].pics.done.retain(|d| d.0 != arg as u32);
+                self.redraw_window(wi);
+                [0, 0, 0]
+            }
             op::SET_GLASS => {
                 let idx = (arg & 0xFF) as usize;
                 if idx >= MAX_GLASS {
@@ -389,6 +496,7 @@ impl<P: Pages> WindowService<P> {
             title: String::new(),
             frame: None,
             upload: None,
+            pics: Pics::default(),
             glass: [None; MAX_GLASS],
             frame_wanted: false,
             stamp: self.stamp,
@@ -402,12 +510,18 @@ impl<P: Pages> WindowService<P> {
         [0, id as u64, 0]
     }
 
+    /// Everything the window shows is drawn again (an image it names changed).
+    fn redraw_window(&mut self, wi: usize) {
+        let area = self.wins[wi].rect;
+        self.damage.add(area);
+    }
+
     fn show(&mut self, wi: usize, bytes: &[u8], frame: bool) -> [u64; 3] {
         let list = match wire::decode(bytes, MAX_COMMANDS, MAX_DATA) {
             Ok(l) => l,
             Err(_) => return [E_INVAL, 0, 0],
         };
-        let new = Frame::new(list, &NoImages, &SoftMeasure);
+        let new = Frame::new(list, &self.wins[wi].pics, &SoftMeasure);
         let win = &mut self.wins[wi];
         let origin = (win.rect.x, win.rect.y);
         let area = win.rect;
@@ -706,16 +820,28 @@ impl<P: Pages> WindowService<P> {
                         specular: spec.specular as u32,
                         clarity: spec.clarity as u32,
                     };
+                    let t0 = self.clock.map_or(0, |c| c());
                     metallium_glass::apply(buf, stride, sw as usize, sh as usize, pane.x, pane.y, pane.w, pane.h, &g, &mut self.scratch);
+                    if let Some(c) = self.clock {
+                        self.stats.glass_ns += c().saturating_sub(t0);
+                        self.stats.glass_px += (pane.w as u64) * (pane.h as u64);
+                    }
                 }
                 if let Some(f) = &w.frame {
+                    let t0 = self.clock.map_or(0, |c| c());
                     let mut canvas = Canvas::new(buf, sw, sh, stride as i32);
                     canvas.set_clip(r.intersect(&w.rect));
-                    render_at(&f.list, &NoImages, &mut canvas, w.rect.x, w.rect.y);
+                    render_at(&f.list, &w.pics, &mut canvas, w.rect.x, w.rect.y);
+                    if let Some(c) = self.clock {
+                        self.stats.draw_ns += c().saturating_sub(t0);
+                        let a = r.intersect(&w.rect);
+                        self.stats.draw_px += (a.w.max(0) as u64) * (a.h.max(0) as u64);
+                    }
                 }
             }
             drawn = Some(drawn.map_or(r, |d| d.union(&r)));
         }
+        self.stats.frames += drawn.is_some() as u32;
         // the frames that were asked about are on their way to the screen
         let mut told: Vec<(u32, u8)> = Vec::new();
         for w in self.wins.iter_mut().filter(|w| w.frame_wanted) {

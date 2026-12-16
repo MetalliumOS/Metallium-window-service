@@ -1,0 +1,414 @@
+//! The window service on Metallium-OS.
+//!
+//! [`run`] is the screen task's loop: it serves the display endpoint (a call from a program is a window request, answered at once), reads the input driver, drops the windows
+//! of programs that ended, and shows what [`WindowService::compose`] drew through the display driver (flush, asynchronous flush or flip: `metallium-surface`).
+//! A program's session page is a shared-memory object this task makes and gives to the program's task when it says HELLO.
+//!
+//! This crate has the `unsafe`: memory the kernel mapped at an address is turned into slices. Programs write that memory too, so only whole words are read or written, and
+//! everything read from it is checked by the service.
+#![no_std]
+#![allow(unsafe_code)]
+extern crate alloc;
+
+use alloc::vec::Vec;
+use metallium_driver_rt::proto::gpu::{GPU_FLUSH2, GPU_INFO};
+use metallium_driver_rt::proto::input::{ev, INPUT_POLL, INPUT_WAIT};
+use metallium_driver_rt::{call, mem_map, svc, va, CAP_GRANT, CAP_REVOKE, CLOCK, IPC_RECV, IPC_REPLY, MEM_MAP, SLEEP, SLEEP_US, SYSINFO};
+use metallium_surface::{copy_rect, BufferDesc, Format, Note, Outcome, Presenter, Proto, Rect as SwRect, Transport};
+use metallium_window_proto::{op, session, Phase, E_NOSPC, E_PERM};
+use metallium_window_service::{Pages, WindowService};
+
+const SHM_CREATE: u64 = 37;
+const FENCE_CREATE: u64 = 50;
+const FENCE_WAIT: u64 = 52;
+const GPU_HELLO: u64 = 38;
+const INPUT_HELLO: u64 = 76;
+const GPU_FENCE: u64 = 39;
+const GPU_FLIP: u64 = 40;
+const GPU_PROTOCOL: u64 = 1;
+const INPUT_PROTOCOL: u64 = 1;
+const HELLO_REFUSED: u64 = 2;
+const BACK_BUFFER: u64 = 12;
+const BACK_SLOT: u64 = 14;
+const BUFFER_SHIFT: u64 = 8;
+const BACK_HANDLE_OFFSET: usize = 0x40_0000;
+const PRESENT_ASYNC: u64 = 1 << 16;
+const FACTORY_SLOT: u64 = 9;
+const GPU_ROLE: u64 = 12;
+const R_SEND: u64 = 1;
+const R_MAP_WRITE: u64 = 8 | 16;
+const E_AGAIN: i64 = -10;
+const PRESENT_PATIENCE_TICKS: u64 = 20;
+
+/// Where the screen task's capabilities are (the desktop contract's arguments).
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub display: u64,
+    pub gpu: u64,
+    pub input: u64,
+    pub framebuffer: u64,
+    pub fb_handle: usize,
+    pub manager: Option<u32>,
+    pub power: Option<u64>,
+    pub control: u64,
+    pub sessions: u64,
+}
+
+/// # Safety
+/// `addr` must be the address `MEM_MAP` returned for a writable mapping of at least `words` words that stays mapped for `'a`, with no other Rust reference to it live.
+unsafe fn words<'a>(addr: usize, words: usize) -> &'a mut [u32] {
+    // SAFETY: the caller's contract.
+    unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, words) }
+}
+
+struct Obj {
+    client: u32,
+    slot: u64,
+    addr: usize,
+    /// The slot the page is in in the client's table, once given.
+    given: Option<u64>,
+}
+
+/// Session pages in shared memory.
+#[derive(Default)]
+pub struct OsPages {
+    objs: Vec<Obj>,
+}
+
+impl Pages for OsPages {
+    fn create(&mut self, client: u32) -> bool {
+        self.release(client);
+        let slot = svc(SHM_CREATE, 1, 0, 0, 0, 0)[0] as i64;
+        if slot < 0 {
+            return false;
+        }
+        let addr = svc(MEM_MAP, slot as u64, 0, 1, 0, 0)[0] as i64;
+        if addr <= 0 {
+            svc(CAP_REVOKE, slot as u64, 1, 0, 0, 0);
+            return false;
+        }
+        // (a fresh object is zeroed by the kernel)
+        self.objs.push(Obj { client, slot: slot as u64, addr: addr as usize, given: None });
+        true
+    }
+
+    fn get(&mut self, client: u32) -> Option<&mut [u32]> {
+        let o = self.objs.iter().find(|o| o.client == client)?;
+        // SAFETY: `addr` is the writable one-page mapping MEM_MAP made for this object; it stays mapped until `release` takes the entry out (which needs `&mut self`), so the
+        // slice, borrowed from `self`, cannot outlive it; no other slice of it is live. The program writes the same memory: only words are read and written.
+        Some(unsafe { words(o.addr, session::PAGE_WORDS) })
+    }
+
+    fn release(&mut self, client: u32) {
+        if let Some(i) = self.objs.iter().position(|o| o.client == client) {
+            let o = self.objs.remove(i);
+            // flag 1: the object itself goes, with every copy and mapping of it (a program still touching it faults, alone)
+            svc(CAP_REVOKE, o.slot, 1, 0, 0, 0);
+        }
+    }
+
+    fn slot(&mut self, client: u32) -> u64 {
+        let Some(o) = self.objs.iter_mut().find(|o| o.client == client) else { return E_NOSPC };
+        if o.given.is_none() {
+            let r = svc(CAP_GRANT, o.slot, client as u64, R_MAP_WRITE, 0, 0)[0] as i64;
+            if r < 0 {
+                return r as u64;
+            }
+            o.given = Some(r as u64);
+        }
+        o.given.unwrap_or(E_NOSPC)
+    }
+}
+
+struct GpuLink {
+    gpu: u64,
+}
+
+impl Transport for GpuLink {
+    fn call(&mut self, words: [u64; 3]) -> Option<[u64; 3]> {
+        let (st, r) = call(self.gpu, words);
+        (st == 0).then_some(r)
+    }
+    fn fence_wait(&mut self, fence: u64, value: u64) -> bool {
+        svc(FENCE_WAIT, fence, value, PRESENT_PATIENCE_TICKS, 0, 0)[0] as i64 == 0
+    }
+    fn fence_close(&mut self, fence: u64) {
+        svc(CAP_REVOKE, fence, 1, 0, 0, 0);
+    }
+}
+
+/// A fence the display driver raises when it has finished with a frame (`None`: presents are synchronous).
+fn open_present_fence(gpu: u64) -> Option<u64> {
+    let f = svc(FENCE_CREATE, FACTORY_SLOT, 0, 0, 0, 0)[0] as i64;
+    if f < 0 {
+        return None;
+    }
+    let f = f as u64;
+    let driver = (0..64u64).find(|&t| {
+        let r = svc(SYSINFO, 3, t, 0, 0, 0);
+        r[0] as i64 == 0 && r[3] != 0 && r[5] == GPU_ROLE
+    });
+    let slot = driver.map_or(-1, |d| svc(CAP_GRANT, f, d, R_SEND, 0, 0)[0] as i64);
+    let taken = slot >= 0 && matches!(call(gpu, [GPU_FENCE, slot as u64, 0]), (0, r) if r[0] == 0);
+    if !taken {
+        svc(CAP_REVOKE, f, 1, 0, 0, 0);
+        return None;
+    }
+    Some(f)
+}
+
+fn driver_speaks(ep: u64, op: u64, ours: u64) -> Result<(), u64> {
+    match call(ep, [op, ours, 0]) {
+        (0, r) if r[0] == HELLO_REFUSED => Err(r[1]),
+        _ => Ok(()),
+    }
+}
+
+/// The compositor on the machine, one step at a time.
+pub struct Os {
+    pub service: WindowService<OsPages>,
+    cfg: Config,
+    fb: &'static mut [u32],
+    fb2: Option<&'static mut [u32]>,
+    /// The picture as composed (cached memory).
+    shadow: Vec<u32>,
+    w: i32,
+    presenter: Presenter<GpuLink>,
+    idle_since: u64,
+    last_tick: u64,
+    waiting: [u64; 3],
+    /// Where the mouse is and whether its button is down (the driver reports them separately).
+    mouse: (i32, i32, bool),
+    /// Time spent presenting (ns) since the last report, and when that was (ms).
+    present_ns: u64,
+    report_at: u64,
+}
+
+fn now_ms() -> u64 {
+    svc(CLOCK, 0, 0, 0, 0, 0)[0] / 1_000_000
+}
+
+fn task_alive(task: u32) -> bool {
+    // SYSINFO page 3: state 0 = free, 7 = dead
+    let r = svc(SYSINFO, 3, task as u64, 0, 0, 0);
+    r[0] as i64 == 0 && !matches!(r[3], 0 | 7)
+}
+
+impl Os {
+    pub fn new(cfg: Config) -> Os {
+        for (name, ep, op, ours) in [("display", cfg.gpu, GPU_HELLO, GPU_PROTOCOL), ("input", cfg.input, INPUT_HELLO, INPUT_PROTOCOL)] {
+            if let Err(theirs) = driver_speaks(ep, op, ours) {
+                metallium_driver_rt::println!("[window-service] refusing the {name} driver: it speaks protocol version {theirs}, this build speaks {ours}");
+                metallium_driver_rt::exit(1);
+            }
+        }
+        let (st, info) = call(cfg.gpu, [GPU_INFO, 0, 0]);
+        let (w, h) = if st == 0 && info[0] != 0 { ((info[0] & 0xFFFF_FFFF) as i32, (info[0] >> 32) as i32) } else { (1024, 768) };
+        if mem_map(cfg.framebuffer, cfg.fb_handle, true) != 0 {
+            metallium_driver_rt::println!("[window-service] cannot map the framebuffer");
+            metallium_driver_rt::exit(1);
+        }
+        // SAFETY: the framebuffer capability maps `w * h` words (the display driver made it W * H * 4 bytes) at `va(fb_handle)`, writable, for the life of this task; this is the
+        // only slice of it ever made (one `Os` per screen task, never dropped: `run` does not return).
+        let fb: &'static mut [u32] = unsafe { words(va(cfg.fb_handle), (w * h) as usize) };
+        let fence = open_present_fence(cfg.gpu).unwrap_or(0);
+        let fb2 = if mem_map(BACK_SLOT, cfg.fb_handle + BACK_HANDLE_OFFSET, true) == 0 {
+            // SAFETY: as for `fb`: the second buffer is the same size, mapped writable for the life of this task, and only this slice of it is ever made.
+            let b: &'static mut [u32] = unsafe { words(va(cfg.fb_handle + BACK_HANDLE_OFFSET), (w * h) as usize) };
+            Some(b)
+        } else {
+            None
+        };
+        metallium_driver_rt::println!("[window-service] up: {w} x {h}, {} buffers, {} presents", if fb2.is_some() { 2 } else { 1 }, if fence != 0 { "asynchronous" } else { "synchronous" });
+        let proto = Proto { flush2: GPU_FLUSH2, flip: GPU_FLIP, async_flag: PRESENT_ASYNC, buffer_shift: BUFFER_SHIFT as u32, back_buffer: BACK_BUFFER };
+        let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
+        let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
+        let mut service = WindowService::new(w, h, OsPages::default());
+        service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
+        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0 }
+    }
+
+    fn handle(&mut self, sender: u32, w: [u64; 3]) -> [u64; 3] {
+        let (o, _, arg) = metallium_window_proto::split0(w[0]);
+        if o >= op::MGR_FIRST {
+            // the program manager's calls: only the manager, and only to say which program is the shell
+            return if Some(sender) == self.cfg.manager && o == op::MGR_SET_SHELL {
+                self.service.connect(w[1] as u32, arg != 0);
+                self.service.set_shell(w[1] as u32, arg != 0);
+                [0, 0, 0]
+            } else {
+                [E_PERM, 0, 0]
+            };
+        }
+        if !self.service.is_connected(sender) && !self.service.connect(sender, false) {
+            return [E_NOSPC, 0, 0];
+        }
+        self.service.request(sender, w)
+    }
+
+    fn input(&mut self, e: u64) {
+        let (w, h) = self.service.screen();
+        let kind = e & 0xFF;
+        let code = ((e >> 8) & 0xFFFF) as u16;
+        let value = (e >> 32) as u32 as i32;
+        let at = |v: i32| (((v as u32 & 0xFFFF) as i32) * (w - 1) / 32767, (((v as u32) >> 16) as i32) * (h - 1) / 32767);
+        match kind {
+            ev::KEY => self.service.key(code as u32, value != 0, 0),
+            ev::MOVE => {
+                let (x, y) = at(value);
+                self.mouse.0 = x;
+                self.mouse.1 = y;
+                self.service.pointer(0, Phase::Move, x, y);
+            }
+            ev::BUTTON if code == 1 => {
+                self.mouse.2 = value != 0;
+                self.service.pointer(0, if value != 0 { Phase::Down } else { Phase::Up }, self.mouse.0, self.mouse.1);
+            }
+            ev::TOUCH => {
+                let id = (code & 0xF) as u8;
+                let phase = match (code >> 4) & 0xF {
+                    0 => Phase::Down,
+                    1 => Phase::Move,
+                    2 => Phase::Up,
+                    _ => Phase::Cancel,
+                };
+                let (x, y) = at(value);
+                self.service.pointer(id.max(1), phase, x, y);
+            }
+            _ => {}
+        }
+    }
+
+    /// Serve what is waiting (requests, input, timers) and present what changed. Returns whether anything happened.
+    pub fn step(&mut self) -> bool {
+        let mut busy = false;
+        loop {
+            let r = svc(IPC_RECV, self.cfg.display, 1, 0, 0, 0);
+            let st = r[0] as i64;
+            if st == E_AGAIN || st < 0 {
+                break;
+            }
+            busy = true;
+            let reply = self.handle(r[1] as u32, [r[2], r[3], r[4]]);
+            if r[5] != 0 {
+                svc(IPC_REPLY, reply[0], reply[1], reply[2], 0, 0);
+            }
+        }
+        let mut held = core::mem::take(&mut self.waiting);
+        loop {
+            let (st, rep) = if held[0] & 0xFF != 0 { (0, core::mem::take(&mut held)) } else { call(self.cfg.input, [INPUT_POLL, 0, 0]) };
+            let n = if st == 0 { (rep[0] & 0xFF) as usize } else { 0 };
+            if n == 0 {
+                break;
+            }
+            busy = true;
+            for e in rep[1..1 + n.min(2)].iter() {
+                self.input(*e);
+            }
+        }
+        // programs that ended: their windows go (every 20 ms)
+        let now = now_ms();
+        if now.saturating_sub(self.last_tick) >= 20 {
+            self.last_tick = now;
+            for c in self.service.client_ids() {
+                if !task_alive(c) {
+                    self.service.disconnect(c);
+                    busy = true;
+                }
+            }
+        }
+        if self.service.needs_frame() {
+            self.render_frame();
+            busy = true;
+        }
+        // where the time goes, every 5 s in which frames were drawn
+        if now.saturating_sub(self.report_at) >= 5000 {
+            self.report_at = now;
+            let s = self.service.take_stats();
+            if s.frames > 0 {
+                let ms = |ns: u64| ns / 1_000_000;
+                metallium_driver_rt::println!(
+                    "[window-service] {} frames: glass {} ms ({} kpx), drawing {} ms ({} kpx), presenting {} ms",
+                    s.frames,
+                    ms(s.glass_ns),
+                    s.glass_px / 1000,
+                    ms(s.draw_ns),
+                    s.draw_px / 1000,
+                    ms(self.present_ns)
+                );
+            }
+            self.present_ns = 0;
+        }
+        busy
+    }
+
+    fn render_frame(&mut self) {
+        let (w, h) = self.service.screen();
+        loop {
+            let f = self.presenter.begin_frame();
+            if f.everything {
+                self.service.damage_all();
+            }
+            // everything is composed in an ordinary (cached) buffer, which always holds the whole current picture, and only what changed is copied to the buffer being drawn: the
+            // scanout memory is slow to read and the glass reads the picture behind it over and over
+            let drawn = self.service.compose(&mut self.shadow, self.w as usize);
+            let to_draw: &mut [u32] = match self.fb2.as_deref_mut() {
+                Some(fb2) if f.draw == 1 => fb2,
+                _ => &mut *self.fb,
+            };
+            for r in &f.catch_up {
+                copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
+            }
+            for r in &drawn {
+                copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(r.x, r.y, r.w, r.h));
+            }
+            let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).collect();
+            let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+            let outcome = self.presenter.end_frame(&changed);
+            self.present_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0);
+            for note in self.presenter.take_notes() {
+                match note {
+                    Note::FenceAbandoned => metallium_driver_rt::println!("[window-service] the display driver did not finish a frame: presents are synchronous from now on"),
+                    Note::FlipRefused(why) => metallium_driver_rt::println!("[window-service] the display driver does not flip ({why:?}): one scanout buffer from now on"),
+                }
+            }
+            match outcome {
+                Outcome::Presented => return,
+                Outcome::Redraw => continue,
+                Outcome::FellBack => {
+                    self.service.damage_all();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Wait before the next step: briefly while things happen, longer once nothing has for a while.
+    pub fn pause(&mut self, busy: bool) {
+        let now = now_ms();
+        if busy {
+            self.idle_since = now;
+            svc(SLEEP_US, 500, 0, 0, 0, 0);
+        } else if now.saturating_sub(self.idle_since) < 250 {
+            svc(SLEEP_US, 2000, 0, 0, 0, 0);
+        } else {
+            // idle for a while: sleep in the input driver, so a key or a touch is seen at once (short, because requests from programs wait meanwhile)
+            let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+            let (st, rep) = call(self.cfg.input, [INPUT_WAIT, 10, 0]);
+            if st == 0 && rep[0] & 0xFF != 0 {
+                self.waiting = rep;
+            } else if svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0) < 2_000_000 {
+                svc(SLEEP, 1, 0, 0, 0, 0);
+            }
+        }
+    }
+}
+
+/// The screen task as the window service. Does not return.
+pub fn run(cfg: Config) {
+    let mut os = Os::new(cfg);
+    loop {
+        let busy = os.step();
+        os.pause(busy);
+    }
+}

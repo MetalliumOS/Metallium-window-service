@@ -1,0 +1,21 @@
+# The window service's programs as Metallium-OS programs (`.map` packages). Its own workspace: `no_std` position-independent programs for aarch64-unknown-none-softfloat, built by
+# Metallium-kernel's Makefile (`make run-window DESKTOP=<this repository>`), not by `cargo test --workspace`.
+[package]
+name = "window-service-programs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[workspace]
+
+[dependencies]
+# the OS Makefile points the Metallium-kernel ones at its own copies
+metallium-programs = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "d6a78df" }
+metallium-window = { path = "../crates/metallium-window", features = ["os"] }
+metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "f751fdc" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

@@ -50,6 +50,15 @@ pub mod op {
     pub const SET_GLASS: u8 = 11;
     /// Ask for the window to be raised (apps) and focused.
     pub const FOCUS: u8 = 12;
+    /// Start uploading an image for the window's lists (`ImageId(arg)`): `w1` = width, `w2` = height. Opaque pixels, 0x00RRGGBB, little-endian words, row after row.
+    /// An id that is already there is replaced; a failed upload leaves it as it was.
+    pub const IMAGE_BEGIN: u8 = 13;
+    /// The next `arg` bytes (a whole number of pixels) of the image are in the scratch area.
+    pub const IMAGE_CHUNK: u8 = 14;
+    /// The image is complete and can be named in lists. The windows showing it are drawn again.
+    pub const IMAGE_COMMIT: u8 = 15;
+    /// Forget the image `arg`.
+    pub const IMAGE_DROP: u8 = 16;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 0 not; `w1` = the client's number.
@@ -59,6 +68,8 @@ pub mod op {
 /// `LIST_COMMIT`/`LIST_ONE` flag: send FRAME_DONE when this frame has been shown.
 pub const COMMIT_FRAME: u64 = 1;
 
+/// The most pixels of images one window may hold.
+pub const MAX_IMAGE_PIXELS: usize = 4 << 20;
 pub const E_INVAL: u64 = (-22i64) as u64;
 pub const E_PERM: u64 = (-1i64) as u64;
 pub const E_NOENT: u64 = (-2i64) as u64;

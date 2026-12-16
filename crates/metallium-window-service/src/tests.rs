@@ -383,3 +383,42 @@ fn a_screen_change_places_everything_again() {
     t.draw(1, 0, &list_fill(300, 200, 0x654321));
     assert_eq!(t.s.compose(&mut big[..100], 300), None);
 }
+
+#[test]
+fn an_uploaded_image_is_drawn_and_replaced_and_dropped() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    let upload = |t: &mut T, id: u64, w: i32, h: i32, px: &[u32]| -> u64 {
+        let r = t.req(1, op::IMAGE_BEGIN, 0, id, w as u64, h as u64)[0];
+        if r != 0 {
+            return r;
+        }
+        for chunk in px.chunks(100) {
+            let bytes: Vec<u8> = chunk.iter().flat_map(|p| p.to_le_bytes()).collect();
+            ring::scratch_write(t.s.pages().get(1).unwrap(), &bytes);
+            let r = t.req(1, op::IMAGE_CHUNK, 0, bytes.len() as u64, 0, 0)[0];
+            if r != 0 {
+                return r;
+            }
+        }
+        t.req(1, op::IMAGE_COMMIT, 0, 0, 0, 0)[0]
+    };
+    let red = std::vec![0xFF0000u32; 250 * 100];
+    assert_eq!(upload(&mut t, 7, 250, 100, &red), 0);
+    let mut l = CommandList::new();
+    l.blit_scaled(metallium_draw::ImageId(7), DRect::new(0, 0, SW, SH), 0, 255).unwrap();
+    assert_eq!(t.draw(1, 0, &l), 0);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0xFF0000);
+    // replaced: the window is drawn again with the new pixels
+    assert_eq!(upload(&mut t, 7, 250, 100, &std::vec![0x00FF00u32; 250 * 100]), 0);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0x00FF00);
+    // too big, or not what it said: refused, and what was there stays
+    assert_eq!(upload(&mut t, 8, 4000, 4000, &[]), E_NOSPC);
+    assert_ne!(upload(&mut t, 9, 10, 10, &std::vec![0u32; 99]), 0);
+    assert_eq!(t.req(1, op::IMAGE_DROP, 0, 7, 0, 0)[0], 0);
+    t.compose();
+    assert_ne!(t.px(10, 10), 0x00FF00);
+}
