@@ -169,6 +169,21 @@ impl Connection {
         check(t.call([word0(op::SET_LAYER, w.0, on as u64), 0, 0])).map(|_| ())
     }
 
+    /// [`set_layer`](Self::set_layer) with the rectangle of the screen the kept picture covers named (the window's rectangle is then the part of it that shows).
+    pub fn set_layer_rect(&mut self, t: &mut dyn Transport, w: Window, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
+        check(t.call([word0(op::SET_LAYER, w.0, 1), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
+    }
+
+    /// Make the `Home` window `w` page `slot` of the launcher's pager, its home rectangle `rect` (see `op::SET_PAGE`).
+    pub fn set_page(&mut self, t: &mut dyn Transport, w: Window, slot: u8, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
+        check(t.call([word0(op::SET_PAGE, w.0, slot as u64 | 1 << 8), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
+    }
+
+    /// Slide the page: `Some(dx)` shows its picture `dx` pixels right of its home rectangle, `None` makes it an ordinary window again.
+    pub fn shift_page(&mut self, t: &mut dyn Transport, w: Window, dx: Option<i32>) -> Result<(), Error> {
+        check(t.call([word0(op::SHIFT_PAGE, w.0, dx.is_some() as u64), dx.unwrap_or(0) as u32 as u64, 0])).map(|_| ())
+    }
+
     /// Ask the lock screen to lock now (shell clients only; `w` is any window of the caller).
     pub fn lock(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::LOCK, w.0, 0), 0, 0])).map(|_| ())

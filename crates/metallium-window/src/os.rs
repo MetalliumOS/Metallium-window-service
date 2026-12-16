@@ -135,6 +135,15 @@ impl Windows {
     pub fn set_layer(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.set_layer(t, w, on))
     }
+    pub fn set_layer_rect(&self, w: Window, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
+        self.with(|c, t| c.set_layer_rect(t, w, rect))
+    }
+    pub fn set_page(&self, w: Window, slot: u8, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
+        self.with(|c, t| c.set_page(t, w, slot, rect))
+    }
+    pub fn shift_page(&self, w: Window, dx: Option<i32>) -> Result<(), Error> {
+        self.with(|c, t| c.shift_page(t, w, dx))
+    }
     pub fn lock(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.lock(t, w))
     }

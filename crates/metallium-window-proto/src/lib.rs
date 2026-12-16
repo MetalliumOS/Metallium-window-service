@@ -18,7 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub const VERSION: u32 = 1;
-pub const MAX_WINDOWS: usize = 8;
+pub const MAX_WINDOWS: usize = 16;
 pub const MAX_GLASS: usize = 4;
 /// The longest command list message, in bytes.
 pub const MAX_LIST_BYTES: usize = 256 * 1024;
@@ -62,7 +62,15 @@ pub mod op {
     /// Keep this window's picture as a layer: `arg` = 1 on, 0 off. A layer window has glass over the rectangle it will fill (`(0, 0, w, h)` of its own, drawn once); when the compositor
     /// can, it keeps the finished picture of that whole rectangle (the glass, the content over it) and shows the part of it the window's size lets through, so a window that grows or shrinks
     /// (a pull-down shade) costs nothing to draw while it moves. What the window shows is then the top left of that picture, cut at the window's size.
+    /// With `w1` = a position word and `w2` = a size word the client names the rectangle of the screen the picture covers instead: the window's own coordinates start at its corner, and the window's
+    /// rectangle (`SET_RECT`) is only the part of it that shows, any part (a drawer rising from the bottom shows the picture's lower rows).
     pub const SET_LAYER: u8 = 17;
+    /// Make a `Home` window a page of a pager (the launcher's pages that slide sideways): `arg & 0xFF` = the page's slot (0 to `PAGE_SLOTS - 1`), `arg` bit 8 = on, `w1` = a position word and `w2` = a size word
+    /// naming its home rectangle on the screen (the window's coordinates start at its corner). While a page is *slid* (`SHIFT_PAGE`) the window is not composed: the machine keeps a finished picture of the
+    /// page at its home rectangle (made when it is old) and draws it shifted, which costs the processor nothing; a page that is not slid is an ordinary window at its own rectangle.
+    pub const SET_PAGE: u8 = 20;
+    /// Slide a page: `arg` bit 0 = slid (clear: the page is an ordinary window again), `w1` = how many pixels right of its home rectangle the picture is shown (negative: left; as a 32-bit two's complement).
+    pub const SHIFT_PAGE: u8 = 21;
     /// From a shell client: ask the lock screen to lock now (it gets the power key's press, as if that had been pressed).
     pub const LOCK: u8 = 18;
     /// From the lock screen client only: is the passphrase (`arg` bytes in the scratch area, at most 128) the logged-in user's? `[0, 0, 0]` yes, `E_LOGIN` no (wrong passphrase, or too many tries in a row: `w1` then = the ticks to wait),
@@ -128,12 +136,18 @@ impl Kind {
             Kind::App => true,
             Kind::Lock => lockscreen,
             Kind::Wallpaper | Kind::Home => shell || launcher,
-            Kind::Popup | Kind::Overlay => shell,
+            Kind::Popup => shell,
+            // (the launcher's own drawer is an overlay)
+            Kind::Overlay => shell || launcher,
         }
     }
 }
 
 /// A request's first word.
+/// How many pages a pager has (their slots are 0 up to this), and the slot where the machine keeps the overlay layer's picture.
+pub const PAGE_SLOTS: u8 = 5;
+pub const OVERLAY_SLOT: u8 = 5;
+
 pub fn word0(op: u8, window: u8, arg: u64) -> u64 {
     op as u64 | (window as u64) << 8 | (arg & 0xFF_FFFF_FFFF) << 24
 }
@@ -542,7 +556,7 @@ mod tests {
             assert_eq!(Kind::from_u8(v).map(|k| k as u8), Some(v));
         }
         assert_eq!(Kind::from_u8(6), None);
-        assert!(Kind::Home.allowed(false, true, false) && !Kind::Overlay.allowed(false, true, false) && Kind::Overlay.allowed(true, false, false) && Kind::App.allowed(false, false, false));
+        assert!(Kind::Home.allowed(false, true, false) && Kind::Overlay.allowed(false, true, false) && !Kind::Popup.allowed(false, true, false) && Kind::Overlay.allowed(true, false, false) && Kind::App.allowed(false, false, false));
         assert!(Kind::Lock.allowed(false, false, true) && !Kind::Lock.allowed(true, true, false), "only the lock screen may have the lock window");
         assert!(!Kind::App.system_only() && Kind::Overlay.system_only() && Kind::Wallpaper.system_only() && Kind::Popup.system_only());
     }

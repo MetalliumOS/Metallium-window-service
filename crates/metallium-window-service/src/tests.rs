@@ -292,7 +292,7 @@ fn bad_requests_are_refused_and_change_nothing() {
     assert_eq!(t.req(1, op::CREATE, 0, 0, 0, 0)[0], E_PERM, "no hello yet");
     assert_eq!(t.req(1, op::HELLO, 0, 99, 0, 0)[0], E_INVAL);
     assert_eq!(t.req(1, op::HELLO, 0, 1, 0, 0)[0], 0);
-    assert_eq!(t.req(1, op::CREATE, 9, 0, 0, 0)[0], E_INVAL, "window number");
+    assert_eq!(t.req(1, op::CREATE, 16, 0, 0, 0)[0], E_INVAL, "window number");
     assert_eq!(t.req(1, op::CREATE, 0, 77, 0, 0)[0], E_INVAL, "kind");
     assert_eq!(t.req(1, op::CREATE, 0, 0, 0, 5)[0], E_INVAL, "parent that does not exist");
     assert_eq!(t.create(1, 0, Kind::App, 0, 0), 0);
@@ -470,8 +470,10 @@ fn the_launcher_has_the_wallpaper_and_the_home_screen_under_the_apps_and_nothing
     // the launcher: wallpaper and home windows, no bars or menus
     assert_eq!(t.create(2, 0, Kind::Wallpaper, 0, 0), 0);
     assert_eq!(t.create(2, 1, Kind::Home, 100, 40), 0);
-    assert_eq!(t.create(2, 2, Kind::Overlay, 10, 10), E_PERM);
+    // (the launcher's drawer is an overlay of its own; a popup or the lock window it may not have)
+    assert_eq!(t.create(2, 2, Kind::Overlay, 10, 10), 0);
     assert_eq!(t.create(2, 3, Kind::Popup, 10, 10), E_PERM);
+    assert_eq!(t.create(2, 4, Kind::Lock, 10, 10), E_PERM);
     // an app may not
     assert_eq!(t.create(1, 5, Kind::Home, 10, 10), E_PERM);
     // the system UI is above everything
@@ -569,7 +571,7 @@ impl crate::GlassHelper for Keeper {
     fn pane(&mut self, _: &mut [u32], _: usize, _: (i32, i32, i32, i32), _: &metallium_glass::Glass) -> bool {
         false
     }
-    fn layer_capture(&mut self, buf: &[u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
+    fn layer_capture(&mut self, buf: &[u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), _slot: u8) -> bool {
         self.px.clear();
         for r in y..y + h {
             let o = r as usize * stride + x as usize;
@@ -621,7 +623,7 @@ fn a_layer_window_that_grows_and_shrinks_is_not_composed_again_and_shows_what_a_
     let mut screen = std::vec![0u32; (SW * SH) as usize];
     let mut frame = |t: &mut T, k: &mut Keeper, screen: &mut Vec<u32>| {
         let d = t.s.compose_with(&mut t.buf, SW as usize, Some(k));
-        let layers: Vec<Rect> = t.s.layers().to_vec();
+        let layers: Vec<Rect> = t.s.layers().iter().map(|d| d.dst).collect();
         k.show(screen, &t.buf, d, &layers);
     };
     frame(&mut t, &mut k, &mut screen);
@@ -708,4 +710,273 @@ fn the_lock_window_is_the_lock_screens_and_takes_all_input_while_it_has_a_size()
     t.s.set_lockscreen(3, false);
     t.s.pointer(1, Phase::Down, 60, 60);
     assert!(t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })), "the app is reachable again");
+}
+
+#[test]
+fn a_kept_window_with_a_rectangle_of_its_own_shows_any_part_of_it_and_a_window_partly_off_the_screen_keeps_its_coordinates() {
+    let (lx, ly, lw, lh) = (30, 40, 120, 150);
+    let build = |h: i32| {
+        let mut t = T::new();
+        t.client(1, false);
+        t.client(2, true);
+        t.create(1, 0, Kind::App, 0, 0);
+        t.draw(1, 0, &stripes(SW, SH));
+        t.create(2, 0, Kind::Overlay, 120, 100);
+        assert_eq!(t.req(2, op::SET_LAYER, 0, 1, pos_word(lx, ly), size_word(lw as u32, lh as u32))[0], 0);
+        // a drawer rising from the bottom of its picture: the window is the lower `h` rows
+        t.req(2, op::SET_RECT, 0, 0, pos_word(lx, ly + lh - h), size_word(lw as u32, h as u32));
+        assert_eq!(t.glass(2, 0, 0, (0, 0, lw, lh), GlassSpec::default()), 0);
+        let mut l = CommandList::new();
+        l.fill(DRect::new(10, 10, 30, 12), 0xFF8800).unwrap();
+        l.fill(DRect::new(50, 120, 30, 12), 0x00AAFF).unwrap();
+        t.draw(2, 0, &l);
+        t
+    };
+    let mut t = build(20);
+    let mut k = Keeper { px: Vec::new(), rect: (0, 0, 0, 0), captures: 0 };
+    let mut screen = std::vec![0u32; (SW * SH) as usize];
+    let mut frame = |t: &mut T, k: &mut Keeper, screen: &mut Vec<u32>| {
+        let d = t.s.compose_with(&mut t.buf, SW as usize, Some(k));
+        let layers: Vec<Rect> = t.s.layers().iter().map(|d| d.dst).collect();
+        k.show(screen, &t.buf, d, &layers);
+    };
+    frame(&mut t, &mut k, &mut screen);
+    assert_eq!(k.captures, 1);
+    for h in [60, 100, 150, 120, 70, 30, 0, 90] {
+        t.req(2, op::SET_RECT, 0, 0, pos_word(lx, ly + lh - h), size_word(lw as u32, h as u32));
+        frame(&mut t, &mut k, &mut screen);
+        assert_eq!(k.captures, 1, "moving the window's edge does not make the picture again (h = {h})");
+        let mut fresh = build(h);
+        let mut k2 = Keeper { px: Vec::new(), rect: (0, 0, 0, 0), captures: 0 };
+        let mut screen2 = std::vec![0u32; (SW * SH) as usize];
+        frame(&mut fresh, &mut k2, &mut screen2);
+        assert!(screen == screen2, "h = {h}: what the screen shows is what a fresh compose shows");
+        if h > 0 {
+            assert_eq!(screen[((ly + lh - 1) * SW + lx + 5) as usize] & 0xFFFFFF != 0, true);
+        }
+    }
+    // a window half off the left edge draws its content where its own coordinates put it
+    let mut t = T::new();
+    t.client(2, true);
+    t.create(2, 0, Kind::Overlay, 100, 40);
+    t.req(2, op::SET_RECT, 0, 0, pos_word(-50, 10), size_word(100, 40));
+    let mut l = CommandList::new();
+    l.fill(DRect::new(60, 5, 10, 10), 0x00FF00).unwrap();
+    t.draw(2, 0, &l);
+    t.compose();
+    assert_eq!(t.px(15, 20), 0x00FF00, "the square at x = 60 of a window whose left edge is at -50 is at x = 10");
+    assert_eq!(t.px(5, 20), 0);
+}
+
+/// A machine that keeps a picture in each slot.
+#[derive(Default)]
+struct Slots {
+    kept: std::collections::HashMap<u8, (Vec<u32>, (i32, i32, i32, i32))>,
+    captures: u32,
+}
+
+impl crate::GlassHelper for Slots {
+    fn pane(&mut self, _: &mut [u32], _: usize, _: (i32, i32, i32, i32), _: &metallium_glass::Glass) -> bool {
+        false
+    }
+    fn layer_capture(&mut self, buf: &[u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), slot: u8) -> bool {
+        let mut px = Vec::new();
+        for r in y..y + h {
+            let o = r as usize * stride + x as usize;
+            px.extend_from_slice(&buf[o..o + w as usize]);
+        }
+        self.kept.insert(slot, (px, (x, y, w, h)));
+        self.captures += 1;
+        true
+    }
+}
+
+#[test]
+fn pages_that_slide_are_drawn_from_kept_pictures_and_match_the_ordinary_way() {
+    let setup = || {
+        let mut t = T::new();
+        t.client(2, false);
+        t.s.set_launcher(2, true);
+        t.create(2, 0, Kind::Wallpaper, 0, 0);
+        t.draw(2, 0, &list_fill(SW, SH, 0x303030));
+        let colors = [0xAA2222u32, 0x22AA22, 0x2222AA];
+        for p in 0..3u8 {
+            assert_eq!(t.create(2, 1 + p, Kind::Home, SW as u32, 60), 0);
+            assert_eq!(t.req(2, op::SET_PAGE, 1 + p, p as u64 | 1 << 8, pos_word(0, 100), size_word(SW as u32, 60))[0], 0);
+            let mut l = CommandList::new();
+            l.fill(DRect::new(10, 10, 50, 20), colors[p as usize]).unwrap();
+            t.draw(2, 1 + p, &l);
+        }
+        // page 0 is the one shown: the others have no size
+        t.req(2, op::SET_RECT, 1, 0, pos_word(0, 100), size_word(SW as u32, 60));
+        for p in 1..3u8 {
+            t.req(2, op::SET_RECT, 1 + p, 0, pos_word(0, 0), size_word(0, 0));
+        }
+        t
+    };
+    // a bad slot or a window of another kind is refused
+    let mut t = setup();
+    assert_ne!(t.req(2, op::SET_PAGE, 1, 5 | 1 << 8, pos_word(0, 0), size_word(10, 10))[0], 0);
+    assert_ne!(t.req(2, op::SHIFT_PAGE, 0, 1, 0, 0)[0], 0, "the wallpaper is not a page");
+    t.compose();
+    assert_eq!(t.px(15, 120), 0xAA2222, "page 0 is shown as any window");
+    // slid by -30: page 0's left part is cut off, page 1 comes in from the right
+    let slide = |t: &mut T, dx: i32| {
+        for p in 0..3u8 {
+            let x = (p as i32 * SW + dx) as u32;
+            assert_eq!(t.req(2, op::SHIFT_PAGE, 1 + p, 1, x as u64, 0)[0], 0);
+        }
+    };
+    // the ordinary way (no helper)
+    slide(&mut t, -30);
+    t.compose();
+    let plain = t.buf.clone();
+    assert_eq!(t.px(15, 120), 0xAA2222, "page 0 shifted left");
+    assert_eq!(t.px(SW - 30 + 15, 120), 0x22AA22, "page 1 follows it");
+    // with kept pictures
+    let mut t = setup();
+    t.compose();
+    let mut k = Slots::default();
+    slide(&mut t, -30);
+    let d = t.s.compose_with(&mut t.buf, SW as usize, Some(&mut k));
+    let mut screen = t.buf.clone();
+    let _ = d;
+    for l in t.s.layers().to_vec() {
+        let (px, (hx, hy, hw, _)) = &k.kept[&l.slot];
+        for y in l.dst.y..l.dst.bottom() {
+            for x in l.dst.x..l.dst.right() {
+                screen[(y * SW + x) as usize] = px[((l.sy + y - l.dst.y) * hw + l.sx + x - l.dst.x) as usize];
+            }
+        }
+        let _ = (hx, hy);
+    }
+    assert!(!t.s.layers().is_empty());
+    for y in 100..160 {
+        for x in 0..SW {
+            assert_eq!(screen[(y * SW + x) as usize] & 0xFFFFFF, plain[(y * SW + x) as usize] & 0xFFFFFF, "({x}, {y})");
+        }
+    }
+    // moving it further makes no new pictures
+    let made = k.captures;
+    slide(&mut t, -60);
+    t.s.compose_with(&mut t.buf, SW as usize, Some(&mut k));
+    assert_eq!(k.captures, made, "the pictures are reused while the pages slide");
+    // a change to a page makes its picture again
+    let mut l = CommandList::new();
+    l.fill(DRect::new(10, 10, 50, 20), 0xFFFFFF).unwrap();
+    t.draw(2, 2, &l);
+    t.s.compose_with(&mut t.buf, SW as usize, Some(&mut k));
+    assert!(k.captures > made, "page 1 changed");
+    // settled: page 1 is an ordinary window again, the others have no size
+    t.req(2, op::SET_RECT, 2, 0, pos_word(0, 100), size_word(SW as u32, 60));
+    t.req(2, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(0, 0));
+    for p in 0..3u8 {
+        t.req(2, op::SHIFT_PAGE, 1 + p, 0, 0, 0);
+    }
+    t.s.compose_with(&mut t.buf, SW as usize, Some(&mut k));
+    assert!(t.s.layers().is_empty());
+    assert_eq!(t.px(15, 120), 0xFFFFFF, "page 1 is shown as any window");
+}
+
+#[test]
+fn a_drawer_next_to_card_pages_is_still_kept() {
+    let mut t = T::new();
+    t.client(3, true);
+    t.client(2, false);
+    t.s.set_launcher(2, true);
+    // the system UI's bar, then the launcher's wallpaper, a card (a page of the pager), and the drawer (a kept overlay with a rectangle of its own, no size at first)
+    t.create(3, 0, Kind::Overlay, SW as u32, 20);
+    t.draw(3, 0, &list_fill(SW, 20, 0x0000AA));
+    t.create(2, 0, Kind::Wallpaper, 0, 0);
+    t.draw(2, 0, &stripes(SW, SH));
+    t.create(2, 1, Kind::Home, 100, 60);
+    t.req(2, op::SET_PAGE, 1, 1 << 8, pos_word(20, 100), size_word(100, 60));
+    t.req(2, op::SET_RECT, 1, 0, pos_word(20, 100), size_word(100, 60));
+    assert_eq!(t.glass(2, 1, 0, (0, 0, 100, 60), GlassSpec { radius: 8, blur: 8, tint: 0, tint_alpha: 60, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }), 0);
+    t.draw(2, 1, &list_fill(100, 60, 0x445566));
+    t.create(2, 2, Kind::Overlay, 0, 0);
+    t.req(2, op::SET_RECT, 2, 0, pos_word(0, 0), size_word(0, 0));
+    t.req(2, op::SET_LAYER, 2, 1, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    assert_eq!(t.glass(2, 2, 0, (0, 0, SW, SH), GlassSpec { radius: 0, blur: 8, tint: 0x0B1020, tint_alpha: 120, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }), 0);
+    t.draw(2, 2, &list_fill(SW, SH, 0x223344));
+    let mut k = Slots::default();
+    t.s.compose_with(&mut t.buf, SW as usize, Some(&mut k));
+    // pull the drawer up
+    for h in [40, 90, 160] {
+        t.req(2, op::SET_RECT, 2, 0, pos_word(0, SH - h), size_word(SW as u32, h as u32));
+        t.s.compose_with(&mut t.buf, SW as usize, Some(&mut k));
+        assert!(t.s.layers().iter().any(|l| l.slot == metallium_window_proto::OVERLAY_SLOT), "h = {h}: the drawer is drawn from its kept picture");
+    }
+}
+
+#[test]
+fn what_lies_outside_rounded_shapes_is_the_corners_and_the_gaps() {
+    let area = Rect::new(10, 10, 100, 100);
+    let shapes = [(Rect::new(10, 10, 100, 40), 12), (Rect::new(10, 60, 100, 50), 12)];
+    let out = super::outside_shapes(area, &shapes);
+    let outside = |x: i32, y: i32| out.iter().any(|r| r.contains(x, y));
+    assert!(outside(10, 10) && outside(109, 10) && outside(10, 109) && outside(109, 109), "the corners");
+    assert!(outside(50, 55), "the gap between the cards");
+    assert!(!outside(60, 30) && !outside(60, 80), "the middle of a card");
+    assert!(!outside(10, 30) && !outside(109, 80), "the straight sides");
+    assert!(!outside(60, 10) && !outside(60, 109), "the straight top and bottom");
+    // a few big rectangles, not a point for every pixel
+    assert!(out.len() < 100, "{} rectangles", out.len());
+}
+
+#[test]
+fn opening_and_closing_a_kept_overlay_leaves_the_blur_cards_as_they_were() {
+    // a blur card (a page of the pager) on the wallpaper, and a drawer (a kept overlay) pulled up over part of it and let go again
+    let scene = |t: &mut T| {
+        t.client(3, true);
+        t.client(2, false);
+        t.s.set_launcher(2, true);
+        t.create(3, 0, Kind::Overlay, SW as u32, 20);
+        t.draw(3, 0, &list_fill(SW, 20, 0x0000AA));
+        t.create(2, 0, Kind::Wallpaper, 0, 0);
+        t.draw(2, 0, &stripes(SW, SH));
+        t.create(2, 1, Kind::Home, 160, 90);
+        t.req(2, op::SET_PAGE, 1, 1 << 8, pos_word(20, 140), size_word(160, 90));
+        t.req(2, op::SET_RECT, 1, 0, pos_word(20, 140), size_word(160, 90));
+        let spec = GlassSpec { radius: 10, blur: 6, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        assert_eq!(t.glass(2, 1, 0, (0, 0, 160, 90), spec), 0);
+        t.draw(2, 1, &list_fill(160, 90, 0x445566));
+        t.create(2, 2, Kind::Overlay, 0, 0);
+        t.req(2, op::SET_RECT, 2, 0, pos_word(0, 0), size_word(0, 0));
+        t.req(2, op::SET_LAYER, 2, 1, pos_word(0, 0), size_word(SW as u32, SH as u32));
+        assert_eq!(t.glass(2, 2, 0, (0, 0, SW, SH), GlassSpec { radius: 0, blur: 8, tint: 0x0B1020, tint_alpha: 120, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }), 0);
+        let mut l = CommandList::new();
+        l.fill(DRect::new(20, 40, 60, 60), 0xFF8800).unwrap();
+        l.fill(DRect::new(120, 200, 60, 60), 0x00FF88).unwrap();
+        t.draw(2, 2, &l);
+    };
+    let mut fresh = T::new();
+    scene(&mut fresh);
+    fresh.s.compose_with(&mut fresh.buf, SW as usize, None);
+    let want = fresh.buf.clone();
+    for kept in [false, true] {
+        let mut t = T::new();
+        scene(&mut t);
+        let mut k = Slots::default();
+        let mut go = |t: &mut T, k: &mut Slots| {
+            if kept {
+                t.s.compose_with(&mut t.buf, SW as usize, Some(k));
+            } else {
+                t.s.compose_with(&mut t.buf, SW as usize, None);
+            }
+        };
+        go(&mut t, &mut k);
+        for h in [60, 120, 200, 300, 200, 100, 0] {
+            if h == 0 {
+                t.req(2, op::SET_RECT, 2, 0, pos_word(0, 0), size_word(0, 0));
+            } else {
+                t.req(2, op::SET_RECT, 2, 0, pos_word(0, SH - h), size_word(SW as u32, h as u32));
+            }
+            go(&mut t, &mut k);
+        }
+        // the layer is gone: what is on the screen is the scene without it
+        assert!(t.s.layers().is_empty());
+        let bad: Vec<(i32, i32)> = (0..SH).flat_map(|y| (0..SW).map(move |x| (x, y))).filter(|&(x, y)| t.buf[(y * SW + x) as usize] != want[(y * SW + x) as usize]).collect();
+        assert!(bad.is_empty(), "kept = {kept}: {} pixels differ, first {:?}", bad.len(), bad.first());
+    }
 }

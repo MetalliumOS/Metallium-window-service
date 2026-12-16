@@ -183,19 +183,44 @@ struct GpuGlass<'a> {
     screen: (i32, i32),
     /// The panes the GPU shaded: they hold its result in the buffer being drawn and must be copied there again from the finished picture (the content above them is not in it).
     touched: Vec<SwRect>,
+    /// The driver dropped the pictures kept in the other slots when it kept the last one.
+    dropped: bool,
 }
 
+/// Pictures kept and pictures drawn from the kept ones since the last report.
+static KEPT_MADE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static KEPT_DRAWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 impl GlassHelper for GpuGlass<'_> {
-    fn layer_capture(&mut self, buf: &[u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
+    fn layers_dropped(&mut self) -> bool {
+        core::mem::take(&mut self.dropped)
+    }
+
+    fn layer_capture(&mut self, buf: &[u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), slot: u8) -> bool {
+        KEPT_MADE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let (sw, sh) = self.screen;
         if x < 0 || y < 0 || x + w > sw || y + h > sh || w < 1 || h < 1 || w * h > 2_700_000 {
             return false;
         }
         // (the display driver reads the picture from the buffer being drawn)
         copy_rect(buf, self.draw, stride as i32, sw, sh, SwRect::new(x, y, w, h));
-        let w0 = GPU_LAYER | self.buffer << BUFFER_SHIFT;
+        let w0 = GPU_LAYER | self.buffer << BUFFER_SHIFT | (slot as u64) << 24;
         let w1 = x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48;
-        matches!(call(self.gpu, [w0, w1, 0]), (0, r) if r[0] == 0)
+        match call(self.gpu, [w0, w1, 0]) {
+            (0, r) if r[0] == 0 => true,
+            (0, r) if r[0] == 3 => {
+                self.dropped = true;
+                true
+            }
+            (st, r) => {
+                // (said a few times: the window is then drawn the ordinary way)
+                static SAID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 6 {
+                    metallium_driver_rt::println!("[window-service] the display driver did not keep a picture ({w}x{h} at {x},{y}, slot {slot}): status {st}, reply {}", r[0]);
+                }
+                false
+            }
+        }
     }
 
     fn pane(&mut self, buf: &mut [u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), g: &metallium_window_service::glass::Glass) -> bool {
@@ -258,6 +283,8 @@ pub struct Os {
     verify_after: u64,
     /// Time spent copying the picture to the buffer being drawn (ns) since the last report.
     copy_ns: u64,
+    /// What the kept pictures drawn into each display buffer covered, until they are drawn there again.
+    blit_prev: [Vec<SwRect>; 2],
     gpu_times: [u64; 4],
 }
 
@@ -302,7 +329,7 @@ impl Os {
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let mut service = WindowService::new(w, h, OsPages::default());
         service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, gpu_times: [0; 4] }
+        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, blit_prev: [Vec::new(), Vec::new()], gpu_times: [0; 4] }
     }
 
     /// `LOCK_VERIFY`: the lock screen's passphrase goes to the session service as the session's own screen task (this one: it logged the session in), which checks it against the user's key slot.
@@ -486,6 +513,7 @@ impl Os {
                     let _ = write!(line, " w{}: {} ms {} kpx;", e.0, ms(e.1), e.2 / 1000);
                 }
                 metallium_driver_rt::println!("[window-service]   drawing by window:{} copying to the screen buffer {} ms; GPU panes {}: backdrop out {} ms, driver {} ms, result back {} ms", line, ms(self.copy_ns), self.gpu_times[3], ms(self.gpu_times[0]), ms(self.gpu_times[1]), ms(self.gpu_times[2]));
+                metallium_driver_rt::println!("[window-service]   kept pictures: {} made, {} drawn; failures in a row: layer {}, pages {}", KEPT_MADE.swap(0, core::sync::atomic::Ordering::Relaxed), KEPT_DRAWN.swap(0, core::sync::atomic::Ordering::Relaxed), self.service.keep_failures().0, self.service.keep_failures().1);
                 self.gpu_times = [0; 4];
             }
             self.present_ns = 0;
@@ -508,7 +536,7 @@ impl Os {
                 _ => &mut *self.fb,
             };
             // with two buffers flipped between frames the GPU may shade panes in the one being drawn (it is not on the screen); with one it would flash on the screen
-            let mut gpu_glass = GpuGlass { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer: if f.draw == 1 { GPU_BACK_ID } else { 0 }, refusals: &mut self.glass_refusals, times: &mut self.gpu_times, screen: (w, h), touched: Vec::new() };
+            let mut gpu_glass = GpuGlass { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer: if f.draw == 1 { GPU_BACK_ID } else { 0 }, refusals: &mut self.glass_refusals, times: &mut self.gpu_times, screen: (w, h), touched: Vec::new(), dropped: false };
             let two = self.presenter.flipping();
             let drawn = self.service.compose_with(&mut self.shadow, self.w as usize, if two { Some(&mut gpu_glass) } else { None });
             let touched = core::mem::take(&mut gpu_glass.touched);
@@ -523,12 +551,23 @@ impl Os {
                 copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
             }
             // the kept pictures of layer windows go on top of what was copied: the GPU draws them from its own memory, so they cost the CPU nothing
-            let layers: Vec<SwRect> = self.service.layers().iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).collect();
+            let layers: Vec<_> = self.service.layers().to_vec();
             let mut layer_failed = false;
-            for r in &layers {
-                let w0 = GPU_LAYER | (if f.draw == 1 { GPU_BACK_ID } else { 0 }) << BUFFER_SHIFT | 1 << 16;
-                let w1 = r.x as u64 | (r.y as u64) << 16 | (r.w as u64) << 32 | (r.h as u64) << 48;
-                layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, 0]), (0, a) if a[0] == 0);
+            KEPT_DRAWN.fetch_add(layers.len() as u32, core::sync::atomic::Ordering::Relaxed);
+            // (what the pictures drawn two frames ago covered in this buffer is the composed picture again before they are drawn where they are now)
+            let which = f.draw as usize & 1;
+            for r in core::mem::take(&mut self.blit_prev[which]) {
+                copy_rect(&self.shadow, to_draw, self.w, w, h, r);
+            }
+            self.blit_prev[which] = layers.iter().map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
+            for d in &layers {
+                let w0 = GPU_LAYER | (if f.draw == 1 { GPU_BACK_ID } else { 0 }) << BUFFER_SHIFT | 1 << 16 | (d.slot as u64) << 24;
+                let w1 = d.dst.x as u64 | (d.dst.y as u64) << 16 | (d.dst.w as u64) << 32 | (d.dst.h as u64) << 48;
+                let w2 = (d.sx as u64 & 0xffff) | (d.sy as u64 & 0xffff) << 16;
+                layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, w2]), (0, a) if a[0] == 0);
+            }
+            for r in self.service.restores() {
+                copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(r.x, r.y, r.w, r.h));
             }
             if layer_failed {
                 metallium_driver_rt::println!("[window-service] the display driver could not draw a kept layer: the window is drawn the ordinary way from now on");
@@ -536,6 +575,7 @@ impl Os {
             }
             self.copy_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
             let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).collect();
+            // (what the kept pictures cover is not in this list: the presenter would copy it into the other buffer, where nothing takes it away again)
             let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             let outcome = self.presenter.end_frame(&changed);
             self.present_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0);
