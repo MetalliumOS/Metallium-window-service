@@ -71,6 +71,8 @@ struct Client {
     shell: bool,
     /// The launcher: the home screen's program.
     launcher: bool,
+    /// The lock screen: its window takes all input while it is shown, and it may ask for a passphrase to be checked.
+    lockscreen: bool,
     hello: bool,
 }
 
@@ -214,6 +216,9 @@ fn merge_grow(rects: &mut Vec<Rect>, panes: &[Rect], grow: &dyn Fn(&mut Vec<Rect
         }
     }
 }
+
+/// The power key's code (Linux's `KEY_POWER`).
+pub const KEY_POWER: u32 = 116;
 
 /// A machine's help with glass: something that can shade a pane faster than [`metallium_glass::apply`] (the GPU), maybe with a simpler look.
 pub trait GlassHelper {
@@ -362,7 +367,7 @@ impl<P: Pages> WindowService<P> {
         if self.clients.len() >= MAX_CLIENTS || !self.pages.create(client) {
             return false;
         }
-        self.clients.push(Client { id: client, shell, launcher: false, hello: false });
+        self.clients.push(Client { id: client, shell, launcher: false, lockscreen: false, hello: false });
         true
     }
 
@@ -386,10 +391,25 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
+    /// The program manager says whether a client is the lock screen.
+    pub fn set_lockscreen(&mut self, client: u32, lockscreen: bool) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client) {
+            c.lockscreen = lockscreen;
+        }
+        if !lockscreen {
+            self.prune(client);
+        }
+    }
+
+    /// Whether `client` is the lock screen (the machine checks this before it checks a passphrase for it).
+    pub fn is_lockscreen(&self, client: u32) -> bool {
+        self.clients.iter().any(|c| c.id == client && c.lockscreen)
+    }
+
     /// Drop the windows of `client` of a kind it may no longer have.
     fn prune(&mut self, client: u32) {
-        let (shell, launcher) = self.clients.iter().find(|c| c.id == client).map_or((false, false), |c| (c.shell, c.launcher));
-        let ids: Vec<u32> = self.wins.iter().filter(|w| w.client == client && !w.kind.allowed(shell, launcher)).map(|w| w.id).collect();
+        let (shell, launcher, lock) = self.clients.iter().find(|c| c.id == client).map_or((false, false, false), |c| (c.shell, c.launcher, c.lockscreen));
+        let ids: Vec<u32> = self.wins.iter().filter(|w| w.client == client && !w.kind.allowed(shell, launcher, lock)).map(|w| w.id).collect();
         for id in ids {
             self.remove_window(id);
         }
@@ -443,9 +463,9 @@ impl<P: Pages> WindowService<P> {
             return [E_INVAL, 0, 0];
         }
         let num = window as u8;
-        let (shell, launcher) = (self.clients[ci].shell, self.clients[ci].launcher);
+        let (shell, launcher, lock) = (self.clients[ci].shell, self.clients[ci].launcher, self.clients[ci].lockscreen);
         let r = match op {
-            op::CREATE => return self.create(client, shell, launcher, num, arg, w[1], w[2]),
+            op::CREATE => return self.create(client, (shell, launcher, lock), num, arg, w[1], w[2]),
             _ => (),
         };
         let _ = r;
@@ -471,7 +491,7 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             op::SET_RECT => {
-                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay | Kind::Home) {
+                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay | Kind::Home | Kind::Lock) {
                     return [0, 0, 0]; // (apps and the wallpaper are placed by the service)
                 }
                 let (x, y) = split_pos(w[1]);
@@ -581,13 +601,23 @@ impl<P: Pages> WindowService<P> {
                     self.wins[wi].glass[idx] = Some((Rect::new(x, y, gw, gh), GlassSpec::unpack(arg >> 16, w[2])));
                 }
                 let after = self.glass_screen(wi, idx);
-                let hi = self.wins[wi].kind == Kind::Overlay;
+                let hi = matches!(self.wins[wi].kind, Kind::Overlay | Kind::Lock);
                 self.layer_gen += 1;
                 let dm = if hi { &mut self.damage_hi } else { &mut self.damage };
                 dm.add(before);
                 dm.add(after);
                 [0, 0, 0]
             }
+            op::LOCK => {
+                if !shell {
+                    return [E_PERM, 0, 0];
+                }
+                let Some((client, num)) = self.wins.iter().find(|w| w.kind == Kind::Lock).map(|w| (w.client, w.num)) else { return [E_NOENT, 0, 0] };
+                self.push_event(client, Event::Key { window: num, code: KEY_POWER, down: true, mods: 0 });
+                [0, 0, 0]
+            }
+            // (checked by the machine, which has the session service: here there is none)
+            op::LOCK_VERIFY => [E_INVAL, 0, 0],
             op::SET_LAYER => {
                 if self.wins[wi].kind != Kind::Overlay {
                     return [E_INVAL, 0, 0];
@@ -609,9 +639,9 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
-    fn create(&mut self, client: u32, shell: bool, launcher: bool, num: u8, arg: u64, w1: u64, w2: u64) -> [u64; 3] {
+    fn create(&mut self, client: u32, (shell, launcher, lock): (bool, bool, bool), num: u8, arg: u64, w1: u64, w2: u64) -> [u64; 3] {
         let Some(kind) = Kind::from_u8(arg as u8) else { return [E_INVAL, 0, 0] };
-        if !kind.allowed(shell, launcher) {
+        if !kind.allowed(shell, launcher, lock) {
             return [E_PERM, 0, 0];
         }
         if self.wins.iter().any(|x| x.client == client && x.num == num) {
@@ -660,7 +690,7 @@ impl<P: Pages> WindowService<P> {
     fn redraw_window(&mut self, wi: usize) {
         let area = self.wins[wi].rect;
         self.layer_gen += 1;
-        if self.wins[wi].kind == Kind::Overlay {
+        if matches!(self.wins[wi].kind, Kind::Overlay | Kind::Lock) {
             self.damage_hi.add(area);
         } else {
             self.damage.add(area);
@@ -675,7 +705,7 @@ impl<P: Pages> WindowService<P> {
         let new = Frame::new(list, &self.wins[wi].pics, &SoftMeasure);
         self.layer_gen += 1;
         let win = &mut self.wins[wi];
-        let hi = win.kind == Kind::Overlay;
+        let hi = matches!(win.kind, Kind::Overlay | Kind::Lock);
         let origin = (win.rect.x, win.rect.y);
         let area = win.rect;
         let dirty: Vec<Rect> = match &win.frame {
@@ -738,7 +768,7 @@ impl<P: Pages> WindowService<P> {
         if let Some(i) = self.wins.iter().position(|w| w.id == id) {
             let w = self.wins.remove(i);
             self.layer_gen += 1;
-            if w.kind == Kind::Overlay {
+            if matches!(w.kind, Kind::Overlay | Kind::Lock) {
                 self.damage_hi.add(w.rect);
             } else {
                 self.damage.add(w.rect);
@@ -778,6 +808,8 @@ impl<P: Pages> WindowService<P> {
                     let (dw, dh) = (dw.min(sw), dh.min(sh));
                     w.asked.unwrap_or(Rect::new((sw - dw) / 2, (sh - dh) / 2, dw, dh)).intersect(&screen)
                 }
+                // (the lock window has no size until its client gives it one: it is then not in the way)
+                Kind::Lock => w.asked.unwrap_or_default().intersect(&screen),
                 Kind::Overlay | Kind::Home => {
                     let (dw, dh) = (if w.want.0 > 0 { w.want.0 } else { sw }, if w.want.1 > 0 { w.want.1 } else { sh / 24 });
                     w.asked.unwrap_or(Rect::new(0, 0, dw.min(sw), dh.min(sh))).intersect(&screen)
@@ -795,7 +827,7 @@ impl<P: Pages> WindowService<P> {
                 // (a layer window that only grows or shrinks leaves its kept picture as it is)
                 let keeps = w.layer && (old.x, old.y) == (new.x, new.y);
                 self.layer_gen += !keeps as u64;
-                let dm = if w.kind == Kind::Overlay { &mut self.damage_hi } else { &mut self.damage };
+                let dm = if matches!(w.kind, Kind::Overlay | Kind::Lock) { &mut self.damage_hi } else { &mut self.damage };
                 w.rect = rect;
                 // a shown window with a picture and no glass whose corner stayed put only grew or shrank: what it shows is drawn from its corner, so only the strip that came or went changes
                 // (the client's own redraw, if it changes the picture, damages what changed in it)
@@ -843,12 +875,21 @@ impl<P: Pages> WindowService<P> {
             Kind::App => 2,
             Kind::Popup => 3,
             Kind::Overlay => 4,
+            Kind::Lock => 5,
         };
         v.sort_by_key(|&i| (rank(self.wins[i].kind), self.wins[i].stamp));
         v
     }
 
+    /// The lock window, while it has a size: everything else is out of reach.
+    fn locked(&self) -> Option<u32> {
+        self.wins.iter().find(|w| w.kind == Kind::Lock && !w.rect.is_empty()).map(|w| w.id)
+    }
+
     fn hit(&self, x: i32, y: i32) -> Option<u32> {
+        if let Some(l) = self.locked() {
+            return Some(l);
+        }
         self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.rect.contains(x, y)).map(|w| w.id)
     }
 
@@ -900,7 +941,9 @@ impl<P: Pages> WindowService<P> {
 
     /// A key goes to the focused window.
     pub fn key(&mut self, code: u32, down: bool, mods: u32) {
-        let Some(f) = self.focus.or_else(|| self.top_app()) else { return };
+        // (the lock screen has every key while it is shown, and the power key when it is not: that is how it is asked to lock)
+        let lock = self.locked().or_else(|| if code == KEY_POWER { self.wins.iter().find(|w| w.kind == Kind::Lock).map(|w| w.id) } else { None });
+        let Some(f) = lock.or(self.focus).or_else(|| self.top_app()) else { return };
         if let Some(w) = self.wins.iter().find(|w| w.id == f) {
             let (client, num) = (w.client, w.num);
             self.push_event(client, Event::Key { window: num, code, down, mods });
@@ -909,6 +952,9 @@ impl<P: Pages> WindowService<P> {
 
     /// The user asked the focused window to close (the back gesture on the last page): the client decides what that means.
     pub fn close_focused(&mut self) {
+        if self.locked().is_some() {
+            return;
+        }
         if let Some(w) = self.focus.and_then(|f| self.wins.iter().find(|w| w.id == f)) {
             let (client, num) = (w.client, w.num);
             self.push_event(client, Event::Close { window: num });
@@ -950,7 +996,7 @@ impl<P: Pages> WindowService<P> {
         }
         let todo_hi = core::mem::take(&mut self.damage_hi.rects);
         let order = self.visible_order();
-        let (high, low): (Vec<usize>, Vec<usize>) = order.iter().copied().partition(|&i| self.wins[i].kind == Kind::Overlay);
+        let (high, low): (Vec<usize>, Vec<usize>) = order.iter().copied().partition(|&i| matches!(self.wins[i].kind, Kind::Overlay | Kind::Lock));
         // a pane's result depends on what is behind it: a change under one redraws all of it, and what that touches redraws too
         // (the glass reads a margin around its pane, `3 * blur + |refract| + 2` pixels, so that is redrawn with it: the pane's backdrop is then the same in a partial redraw as in a full one)
         let panes_of = |this: &Self, layer: &[usize]| -> Vec<Rect> {

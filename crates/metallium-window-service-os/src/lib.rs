@@ -15,7 +15,7 @@ use metallium_driver_rt::proto::gpu::{GPU_FLUSH2, GPU_INFO};
 use metallium_driver_rt::proto::input::{ev, INPUT_POLL, INPUT_WAIT};
 use metallium_driver_rt::{call, mem_map, svc, va, CAP_GRANT, CAP_REVOKE, CLOCK, IPC_RECV, IPC_REPLY, MEM_MAP, SLEEP, SLEEP_US, SYSINFO};
 use metallium_surface::{copy_rect, BufferDesc, Format, Note, Outcome, Presenter, Proto, Rect as SwRect, Transport};
-use metallium_window_proto::{op, session, Phase, E_NOSPC, E_PERM};
+use metallium_window_proto::{op, ring, session, Phase, E_INVAL, E_LOGIN, E_NOSPC, E_PERM};
 use metallium_window_service::{GlassHelper, Pages, WindowService};
 
 const SHM_CREATE: u64 = 37;
@@ -253,6 +253,9 @@ pub struct Os {
     report_at: u64,
     /// How many panes in a row the display driver would not shade.
     glass_refusals: u32,
+    /// Wrong passphrases in a row at the lock screen, and when (ms) the next try is allowed.
+    verify_fails: u32,
+    verify_after: u64,
     /// Time spent copying the picture to the buffer being drawn (ns) since the last report.
     copy_ns: u64,
     gpu_times: [u64; 4],
@@ -299,7 +302,66 @@ impl Os {
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let mut service = WindowService::new(w, h, OsPages::default());
         service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, copy_ns: 0, gpu_times: [0; 4] }
+        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, gpu_times: [0; 4] }
+    }
+
+    /// `LOCK_VERIFY`: the lock screen's passphrase goes to the session service as the session's own screen task (this one: it logged the session in), which checks it against the user's key slot.
+    /// A wrong one costs the key derivation's time there, and after three in a row the next tries are held off here, longer each time (the lock screen is told how long).
+    fn lock_verify(&mut self, sender: u32, n: usize) -> [u64; 3] {
+        const OK: u64 = 0;
+        const E_MORE: u64 = 4;
+        const ACT_VERIFY: u64 = 6;
+        if !self.service.is_lockscreen(sender) {
+            return [E_PERM, 0, 0];
+        }
+        if self.cfg.sessions == 0 || n == 0 || n > 128 {
+            return [E_INVAL, 0, 0];
+        }
+        let now = now_ms();
+        if now < self.verify_after {
+            return [E_LOGIN, self.verify_after - now, 0];
+        }
+        let mut secret = [0u8; 128];
+        let got = self.service.pages().get(sender).map_or(0, |p| ring::scratch_read(p, n, &mut secret[..n]));
+        if got != n {
+            return [E_INVAL, 0, 0];
+        }
+        let words = |b: &[u8]| {
+            let mut c = [0u8; 16];
+            c[..b.len().min(16)].copy_from_slice(&b[..b.len().min(16)]);
+            (u64::from_le_bytes(c[..8].try_into().unwrap_or([0; 8])), u64::from_le_bytes(c[8..].try_into().unwrap_or([0; 8])))
+        };
+        // BEGIN names the action (the user is the session's own), then the secret follows in chunks of 16 bytes
+        let mut ok = matches!(call(self.cfg.sessions, [1 | ACT_VERIFY << 8, 0, 0]), (0, r) if r[0] == OK);
+        let mut verdict = !OK;
+        if ok {
+            let mut off = 0;
+            while off < n {
+                let end = (off + 16).min(n);
+                let (a, b) = words(&secret[off..end]);
+                match call(self.cfg.sessions, [2 | (n as u64) << 8 | (off as u64) << 24, a, b]) {
+                    (0, r) if r[0] == E_MORE && end < n => off = end,
+                    (0, r) if end == n => {
+                        verdict = r[0];
+                        break;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        secret.iter_mut().for_each(|b| *b = 0);
+        if ok && verdict == OK {
+            self.verify_fails = 0;
+            self.verify_after = 0;
+            return [0, 0, 0];
+        }
+        self.verify_fails += 1;
+        let wait = if self.verify_fails >= 3 { (2_000u64 << (self.verify_fails - 3).min(5)).min(60_000) } else { 0 };
+        self.verify_after = now_ms() + wait;
+        [if ok { E_LOGIN } else { E_INVAL }, wait, 0]
     }
 
     fn handle(&mut self, sender: u32, w: [u64; 3]) -> [u64; 3] {
@@ -307,10 +369,11 @@ impl Os {
         if o >= op::MGR_FIRST {
             // the program manager's calls: only the manager, and only to say which program is the shell
             return if Some(sender) == self.cfg.manager && o == op::MGR_SET_SHELL {
-                // (the role: 0 none, 1 the desktop, a shell client, 2 the launcher)
+                // (the role: 0 none, 1 the desktop, a shell client, 2 the launcher, 3 the lock screen)
                 self.service.connect(w[1] as u32, arg == 1);
                 self.service.set_shell(w[1] as u32, arg == 1);
                 self.service.set_launcher(w[1] as u32, arg == 2);
+                self.service.set_lockscreen(w[1] as u32, arg == 3);
                 [0, 0, 0]
             } else {
                 [E_PERM, 0, 0]
@@ -318,6 +381,9 @@ impl Os {
         }
         if !self.service.is_connected(sender) && !self.service.connect(sender, false) {
             return [E_NOSPC, 0, 0];
+        }
+        if o == op::LOCK_VERIFY {
+            return self.lock_verify(sender, arg as usize);
         }
         self.service.request(sender, w)
     }

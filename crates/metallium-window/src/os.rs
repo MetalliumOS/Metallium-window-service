@@ -135,6 +135,12 @@ impl Windows {
     pub fn set_layer(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.set_layer(t, w, on))
     }
+    pub fn lock(&self, w: Window) -> Result<(), Error> {
+        self.with(|c, t| c.lock(t, w))
+    }
+    pub fn lock_verify(&self, w: Window, passphrase: &[u8]) -> Result<(), crate::Verdict> {
+        self.with(|c, t| c.lock_verify(t, w, passphrase))
+    }
     pub fn focus(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.focus(t, w))
     }

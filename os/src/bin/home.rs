@@ -49,7 +49,7 @@ fn widget_list(w: i32, h: i32) -> CommandList {
     let mut l = CommandList::new();
     let (hh, mm) = clock();
     let _ = l.text(w / 12, h / 7, 7, 0xFFFFFF, 255, &format!("{hh:02}:{mm:02}"));
-    let _ = l.label(w / 12, h * 6 / 10, FaceId::Body, 0xFFFFFF, 210, "Metallium-OS");
+    let _ = l.label(w / 12, h * 6 / 10, FaceId::Large, 0xFFFFFF, 220, "Metallium-OS");
     l
 }
 
@@ -67,7 +67,7 @@ fn grid_list(w: i32, h: i32, pressed: Option<usize>) -> CommandList {
         let size = if pressed == Some(i) { s - 10 } else { s };
         let (x, y) = (col * cw + (cw - size) / 2, row * ch + (ch - s) / 4 + (s - size) / 2);
         let _ = l.fill_round(Rect::new(x, y, size, size), size / 4, *c, 255);
-        let _ = l.label(col * cw + cw / 2 - (name.len() as i32) * 5, y + s + 14, FaceId::Caption, 0xFFFFFF, 235, name);
+        let _ = l.label(col * cw + cw / 2 - (name.len() as i32) * 7, y + s + 18, FaceId::Title, 0xFFFFFF, 240, name);
     }
     l
 }

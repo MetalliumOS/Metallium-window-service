@@ -63,9 +63,14 @@ pub mod op {
     /// can, it keeps the finished picture of that whole rectangle (the glass, the content over it) and shows the part of it the window's size lets through, so a window that grows or shrinks
     /// (a pull-down shade) costs nothing to draw while it moves. What the window shows is then the top left of that picture, cut at the window's size.
     pub const SET_LAYER: u8 = 17;
+    /// From a shell client: ask the lock screen to lock now (it gets the power key's press, as if that had been pressed).
+    pub const LOCK: u8 = 18;
+    /// From the lock screen client only: is the passphrase (`arg` bytes in the scratch area, at most 128) the logged-in user's? `[0, 0, 0]` yes, `E_LOGIN` no (wrong passphrase, or too many tries in a row: `w1` then = the ticks to wait),
+    /// `E_PERM` not the lock screen. Only the compositor's own machine can answer it (the session service), so it may be refused as `E_INVAL` where there is none.
+    pub const LOCK_VERIFY: u8 = 19;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
-    /// From the manager only: `arg` = 1 shell client, 0 not; `w1` = the client's number.
+    /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 0 none; `w1` = the client's number.
     pub const MGR_SET_SHELL: u8 = 97;
 }
 
@@ -76,6 +81,8 @@ pub const COMMIT_FRAME: u64 = 1;
 pub const MAX_IMAGE_PIXELS: usize = 4 << 20;
 pub const E_INVAL: u64 = (-22i64) as u64;
 pub const E_PERM: u64 = (-1i64) as u64;
+/// A passphrase that is not right.
+pub const E_LOGIN: u64 = (-13i64) as u64;
 pub const E_NOENT: u64 = (-2i64) as u64;
 pub const E_EXIST: u64 = (-17i64) as u64;
 pub const E_NOSPC: u64 = (-28i64) as u64;
@@ -95,6 +102,8 @@ pub enum Kind {
     Wallpaper = 3,
     /// A piece of the home screen: dock, icons, widgets (the launcher or a shell client). A rectangle of its own above the wallpaper and below the apps; shown only while no app is.
     Home = 4,
+    /// The lock screen (the lock screen client only): a rectangle of its own above everything, which takes all input while it has any size.
+    Lock = 5,
 }
 
 impl Kind {
@@ -105,6 +114,7 @@ impl Kind {
             2 => Kind::Overlay,
             3 => Kind::Wallpaper,
             4 => Kind::Home,
+            5 => Kind::Lock,
             _ => return None,
         })
     }
@@ -113,9 +123,10 @@ impl Kind {
         self != Kind::App
     }
     /// Whether a client may have a window of this kind: anyone an app; a shell client every kind (the system's bars and menus, and the home screen when no launcher runs); the launcher the wallpaper and the home screen's pieces.
-    pub fn allowed(self, shell: bool, launcher: bool) -> bool {
+    pub fn allowed(self, shell: bool, launcher: bool, lockscreen: bool) -> bool {
         match self {
             Kind::App => true,
+            Kind::Lock => lockscreen,
             Kind::Wallpaper | Kind::Home => shell || launcher,
             Kind::Popup | Kind::Overlay => shell,
         }
@@ -530,8 +541,9 @@ mod tests {
         for v in 0..5 {
             assert_eq!(Kind::from_u8(v).map(|k| k as u8), Some(v));
         }
-        assert_eq!(Kind::from_u8(5), None);
-        assert!(Kind::Home.allowed(false, true) && !Kind::Overlay.allowed(false, true) && Kind::Overlay.allowed(true, false) && Kind::App.allowed(false, false));
+        assert_eq!(Kind::from_u8(6), None);
+        assert!(Kind::Home.allowed(false, true, false) && !Kind::Overlay.allowed(false, true, false) && Kind::Overlay.allowed(true, false, false) && Kind::App.allowed(false, false, false));
+        assert!(Kind::Lock.allowed(false, false, true) && !Kind::Lock.allowed(true, true, false), "only the lock screen may have the lock window");
         assert!(!Kind::App.system_only() && Kind::Overlay.system_only() && Kind::Wallpaper.system_only() && Kind::Popup.system_only());
     }
 }

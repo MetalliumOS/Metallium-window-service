@@ -657,3 +657,55 @@ fn a_layer_window_that_grows_and_shrinks_is_not_composed_again_and_shows_what_a_
     t.compose();
     assert_eq!(t.px(35, 45) != 0, true);
 }
+
+#[test]
+fn the_lock_window_is_the_lock_screens_and_takes_all_input_while_it_has_a_size() {
+    let mut t = T::new();
+    t.client(1, false); // an app
+    t.client(2, true); // the shell
+    t.client(3, false); // the lock screen, once the manager says so
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &stripes(SW, SH));
+    assert_eq!(t.create(3, 0, Kind::Lock, 0, 0), E_PERM, "not before the manager says so");
+    assert_eq!(t.create(2, 1, Kind::Lock, 0, 0), E_PERM, "a shell client may not either");
+    t.s.set_lockscreen(3, true);
+    assert_eq!(t.create(3, 0, Kind::Lock, 0, 0), 0);
+    // unlocked: no size, so the app gets the touches and keys
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(0, 0));
+    t.events(1);
+    t.s.pointer(1, Phase::Down, 50, 50);
+    t.s.pointer(1, Phase::Up, 50, 50);
+    t.s.key(30, true, 0);
+    assert!(t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })), "the app gets the touch while unlocked");
+    t.events(3);
+    // the power key goes to the lock screen even then, and so does the shell's request to lock
+    t.s.key(crate::KEY_POWER, true, 0);
+    assert!(t.events(3).iter().any(|e| matches!(e, Event::Key { code, down: true, .. } if *code == crate::KEY_POWER)));
+    assert_eq!(t.req(2, op::LOCK, 1, 0, 0, 0)[0], E_NOENT, "(the shell client has no window 1 here)");
+    t.create(2, 0, Kind::Overlay, 100, 40);
+    assert_eq!(t.req(2, op::LOCK, 0, 0, 0, 0)[0], 0);
+    assert!(t.events(3).iter().any(|e| matches!(e, Event::Key { code, .. } if *code == crate::KEY_POWER)));
+    assert_eq!(t.req(1, op::LOCK, 0, 0, 0, 0)[0], E_PERM, "only a shell client may ask");
+    // locked: the lock window is the whole screen, above everything, and nothing else is reached
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.events(1);
+    t.events(2);
+    t.events(3);
+    t.s.pointer(1, Phase::Down, 50, 50);
+    t.s.pointer(1, Phase::Up, 50, 50);
+    t.s.key(30, true, 0);
+    assert!(t.events(1).is_empty() && t.events(2).is_empty(), "nothing under the lock gets input");
+    let got = t.events(3);
+    assert!(got.iter().any(|e| matches!(e, Event::Pointer { phase: Phase::Down, .. })) && got.iter().any(|e| matches!(e, Event::Key { code: 30, .. })));
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, 0, SW, SH), 0x112233).unwrap();
+    t.draw(3, 0, &l);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0x112233, "the lock window covers the overlay too");
+    // the passphrase check is the machine's: the service alone refuses
+    assert_eq!(t.req(3, op::LOCK_VERIFY, 0, 4, 0, 0)[0], E_INVAL);
+    // when it loses the role the window goes
+    t.s.set_lockscreen(3, false);
+    t.s.pointer(1, Phase::Down, 60, 60);
+    assert!(t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })), "the app is reachable again");
+}

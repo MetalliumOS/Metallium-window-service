@@ -26,12 +26,12 @@ fn clock() -> (i64, i64) {
 fn status_bar(w: i32, h: i32) -> CommandList {
     let mut l = CommandList::new();
     let (hh, mm) = clock();
-    let _ = l.label(h / 4, h / 5, FaceId::Body, 0xFFFFFF, 255, &format!("Metallium  {hh:02}:{mm:02}"));
-    let _ = l.label(w - w / 5, h / 5, FaceId::Body, 0xFFFFFF, 255, "5G  100%");
+    let _ = l.label(h / 4, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, &format!("Metallium  {hh:02}:{mm:02}"));
+    let _ = l.label(w - w / 4, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, "5G  100%");
     l
 }
 
-const TILES: [&str; 4] = ["Wi-Fi", "Bluetooth", "Airplane", "Torch"];
+const TILES: [&str; 4] = ["Wi-Fi", "Bluetooth", "Airplane", "Lock"];
 
 struct Ui {
     win: Windows,
@@ -130,20 +130,20 @@ impl Ui {
             // (solid colours: a blended fill costs much more per pixel than a plain one, and the shade is drawn again with every frame of its pull)
             let (c, a) = if self.tiles[i] { (0x2EC4B6, 255) } else { (0x3B4660, 255) };
             let _ = l.fill_round(Rect::new(x, self.bar_h + 40, side, side), side / 3, c, a);
-            let _ = l.label(x + side / 8, self.bar_h + 40 + side + 14, FaceId::Caption, 0xFFFFFF, 220, name);
+            let _ = l.label(x + side / 2 - name.len() as i32 * 7, self.bar_h + 40 + side + 18, FaceId::Title, 0xFFFFFF, 230, name);
         }
         let y0 = self.bar_h + 40 + side + 70;
-        let _ = l.label(gap, y0, FaceId::Title, 0xFFFFFF, 255, "Notifications");
+        let _ = l.label(gap, y0, FaceId::Display, 0xFFFFFF, 255, "Notifications");
         if self.notes.is_empty() {
-            let _ = l.label(gap, y0 + 64, FaceId::Body, 0xFFFFFF, 150, "Nothing new");
+            let _ = l.label(gap, y0 + 90, FaceId::Large, 0xFFFFFF, 170, "Nothing new");
         }
-        for (i, n) in self.notes.iter().take(14).enumerate() {
-            let y = y0 + 64 + i as i32 * 112;
-            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 100), 24, 0x2E3850, 255);
-            let _ = l.label(gap, y + 10, FaceId::Caption, 0xFFFFFF, 170, &n.app);
-            let _ = l.label(gap, y + 34, FaceId::Body, 0xFFFFFF, 255, &n.title);
+        for (i, n) in self.notes.iter().take(10).enumerate() {
+            let y = y0 + 90 + i as i32 * 160;
+            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 148), 28, 0x2E3850, 255);
+            let _ = l.label(gap, y + 12, FaceId::Title, 0xFFFFFF, 180, &n.app);
+            let _ = l.label(gap, y + 48, FaceId::Large, 0xFFFFFF, 255, &n.title);
             if !n.text.is_empty() {
-                let _ = l.label(gap, y + 64, FaceId::Caption, 0xFFFFFF, 200, &n.text);
+                let _ = l.label(gap, y + 98, FaceId::Title, 0xFFFFFF, 210, &n.text);
             }
         }
         let _ = self.win.draw(s, &l, false);
@@ -199,6 +199,16 @@ impl Ui {
                                     for i in 0..4 {
                                         let tx = gap + i as i32 * (side + gap);
                                         if (tx..tx + side).contains(&x) {
+                                            if i == 3 {
+                                                // Lock: the lock screen comes up over everything, and the shade is closed behind it
+                                                let bar = self.bar;
+                                                self.pull = None;
+                                                self.shade_h = 0;
+                                                self.target = 0;
+                                                self.place_shade();
+                                                let _ = self.win.lock(bar);
+                                                return;
+                                            }
                                             self.tiles[i] = !self.tiles[i];
                                             self.dirty = true;
                                         }
@@ -218,9 +228,10 @@ impl Ui {
                         }
                     }
                     Phase::Up | Phase::Cancel => {
-                        if self.pull.take().is_some() {
-                            // a little pull settles to where it was heading, not back: past a third of the way opens it, short of two thirds closes it
-                            self.target = if self.shade_h * 3 > self.full() && self.shade_h >= self.bar_h { self.full() } else { 0 };
+                        if let Some((_, h0)) = self.pull.take() {
+                            // it settles where the finger was taking it: pulled down opens it, pushed up closes it (a touch that did not move leaves it as it was)
+                            let moved = self.shade_h - h0;
+                            self.target = if moved > 0 || (moved == 0 && h0 > 0) { self.full() } else { 0 };
                             if self.target == 0 && self.shade_h == 0 {
                                 return;
                             }

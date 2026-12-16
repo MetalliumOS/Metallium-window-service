@@ -50,6 +50,15 @@ fn check(r: [u64; 3]) -> Result<[u64; 3], Error> {
     }
 }
 
+/// What the lock screen's passphrase check said when it did not say yes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    /// Not the user's passphrase; the next try may only come after this many milliseconds (0: now).
+    Wrong(u64),
+    /// The check could not be done.
+    Failed,
+}
+
 /// A window of this program (the number the service knows it by).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Window(pub u8);
@@ -158,6 +167,27 @@ impl Connection {
     /// Have the compositor keep this window's finished picture (see `op::SET_LAYER`): glass is set over the rectangle it will fill, the window is drawn once, and then its size alone says how much of it shows.
     pub fn set_layer(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
         check(t.call([word0(op::SET_LAYER, w.0, on as u64), 0, 0])).map(|_| ())
+    }
+
+    /// Ask the lock screen to lock now (shell clients only; `w` is any window of the caller).
+    pub fn lock(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
+        check(t.call([word0(op::LOCK, w.0, 0), 0, 0])).map(|_| ())
+    }
+
+    /// The lock screen asks whether `passphrase` is the logged-in user's. `Ok(())`: it is. `Err(Verdict::Wrong(wait_ms))`: it is not (and the next try is held off for `wait_ms`, 0 for none);
+    /// `Err(Verdict::Failed)`: it could not be checked (not the lock screen, no session service). The bytes are cleared from the shared page afterwards.
+    pub fn lock_verify(&mut self, t: &mut dyn Transport, w: Window, passphrase: &[u8]) -> Result<(), Verdict> {
+        if passphrase.is_empty() || passphrase.len() > 128 {
+            return Err(Verdict::Failed);
+        }
+        t.page(self.page).map(|p| ring::scratch_write(p, passphrase));
+        let r = t.call([word0(op::LOCK_VERIFY, w.0, passphrase.len() as u64), 0, 0]);
+        t.page(self.page).map(|p| ring::scratch_write(p, &[0u8; 128][..passphrase.len()]));
+        match r[0] {
+            0 => Ok(()),
+            x if x == metallium_window_proto::E_LOGIN => Err(Verdict::Wrong(r[1])),
+            _ => Err(Verdict::Failed),
+        }
     }
 
     /// Ask for the window to be in front and have the keys.

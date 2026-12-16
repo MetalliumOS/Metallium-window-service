@@ -1,0 +1,7 @@
+id = lockscreen
+name = Lock screen
+version = 0.1.0
+heap_pages = 512
+class = interactive
+role = lockscreen
+ability = main ui bin/lockscreen
