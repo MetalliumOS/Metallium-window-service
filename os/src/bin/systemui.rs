@@ -99,7 +99,7 @@ impl Ui {
         let (w, _) = self.size;
         let at_rest = self.pull.is_none() && self.shade_h == self.target;
         let flipped = at_rest != self.glassy;
-        let g = GlassSpec { radius: 36, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 8, edge: 14, dispersion: 0, specular: 100, clarity: 120 };
+        let g = GlassSpec { radius: 36, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 8, edge: 14, dispersion: 0, specular: 100, clarity: 0 };
         if flipped || (at_rest && self.glass_h != h) {
             self.glassy = at_rest;
             if at_rest {

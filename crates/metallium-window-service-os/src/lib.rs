@@ -186,7 +186,7 @@ struct GpuGlass<'a> {
 impl GlassHelper for GpuGlass<'_> {
     fn pane(&mut self, buf: &mut [u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), g: &metallium_window_service::glass::Glass) -> bool {
         let (sw, sh) = self.screen;
-        if *self.refusals >= GLASS_REFUSALS || g.dispersion != 0 || g.clarity != 0 || g.blur < 3 || w < 8 || h < 8 || w * h > 350_000 || x < 0 || y < 0 || x + w > sw || y + h > sh {
+        if *self.refusals >= GLASS_REFUSALS || g.dispersion != 0 || g.clarity != 0 || g.blur < 3 || w < 8 || h < 8 || w * h > 1_700_000 || x < 0 || y < 0 || x + w > sw || y + h > sh {
             return false;
         }
         let r = SwRect::new(x, y, w, h);
