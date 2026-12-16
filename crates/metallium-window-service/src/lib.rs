@@ -150,13 +150,49 @@ impl Damage {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stats {
     pub frames: u32,
+    /// Glass panes taken from the cache / worked out.
+    pub glass_hits: u32,
+    pub glass_misses: u32,
     pub glass_ns: u64,
     pub glass_px: u64,
     pub draw_ns: u64,
     pub draw_px: u64,
 }
 
+/// What glass made of a pane last time: the same backdrop (by hash), shape and look gives the same pixels, so they are copied back instead of worked out again.
+struct GlassMemo {
+    win: u32,
+    slot: usize,
+    pane: Rect,
+    look: Glass,
+    hash: u64,
+    px: Vec<u32>,
+}
+
+/// The most pixels the memos hold (4 bytes each).
+const MEMO_PIXELS: usize = 3 << 20;
+
+/// A hash of a rectangle of the picture (two interleaved sums, so the two chains run side by side).
+fn hash_rect(buf: &[u32], stride: usize, r: Rect) -> u64 {
+    let (mut a, mut b) = (0x9E37_79B9u32, 0x85EB_CA6Bu32);
+    for y in r.y..r.y + r.h {
+        let o = y as usize * stride + r.x as usize;
+        let row = &buf[o..o + r.w as usize];
+        let mut pairs = row.chunks_exact(2);
+        for p in &mut pairs {
+            a = (a ^ p[0]).wrapping_mul(0x9E37_79B1).rotate_left(13);
+            b = (b ^ p[1]).wrapping_mul(0x85EB_CA77).rotate_left(11);
+        }
+        for &p in pairs.remainder() {
+            a = (a ^ p).wrapping_mul(0x9E37_79B1).rotate_left(13);
+        }
+        b = b.wrapping_add(y as u32);
+    }
+    (a as u64) << 32 | b as u64
+}
+
 pub struct WindowService<P: Pages> {
+    memos: Vec<GlassMemo>,
     clock: Option<fn() -> u64>,
     stats: Stats,
     screen: (i32, i32),
@@ -182,6 +218,7 @@ fn rect_of(x: i32, y: i32, w: i32, h: i32) -> Rect {
 impl<P: Pages> WindowService<P> {
     pub fn new(screen_w: i32, screen_h: i32, pages: P) -> WindowService<P> {
         WindowService {
+            memos: Vec::new(),
             clock: None,
             stats: Stats::default(),
             screen: (screen_w.max(1), screen_h.max(1)),
@@ -757,6 +794,8 @@ impl<P: Pages> WindowService<P> {
             todo.push(screen);
             self.all_dirty = false;
         }
+        let live: Vec<u32> = self.wins.iter().map(|w| w.id).collect();
+        self.memos.retain(|m| live.contains(&m.win));
         let order = self.visible_order();
         // a pane's result depends on what is behind it: a change under one redraws all of it, and what that touches redraws too
         // (the glass reads a margin around its pane, `3 * blur + |refract| + 2` pixels, so that is redrawn with it: the pane's backdrop is then the same in a partial redraw as in a full one)
@@ -804,7 +843,7 @@ impl<P: Pages> WindowService<P> {
                 if !w.rect.overlaps(&r) {
                     continue;
                 }
-                for (gr, spec) in w.glass.iter().flatten() {
+                for (slot, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.as_ref().map(|g| (k, g))) {
                     let pane = Rect::new(gr.x + w.rect.x, gr.y + w.rect.y, gr.w, gr.h).intersect(&w.rect);
                     if pane.is_empty() || !pane.overlaps(&r) {
                         continue;
@@ -821,10 +860,46 @@ impl<P: Pages> WindowService<P> {
                         clarity: spec.clarity as u32,
                     };
                     let t0 = self.clock.map_or(0, |c| c());
-                    metallium_glass::apply(buf, stride, sw as usize, sh as usize, pane.x, pane.y, pane.w, pane.h, &g, &mut self.scratch);
+                    // what the glass reads: the pane and a margin around it (as `apply` takes it), on the screen
+                    let pad = 3 * g.blur.clamp(0, metallium_glass::MAX_BLUR) + g.refract.abs() + 2;
+                    let read = Rect::new(pane.x - pad, pane.y - pad, pane.w + 2 * pad, pane.h + 2 * pad).intersect(&screen);
+                    let hash = hash_rect(buf, stride, read);
+                    let pane_px = (pane.w as usize) * (pane.h as usize);
+                    let known = self.memos.iter().position(|m| m.win == w.id && m.slot == slot);
+                    let hit = known.is_some_and(|k| {
+                        let m = &self.memos[k];
+                        m.pane == pane && m.look == g && m.hash == hash && m.px.len() == pane_px
+                    });
+                    if hit {
+                        let m = &self.memos[known.unwrap_or(0)];
+                        for (row, y) in (pane.y..pane.y + pane.h).enumerate() {
+                            let o = y as usize * stride + pane.x as usize;
+                            buf[o..o + pane.w as usize].copy_from_slice(&m.px[row * pane.w as usize..(row + 1) * pane.w as usize]);
+                        }
+                        self.stats.glass_hits += 1;
+                    } else {
+                        metallium_glass::apply(buf, stride, sw as usize, sh as usize, pane.x, pane.y, pane.w, pane.h, &g, &mut self.scratch);
+                        self.stats.glass_misses += 1;
+                        // remember it, if the memos have room (the oldest go first)
+                        let mut px = known.map(|k| core::mem::take(&mut self.memos[k].px)).unwrap_or_default();
+                        if let Some(k) = known {
+                            self.memos.remove(k);
+                        }
+                        while !self.memos.is_empty() && self.memos.iter().map(|m| m.px.len()).sum::<usize>() + pane_px > MEMO_PIXELS {
+                            self.memos.remove(0);
+                        }
+                        if pane_px <= MEMO_PIXELS {
+                            px.clear();
+                            for y in pane.y..pane.y + pane.h {
+                                let o = y as usize * stride + pane.x as usize;
+                                px.extend_from_slice(&buf[o..o + pane.w as usize]);
+                            }
+                            self.memos.push(GlassMemo { win: w.id, slot, pane, look: g, hash, px });
+                        }
+                    }
                     if let Some(c) = self.clock {
                         self.stats.glass_ns += c().saturating_sub(t0);
-                        self.stats.glass_px += (pane.w as u64) * (pane.h as u64);
+                        self.stats.glass_px += pane_px as u64;
                     }
                 }
                 if let Some(f) = &w.frame {

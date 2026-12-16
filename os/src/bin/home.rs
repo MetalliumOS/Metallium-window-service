@@ -97,8 +97,16 @@ impl Ui {
         let glass = GlassSpec { radius: (bar_h / 2) as u8, blur: 24, tint_alpha: 36, refract: 6, edge: 10, specular: 90, ..GlassSpec::default() };
         let _ = self.win.set_glass(self.bar, 0, (0, 0, w, bar_h), GlassSpec { radius: 0, ..glass });
         let _ = self.win.set_glass(self.dock, 0, (0, 0, dw, dh), GlassSpec { radius: (dh / 3).min(255) as u8, blur: 28, tint_alpha: 40, refract: 16, edge: 18, ..GlassSpec::default() });
-        let _ = self.win.set_glass(self.card, 0, (0, 0, cw, ch), GlassSpec { radius: (ch / 4).min(255) as u8, blur: 24, tint_alpha: 30, refract: 20, edge: 24, dispersion: 70, specular: 150, ..GlassSpec::default() });
+        self.card_glass();
         self.draw_all();
+    }
+
+    /// The card's glass: the full look at rest; while it is being dragged the picture behind it changes with every frame, so the bent rim and the colour fringe (the expensive part) wait until it is let go.
+    fn card_glass(&self) {
+        let (_, _, cw, ch) = self.card_rect;
+        let full = GlassSpec { radius: (ch / 4).min(255) as u8, blur: 24, tint_alpha: 30, refract: 20, edge: 24, dispersion: 70, specular: 150, ..GlassSpec::default() };
+        let spec = if self.drag.is_some() { GlassSpec { refract: 0, dispersion: 0, clarity: 0, edge: 12, ..full } } else { full };
+        let _ = self.win.set_glass(self.card, 0, (0, 0, cw, ch), spec);
     }
 
     fn draw_all(&mut self) {
@@ -123,7 +131,10 @@ impl Ui {
                 }
             }
             Event::Pointer { window, phase, x, y, .. } if window == self.card.0 => match phase {
-                Phase::Down => self.drag = Some((x, y)),
+                Phase::Down => {
+                    self.drag = Some((x, y));
+                    self.card_glass();
+                }
                 Phase::Move => {
                     if let Some((gx, gy)) = self.drag {
                         let (w, h) = self.size;
@@ -134,6 +145,7 @@ impl Ui {
                 }
                 Phase::Up | Phase::Cancel => {
                     self.drag = None;
+                    self.card_glass();
                     let _ = self.win.draw(self.card, &card(self.card_rect.2, self.card_rect.3, false), false);
                 }
                 Phase::Hover => {}

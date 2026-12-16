@@ -422,3 +422,40 @@ fn an_uploaded_image_is_drawn_and_replaced_and_dropped() {
     t.compose();
     assert_ne!(t.px(10, 10), 0x00FF00);
 }
+
+#[test]
+fn a_pane_over_the_same_backdrop_is_reused_and_a_new_backdrop_is_not() {
+    let mut t = T::new();
+    t.s.set_clock(|| 0);
+    t.client(1, false);
+    t.client(2, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &stripes(SW, SH));
+    t.create(2, 0, Kind::Overlay, 120, 100);
+    assert_eq!(t.req(2, op::SET_RECT, 0, 0, pos_word(40, 100), size_word(120, 100))[0], 0);
+    assert_eq!(t.glass(2, 0, 0, (0, 0, 120, 100), GlassSpec::default()), 0);
+    let mut label = CommandList::new();
+    label.fill(DRect::new(10, 10, 20, 8), 0xFFFFFF).unwrap();
+    t.draw(2, 0, &label);
+    t.compose();
+    let first = t.s.take_stats();
+    assert_eq!((first.glass_misses, first.glass_hits), (1, 0));
+    // the overlay's own content changes: the backdrop is the same, so the pane is taken from the memo ...
+    let mut label2 = CommandList::new();
+    label2.fill(DRect::new(30, 40, 20, 8), 0xFF0000).unwrap();
+    t.draw(2, 0, &label2);
+    t.compose();
+    let second = t.s.take_stats();
+    assert!(second.glass_misses == 0 && second.glass_hits >= 1, "{second:?}");
+    // ... and the picture is what a full redraw gives
+    let partial = t.buf.clone();
+    t.s.damage_all();
+    t.compose();
+    assert_eq!(partial, t.buf);
+    // a different backdrop under it: worked out again
+    t.draw(1, 0, &list_fill(SW, SH, 0x336699));
+    t.s.take_stats();
+    t.compose();
+    let third = t.s.take_stats();
+    assert_eq!(third.glass_misses, 1, "{third:?}");
+}

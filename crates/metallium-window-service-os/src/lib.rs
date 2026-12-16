@@ -328,10 +328,12 @@ impl Os {
             if s.frames > 0 {
                 let ms = |ns: u64| ns / 1_000_000;
                 metallium_driver_rt::println!(
-                    "[window-service] {} frames: glass {} ms ({} kpx), drawing {} ms ({} kpx), presenting {} ms",
+                    "[window-service] {} frames: glass {} ms ({} kpx, {} panes worked out, {} reused), drawing {} ms ({} kpx), presenting {} ms",
                     s.frames,
                     ms(s.glass_ns),
                     s.glass_px / 1000,
+                    s.glass_misses,
+                    s.glass_hits,
                     ms(s.draw_ns),
                     s.draw_px / 1000,
                     ms(self.present_ns)
