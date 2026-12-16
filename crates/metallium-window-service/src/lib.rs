@@ -158,6 +158,8 @@ pub struct Stats {
     pub glass_px: u64,
     pub draw_ns: u64,
     pub draw_px: u64,
+    /// Drawing time and pixels by window: (window id, ns, pixels), the first six windows that drew.
+    pub by_window: [(u32, u64, u64); 6],
 }
 
 /// What glass made of a pane last time: the same backdrop (by hash), shape and look gives the same pixels, so they are copied back instead of worked out again.
@@ -925,7 +927,15 @@ impl<P: Pages> WindowService<P> {
                     if let Some(c) = self.clock {
                         self.stats.draw_ns += c().saturating_sub(t0);
                         let a = r.intersect(&w.rect);
-                        self.stats.draw_px += (a.w.max(0) as u64) * (a.h.max(0) as u64);
+                        let px = (a.w.max(0) as u64) * (a.h.max(0) as u64);
+                        self.stats.draw_px += px;
+                        let ns = c().saturating_sub(t0);
+                        let slots = &mut self.stats.by_window;
+                        if let Some(k) = slots.iter().position(|e| e.0 == w.id || e.0 == 0) {
+                            slots[k].0 = w.id;
+                            slots[k].1 += ns;
+                            slots[k].2 += px;
+                        }
                     }
                 }
             }

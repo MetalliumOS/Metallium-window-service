@@ -228,6 +228,8 @@ pub struct Os {
     report_at: u64,
     /// How many panes in a row the display driver would not shade.
     glass_refusals: u32,
+    /// Time spent copying the picture to the buffer being drawn (ns) since the last report.
+    copy_ns: u64,
 }
 
 fn now_ms() -> u64 {
@@ -271,7 +273,7 @@ impl Os {
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let mut service = WindowService::new(w, h, OsPages::default());
         service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0 }
+        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, copy_ns: 0 }
     }
 
     fn handle(&mut self, sender: u32, w: [u64; 3]) -> [u64; 3] {
@@ -384,8 +386,15 @@ impl Os {
                     s.draw_px / 1000,
                     ms(self.present_ns)
                 );
+                let mut line = alloc::string::String::new();
+                for e in s.by_window.iter().filter(|e| e.0 != 0) {
+                    use core::fmt::Write;
+                    let _ = write!(line, " w{}: {} ms {} kpx;", e.0, ms(e.1), e.2 / 1000);
+                }
+                metallium_driver_rt::println!("[window-service]   drawing by window:{} copying to the screen buffer {} ms", line, ms(self.copy_ns));
             }
             self.present_ns = 0;
+            self.copy_ns = 0;
         }
         busy
     }
@@ -408,6 +417,7 @@ impl Os {
             let two = self.presenter.flipping();
             let drawn = self.service.compose_with(&mut self.shadow, self.w as usize, if two { Some(&mut gpu_glass) } else { None });
             let touched = core::mem::take(&mut gpu_glass.touched);
+            let c0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             for r in &f.catch_up {
                 copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
             }
@@ -417,6 +427,7 @@ impl Os {
             for r in &touched {
                 copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
             }
+            self.copy_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
             let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).collect();
             let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             let outcome = self.presenter.end_frame(&changed);
