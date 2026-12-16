@@ -1,0 +1,9 @@
+[package]
+name = "metallium-window-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The window protocol of Metallium-OS: requests, events, the session page's ring, glass regions"
+
+[lints]
+workspace = true

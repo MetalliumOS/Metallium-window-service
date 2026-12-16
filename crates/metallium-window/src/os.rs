@@ -1,0 +1,143 @@
+//! Metallium-OS: the window service's endpoint and session page through system calls, and `ctx.window()` for applications.
+//!
+//! A program with `permission = display` has the service's endpoint in slot 2. HELLO answers with the slot the session page is in; the page is mapped when first used.
+#![allow(unsafe_code)]
+use crate::{Connection, Error, Transport, Window};
+use alloc::vec::Vec;
+use metallium_draw::CommandList;
+use metallium_programs::app::AppContext;
+use metallium_programs::async_rt::wait_until;
+use metallium_programs::sync::Mutex;
+use metallium_window_proto::{session, Event, GlassSpec, Kind};
+
+/// The service's endpoint in a program with `permission = display`.
+pub const SERVICE_SLOT: u64 = 2;
+const WAIT_WORD: u64 = 32;
+
+/// System calls as the connection's transport.
+pub struct OsTransport {
+    service: u64,
+    /// The mapped pages: capability slot and the address the kernel put the page at.
+    maps: Vec<(u64, usize)>,
+}
+
+impl OsTransport {
+    pub fn new(service_slot: u64) -> OsTransport {
+        OsTransport { service: service_slot, maps: Vec::new() }
+    }
+}
+
+impl Default for OsTransport {
+    fn default() -> Self {
+        OsTransport::new(SERVICE_SLOT)
+    }
+}
+
+impl Transport for OsTransport {
+    fn call(&mut self, w: [u64; 3]) -> [u64; 3] {
+        match metallium_programs::call(self.service, w) {
+            (st, _) if st < 0 => [st as u64, 0, 0],
+            (_, r) => r,
+        }
+    }
+
+    fn page(&mut self, slot: u64) -> Option<&mut [u32]> {
+        if !self.maps.iter().any(|m| m.0 == slot) {
+            let addr = metallium_programs::map_anywhere(slot, true);
+            if addr <= 0 {
+                return None;
+            }
+            self.maps.push((slot, addr as usize));
+        }
+        let addr = self.maps.iter().find(|m| m.0 == slot)?.1;
+        // SAFETY: the kernel mapped one writable page (`session::PAGE_WORDS` words, page aligned) at `addr` for this capability, and it stays mapped as long as the transport lives
+        // (nothing unmaps it). The service writes the same memory, so only whole words are read or written, and the slice is borrowed from `self`, so no second one exists.
+        Some(unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, session::PAGE_WORDS) })
+    }
+
+    fn wait(&mut self, slot: u64, word: usize, value: u32, ticks: u64) {
+        if let Some(&(_, addr)) = self.maps.iter().find(|m| m.0 == slot) {
+            metallium_programs::svc(WAIT_WORD, (addr + word * 4) as u64, value as u64, ticks, 0, 0);
+        }
+    }
+}
+
+struct State {
+    conn: Connection,
+    t: OsTransport,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// `ctx.window()`: the application's windows.
+pub trait WindowContext {
+    /// Connect to the window service (once; later calls give the same connection). `None`: the manifest does not say `permission = display`, or there is no service.
+    fn window(&self) -> Option<Windows>;
+}
+
+impl WindowContext for AppContext {
+    fn window(&self) -> Option<Windows> {
+        let mut g = STATE.lock();
+        if g.is_none() {
+            let mut t = OsTransport::default();
+            let conn = Connection::connect(&mut t).ok()?;
+            *g = Some(State { conn, t });
+        }
+        Some(Windows(()))
+    }
+}
+
+/// A handle to the application's connection. Cheap to copy; every call takes the connection for the moment it needs.
+#[derive(Clone, Copy)]
+pub struct Windows(());
+
+impl Windows {
+    fn with<R>(&self, f: impl FnOnce(&mut Connection, &mut OsTransport) -> R) -> R {
+        let mut g = STATE.lock();
+        let s = g.as_mut().expect("connected by ctx.window()");
+        f(&mut s.conn, &mut s.t)
+    }
+
+    pub fn screen(&self) -> (u32, u32) {
+        self.with(|c, _| c.screen())
+    }
+    pub fn create(&self, kind: Kind, size: (u32, u32), parent: Option<Window>) -> Result<Window, Error> {
+        self.with(|c, t| c.create(t, kind, size, parent))
+    }
+    pub fn destroy(&self, w: Window) {
+        self.with(|c, t| c.destroy(t, w))
+    }
+    pub fn set_title(&self, w: Window, title: &str) -> Result<(), Error> {
+        self.with(|c, t| c.set_title(t, w, title))
+    }
+    pub fn set_rect(&self, w: Window, x: i32, y: i32, width: u32, height: u32) -> Result<(), Error> {
+        self.with(|c, t| c.set_rect(t, w, x, y, width, height))
+    }
+    pub fn draw(&self, w: Window, list: &CommandList, frame: bool) -> Result<(), Error> {
+        self.with(|c, t| c.draw(t, w, list, frame))
+    }
+    pub fn set_glass(&self, w: Window, index: usize, rect: (i32, i32, i32, i32), spec: GlassSpec) -> Result<(), Error> {
+        self.with(|c, t| c.set_glass(t, w, index, rect, spec))
+    }
+    pub fn clear_glass(&self, w: Window, index: usize) -> Result<(), Error> {
+        self.with(|c, t| c.clear_glass(t, w, index))
+    }
+    pub fn focus(&self, w: Window) -> Result<(), Error> {
+        self.with(|c, t| c.focus(t, w))
+    }
+    pub fn size(&self, w: Window) -> (u32, u32) {
+        self.with(|c, _| c.size(w))
+    }
+    pub fn is_shown(&self, w: Window) -> bool {
+        self.with(|c, _| c.is_shown(w))
+    }
+    /// The next event, if one is waiting.
+    pub fn poll_event(&self) -> Option<Event> {
+        self.with(|c, t| c.next_event(t))
+    }
+    /// The next event, waiting for it without blocking the application's other tasks (the executor looks again every tick; an application with nothing else to do sleeps in between).
+    pub async fn next_event(&self) -> Event {
+        let me = *self;
+        wait_until(move || me.poll_event()).await
+    }
+}

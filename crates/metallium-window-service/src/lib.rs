@@ -1,0 +1,733 @@
+//! The window service's core: the compositor of Metallium-OS without a single system call.
+//!
+//! [`WindowService`] holds the clients (programs that said HELLO), their windows, the layers, the glass regions and what has changed on the screen. The system around it
+//! (the screen task, or a test) does four things:
+//!
+//! * `connect` / `disconnect` a client when a program appears or ends, and `set_shell` when the program manager says it is a shell client;
+//! * hands every request to [`WindowService::request`] and sends back the answer;
+//! * feeds input to [`WindowService::pointer`] and [`WindowService::key`];
+//! * calls [`WindowService::compose`] with the screen's pixels when [`WindowService::needs_frame`], and presents the rectangle it returns.
+//!
+//! **Layers**, back to front: wallpaper, the one app on top (the other apps are not shown), popups, overlays. Inside a layer the window raised last is on top.
+//! **Glass**: a window's glass regions are applied to everything composed below the window, before the window's own list is drawn over them. Because a glass region's
+//! result depends on what is behind it, a change anywhere under one redraws the whole region (see `compose`), and a partial redraw gives the same pixels as a full one.
+#![no_std]
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use metallium_draw::{wire, Frame, NoImages};
+use metallium_draw_soft::{render_at, SoftMeasure};
+use metallium_gfx::{Canvas, Rect};
+use metallium_glass::{Glass, Scratch};
+use metallium_window_proto::*;
+
+pub use metallium_window_proto as proto;
+
+const MAX_CLIENTS: usize = 32;
+const MAX_WINDOWS_TOTAL: usize = 64;
+const MAX_COMMANDS: usize = 8192;
+const MAX_DATA: usize = 128 * 1024;
+const MAX_DAMAGE_RECTS: usize = 8;
+/// Largest glass pane in either direction, in pixels (the blur needs memory in proportion).
+const MAX_GLASS_SIDE: i32 = 4096;
+
+/// Where the clients' session pages live. The OS gives a shared-memory object for each; a test gives vectors ([`HeapPages`]).
+pub trait Pages {
+    /// Make the page for a client (zeroed). False: out of memory.
+    fn create(&mut self, client: u32) -> bool;
+    fn get(&mut self, client: u32) -> Option<&mut [u32]>;
+    fn release(&mut self, client: u32);
+    /// What the client is told in HELLO: the capability slot (or a handle) it finds the page under.
+    fn slot(&self, client: u32) -> u64;
+}
+
+#[derive(Default)]
+pub struct HeapPages {
+    pages: Vec<(u32, Vec<u32>)>,
+}
+
+impl Pages for HeapPages {
+    fn create(&mut self, client: u32) -> bool {
+        self.pages.retain(|p| p.0 != client);
+        self.pages.push((client, alloc::vec![0u32; session::PAGE_WORDS]));
+        true
+    }
+    fn get(&mut self, client: u32) -> Option<&mut [u32]> {
+        self.pages.iter_mut().find(|p| p.0 == client).map(|p| p.1.as_mut_slice())
+    }
+    fn release(&mut self, client: u32) {
+        self.pages.retain(|p| p.0 != client);
+    }
+    fn slot(&self, client: u32) -> u64 {
+        client as u64
+    }
+}
+
+struct Client {
+    id: u32,
+    shell: bool,
+    hello: bool,
+}
+
+struct Win {
+    id: u32,
+    client: u32,
+    num: u8,
+    kind: Kind,
+    parent: Option<u8>,
+    want: (i32, i32),
+    /// Where a popup or overlay asked to be (`None`: the default place).
+    asked: Option<Rect>,
+    rect: Rect,
+    title: String,
+    frame: Option<Frame>,
+    upload: Option<(usize, Vec<u8>)>,
+    glass: [Option<(Rect, GlassSpec)>; MAX_GLASS],
+    frame_wanted: bool,
+    stamp: u64,
+    /// What the client was last told, to send a CONFIGURE only when it changes.
+    told: Option<(i32, i32, u32)>,
+    told_focus: bool,
+}
+
+/// What changed on the screen and has not been composed yet: a few rectangles, merged when they touch.
+#[derive(Default)]
+struct Damage {
+    rects: Vec<Rect>,
+}
+
+impl Damage {
+    fn add(&mut self, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        let mut r = r;
+        let mut i = 0;
+        while i < self.rects.len() {
+            let o = self.rects[i];
+            if r.overlaps(&o) || (r.x <= o.right() && o.x <= r.right() && r.y <= o.bottom() && o.y <= r.bottom()) {
+                r = r.union(&o);
+                self.rects.swap_remove(i);
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        self.rects.push(r);
+        if self.rects.len() > MAX_DAMAGE_RECTS {
+            let all = self.rects.iter().fold(self.rects[0], |a, b| a.union(b));
+            self.rects.clear();
+            self.rects.push(all);
+        }
+    }
+}
+
+pub struct WindowService<P: Pages> {
+    screen: (i32, i32),
+    pages: P,
+    clients: Vec<Client>,
+    wins: Vec<Win>,
+    next_id: u32,
+    stamp: u64,
+    focus: Option<u32>,
+    /// Which window each finger (or the mouse) went down on: its moves and its end go there.
+    capture: Vec<(u8, u32)>,
+    hover: Option<u32>,
+    damage: Damage,
+    scratch: Scratch,
+    /// Everything redrawn from nothing (the first frame, a changed screen).
+    all_dirty: bool,
+}
+
+fn rect_of(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect::new(x, y, w.max(0), h.max(0))
+}
+
+impl<P: Pages> WindowService<P> {
+    pub fn new(screen_w: i32, screen_h: i32, pages: P) -> WindowService<P> {
+        WindowService {
+            screen: (screen_w.max(1), screen_h.max(1)),
+            pages,
+            clients: Vec::new(),
+            wins: Vec::new(),
+            next_id: 1,
+            stamp: 0,
+            focus: None,
+            capture: Vec::new(),
+            hover: None,
+            damage: Damage::default(),
+            scratch: Scratch::new(),
+            all_dirty: true,
+        }
+    }
+
+    pub fn screen(&self) -> (i32, i32) {
+        self.screen
+    }
+
+    pub fn pages(&mut self) -> &mut P {
+        &mut self.pages
+    }
+
+    /// The screen changed size (rotation, a folded phone): everything is placed and drawn again.
+    pub fn resize(&mut self, w: i32, h: i32) {
+        self.screen = (w.max(1), h.max(1));
+        self.all_dirty = true;
+        self.relayout();
+    }
+
+    // ---- clients ----
+
+    /// A program appeared. False: too many clients, or no memory for its page.
+    pub fn connect(&mut self, client: u32, shell: bool) -> bool {
+        if self.clients.iter().any(|c| c.id == client) {
+            return true;
+        }
+        if self.clients.len() >= MAX_CLIENTS || !self.pages.create(client) {
+            return false;
+        }
+        self.clients.push(Client { id: client, shell, hello: false });
+        true
+    }
+
+    /// The program manager says whether a client is a shell client; a client that loses it loses its system windows.
+    pub fn set_shell(&mut self, client: u32, shell: bool) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client) {
+            c.shell = shell;
+        }
+        if !shell {
+            let ids: Vec<u32> = self.wins.iter().filter(|w| w.client == client && w.kind.system_only()).map(|w| w.id).collect();
+            for id in ids {
+                self.remove_window(id);
+            }
+            self.relayout();
+        }
+    }
+
+    /// A program ended: its windows go.
+    pub fn disconnect(&mut self, client: u32) {
+        let ids: Vec<u32> = self.wins.iter().filter(|w| w.client == client).map(|w| w.id).collect();
+        for id in ids {
+            self.remove_window(id);
+        }
+        self.clients.retain(|c| c.id != client);
+        self.pages.release(client);
+        self.relayout();
+    }
+
+    // ---- requests ----
+
+    /// One request from `client`: the answer's three words.
+    pub fn request(&mut self, client: u32, w: [u64; 3]) -> [u64; 3] {
+        let (op, window, arg) = split0(w[0]);
+        let Some(ci) = self.clients.iter().position(|c| c.id == client) else { return [E_PERM, 0, 0] };
+        if op >= op::MGR_FIRST {
+            return [E_PERM, 0, 0]; // (the manager's calls are the glue's business: it checks who is asking)
+        }
+        if op == op::HELLO {
+            if arg as u32 != VERSION {
+                return [E_INVAL, VERSION as u64, 0];
+            }
+            self.clients[ci].hello = true;
+            let (sw, sh) = self.screen;
+            return [0, self.pages.slot(client), size_word(sw as u32, sh as u32)];
+        }
+        if !self.clients[ci].hello {
+            return [E_PERM, 0, 0];
+        }
+        if op == op::BYE {
+            let ids: Vec<u32> = self.wins.iter().filter(|x| x.client == client).map(|x| x.id).collect();
+            for id in ids {
+                self.remove_window(id);
+            }
+            self.relayout();
+            return [0, 0, 0];
+        }
+        if window as usize >= MAX_WINDOWS {
+            return [E_INVAL, 0, 0];
+        }
+        let num = window as u8;
+        let shell = self.clients[ci].shell;
+        let r = match op {
+            op::CREATE => return self.create(client, shell, num, arg, w[1], w[2]),
+            _ => (),
+        };
+        let _ = r;
+        let Some(wi) = self.wins.iter().position(|x| x.client == client && x.num == num) else { return [E_NOENT, 0, 0] };
+        match op {
+            op::DESTROY => {
+                let id = self.wins[wi].id;
+                self.remove_window(id);
+                self.relayout();
+                [0, 0, 0]
+            }
+            op::SET_TITLE => {
+                let n = (arg as usize).min(MAX_TITLE);
+                let mut buf = [0u8; MAX_TITLE];
+                let page = self.pages.get(client);
+                let got = page.map_or(0, |p| ring::scratch_read(p, n, &mut buf));
+                match core::str::from_utf8(&buf[..got]) {
+                    Ok(s) if arg as usize <= MAX_TITLE => {
+                        self.wins[wi].title = String::from(s);
+                        [0, 0, 0]
+                    }
+                    _ => [E_INVAL, 0, 0],
+                }
+            }
+            op::SET_RECT => {
+                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay) {
+                    return [0, 0, 0]; // (apps and the wallpaper are placed by the service)
+                }
+                let (x, y) = split_pos(w[1]);
+                let (ww, hh) = split_size(w[2]);
+                self.wins[wi].asked = Some(rect_of(x, y, ww as i32, hh as i32));
+                self.relayout();
+                [0, 0, 0]
+            }
+            op::LIST_BEGIN => {
+                if arg == 0 || arg as usize > MAX_LIST_BYTES {
+                    self.wins[wi].upload = None;
+                    return [E_INVAL, 0, 0];
+                }
+                self.wins[wi].upload = Some((arg as usize, Vec::new()));
+                [0, 0, 0]
+            }
+            op::LIST_CHUNK => {
+                let n = arg as usize;
+                if n == 0 || n > session::SCRATCH_BYTES {
+                    return [E_INVAL, 0, 0];
+                }
+                let mut buf = alloc::vec![0u8; n];
+                let got = self.pages.get(client).map_or(0, |p| ring::scratch_read(p, n, &mut buf));
+                let Some((total, data)) = self.wins[wi].upload.as_mut() else { return [E_INVAL, 0, 0] };
+                if got != n || data.len() + n > *total {
+                    self.wins[wi].upload = None;
+                    return [E_INVAL, 0, 0];
+                }
+                data.extend_from_slice(&buf);
+                [0, 0, 0]
+            }
+            op::LIST_COMMIT => {
+                let Some((total, data)) = self.wins[wi].upload.take() else { return [E_INVAL, 0, 0] };
+                if data.len() != total {
+                    return [E_INVAL, 0, 0];
+                }
+                self.show(wi, &data, arg & COMMIT_FRAME != 0)
+            }
+            op::LIST_ONE => {
+                let n = (arg >> 8) as usize;
+                if n == 0 || n > session::SCRATCH_BYTES {
+                    return [E_INVAL, 0, 0];
+                }
+                let mut buf = alloc::vec![0u8; n];
+                let got = self.pages.get(client).map_or(0, |p| ring::scratch_read(p, n, &mut buf));
+                if got != n {
+                    return [E_INVAL, 0, 0];
+                }
+                self.show(wi, &buf, arg & COMMIT_FRAME != 0)
+            }
+            op::SET_GLASS => {
+                let idx = (arg & 0xFF) as usize;
+                if idx >= MAX_GLASS {
+                    return [E_INVAL, 0, 0];
+                }
+                let before = self.glass_screen(wi, idx);
+                if arg >> 8 & 1 == 0 {
+                    self.wins[wi].glass[idx] = None;
+                } else {
+                    let (x, y, gw, gh) = unpack_rect(w[1]);
+                    if gw <= 0 || gh <= 0 || gw > MAX_GLASS_SIDE || gh > MAX_GLASS_SIDE {
+                        return [E_INVAL, 0, 0];
+                    }
+                    self.wins[wi].glass[idx] = Some((Rect::new(x, y, gw, gh), GlassSpec::unpack(arg >> 16, w[2])));
+                }
+                let after = self.glass_screen(wi, idx);
+                self.damage.add(before);
+                self.damage.add(after);
+                [0, 0, 0]
+            }
+            op::FOCUS => {
+                let id = self.wins[wi].id;
+                self.raise_and_focus(id);
+                self.relayout();
+                [0, 0, 0]
+            }
+            _ => [E_NOSYS, 0, 0],
+        }
+    }
+
+    fn create(&mut self, client: u32, shell: bool, num: u8, arg: u64, w1: u64, w2: u64) -> [u64; 3] {
+        let Some(kind) = Kind::from_u8(arg as u8) else { return [E_INVAL, 0, 0] };
+        if kind.system_only() && !shell {
+            return [E_PERM, 0, 0];
+        }
+        if self.wins.iter().any(|x| x.client == client && x.num == num) {
+            return [E_EXIST, 0, 0];
+        }
+        if self.wins.len() >= MAX_WINDOWS_TOTAL {
+            return [E_NOSPC, 0, 0];
+        }
+        let parent = match w2 {
+            0 => None,
+            p if (p - 1) < MAX_WINDOWS as u64 && self.wins.iter().any(|x| x.client == client && x.num == (p - 1) as u8) => Some((p - 1) as u8),
+            _ => return [E_INVAL, 0, 0],
+        };
+        let (ww, hh) = split_size(w1);
+        self.stamp += 1;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.wins.push(Win {
+            id,
+            client,
+            num,
+            kind,
+            parent,
+            want: (ww as i32, hh as i32),
+            asked: None,
+            rect: Rect::default(),
+            title: String::new(),
+            frame: None,
+            upload: None,
+            glass: [None; MAX_GLASS],
+            frame_wanted: false,
+            stamp: self.stamp,
+            told: None,
+            told_focus: false,
+        });
+        if kind == Kind::App {
+            self.raise_and_focus(id);
+        }
+        self.relayout();
+        [0, id as u64, 0]
+    }
+
+    fn show(&mut self, wi: usize, bytes: &[u8], frame: bool) -> [u64; 3] {
+        let list = match wire::decode(bytes, MAX_COMMANDS, MAX_DATA) {
+            Ok(l) => l,
+            Err(_) => return [E_INVAL, 0, 0],
+        };
+        let new = Frame::new(list, &NoImages, &SoftMeasure);
+        let win = &mut self.wins[wi];
+        let origin = (win.rect.x, win.rect.y);
+        let area = win.rect;
+        let dirty: Vec<Rect> = match &win.frame {
+            Some(old) => old.diff(&new).into_iter().map(|r| Rect::new(r.x + origin.0, r.y + origin.1, r.w, r.h)).collect(),
+            None => alloc::vec![area],
+        };
+        win.frame = Some(new);
+        win.frame_wanted |= frame;
+        for r in dirty {
+            self.damage.add(r.intersect(&area));
+        }
+        [0, 0, 0]
+    }
+
+    fn glass_screen(&self, wi: usize, idx: usize) -> Rect {
+        let w = &self.wins[wi];
+        match w.glass[idx] {
+            Some((r, _)) => Rect::new(r.x + w.rect.x, r.y + w.rect.y, r.w, r.h).intersect(&w.rect),
+            None => Rect::default(),
+        }
+    }
+
+    // ---- layout, focus, events ----
+
+    fn push_event(&mut self, client: u32, e: Event) {
+        if let Some(p) = self.pages.get(client) {
+            ring::push(p, &e);
+        }
+    }
+
+    fn top_app(&self) -> Option<u32> {
+        self.wins.iter().filter(|w| w.kind == Kind::App).max_by_key(|w| w.stamp).map(|w| w.id)
+    }
+
+    fn is_shown(&self, w: &Win) -> bool {
+        let top = self.top_app();
+        match w.kind {
+            Kind::App => Some(w.id) == top,
+            Kind::Popup => match w.parent {
+                Some(p) => self.wins.iter().find(|x| x.client == w.client && x.num == p).is_none_or(|x| Some(x.id) == top || x.kind != Kind::App),
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    fn raise_and_focus(&mut self, id: u32) {
+        self.stamp += 1;
+        let s = self.stamp;
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+            w.stamp = s;
+            self.focus = Some(id);
+        }
+    }
+
+    fn remove_window(&mut self, id: u32) {
+        if let Some(i) = self.wins.iter().position(|w| w.id == id) {
+            let w = self.wins.remove(i);
+            self.damage.add(w.rect);
+            // its children go with it
+            let kids: Vec<u32> = self.wins.iter().filter(|x| x.client == w.client && x.parent == Some(w.num)).map(|x| x.id).collect();
+            for k in kids {
+                self.remove_window(k);
+            }
+        }
+        self.capture.retain(|c| c.1 != id);
+        if self.hover == Some(id) {
+            self.hover = None;
+        }
+        if self.focus == Some(id) {
+            self.focus = None;
+        }
+    }
+
+    /// Place every window, work out who is shown and focused, and tell the clients what changed (a CONFIGURE when the size or state moved, FOCUS when focus did).
+    fn relayout(&mut self) {
+        if self.focus.is_none_or(|f| !self.wins.iter().any(|w| w.id == f)) {
+            self.focus = self.top_app();
+        }
+        let (sw, sh) = self.screen;
+        let screen = Rect::new(0, 0, sw, sh);
+        let top = self.top_app();
+        let focus = self.focus;
+        let mut tell: Vec<(u32, Event)> = Vec::new();
+        for i in 0..self.wins.len() {
+            let shown = self.is_shown(&self.wins[i]);
+            let w = &self.wins[i];
+            let rect = match w.kind {
+                Kind::App | Kind::Wallpaper => screen,
+                Kind::Popup => {
+                    let (dw, dh) = (if w.want.0 > 0 { w.want.0 } else { sw * 2 / 3 }, if w.want.1 > 0 { w.want.1 } else { sh / 3 });
+                    let (dw, dh) = (dw.min(sw), dh.min(sh));
+                    w.asked.unwrap_or(Rect::new((sw - dw) / 2, (sh - dh) / 2, dw, dh)).intersect(&screen)
+                }
+                Kind::Overlay => {
+                    let (dw, dh) = (if w.want.0 > 0 { w.want.0 } else { sw }, if w.want.1 > 0 { w.want.1 } else { sh / 24 });
+                    w.asked.unwrap_or(Rect::new(0, 0, dw.min(sw), dh.min(sh))).intersect(&screen)
+                }
+            };
+            let focused = focus == Some(w.id);
+            let state = shown as u32 | (focused as u32) << 1;
+            let cfg = (rect.w, rect.h, state);
+            let (id, client, num) = (w.id, w.client, w.num);
+            let moved = w.rect != rect;
+            let w = &mut self.wins[i];
+            let was_shown = w.told.is_some_and(|t| t.2 & 1 != 0);
+            if moved || was_shown != shown {
+                let (old, new) = (w.rect, rect);
+                w.rect = rect;
+                self.damage.add(old);
+                if shown {
+                    self.damage.add(new);
+                }
+                // a window that moved or came back must be drawn again where it is now
+                if shown && w.frame.is_some() {
+                    self.damage.add(new);
+                }
+            }
+            if w.told != Some(cfg) {
+                w.told = Some(cfg);
+                tell.push((client, Event::Configure { window: num, w: rect.w as u32, h: rect.h as u32, state }));
+            }
+            if w.told_focus != focused {
+                w.told_focus = focused;
+                tell.push((client, Event::Focus { window: num, gained: focused }));
+            }
+            let _ = (id, top);
+        }
+        for (c, e) in tell {
+            self.push_event(c, e);
+        }
+    }
+
+    // ---- input ----
+
+    fn visible_order(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.wins.len()).filter(|&i| self.is_shown(&self.wins[i])).collect();
+        let rank = |k: Kind| match k {
+            Kind::Wallpaper => 0,
+            Kind::App => 1,
+            Kind::Popup => 2,
+            Kind::Overlay => 3,
+        };
+        v.sort_by_key(|&i| (rank(self.wins[i].kind), self.wins[i].stamp));
+        v
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<u32> {
+        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.rect.contains(x, y)).map(|w| w.id)
+    }
+
+    fn deliver_pointer(&mut self, win: u32, id: u8, phase: Phase, x: i32, y: i32) {
+        if let Some(w) = self.wins.iter().find(|w| w.id == win) {
+            let (client, num, r) = (w.client, w.num, w.rect);
+            self.push_event(client, Event::Pointer { window: num, id, phase, x: x - r.x, y: y - r.y });
+        }
+    }
+
+    /// A finger or the mouse (`id` 0) at screen coordinates. A touch down goes to the window under it, raises and focuses it; its moves and its end follow it there.
+    pub fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) {
+        match phase {
+            Phase::Down => {
+                let Some(win) = self.hit(x, y) else { return };
+                self.capture.retain(|c| c.0 != id);
+                self.capture.push((id, win));
+                let kind = self.wins.iter().find(|w| w.id == win).map(|w| w.kind);
+                if matches!(kind, Some(Kind::App | Kind::Popup | Kind::Overlay)) {
+                    if kind == Some(Kind::App) {
+                        self.raise_and_focus(win);
+                    } else {
+                        self.focus = Some(win);
+                    }
+                    self.relayout();
+                }
+                self.deliver_pointer(win, id, phase, x, y);
+            }
+            Phase::Move | Phase::Up | Phase::Cancel => {
+                let Some(&(_, win)) = self.capture.iter().find(|c| c.0 == id) else {
+                    if phase == Phase::Move && id == 0 {
+                        self.pointer(0, Phase::Hover, x, y);
+                    }
+                    return;
+                };
+                if phase != Phase::Move {
+                    self.capture.retain(|c| c.0 != id);
+                }
+                self.deliver_pointer(win, id, phase, x, y);
+            }
+            Phase::Hover => {
+                if let Some(win) = self.hit(x, y) {
+                    self.hover = Some(win);
+                    self.deliver_pointer(win, id, Phase::Hover, x, y);
+                }
+            }
+        }
+    }
+
+    /// A key goes to the focused window.
+    pub fn key(&mut self, code: u32, down: bool, mods: u32) {
+        let Some(f) = self.focus.or_else(|| self.top_app()) else { return };
+        if let Some(w) = self.wins.iter().find(|w| w.id == f) {
+            let (client, num) = (w.client, w.num);
+            self.push_event(client, Event::Key { window: num, code, down, mods });
+        }
+    }
+
+    /// The user asked the focused window to close (the back gesture on the last page): the client decides what that means.
+    pub fn close_focused(&mut self) {
+        if let Some(w) = self.focus.and_then(|f| self.wins.iter().find(|w| w.id == f)) {
+            let (client, num) = (w.client, w.num);
+            self.push_event(client, Event::Close { window: num });
+        }
+    }
+
+    // ---- composing ----
+
+    pub fn needs_frame(&self) -> bool {
+        self.all_dirty || !self.damage.rects.is_empty() || self.wins.iter().any(|w| w.frame_wanted)
+    }
+
+    /// Draw what changed into `buf` (the screen's pixels, `stride` words a row, `screen()` pixels in size). Returns the rectangle to present, if anything was drawn.
+    /// Windows that asked to be told when their frame was shown are told now (the caller presents what this returns right after).
+    pub fn compose(&mut self, buf: &mut [u32], stride: usize) -> Option<Rect> {
+        let (sw, sh) = self.screen;
+        let screen = Rect::new(0, 0, sw, sh);
+        if stride < sw as usize || buf.len() < (sh as usize - 1) * stride + sw as usize {
+            return None;
+        }
+        let mut todo = core::mem::take(&mut self.damage.rects);
+        if self.all_dirty {
+            todo.clear();
+            todo.push(screen);
+            self.all_dirty = false;
+        }
+        let order = self.visible_order();
+        // a pane's result depends on what is behind it: a change under one redraws all of it, and what that touches redraws too
+        // (the glass reads a margin around its pane, `3 * blur + |refract| + 2` pixels, so that is redrawn with it: the pane's backdrop is then the same in a partial redraw as in a full one)
+        let panes: Vec<Rect> = order
+            .iter()
+            .flat_map(|&i| {
+                let w = &self.wins[i];
+                w.glass
+                    .iter()
+                    .flatten()
+                    .map(|(r, g)| {
+                        let pane = Rect::new(r.x + w.rect.x, r.y + w.rect.y, r.w, r.h).intersect(&w.rect);
+                        let pad = 3 * (g.blur as i32).min(metallium_glass::MAX_BLUR) + (g.refract as i32).abs() + 2;
+                        (pane, Rect::new(pane.x - pad, pane.y - pad, pane.w + 2 * pad, pane.h + 2 * pad).intersect(&screen))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|(p, _)| !p.is_empty())
+            .map(|(_, grown)| grown)
+            .collect();
+        for r in todo.iter_mut() {
+            *r = r.intersect(&screen);
+            loop {
+                let mut grown = false;
+                for p in &panes {
+                    if r.overlaps(p) && p.union(r) != *r {
+                        *r = r.union(p);
+                        grown = true;
+                    }
+                }
+                if !grown {
+                    break;
+                }
+            }
+        }
+        let mut drawn: Option<Rect> = None;
+        for r in todo.into_iter().filter(|r| !r.is_empty()) {
+            {
+                let mut canvas = Canvas::new(buf, sw, sh, stride as i32);
+                canvas.set_clip(r);
+                canvas.fill(r, 0x000000);
+            }
+            for &i in &order {
+                let w = &self.wins[i];
+                if !w.rect.overlaps(&r) {
+                    continue;
+                }
+                for (gr, spec) in w.glass.iter().flatten() {
+                    let pane = Rect::new(gr.x + w.rect.x, gr.y + w.rect.y, gr.w, gr.h).intersect(&w.rect);
+                    if pane.is_empty() || !pane.overlaps(&r) {
+                        continue;
+                    }
+                    let g = Glass {
+                        radius: spec.radius as i32,
+                        blur: spec.blur as i32,
+                        tint: spec.tint,
+                        tint_alpha: spec.tint_alpha as u32,
+                        refract: spec.refract as i32,
+                        edge: spec.edge as i32,
+                        dispersion: spec.dispersion as u32,
+                        specular: spec.specular as u32,
+                        clarity: spec.clarity as u32,
+                    };
+                    metallium_glass::apply(buf, stride, sw as usize, sh as usize, pane.x, pane.y, pane.w, pane.h, &g, &mut self.scratch);
+                }
+                if let Some(f) = &w.frame {
+                    let mut canvas = Canvas::new(buf, sw, sh, stride as i32);
+                    canvas.set_clip(r.intersect(&w.rect));
+                    render_at(&f.list, &NoImages, &mut canvas, w.rect.x, w.rect.y);
+                }
+            }
+            drawn = Some(drawn.map_or(r, |d| d.union(&r)));
+        }
+        // the frames that were asked about are on their way to the screen
+        let mut told: Vec<(u32, u8)> = Vec::new();
+        for w in self.wins.iter_mut().filter(|w| w.frame_wanted) {
+            w.frame_wanted = false;
+            told.push((w.client, w.num));
+        }
+        for (c, n) in told {
+            self.push_event(c, Event::FrameDone { window: n });
+        }
+        drawn
+    }
+}
+
+#[cfg(test)]
+mod tests;

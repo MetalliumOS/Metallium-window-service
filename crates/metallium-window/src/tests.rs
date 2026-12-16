@@ -1,0 +1,145 @@
+extern crate std;
+use super::*;
+use metallium_draw::Rect as DRect;
+use metallium_gfx::Rect;
+use metallium_window_service::{HeapPages, Pages, WindowService};
+
+/// The service in the same process: what a program's system calls would reach.
+struct Loop {
+    s: WindowService<HeapPages>,
+    id: u32,
+    waits: std::vec::Vec<(usize, u32)>,
+}
+
+impl Transport for Loop {
+    fn call(&mut self, w: [u64; 3]) -> [u64; 3] {
+        self.s.request(self.id, w)
+    }
+    fn page(&mut self, _slot: u64) -> Option<&mut [u32]> {
+        self.s.pages().get(self.id)
+    }
+    fn wait(&mut self, _slot: u64, word: usize, value: u32, _ticks: u64) {
+        self.waits.push((word, value));
+    }
+}
+
+fn setup(shell: bool) -> Loop {
+    let mut s = WindowService::new(240, 320, HeapPages::default());
+    assert!(s.connect(1, shell));
+    Loop { s, id: 1, waits: std::vec::Vec::new() }
+}
+
+fn px(buf: &[u32], x: usize, y: usize) -> u32 {
+    buf[y * 240 + x] & 0xFFFFFF
+}
+
+#[test]
+fn a_program_opens_a_window_draws_and_hears_back() {
+    let mut t = setup(false);
+    let mut c = Connection::connect(&mut t).unwrap();
+    assert_eq!(c.screen(), (240, 320));
+    let w = c.create(&mut t, Kind::App, (0, 0), None).unwrap();
+    assert_eq!(c.next_event(&mut t), Some(Event::Configure { window: 0, w: 240, h: 320, state: 3 }));
+    assert_eq!(c.size(w), (240, 320));
+    assert!(c.is_shown(w) && c.is_focused(w));
+    assert_eq!(c.events(&mut t), std::vec![Event::Focus { window: 0, gained: true }]);
+    c.set_title(&mut t, w, "Home").unwrap();
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, 0, 240, 320), 0x204080).unwrap();
+    c.draw(&mut t, w, &l, true).unwrap();
+    let mut buf = std::vec![0u32; 240 * 320];
+    assert_eq!(t.s.compose(&mut buf, 240), Some(Rect::new(0, 0, 240, 320)));
+    assert_eq!(px(&buf, 10, 10), 0x204080);
+    assert_eq!(c.events(&mut t), std::vec![Event::FrameDone { window: 0 }]);
+    // nothing to read: wait goes to the system; with an event waiting it does not
+    c.wait(&mut t, 50);
+    assert_eq!(t.waits.len(), 1);
+    t.s.key(7, true, 0);
+    c.wait(&mut t, 50);
+    assert_eq!(t.waits.len(), 1);
+    assert_eq!(c.next_event(&mut t), Some(Event::Key { window: 0, code: 7, down: true, mods: 0 }));
+    c.destroy(&mut t, w);
+    t.s.compose(&mut buf, 240);
+    assert_eq!(px(&buf, 10, 10), 0);
+}
+
+#[test]
+fn a_large_list_goes_in_pieces() {
+    let mut t = setup(false);
+    let mut c = Connection::connect(&mut t).unwrap();
+    let w = c.create(&mut t, Kind::App, (0, 0), None).unwrap();
+    c.events(&mut t);
+    let mut l = CommandList::new();
+    for i in 0..600 {
+        l.fill(DRect::new(i % 240, (i * 7) % 320, 5, 5), 0x100000 + i as u32 * 97).unwrap();
+    }
+    l.fill(DRect::new(0, 0, 3, 3), 0xFFFFFF).unwrap();
+    assert!(wire::encode(&l).unwrap().len() > session::SCRATCH_BYTES, "the test needs a list that does not fit one request");
+    c.draw(&mut t, w, &l, false).unwrap();
+    let mut buf = std::vec![0u32; 240 * 320];
+    t.s.compose(&mut buf, 240);
+    assert_eq!(px(&buf, 1, 1), 0xFFFFFF);
+}
+
+#[test]
+fn permissions_and_errors_reach_the_program() {
+    let mut t = setup(false);
+    let mut c = Connection::connect(&mut t).unwrap();
+    assert!(c.create(&mut t, Kind::Overlay, (100, 20), None).unwrap_err().is_permission());
+    let long = "x".repeat(MAX_TITLE + 1);
+    let w = c.create(&mut t, Kind::App, (0, 0), None).unwrap();
+    assert!(c.set_title(&mut t, w, &long).is_err());
+    assert!(c.set_glass(&mut t, w, 9, (0, 0, 10, 10), GlassSpec::default()).is_err());
+    assert!(c.set_glass(&mut t, w, 0, (0, 0, 0, 10), GlassSpec::default()).is_err());
+    // eight windows at most; a free number is used again
+    let mut open = std::vec![w];
+    while let Ok(x) = c.create(&mut t, Kind::App, (0, 0), None) {
+        open.push(x);
+    }
+    assert_eq!(open.len(), MAX_WINDOWS);
+    c.destroy(&mut t, open[3]);
+    assert_eq!(c.create(&mut t, Kind::App, (0, 0), None).unwrap(), open[3]);
+}
+
+#[test]
+fn a_shell_client_puts_glass_over_the_app_and_it_shows() {
+    let mut t = setup(true);
+    let mut c = Connection::connect(&mut t).unwrap();
+    let app = c.create(&mut t, Kind::App, (0, 0), None).unwrap();
+    let mut l = CommandList::new();
+    for i in 0..60 {
+        l.fill(DRect::new(i * 4, 0, 4, 320), if i % 2 == 0 { 0xFFFFFF } else { 0x000000 }).unwrap();
+    }
+    c.draw(&mut t, app, &l, false).unwrap();
+    let dock = c.create(&mut t, Kind::Overlay, (200, 60), None).unwrap();
+    c.set_rect(&mut t, dock, 20, 240, 200, 60).unwrap();
+    c.draw(&mut t, dock, &CommandList::new(), false).unwrap();
+    let mut buf = std::vec![0u32; 240 * 320];
+    t.s.compose(&mut buf, 240);
+    let plain: std::vec::Vec<u32> = buf.clone();
+    c.set_glass(&mut t, dock, 0, (0, 0, 200, 60), GlassSpec { radius: 30, tint_alpha: 0, specular: 0, ..GlassSpec::default() }).unwrap();
+    t.s.compose(&mut buf, 240);
+    assert_eq!(px(&buf, 5, 5), px(&plain, 5, 5), "outside the dock nothing changes");
+    let row = |b: &[u32]| (b[270 * 240 + 100..270 * 240 + 140].iter().map(|p| p & 0xFF).max().unwrap(), b[270 * 240 + 100..270 * 240 + 140].iter().map(|p| p & 0xFF).min().unwrap());
+    let (a, b) = (row(&plain), row(&buf));
+    assert!(a.0 - a.1 > 200 && b.0 - b.1 < 80, "{a:?} -> {b:?}: the stripes behind the dock are blurred");
+    // clearing it brings the stripes back
+    c.clear_glass(&mut t, dock, 0).unwrap();
+    t.s.compose(&mut buf, 240);
+    assert!(buf == plain);
+}
+
+#[test]
+fn bye_removes_every_window() {
+    let mut t = setup(false);
+    let mut c = Connection::connect(&mut t).unwrap();
+    let w = c.create(&mut t, Kind::App, (0, 0), None).unwrap();
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, 0, 240, 320), 0xFFFFFF).unwrap();
+    c.draw(&mut t, w, &l, false).unwrap();
+    let mut buf = std::vec![0u32; 240 * 320];
+    t.s.compose(&mut buf, 240);
+    c.bye(&mut t);
+    t.s.compose(&mut buf, 240);
+    assert_eq!(px(&buf, 10, 10), 0);
+}

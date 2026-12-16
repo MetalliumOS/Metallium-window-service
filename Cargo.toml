@@ -1,0 +1,26 @@
+# Metallium-window-service: the window protocol, the compositor core and the client library of Metallium-OS. See README.md.
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "2456987" }
+metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "2456987" }
+metallium-glass = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "2456987" }
+metallium-gfx = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "d6a78df" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"

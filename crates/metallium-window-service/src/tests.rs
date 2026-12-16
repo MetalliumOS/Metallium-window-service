@@ -1,0 +1,385 @@
+extern crate std;
+use super::*;
+use metallium_draw::{CommandList, Rect as DRect};
+use std::vec::Vec;
+
+const SW: i32 = 200;
+const SH: i32 = 300;
+
+struct T {
+    s: WindowService<HeapPages>,
+    buf: Vec<u32>,
+}
+
+fn list_fill(w: i32, h: i32, color: u32) -> CommandList {
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, 0, w, h), color).unwrap();
+    l
+}
+
+impl T {
+    fn new() -> T {
+        T { s: WindowService::new(SW, SH, HeapPages::default()), buf: std::vec![0; (SW * SH) as usize] }
+    }
+    fn client(&mut self, id: u32, shell: bool) {
+        assert!(self.s.connect(id, shell));
+        assert_eq!(self.req(id, op::HELLO, 0, VERSION as u64, 0, 0)[0], 0);
+    }
+    fn req(&mut self, c: u32, op: u8, win: u8, arg: u64, w1: u64, w2: u64) -> [u64; 3] {
+        self.s.request(c, [word0(op, win, arg), w1, w2])
+    }
+    fn create(&mut self, c: u32, win: u8, kind: Kind, w: u32, h: u32) -> u64 {
+        self.req(c, op::CREATE, win, kind as u64, size_word(w, h), 0)[0]
+    }
+    fn draw(&mut self, c: u32, win: u8, l: &CommandList) -> u64 {
+        let bytes = wire::encode(l).unwrap();
+        ring::scratch_write(self.s.pages().get(c).unwrap(), &bytes);
+        self.req(c, op::LIST_ONE, win, (bytes.len() as u64) << 8 | COMMIT_FRAME, 0, 0)[0]
+    }
+    fn events(&mut self, c: u32) -> Vec<Event> {
+        let mut v = Vec::new();
+        while let Some(e) = ring::pop(self.s.pages().get(c).unwrap()) {
+            v.push(e);
+        }
+        v
+    }
+    fn compose(&mut self) -> Option<Rect> {
+        self.s.compose(&mut self.buf, SW as usize)
+    }
+    fn px(&self, x: i32, y: i32) -> u32 {
+        self.buf[(y * SW + x) as usize] & 0xFFFFFF
+    }
+    fn glass(&mut self, c: u32, win: u8, idx: u64, r: (i32, i32, i32, i32), g: GlassSpec) -> u64 {
+        let (extra, w2) = g.pack();
+        self.req(c, op::SET_GLASS, win, idx | 1 << 8 | extra << 16, pack_rect(r.0, r.1, r.2, r.3), w2)[0]
+    }
+}
+
+#[test]
+fn an_app_gets_the_screen_draws_and_is_told_when_shown() {
+    let mut t = T::new();
+    t.client(1, false);
+    assert_eq!(t.create(1, 0, Kind::App, 0, 0), 0);
+    let ev = t.events(1);
+    assert!(ev.contains(&Event::Configure { window: 0, w: SW as u32, h: SH as u32, state: 3 }), "{ev:?}");
+    assert!(ev.contains(&Event::Focus { window: 0, gained: true }));
+    assert_eq!(t.draw(1, 0, &list_fill(SW, SH, 0x336699)), 0);
+    assert!(t.s.needs_frame());
+    assert_eq!(t.compose(), Some(Rect::new(0, 0, SW, SH)));
+    assert_eq!((t.px(0, 0), t.px(SW - 1, SH - 1)), (0x336699, 0x336699));
+    assert!(t.events(1).contains(&Event::FrameDone { window: 0 }));
+    assert!(!t.s.needs_frame());
+    assert_eq!(t.compose(), None);
+}
+
+#[test]
+fn only_the_top_app_is_shown_and_the_others_are_told() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xFF0000));
+    t.compose();
+    t.events(1);
+    t.create(2, 0, Kind::App, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x00FF00));
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x00FF00);
+    let e1 = t.events(1);
+    assert!(e1.contains(&Event::Configure { window: 0, w: SW as u32, h: SH as u32, state: 0 }), "{e1:?}");
+    assert!(e1.contains(&Event::Focus { window: 0, gained: false }));
+    // the first app asks for the front
+    t.req(1, op::FOCUS, 0, 0, 0, 0);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0xFF0000);
+    // the second one leaves: the first stays
+    t.s.disconnect(2);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0xFF0000);
+}
+
+#[test]
+fn only_shell_clients_have_system_windows() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, true);
+    for k in [Kind::Popup, Kind::Overlay, Kind::Wallpaper] {
+        assert_eq!(t.create(1, 0, k, 10, 10), E_PERM);
+        assert_eq!(t.create(2, k as u8, k, 10, 10), 0);
+    }
+    // losing the right takes the windows away
+    t.s.set_shell(2, false);
+    assert_eq!(t.create(2, 0, Kind::Overlay, 10, 10), E_PERM);
+    assert_eq!(t.s.request(2, [word0(op::LIST_BEGIN, 1, 5), 0, 0])[0], E_NOENT);
+}
+
+#[test]
+fn layers_stack_wallpaper_app_popup_overlay_and_input_goes_to_the_top() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, true);
+    t.create(2, 0, Kind::Wallpaper, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x111111));
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x222222));
+    t.create(2, 1, Kind::Overlay, SW as u32, 30);
+    t.draw(2, 1, &list_fill(SW, 30, 0x333333));
+    t.create(2, 2, Kind::Popup, 100, 100);
+    t.draw(2, 2, &list_fill(100, 100, 0x444444));
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x333333, "overlay on top");
+    assert_eq!(t.px(100, 150), 0x444444, "popup centred over the app");
+    assert_eq!(t.px(5, 100), 0x222222, "the app, not the wallpaper");
+    t.events(1);
+    t.events(2);
+    // a touch on the popup goes to it, in its own coordinates, and its moves follow it outside
+    t.s.pointer(1, Phase::Down, 60, 110);
+    t.s.pointer(1, Phase::Move, 500, 500);
+    t.s.pointer(1, Phase::Up, 500, 500);
+    let e = t.events(2);
+    assert!(e.contains(&Event::Pointer { window: 2, id: 1, phase: Phase::Down, x: 10, y: 10 }), "{e:?}");
+    assert!(e.contains(&Event::Pointer { window: 2, id: 1, phase: Phase::Move, x: 450, y: 400 }));
+    assert!(e.contains(&Event::Pointer { window: 2, id: 1, phase: Phase::Up, x: 450, y: 400 }));
+    // a touch on the overlay does not reach the app below
+    t.s.pointer(1, Phase::Down, 5, 5);
+    assert!(t.events(1).iter().all(|e| !matches!(e, Event::Pointer { .. })));
+    t.s.pointer(1, Phase::Up, 5, 5);
+    // a touch on the app
+    t.s.pointer(1, Phase::Down, 5, 200);
+    assert!(t.events(1).contains(&Event::Pointer { window: 0, id: 1, phase: Phase::Down, x: 5, y: 200 }));
+    // keys go to the focus (the app, after the touch)
+    t.s.key(30, true, 0);
+    assert!(t.events(1).contains(&Event::Key { window: 0, code: 30, down: true, mods: 0 }));
+    t.s.close_focused();
+    assert!(t.events(1).contains(&Event::Close { window: 0 }));
+}
+
+fn stripes(w: i32, h: i32) -> CommandList {
+    let mut l = CommandList::new();
+    for i in 0..(w / 4) {
+        l.fill(DRect::new(i * 4, 0, 4, h), if i % 2 == 0 { 0xFFFFFF } else { 0x101010 }).unwrap();
+    }
+    l
+}
+
+#[test]
+fn glass_blurs_what_is_behind_and_leaves_the_rest() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &stripes(SW, SH));
+    t.compose();
+    let before: Vec<u32> = t.buf.clone();
+    t.create(2, 0, Kind::Overlay, 120, 100);
+    assert_eq!(t.req(2, op::SET_RECT, 0, 0, pos_word(40, 100), size_word(120, 100))[0], 0);
+    // the overlay draws nothing of its own: only glass
+    t.draw(2, 0, &CommandList::new());
+    assert_eq!(t.glass(2, 0, 0, (0, 0, 120, 100), GlassSpec { tint_alpha: 0, specular: 0, refract: 0, dispersion: 0, ..GlassSpec::default() }), 0);
+    t.compose();
+    // outside the pane (with its anti-aliased rim far away) nothing changed
+    for (x, y) in [(5, 5), (190, 290), (20, 150), (180, 150), (100, 50), (100, 250)] {
+        assert_eq!(t.buf[(y * SW + x) as usize], before[(y * SW + x) as usize], "({x},{y})");
+    }
+    // in the middle the stripes are blurred towards grey: the contrast fell a lot
+    let contrast = |b: &[u32]| {
+        let row = &b[(150 * SW + 70) as usize..(150 * SW + 130) as usize];
+        let (mn, mx) = row.iter().fold((255u32, 0u32), |(a, c), &p| (a.min(p & 0xFF), c.max(p & 0xFF)));
+        mx - mn
+    };
+    assert!(contrast(&before) > 200 && contrast(&t.buf) < 60, "{} -> {}", contrast(&before), contrast(&t.buf));
+}
+
+#[test]
+fn a_change_under_glass_redraws_the_whole_pane_and_matches_a_full_redraw() {
+    fn build() -> T {
+        let mut t = T::new();
+        t.client(1, false);
+        t.client(2, true);
+        t.create(1, 0, Kind::App, 0, 0);
+        t.draw(1, 0, &stripes(SW, SH));
+        t.create(2, 0, Kind::Overlay, 120, 100);
+        t.req(2, op::SET_RECT, 0, 0, pos_word(40, 100), size_word(120, 100));
+        t.draw(2, 0, &CommandList::new());
+        t.glass(2, 0, 0, (0, 0, 120, 100), GlassSpec::default());
+        t
+    }
+    let mut a = build();
+    a.compose();
+    // the app changes a small spot under the pane's corner
+    let mut l = stripes(SW, SH);
+    l.fill(DRect::new(30, 90, 30, 30), 0xFF00FF).unwrap();
+    a.draw(1, 0, &l);
+    let part = a.compose().unwrap();
+    assert!(part.w > 30 && part.h > 30, "the pane came with the change: {part:?}");
+    let mut b = build();
+    b.draw(1, 0, &l);
+    b.compose();
+    assert!(a.buf == b.buf, "incremental and full compose differ");
+}
+
+#[test]
+fn partial_and_full_composes_agree_over_random_scenes() {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut rnd = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as u32
+    };
+    for round in 0..60 {
+        let mut a = T::new();
+        let mut b = T::new();
+        let mut steps: Vec<std::boxed::Box<dyn Fn(&mut T)>> = Vec::new();
+        steps.push(std::boxed::Box::new(|t: &mut T| {
+            t.client(1, false);
+            t.client(2, true);
+            t.create(1, 0, Kind::App, 0, 0);
+            t.create(2, 0, Kind::Wallpaper, 0, 0);
+            t.create(2, 1, Kind::Overlay, 150, 120);
+            t.create(2, 2, Kind::Popup, 90, 70);
+        }));
+        for _ in 0..8 {
+            let (k, x, y, w, h, c) = (rnd(6), rnd(SW as u32) as i32, rnd(SH as u32) as i32, 10 + rnd(120) as i32, 10 + rnd(120) as i32, rnd(0xFFFFFF));
+            steps.push(std::boxed::Box::new(move |t: &mut T| match k {
+                0 => {
+                    let mut l = stripes(SW, SH);
+                    l.fill(DRect::new(x, y, w, h), c).unwrap();
+                    t.draw(1, 0, &l);
+                }
+                1 => {
+                    let mut l = CommandList::new();
+                    l.fill(DRect::new(0, 0, SW, SH), c).unwrap();
+                    t.draw(2, 0, &l);
+                }
+                2 => {
+                    t.req(2, op::SET_RECT, 1, 0, pos_word(x / 2, y / 2), size_word(w as u32, h as u32));
+                    t.draw(2, 1, &CommandList::new());
+                    t.glass(2, 1, 0, (0, 0, w, h), GlassSpec { radius: (c % 30) as u8, ..GlassSpec::default() });
+                }
+                3 => {
+                    let mut l = CommandList::new();
+                    l.fill(DRect::new(0, 0, 90, 70), c).unwrap();
+                    t.draw(2, 2, &l);
+                    t.glass(2, 2, 1, (10, 10, 50, 40), GlassSpec::default());
+                }
+                4 => {
+                    t.req(2, op::SET_RECT, 2, 0, pos_word(x, y), size_word(90, 70));
+                }
+                _ => {
+                    t.req(2, op::SET_GLASS, 1, 0, 0, 0);
+                }
+            }));
+        }
+        for (i, s) in steps.iter().enumerate() {
+            s(&mut a);
+            s(&mut b);
+            if i % 2 == 1 {
+                a.compose(); // (a draws as it goes, b only at the end)
+            }
+        }
+        a.compose();
+        b.compose();
+        assert!(a.buf == b.buf, "round {round}: partial composing drew something a full redraw does not");
+    }
+}
+
+#[test]
+fn bad_requests_are_refused_and_change_nothing() {
+    let mut t = T::new();
+    assert_eq!(t.s.request(9, [word0(op::HELLO, 0, 1), 0, 0])[0], E_PERM, "unknown client");
+    assert!(t.s.connect(1, false));
+    assert_eq!(t.req(1, op::CREATE, 0, 0, 0, 0)[0], E_PERM, "no hello yet");
+    assert_eq!(t.req(1, op::HELLO, 0, 99, 0, 0)[0], E_INVAL);
+    assert_eq!(t.req(1, op::HELLO, 0, 1, 0, 0)[0], 0);
+    assert_eq!(t.req(1, op::CREATE, 9, 0, 0, 0)[0], E_INVAL, "window number");
+    assert_eq!(t.req(1, op::CREATE, 0, 77, 0, 0)[0], E_INVAL, "kind");
+    assert_eq!(t.req(1, op::CREATE, 0, 0, 0, 5)[0], E_INVAL, "parent that does not exist");
+    assert_eq!(t.create(1, 0, Kind::App, 0, 0), 0);
+    assert_eq!(t.create(1, 0, Kind::App, 0, 0), E_EXIST);
+    assert_eq!(t.req(1, op::DESTROY, 3, 0, 0, 0)[0], E_NOENT);
+    assert_eq!(t.req(1, 55, 0, 0, 0, 0)[0], E_NOSYS);
+    assert_eq!(t.req(1, op::MGR_SET_SHELL, 0, 1, 1, 0)[0], E_PERM, "the manager's calls are not a client's");
+    // lists
+    assert_eq!(t.req(1, op::LIST_COMMIT, 0, 0, 0, 0)[0], E_INVAL, "commit without begin");
+    assert_eq!(t.req(1, op::LIST_BEGIN, 0, MAX_LIST_BYTES as u64 + 1, 0, 0)[0], E_INVAL);
+    assert_eq!(t.req(1, op::LIST_BEGIN, 0, 10, 0, 0)[0], 0);
+    assert_eq!(t.req(1, op::LIST_CHUNK, 0, 20, 0, 0)[0], E_INVAL, "more than announced");
+    assert_eq!(t.req(1, op::LIST_COMMIT, 0, 0, 0, 0)[0], E_INVAL, "the upload died");
+    ring::scratch_write(t.s.pages().get(1).unwrap(), &[0xFF; 40]);
+    assert_eq!(t.req(1, op::LIST_ONE, 0, 40 << 8, 0, 0)[0], E_INVAL, "garbage is not a list");
+    assert_eq!(t.req(1, op::LIST_ONE, 0, (session::SCRATCH_BYTES as u64 + 1) << 8, 0, 0)[0], E_INVAL);
+    // a refused list leaves the old picture
+    assert_eq!(t.draw(1, 0, &list_fill(SW, SH, 0xABCDEF)), 0);
+    t.compose();
+    assert_eq!(t.req(1, op::LIST_ONE, 0, 40 << 8, 0, 0)[0], E_INVAL);
+    assert!(!t.s.needs_frame());
+    assert_eq!(t.px(1, 1), 0xABCDEF);
+    // glass
+    let g = GlassSpec::default();
+    assert_eq!(t.glass(1, 0, MAX_GLASS as u64, (0, 0, 10, 10), g), E_INVAL);
+    assert_eq!(t.glass(1, 0, 0, (0, 0, 0, 10), g), E_INVAL);
+    assert_eq!(t.glass(1, 0, 0, (0, 0, 5000, 10), g), E_INVAL);
+    // titles
+    ring::scratch_write(t.s.pages().get(1).unwrap(), b"Home");
+    assert_eq!(t.req(1, op::SET_TITLE, 0, 4, 0, 0)[0], 0);
+    ring::scratch_write(t.s.pages().get(1).unwrap(), &[0xFF, 0xFE]);
+    assert_eq!(t.req(1, op::SET_TITLE, 0, 2, 0, 0)[0], E_INVAL);
+    assert_eq!(t.req(1, op::SET_TITLE, 0, MAX_TITLE as u64 + 1, 0, 0)[0], E_INVAL);
+}
+
+#[test]
+fn random_requests_never_panic_or_break_composing() {
+    let mut seed = 0xdead_beef_1234_5678u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, true);
+    for _ in 0..20000 {
+        let c = 1 + (rnd() % 2) as u32;
+        let w = [word0((rnd() % 16) as u8, (rnd() % 10) as u8, rnd() & 0xFF_FFFF_FFFF), rnd(), rnd()];
+        if rnd() % 5 == 0 {
+            let page = t.s.pages().get(c).unwrap();
+            for v in page[session::SCRATCH_START..].iter_mut().take(64) {
+                *v = rnd() as u32;
+            }
+        }
+        t.s.request(c, w);
+        if rnd() % 7 == 0 {
+            t.s.pointer((rnd() % 3) as u8, [Phase::Down, Phase::Move, Phase::Up, Phase::Cancel, Phase::Hover][(rnd() % 5) as usize], (rnd() % 400) as i32 - 100, (rnd() % 500) as i32 - 100);
+        }
+        if rnd() % 50 == 0 {
+            t.compose();
+        }
+        if rnd() % 3000 == 0 {
+            t.s.disconnect(c);
+            t.client(c, c == 2);
+        }
+        t.events(1);
+        t.events(2);
+    }
+    t.compose();
+}
+
+#[test]
+fn a_screen_change_places_everything_again() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.events(1);
+    t.s.resize(300, 200);
+    let e = t.events(1);
+    assert!(e.contains(&Event::Configure { window: 0, w: 300, h: 200, state: 3 }), "{e:?}");
+    let mut big = std::vec![0u32; 300 * 200];
+    t.draw(1, 0, &list_fill(300, 200, 0x123456));
+    assert!(t.s.compose(&mut big, 300).is_some());
+    assert_eq!(big[300 * 199 + 299] & 0xFFFFFF, 0x123456);
+    // a buffer that is too small draws nothing and does not panic
+    t.draw(1, 0, &list_fill(300, 200, 0x654321));
+    assert_eq!(t.s.compose(&mut big[..100], 300), None);
+}

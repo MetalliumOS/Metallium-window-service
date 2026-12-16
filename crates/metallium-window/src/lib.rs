@@ -1,0 +1,199 @@
+//! The program side of the Metallium-OS window protocol.
+//!
+//! ```text
+//! let mut c = Connection::connect(&mut transport)?;
+//! let win = c.create(&mut transport, Kind::App, (0, 0), None)?;     // the service decides the size; a CONFIGURE event tells it
+//! c.draw(&mut transport, win, &list, true)?;                        // a metallium-draw command list
+//! c.set_glass(&mut transport, win, 0, (40, 80, 300, 120), GlassSpec::default())?;
+//! while let Some(event) = c.next_event(&mut transport) { /* Configure, Pointer, Key, Focus, Close, FrameDone */ }
+//! c.wait(&mut transport, 100);                                      // until the next event, at most 100 ticks
+//! ```
+//!
+//! The system is behind [`Transport`]: `IPC_CALL` on the window service's endpoint and shared memory on Metallium-OS (the `os` feature), the service itself in a test.
+//! For applications built on the SDK, the `os` feature also gives `ctx.window()` ([`os::WindowContext`]): an async event stream that wakes the application's executor.
+#![no_std]
+extern crate alloc;
+
+use alloc::vec::Vec;
+use metallium_draw::{wire, CommandList};
+pub use metallium_window_proto as proto;
+use metallium_window_proto::*;
+
+#[cfg(feature = "os")]
+pub mod os;
+
+/// What a program needs from its system.
+pub trait Transport {
+    /// One request on the service's endpoint: the answer's three words (a failed call is a negative status in the first).
+    fn call(&mut self, w: [u64; 3]) -> [u64; 3];
+    /// The session page the service named in HELLO.
+    fn page(&mut self, slot: u64) -> Option<&mut [u32]>;
+    /// Sleep until `word` of the page is no longer `value` or `ticks` pass (0 = no limit).
+    fn wait(&mut self, slot: u64, word: usize, value: u32, ticks: u64);
+}
+
+/// A refused request: the service's status.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Error(pub i64);
+
+impl Error {
+    pub fn is_permission(&self) -> bool {
+        self.0 == E_PERM as i64
+    }
+}
+
+fn check(r: [u64; 3]) -> Result<[u64; 3], Error> {
+    if r[0] == 0 {
+        Ok(r)
+    } else {
+        Err(Error(r[0] as i64))
+    }
+}
+
+/// A window of this program (the number the service knows it by).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Window(pub u8);
+
+pub struct Connection {
+    page: u64,
+    screen: (u32, u32),
+    sizes: [(u32, u32, u32); MAX_WINDOWS],
+    used: [bool; MAX_WINDOWS],
+}
+
+impl Connection {
+    pub fn connect(t: &mut dyn Transport) -> Result<Connection, Error> {
+        let r = check(t.call([word0(op::HELLO, 0, VERSION as u64), 0, 0]))?;
+        Ok(Connection { page: r[1], screen: split_size(r[2]), sizes: [(0, 0, 0); MAX_WINDOWS], used: [false; MAX_WINDOWS] })
+    }
+
+    /// The screen's size when the connection was made.
+    pub fn screen(&self) -> (u32, u32) {
+        self.screen
+    }
+
+    /// Make a window of `kind`. `size` is what it would like (0, 0: whatever the service decides; apps get the screen); the real size comes in a CONFIGURE event, and
+    /// [`size`](Self::size) has it once that event was read.
+    pub fn create(&mut self, t: &mut dyn Transport, kind: Kind, size: (u32, u32), parent: Option<Window>) -> Result<Window, Error> {
+        let num = self.used.iter().position(|u| !u).ok_or(Error(E_NOSPC as i64))? as u8;
+        check(t.call([word0(op::CREATE, num, kind as u64), size_word(size.0, size.1), parent.map_or(0, |p| p.0 as u64 + 1)]))?;
+        self.used[num as usize] = true;
+        Ok(Window(num))
+    }
+
+    pub fn destroy(&mut self, t: &mut dyn Transport, w: Window) {
+        let _ = t.call([word0(op::DESTROY, w.0, 0), 0, 0]);
+        if let Some(u) = self.used.get_mut(w.0 as usize) {
+            *u = false;
+        }
+    }
+
+    pub fn set_title(&mut self, t: &mut dyn Transport, w: Window, title: &str) -> Result<(), Error> {
+        let b = title.as_bytes();
+        if b.len() > MAX_TITLE {
+            return Err(Error(E_INVAL as i64));
+        }
+        t.page(self.page).map(|p| ring::scratch_write(p, b));
+        check(t.call([word0(op::SET_TITLE, w.0, b.len() as u64), 0, 0])).map(|_| ())
+    }
+
+    /// Where a popup or overlay wants to be.
+    pub fn set_rect(&mut self, t: &mut dyn Transport, w: Window, x: i32, y: i32, width: u32, height: u32) -> Result<(), Error> {
+        check(t.call([word0(op::SET_RECT, w.0, 0), pos_word(x, y), size_word(width, height)])).map(|_| ())
+    }
+
+    /// Show a command list in the window (in the window's own coordinates). With `frame`, a FRAME_DONE event comes when it has been shown.
+    pub fn draw(&mut self, t: &mut dyn Transport, w: Window, list: &CommandList, frame: bool) -> Result<(), Error> {
+        let bytes = wire::encode(list).map_err(|_| Error(E_INVAL as i64))?;
+        if bytes.len() > MAX_LIST_BYTES {
+            return Err(Error(E_INVAL as i64));
+        }
+        let flags = if frame { COMMIT_FRAME } else { 0 };
+        if bytes.len() <= session::SCRATCH_BYTES {
+            t.page(self.page).map(|p| ring::scratch_write(p, &bytes));
+            return check(t.call([word0(op::LIST_ONE, w.0, (bytes.len() as u64) << 8 | flags), 0, 0])).map(|_| ());
+        }
+        check(t.call([word0(op::LIST_BEGIN, w.0, bytes.len() as u64), 0, 0]))?;
+        for chunk in bytes.chunks(session::SCRATCH_BYTES) {
+            t.page(self.page).map(|p| ring::scratch_write(p, chunk));
+            check(t.call([word0(op::LIST_CHUNK, w.0, chunk.len() as u64), 0, 0]))?;
+        }
+        check(t.call([word0(op::LIST_COMMIT, w.0, flags), 0, 0])).map(|_| ())
+    }
+
+    /// Mark a rectangle of the window (`x, y, w, h` in its own coordinates) as glass number `index` (`0..MAX_GLASS`): the service blurs and bends what is behind it.
+    /// The window's own list is drawn over the glass, so it normally leaves that area empty or translucent, and draws the pane's content there.
+    pub fn set_glass(&mut self, t: &mut dyn Transport, w: Window, index: usize, rect: (i32, i32, i32, i32), spec: GlassSpec) -> Result<(), Error> {
+        let (extra, w2) = spec.pack();
+        check(t.call([word0(op::SET_GLASS, w.0, index as u64 & 0xFF | 1 << 8 | extra << 16), pack_rect(rect.0, rect.1, rect.2, rect.3), w2])).map(|_| ())
+    }
+
+    pub fn clear_glass(&mut self, t: &mut dyn Transport, w: Window, index: usize) -> Result<(), Error> {
+        check(t.call([word0(op::SET_GLASS, w.0, index as u64 & 0xFF), 0, 0])).map(|_| ())
+    }
+
+    /// Ask for the window to be in front and have the keys.
+    pub fn focus(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
+        check(t.call([word0(op::FOCUS, w.0, 0), 0, 0])).map(|_| ())
+    }
+
+    /// The oldest event not read yet. A CONFIGURE updates [`size`](Self::size) before it is returned.
+    pub fn next_event(&mut self, t: &mut dyn Transport) -> Option<Event> {
+        let e = ring::pop(t.page(self.page)?)?;
+        if let Event::Configure { window, w, h, state } = e {
+            if let Some(s) = self.sizes.get_mut(window as usize) {
+                *s = (w, h, state);
+            }
+        }
+        Some(e)
+    }
+
+    /// Every event waiting, oldest first.
+    pub fn events(&mut self, t: &mut dyn Transport) -> Vec<Event> {
+        let mut v = Vec::new();
+        while let Some(e) = self.next_event(t) {
+            v.push(e);
+        }
+        v
+    }
+
+    /// The size to draw the window for, and whether it is shown (what the last CONFIGURE said).
+    pub fn size(&self, w: Window) -> (u32, u32) {
+        self.sizes.get(w.0 as usize).map_or((0, 0), |s| (s.0, s.1))
+    }
+
+    pub fn is_shown(&self, w: Window) -> bool {
+        self.sizes.get(w.0 as usize).is_some_and(|s| s.2 & 1 != 0)
+    }
+
+    pub fn is_focused(&self, w: Window) -> bool {
+        self.sizes.get(w.0 as usize).is_some_and(|s| s.2 & 2 != 0)
+    }
+
+    /// Sleep until an event arrives (or `ticks` pass; 0 = no limit). Returns at once if one is already waiting.
+    pub fn wait(&mut self, t: &mut dyn Transport, ticks: u64) {
+        let Some(p) = t.page(self.page) else { return };
+        let (seq, read) = (p[session::SEQ], p[session::READ]);
+        if seq != read {
+            return;
+        }
+        t.wait(self.page, session::SEQ, seq, ticks);
+    }
+
+    /// How many events were lost because the ring was full (pointer motion first).
+    pub fn dropped(&self, t: &mut dyn Transport) -> u32 {
+        t.page(self.page).map_or(0, |p| p[session::DROPPED])
+    }
+
+    pub fn bye(self, t: &mut dyn Transport) {
+        let _ = t.call([word0(op::BYE, 0, 0), 0, 0]);
+    }
+
+    /// The slot or handle of the session page (the `os` module maps it).
+    pub fn page_slot(&self) -> u64 {
+        self.page
+    }
+}
+
+#[cfg(test)]
+mod tests;

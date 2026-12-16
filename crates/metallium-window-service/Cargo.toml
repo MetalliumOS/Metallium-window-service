@@ -1,0 +1,16 @@
+[package]
+name = "metallium-window-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The compositor core of Metallium-OS: windows, layers, glass, input routing, damage; no system calls"
+
+[dependencies]
+metallium-window-proto = { path = "../metallium-window-proto" }
+metallium-draw.workspace = true
+metallium-draw-soft.workspace = true
+metallium-glass.workspace = true
+metallium-gfx.workspace = true
+
+[lints]
+workspace = true

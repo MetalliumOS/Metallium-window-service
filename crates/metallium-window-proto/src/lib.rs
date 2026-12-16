@@ -1,0 +1,510 @@
+//! The window protocol of Metallium-OS.
+//!
+//! **Requests** are `IPC_CALL`s on the compositor's endpoint, three words: `w0 = op | window << 8 | arg << 24` (window: the client's own number for the window, `0..MAX_WINDOWS`;
+//! arg: 40 bits), `w1`, `w2`. The answer's first word is a status (0 or an `E_*`), the other two are results.
+//!
+//! **Events** come back through the client's *session page*, memory shared with the compositor: a ring of fixed-size events the compositor writes and the client reads, then a wake
+//! on the sequence word ([`session::SEQ`]). There is no endpoint per client, so a client that stops reading cannot block the compositor; when the ring is full, pointer motion is
+//! dropped first and a count of what was lost is kept ([`session::DROPPED`]). The page also holds the *scratch area*, where a client puts what is too long for three words
+//! (a title, a piece of a command list).
+//!
+//! **Windows show command lists** (`metallium-draw`'s wire form): a program describes what its window looks like as data and the compositor draws it. There are no pixel buffers
+//! in version 1 (a program that must draw its own pixels, a game or a video, needs them; they come with a later version). A window may mark up to [`MAX_GLASS`] rectangles of
+//! itself as **glass** ([`GlassSpec`]): the compositor blurs and bends what is behind them (other windows, the wallpaper), because a program cannot see that.
+//!
+//! **Roles.** A window has a [`Kind`]. Apps are placed by the compositor (the whole screen, and only the one on top is shown); popups, overlays (status bar, shade, dock) and the
+//! wallpaper are the system's: only a client the program manager has marked as a shell client may create them.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub const VERSION: u32 = 1;
+pub const MAX_WINDOWS: usize = 8;
+pub const MAX_GLASS: usize = 4;
+/// The longest command list message, in bytes.
+pub const MAX_LIST_BYTES: usize = 256 * 1024;
+pub const MAX_TITLE: usize = 64;
+
+pub mod op {
+    /// `arg` = the protocol version → `[0, session page slot, screen size word]`.
+    pub const HELLO: u8 = 1;
+    /// Leave: every window goes.
+    pub const BYE: u8 = 2;
+    /// `window` = the client's number for it, `arg` = a [`Kind`](super::Kind), `w1` = the size it would like (size word; 0 = whatever the compositor decides), `w2` = parent window
+    /// number + 1 (0 = none). A CONFIGURE event follows with the size to draw for.
+    pub const CREATE: u8 = 3;
+    pub const DESTROY: u8 = 4;
+    /// The title is in the scratch area: `arg` bytes of UTF-8.
+    pub const SET_TITLE: u8 = 5;
+    /// A popup or overlay's place: `w1` = position word (`x | y << 32`, each an `i32`), `w2` = size word. Ignored for apps and the wallpaper (the compositor places them).
+    pub const SET_RECT: u8 = 6;
+    /// Start a list upload: `arg` = the message's total bytes.
+    pub const LIST_BEGIN: u8 = 7;
+    /// The next `arg` bytes of the message are in the scratch area.
+    pub const LIST_CHUNK: u8 = 8;
+    /// The upload is complete: decode it and show it. `arg` = [`COMMIT_FRAME`] or 0. A message the compositor refuses gives `E_INVAL` and the window keeps what it showed.
+    pub const LIST_COMMIT: u8 = 9;
+    /// A whole list that fits the scratch area, in one request: `arg` = bytes << 8 | flags.
+    pub const LIST_ONE: u8 = 10;
+    /// Mark (or unmark) a rectangle of the window as glass. `arg` bits 0..8 = the index (`0..MAX_GLASS`), bit 8 = on, bits 16..40 = [`GlassSpec`]'s third word; `w1` = the rectangle
+    /// ([`pack_rect`]), `w2` = the spec's first two words ([`GlassSpec::pack`]).
+    pub const SET_GLASS: u8 = 11;
+    /// Ask for the window to be raised (apps) and focused.
+    pub const FOCUS: u8 = 12;
+    /// 96..=99 belong to the program manager.
+    pub const MGR_FIRST: u8 = 96;
+    /// From the manager only: `arg` = 1 shell client, 0 not; `w1` = the client's number.
+    pub const MGR_SET_SHELL: u8 = 97;
+}
+
+/// `LIST_COMMIT`/`LIST_ONE` flag: send FRAME_DONE when this frame has been shown.
+pub const COMMIT_FRAME: u64 = 1;
+
+pub const E_INVAL: u64 = (-22i64) as u64;
+pub const E_PERM: u64 = (-1i64) as u64;
+pub const E_NOENT: u64 = (-2i64) as u64;
+pub const E_EXIST: u64 = (-17i64) as u64;
+pub const E_NOSPC: u64 = (-28i64) as u64;
+pub const E_NOSYS: u64 = (-38i64) as u64;
+
+/// What a window is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Kind {
+    /// An application's window: the whole screen, the topmost shown.
+    App = 0,
+    /// A dialog or menu over an app (shell clients only): a rectangle of its own, above the apps.
+    Popup = 1,
+    /// Status bar, shade, dock, keyboard (shell clients only): a rectangle of its own, above everything.
+    Overlay = 2,
+    /// The wallpaper (shell clients only): the whole screen, below everything.
+    Wallpaper = 3,
+}
+
+impl Kind {
+    pub fn from_u8(v: u8) -> Option<Kind> {
+        Some(match v {
+            0 => Kind::App,
+            1 => Kind::Popup,
+            2 => Kind::Overlay,
+            3 => Kind::Wallpaper,
+            _ => return None,
+        })
+    }
+    /// Only a shell client may have a window of this kind.
+    pub fn system_only(self) -> bool {
+        self != Kind::App
+    }
+}
+
+/// A request's first word.
+pub fn word0(op: u8, window: u8, arg: u64) -> u64 {
+    op as u64 | (window as u64) << 8 | (arg & 0xFF_FFFF_FFFF) << 24
+}
+
+/// Take a request's first word apart: `(op, window, arg)`. The window field is 16 bits wide; the compositor refuses numbers over `MAX_WINDOWS`.
+pub fn split0(w0: u64) -> (u8, u16, u64) {
+    (w0 as u8, ((w0 >> 8) & 0xFFFF) as u16, w0 >> 24)
+}
+
+pub fn size_word(w: u32, h: u32) -> u64 {
+    (w & 0xFFFF) as u64 | (h as u64 & 0xFFFF) << 16
+}
+
+pub fn split_size(w: u64) -> (u32, u32) {
+    ((w & 0xFFFF) as u32, ((w >> 16) & 0xFFFF) as u32)
+}
+
+pub fn pos_word(x: i32, y: i32) -> u64 {
+    x as u32 as u64 | (y as u32 as u64) << 32
+}
+
+pub fn split_pos(w: u64) -> (i32, i32) {
+    (w as u32 as i32, (w >> 32) as u32 as i32)
+}
+
+/// A rectangle in a window's own coordinates in one word: four `i16`.
+pub fn pack_rect(x: i32, y: i32, w: i32, h: i32) -> u64 {
+    let c = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64;
+    c(x) | c(y) << 16 | c(w) << 32 | c(h) << 48
+}
+
+pub fn unpack_rect(v: u64) -> (i32, i32, i32, i32) {
+    let f = |s: u32| (v >> s) as u16 as i16 as i32;
+    (f(0), f(16), f(32), f(48))
+}
+
+/// How a glass region looks (the parameters of `metallium-glass`, in the units it uses). Every field fits a byte on the wire; values are clamped when they are applied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GlassSpec {
+    pub radius: u8,
+    pub blur: u8,
+    /// `0xRRGGBB`.
+    pub tint: u32,
+    pub tint_alpha: u8,
+    pub refract: i8,
+    pub edge: u8,
+    pub dispersion: u8,
+    pub specular: u8,
+    pub clarity: u8,
+}
+
+impl Default for GlassSpec {
+    fn default() -> Self {
+        GlassSpec { radius: 24, blur: 18, tint: 0xFFFFFF, tint_alpha: 40, refract: 12, edge: 14, dispersion: 40, specular: 120, clarity: 200 }
+    }
+}
+
+impl GlassSpec {
+    /// The spec in the request's words: `(arg bits, w2)`; the arg bits go to bit 16 of the request's `arg`.
+    pub fn pack(&self) -> (u64, u64) {
+        let w2 = self.radius as u64 | (self.blur as u64) << 8 | (self.tint as u64 & 0xFF_FFFF) << 16 | (self.tint_alpha as u64) << 40 | (self.refract as u8 as u64) << 48 | (self.edge as u64) << 56;
+        let extra = self.dispersion as u64 | (self.specular as u64) << 8 | (self.clarity as u64) << 16;
+        (extra, w2)
+    }
+
+    pub fn unpack(extra: u64, w2: u64) -> GlassSpec {
+        GlassSpec {
+            radius: w2 as u8,
+            blur: (w2 >> 8) as u8,
+            tint: ((w2 >> 16) & 0xFF_FFFF) as u32,
+            tint_alpha: (w2 >> 40) as u8,
+            refract: (w2 >> 48) as u8 as i8,
+            edge: (w2 >> 56) as u8,
+            dispersion: extra as u8,
+            specular: (extra >> 8) as u8,
+            clarity: (extra >> 16) as u8,
+        }
+    }
+}
+
+/// The session page: shared memory, `PAGE_WORDS` 32-bit words.
+pub mod session {
+    pub const PAGE_WORDS: usize = 1024;
+    /// Words written by the compositor: how many events it ever pushed (the client waits on this word).
+    pub const SEQ: usize = 0;
+    /// Words written by the client: how many events it has read.
+    pub const READ: usize = 1;
+    /// Events lost to a full ring.
+    pub const DROPPED: usize = 2;
+    pub const HEADER_WORDS: usize = 16;
+    pub const EVENT_WORDS: usize = 8;
+    pub const RING_EVENTS: usize = 32;
+    pub const RING_START: usize = HEADER_WORDS;
+    pub const SCRATCH_START: usize = RING_START + RING_EVENTS * EVENT_WORDS;
+    pub const SCRATCH_WORDS: usize = PAGE_WORDS - SCRATCH_START;
+    pub const SCRATCH_BYTES: usize = SCRATCH_WORDS * 4;
+}
+
+pub mod ev {
+    pub const CONFIGURE: u32 = 1;
+    pub const POINTER: u32 = 2;
+    pub const KEY: u32 = 3;
+    pub const FOCUS: u32 = 4;
+    pub const CLOSE: u32 = 5;
+    pub const FRAME_DONE: u32 = 6;
+}
+
+/// Phases of a pointer or finger.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Phase {
+    Down = 0,
+    Move = 1,
+    Up = 2,
+    Cancel = 3,
+    /// The pointer left a window it was over (no button).
+    Hover = 4,
+}
+
+/// What the compositor tells a client. Coordinates are in the window's own pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// The size to draw for (and what the window is doing: bit 0 shown, bit 1 focused).
+    Configure { window: u8, w: u32, h: u32, state: u32 },
+    /// A finger or the mouse: `id` 0 is the mouse, fingers are 1..
+    Pointer { window: u8, id: u8, phase: Phase, x: i32, y: i32 },
+    Key { window: u8, code: u32, down: bool, mods: u32 },
+    Focus { window: u8, gained: bool },
+    /// The user asked for the window to close (back gesture, close button): the client decides.
+    Close { window: u8 },
+    /// The frame committed with `COMMIT_FRAME` has been shown.
+    FrameDone { window: u8 },
+}
+
+impl Event {
+    pub fn encode(&self) -> [u32; session::EVENT_WORDS] {
+        let mut w = [0u32; session::EVENT_WORDS];
+        match *self {
+            Event::Configure { window, w: ww, h, state } => {
+                w[0] = ev::CONFIGURE;
+                w[1] = window as u32;
+                w[2] = ww;
+                w[3] = h;
+                w[4] = state;
+            }
+            Event::Pointer { window, id, phase, x, y } => {
+                w[0] = ev::POINTER;
+                w[1] = window as u32;
+                w[2] = id as u32 | (phase as u32) << 8;
+                w[3] = x as u32;
+                w[4] = y as u32;
+            }
+            Event::Key { window, code, down, mods } => {
+                w[0] = ev::KEY;
+                w[1] = window as u32;
+                w[2] = code;
+                w[3] = down as u32;
+                w[4] = mods;
+            }
+            Event::Focus { window, gained } => {
+                w[0] = ev::FOCUS;
+                w[1] = window as u32;
+                w[2] = gained as u32;
+            }
+            Event::Close { window } => {
+                w[0] = ev::CLOSE;
+                w[1] = window as u32;
+            }
+            Event::FrameDone { window } => {
+                w[0] = ev::FRAME_DONE;
+                w[1] = window as u32;
+            }
+        }
+        w
+    }
+
+    /// An event from words a compositor wrote (a client trusts the compositor, but a torn or unknown event is `None`, never a panic).
+    pub fn decode(w: &[u32; session::EVENT_WORDS]) -> Option<Event> {
+        let window = u8::try_from(w[1]).ok()?;
+        Some(match w[0] {
+            ev::CONFIGURE => Event::Configure { window, w: w[2], h: w[3], state: w[4] },
+            ev::POINTER => Event::Pointer {
+                window,
+                id: w[2] as u8,
+                phase: match (w[2] >> 8) as u8 {
+                    0 => Phase::Down,
+                    1 => Phase::Move,
+                    2 => Phase::Up,
+                    3 => Phase::Cancel,
+                    4 => Phase::Hover,
+                    _ => return None,
+                },
+                x: w[3] as i32,
+                y: w[4] as i32,
+            },
+            ev::KEY => Event::Key { window, code: w[2], down: w[3] != 0, mods: w[4] },
+            ev::FOCUS => Event::Focus { window, gained: w[2] != 0 },
+            ev::CLOSE => Event::Close { window },
+            ev::FRAME_DONE => Event::FrameDone { window },
+            _ => return None,
+        })
+    }
+}
+
+/// The ring in a session page. Whole 32-bit words only: the other side writes the same memory.
+pub mod ring {
+    use super::{session::*, Event, Phase};
+
+    /// Add an event (the compositor). A full ring drops pointer motion first (`Move`, `Hover`), then the new event; either way the loss is counted. Returns whether it was stored.
+    pub fn push(page: &mut [u32], e: &Event) -> bool {
+        if page.len() < PAGE_WORDS {
+            return false;
+        }
+        let (seq, read) = (page[SEQ], page[READ]);
+        let used = seq.wrapping_sub(read) as usize;
+        if used >= RING_EVENTS {
+            page[DROPPED] = page[DROPPED].wrapping_add(1);
+            // a motion event is replaced by newer motion: drop the newest queued motion rather than the new event if it is not motion
+            if matches!(e, Event::Pointer { phase: Phase::Move | Phase::Hover, .. }) {
+                return false;
+            }
+            // find the newest queued motion to overwrite; if there is none, the new event is lost
+            for back in 1..=used.min(RING_EVENTS) {
+                let at = seq.wrapping_sub(back as u32) as usize % RING_EVENTS;
+                let o = RING_START + at * EVENT_WORDS;
+                if page[o] == super::ev::POINTER && matches!((page[o + 2] >> 8) as u8, 1 | 4) {
+                    page[o..o + EVENT_WORDS].copy_from_slice(&e.encode());
+                    return true;
+                }
+            }
+            return false;
+        }
+        let o = RING_START + (seq as usize % RING_EVENTS) * EVENT_WORDS;
+        page[o..o + EVENT_WORDS].copy_from_slice(&e.encode());
+        page[SEQ] = seq.wrapping_add(1);
+        true
+    }
+
+    /// Take the oldest event (the client).
+    pub fn pop(page: &mut [u32]) -> Option<Event> {
+        loop {
+            if page.len() < PAGE_WORDS {
+                return None;
+            }
+            let (seq, read) = (page[SEQ], page[READ]);
+            if read == seq {
+                return None;
+            }
+            // (a client that fell more than a ring behind loses the oldest: skip to what is still there)
+            let read = if seq.wrapping_sub(read) as usize > RING_EVENTS { seq.wrapping_sub(RING_EVENTS as u32) } else { read };
+            let o = RING_START + (read as usize % RING_EVENTS) * EVENT_WORDS;
+            let mut w = [0u32; EVENT_WORDS];
+            w.copy_from_slice(&page[o..o + EVENT_WORDS]);
+            page[READ] = read.wrapping_add(1);
+            if let Some(e) = Event::decode(&w) {
+                return Some(e);
+            }
+        }
+    }
+
+    /// Put `bytes` at the start of the scratch area (zero-padded to a word); returns how many were stored.
+    pub fn scratch_write(page: &mut [u32], bytes: &[u8]) -> usize {
+        if page.len() < PAGE_WORDS {
+            return 0;
+        }
+        let n = bytes.len().min(SCRATCH_BYTES);
+        for (i, c) in bytes[..n].chunks(4).enumerate() {
+            let mut b = [0u8; 4];
+            b[..c.len()].copy_from_slice(c);
+            page[SCRATCH_START + i] = u32::from_le_bytes(b);
+        }
+        n
+    }
+
+    /// Copy `n` bytes from the start of the scratch area into `out`; returns how many.
+    pub fn scratch_read(page: &[u32], n: usize, out: &mut [u8]) -> usize {
+        if page.len() < PAGE_WORDS {
+            return 0;
+        }
+        let n = n.min(SCRATCH_BYTES).min(out.len());
+        for i in 0..n.div_ceil(4) {
+            let b = page[SCRATCH_START + i].to_le_bytes();
+            let k = (n - i * 4).min(4);
+            out[i * 4..i * 4 + k].copy_from_slice(&b[..k]);
+        }
+        n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    fn all_events() -> [Event; 6] {
+        [
+            Event::Configure { window: 3, w: 1080, h: 2340, state: 3 },
+            Event::Pointer { window: 1, id: 2, phase: Phase::Move, x: -5, y: 700 },
+            Event::Key { window: 0, code: 30, down: true, mods: 5 },
+            Event::Focus { window: 7, gained: false },
+            Event::Close { window: 2 },
+            Event::FrameDone { window: 4 },
+        ]
+    }
+
+    #[test]
+    fn events_survive_encoding() {
+        for e in all_events() {
+            assert_eq!(Event::decode(&e.encode()), Some(e));
+        }
+        let mut w = [0u32; 8];
+        w[0] = 99;
+        assert_eq!(Event::decode(&w), None);
+        w[0] = ev::POINTER;
+        w[2] = 9 << 8;
+        assert_eq!(Event::decode(&w), None);
+        w[0] = ev::CLOSE;
+        w[1] = 1000;
+        assert_eq!(Event::decode(&w), None);
+    }
+
+    #[test]
+    fn words_pack_and_split() {
+        assert_eq!(split0(word0(op::SET_GLASS, 5, 0xAB_CDEF)), (op::SET_GLASS, 5, 0xAB_CDEF));
+        assert_eq!(split_size(size_word(1080, 2340)), (1080, 2340));
+        assert_eq!(split_pos(pos_word(-20, 30)), (-20, 30));
+        assert_eq!(unpack_rect(pack_rect(-3, 40, 1000, 7)), (-3, 40, 1000, 7));
+        assert_eq!(unpack_rect(pack_rect(100000, -100000, 5, 5)), (i16::MAX as i32, i16::MIN as i32, 5, 5));
+    }
+
+    #[test]
+    fn glass_spec_roundtrips() {
+        for g in [GlassSpec::default(), GlassSpec { radius: 255, blur: 64, tint: 0x123456, tint_alpha: 255, refract: -64, edge: 9, dispersion: 255, specular: 0, clarity: 7 }] {
+            let (extra, w2) = g.pack();
+            assert!(extra < 1 << 24);
+            assert_eq!(GlassSpec::unpack(extra, w2), g);
+        }
+    }
+
+    #[test]
+    fn ring_keeps_order_and_wraps() {
+        let mut page = std::vec![0u32; session::PAGE_WORDS];
+        assert_eq!(ring::pop(&mut page), None);
+        for round in 0..5u32 {
+            for i in 0..20u32 {
+                assert!(ring::push(&mut page, &Event::Configure { window: 0, w: round, h: i, state: 0 }));
+            }
+            for i in 0..20u32 {
+                assert_eq!(ring::pop(&mut page), Some(Event::Configure { window: 0, w: round, h: i, state: 0 }));
+            }
+        }
+    }
+
+    #[test]
+    fn full_ring_drops_motion_first() {
+        let mut page = std::vec![0u32; session::PAGE_WORDS];
+        let mv = |x| Event::Pointer { window: 0, id: 1, phase: Phase::Move, x, y: 0 };
+        for x in 0..session::RING_EVENTS as i32 {
+            assert!(ring::push(&mut page, &mv(x)));
+        }
+        // motion is lost, counted
+        assert!(!ring::push(&mut page, &mv(99)));
+        assert_eq!(page[session::DROPPED], 1);
+        // a key replaces the newest motion
+        let key = Event::Key { window: 0, code: 1, down: true, mods: 0 };
+        assert!(ring::push(&mut page, &key));
+        let mut got = std::vec::Vec::new();
+        while let Some(e) = ring::pop(&mut page) {
+            got.push(e);
+        }
+        assert_eq!(got.len(), session::RING_EVENTS);
+        assert_eq!(*got.last().unwrap(), key);
+        // a ring of keys loses the new key (nothing to overwrite)
+        for _ in 0..session::RING_EVENTS {
+            assert!(ring::push(&mut page, &key));
+        }
+        assert!(!ring::push(&mut page, &key));
+    }
+
+    #[test]
+    fn a_client_far_behind_skips_to_what_is_left() {
+        let mut page = std::vec![0u32; session::PAGE_WORDS];
+        page[session::SEQ] = 1000;
+        page[session::READ] = 3;
+        // garbage in the ring decodes to nothing and is skipped without a panic
+        assert_eq!(ring::pop(&mut page), None);
+        assert_eq!(page[session::READ], 1000);
+    }
+
+    #[test]
+    fn scratch_roundtrips_odd_lengths() {
+        let mut page = std::vec![0u32; session::PAGE_WORDS];
+        for n in [0usize, 1, 3, 4, 5, 63, session::SCRATCH_BYTES] {
+            let data: std::vec::Vec<u8> = (0..n).map(|i| (i * 7 + 1) as u8).collect();
+            assert_eq!(ring::scratch_write(&mut page, &data), n);
+            let mut out = std::vec![0u8; n];
+            assert_eq!(ring::scratch_read(&page, n, &mut out), n);
+            assert_eq!(out, data);
+        }
+        assert_eq!(ring::scratch_write(&mut page, &std::vec![0u8; session::SCRATCH_BYTES + 100]), session::SCRATCH_BYTES);
+    }
+
+    #[test]
+    fn kinds() {
+        for v in 0..4 {
+            assert_eq!(Kind::from_u8(v).map(|k| k as u8), Some(v));
+        }
+        assert_eq!(Kind::from_u8(4), None);
+        assert!(!Kind::App.system_only() && Kind::Overlay.system_only() && Kind::Wallpaper.system_only() && Kind::Popup.system_only());
+    }
+}
