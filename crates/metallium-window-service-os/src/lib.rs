@@ -176,6 +176,8 @@ struct GpuGlass<'a> {
     draw: &'a mut [u32],
     buffer: u64,
     refusals: &'a mut u32,
+    /// Nanoseconds spent writing the backdrop out, waiting for the driver, and reading the result back (and panes done), since the last report.
+    times: &'a mut [u64; 4],
     screen: (i32, i32),
     /// The panes the GPU shaded: they hold its result in the buffer being drawn and must be copied there again from the finished picture (the content above them is not in it).
     touched: Vec<SwRect>,
@@ -188,15 +190,24 @@ impl GlassHelper for GpuGlass<'_> {
             return false;
         }
         let r = SwRect::new(x, y, w, h);
+        let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
         copy_rect(buf, self.draw, stride as i32, sw, sh, r);
+        let t1 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
         let blur = g.blur.clamp(3, 255) as u64;
         let w0 = GPU_GLASS | self.buffer << BUFFER_SHIFT | blur << 16 | (g.radius.clamp(0, 255) as u64) << 24;
         let w1 = x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48;
         let w2 = (g.tint & 0xFF_FFFF) as u64 | (g.tint_alpha.min(255) as u64) << 24 | ((g.refract.clamp(-127, 127) as i8 as u8) as u64) << 32 | (g.edge.clamp(0, 255) as u64) << 40;
-        match call(self.gpu, [w0, w1, w2]) {
+        let answer = call(self.gpu, [w0, w1, w2]);
+        let t2 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+        match answer {
             (0, r0) if r0[0] == 0 => {
                 *self.refusals = 0;
                 copy_rect(self.draw, buf, stride as i32, sw, sh, r);
+                let t3 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+                self.times[0] += t1.saturating_sub(t0);
+                self.times[1] += t2.saturating_sub(t1);
+                self.times[2] += t3.saturating_sub(t2);
+                self.times[3] += 1;
                 self.touched.push(r);
                 true
             }
@@ -230,6 +241,7 @@ pub struct Os {
     glass_refusals: u32,
     /// Time spent copying the picture to the buffer being drawn (ns) since the last report.
     copy_ns: u64,
+    gpu_times: [u64; 4],
 }
 
 fn now_ms() -> u64 {
@@ -273,7 +285,7 @@ impl Os {
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let mut service = WindowService::new(w, h, OsPages::default());
         service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, copy_ns: 0 }
+        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, copy_ns: 0, gpu_times: [0; 4] }
     }
 
     fn handle(&mut self, sender: u32, w: [u64; 3]) -> [u64; 3] {
@@ -391,7 +403,8 @@ impl Os {
                     use core::fmt::Write;
                     let _ = write!(line, " w{}: {} ms {} kpx;", e.0, ms(e.1), e.2 / 1000);
                 }
-                metallium_driver_rt::println!("[window-service]   drawing by window:{} copying to the screen buffer {} ms", line, ms(self.copy_ns));
+                metallium_driver_rt::println!("[window-service]   drawing by window:{} copying to the screen buffer {} ms; GPU panes {}: backdrop out {} ms, driver {} ms, result back {} ms", line, ms(self.copy_ns), self.gpu_times[3], ms(self.gpu_times[0]), ms(self.gpu_times[1]), ms(self.gpu_times[2]));
+                self.gpu_times = [0; 4];
             }
             self.present_ns = 0;
             self.copy_ns = 0;
@@ -413,7 +426,7 @@ impl Os {
                 _ => &mut *self.fb,
             };
             // with two buffers flipped between frames the GPU may shade panes in the one being drawn (it is not on the screen); with one it would flash on the screen
-            let mut gpu_glass = GpuGlass { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer: if f.draw == 1 { GPU_BACK_ID } else { 0 }, refusals: &mut self.glass_refusals, screen: (w, h), touched: Vec::new() };
+            let mut gpu_glass = GpuGlass { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer: if f.draw == 1 { GPU_BACK_ID } else { 0 }, refusals: &mut self.glass_refusals, times: &mut self.gpu_times, screen: (w, h), touched: Vec::new() };
             let two = self.presenter.flipping();
             let drawn = self.service.compose_with(&mut self.shadow, self.w as usize, if two { Some(&mut gpu_glass) } else { None });
             let touched = core::mem::take(&mut gpu_glass.touched);
