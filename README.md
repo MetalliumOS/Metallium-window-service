@@ -12,7 +12,11 @@ The window protocol, the compositor core and the client library of Metallium-OS:
 | `metallium-desktop-boot` | The desktop contract (`metallium_desktop_run`): `make run-window DESKTOP=<this repository>`. | runs in QEMU |
 | `metallium-window` | The program side: `Connection` over a `Transport`; with the `os` feature, `OsTransport` and `ctx.window()` for SDK applications (async `next_event`). | 5 tests against the real service; `os` feature compiles for `aarch64-unknown-none-softfloat` |
 
-**`os/`** has the programs: `home`, a first system UI (`role = desktop`): a wallpaper with moving shapes, a status bar, a dock and a draggable card, all glass over it. Seen running in QEMU (1024 x 768): glass over moving shapes, drag with the pointer, glass over glass.
+**`os/`** has the programs, split as on Android and HarmonyOS:
+- `systemui` (`role = desktop`, a shell client): the status bar and the **shade** that is pulled down from it (quick tiles and the notifications the program manager keeps, read from the notification board). Its windows are overlays, above everything. While the shade moves it is drawn with a plain translucent fill; the glass comes on when it comes to rest.
+- `home` (`role = launcher`): the photo wallpaper, a clock widget, an icon grid and a dock, the widget and the dock made of glass. Its windows are `Kind::Wallpaper` and the new `Kind::Home`, which sit above the wallpaper and below the apps and are shown only while no app is. The icons only react to touch so far: starting apps needs the program list and intents.
+
+The roles: the program manager tells the compositor which program is which (`MGR_SET_SHELL`: 1 the desktop, 2 the launcher). A launcher may have wallpaper and home windows, not bars or menus; the desktop may have every kind.
 
 Not done: the phone (nothing here has run on it yet), touch tested only as far as the code, a keyboard, pixel buffers for programs that draw their own pixels (games, video), an `ImageId` store (lists carry no images in version 1), animation of window changes.
 

@@ -69,6 +69,8 @@ impl Pages for HeapPages {
 struct Client {
     id: u32,
     shell: bool,
+    /// The launcher: the home screen's program.
+    launcher: bool,
     hello: bool,
 }
 
@@ -170,6 +172,20 @@ struct GlassMemo {
     look: Glass,
     hash: u64,
     px: Vec<u32>,
+}
+
+impl Win {
+    /// Whether this window paints every pixel of `r` (screen coordinates) with an opaque colour before anything else, so nothing under it can show: its first command is a plain fill of the whole
+    /// window, it has no glass, and `r` is inside it.
+    fn covers_opaquely(&self, r: &Rect) -> bool {
+        if self.glass.iter().any(|g| g.is_some()) || self.rect.is_empty() || self.rect.intersect(r) != *r {
+            return false;
+        }
+        match self.frame.as_ref().and_then(|f| f.list.commands().first()) {
+            Some(metallium_draw::Cmd::Fill { r: f, .. }) => f.x <= 0 && f.y <= 0 && f.right() >= self.rect.w && f.bottom() >= self.rect.h,
+            _ => false,
+        }
+    }
 }
 
 /// A machine's help with glass: something that can shade a pane faster than [`metallium_glass::apply`] (the GPU), maybe with a simpler look.
@@ -293,7 +309,7 @@ impl<P: Pages> WindowService<P> {
         if self.clients.len() >= MAX_CLIENTS || !self.pages.create(client) {
             return false;
         }
-        self.clients.push(Client { id: client, shell, hello: false });
+        self.clients.push(Client { id: client, shell, launcher: false, hello: false });
         true
     }
 
@@ -303,12 +319,28 @@ impl<P: Pages> WindowService<P> {
             c.shell = shell;
         }
         if !shell {
-            let ids: Vec<u32> = self.wins.iter().filter(|w| w.client == client && w.kind.system_only()).map(|w| w.id).collect();
-            for id in ids {
-                self.remove_window(id);
-            }
-            self.relayout();
+            self.prune(client);
         }
+    }
+
+    /// The program manager says whether a client is the launcher (the home screen); one that loses it loses the windows only it may have.
+    pub fn set_launcher(&mut self, client: u32, launcher: bool) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client) {
+            c.launcher = launcher;
+        }
+        if !launcher {
+            self.prune(client);
+        }
+    }
+
+    /// Drop the windows of `client` of a kind it may no longer have.
+    fn prune(&mut self, client: u32) {
+        let (shell, launcher) = self.clients.iter().find(|c| c.id == client).map_or((false, false), |c| (c.shell, c.launcher));
+        let ids: Vec<u32> = self.wins.iter().filter(|w| w.client == client && !w.kind.allowed(shell, launcher)).map(|w| w.id).collect();
+        for id in ids {
+            self.remove_window(id);
+        }
+        self.relayout();
     }
 
     /// A program ended: its windows go.
@@ -358,9 +390,9 @@ impl<P: Pages> WindowService<P> {
             return [E_INVAL, 0, 0];
         }
         let num = window as u8;
-        let shell = self.clients[ci].shell;
+        let (shell, launcher) = (self.clients[ci].shell, self.clients[ci].launcher);
         let r = match op {
-            op::CREATE => return self.create(client, shell, num, arg, w[1], w[2]),
+            op::CREATE => return self.create(client, shell, launcher, num, arg, w[1], w[2]),
             _ => (),
         };
         let _ = r;
@@ -386,7 +418,7 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             op::SET_RECT => {
-                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay) {
+                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay | Kind::Home) {
                     return [0, 0, 0]; // (apps and the wallpaper are placed by the service)
                 }
                 let (x, y) = split_pos(w[1]);
@@ -510,9 +542,9 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
-    fn create(&mut self, client: u32, shell: bool, num: u8, arg: u64, w1: u64, w2: u64) -> [u64; 3] {
+    fn create(&mut self, client: u32, shell: bool, launcher: bool, num: u8, arg: u64, w1: u64, w2: u64) -> [u64; 3] {
         let Some(kind) = Kind::from_u8(arg as u8) else { return [E_INVAL, 0, 0] };
-        if kind.system_only() && !shell {
+        if !kind.allowed(shell, launcher) {
             return [E_PERM, 0, 0];
         }
         if self.wins.iter().any(|x| x.client == client && x.num == num) {
@@ -611,6 +643,8 @@ impl<P: Pages> WindowService<P> {
                 Some(p) => self.wins.iter().find(|x| x.client == w.client && x.num == p).is_none_or(|x| Some(x.id) == top || x.kind != Kind::App),
                 None => true,
             },
+            // the home screen is under the apps: it is there while no app is
+            Kind::Home => top.is_none(),
             _ => true,
         }
     }
@@ -663,7 +697,7 @@ impl<P: Pages> WindowService<P> {
                     let (dw, dh) = (dw.min(sw), dh.min(sh));
                     w.asked.unwrap_or(Rect::new((sw - dw) / 2, (sh - dh) / 2, dw, dh)).intersect(&screen)
                 }
-                Kind::Overlay => {
+                Kind::Overlay | Kind::Home => {
                     let (dw, dh) = (if w.want.0 > 0 { w.want.0 } else { sw }, if w.want.1 > 0 { w.want.1 } else { sh / 24 });
                     w.asked.unwrap_or(Rect::new(0, 0, dw.min(sw), dh.min(sh))).intersect(&screen)
                 }
@@ -678,13 +712,25 @@ impl<P: Pages> WindowService<P> {
             if moved || was_shown != shown {
                 let (old, new) = (w.rect, rect);
                 w.rect = rect;
-                self.damage.add(old);
-                if shown {
-                    self.damage.add(new);
-                }
-                // a window that moved or came back must be drawn again where it is now
-                if shown && w.frame.is_some() {
-                    self.damage.add(new);
+                // a shown window with a picture and no glass whose corner stayed put only grew or shrank: what it shows is drawn from its corner, so only the strip that came or went changes
+                // (the client's own redraw, if it changes the picture, damages what changed in it)
+                if shown && was_shown && w.frame.is_some() && !old.is_empty() && !new.is_empty() && (old.x, old.y) == (new.x, new.y) && w.glass.iter().all(|g| g.is_none()) {
+                    let (xa, xb, ya, yb) = (old.w.min(new.w), old.w.max(new.w), old.h.min(new.h), old.h.max(new.h));
+                    if xb > xa {
+                        self.damage.add(Rect::new(new.x + xa, new.y, xb - xa, yb));
+                    }
+                    if yb > ya {
+                        self.damage.add(Rect::new(new.x, new.y + ya, xa, yb - ya));
+                    }
+                } else {
+                    self.damage.add(old);
+                    if shown {
+                        self.damage.add(new);
+                    }
+                    // a window that moved or came back must be drawn again where it is now
+                    if shown && w.frame.is_some() {
+                        self.damage.add(new);
+                    }
                 }
             }
             if w.told != Some(cfg) {
@@ -708,9 +754,10 @@ impl<P: Pages> WindowService<P> {
         let mut v: Vec<usize> = (0..self.wins.len()).filter(|&i| self.is_shown(&self.wins[i])).collect();
         let rank = |k: Kind| match k {
             Kind::Wallpaper => 0,
-            Kind::App => 1,
-            Kind::Popup => 2,
-            Kind::Overlay => 3,
+            Kind::Home => 1,
+            Kind::App => 2,
+            Kind::Popup => 3,
+            Kind::Overlay => 4,
         };
         v.sort_by_key(|&i| (rank(self.wins[i].kind), self.wins[i].stamp));
         v
@@ -735,7 +782,7 @@ impl<P: Pages> WindowService<P> {
                 self.capture.retain(|c| c.0 != id);
                 self.capture.push((id, win));
                 let kind = self.wins.iter().find(|w| w.id == win).map(|w| w.kind);
-                if matches!(kind, Some(Kind::App | Kind::Popup | Kind::Overlay)) {
+                if matches!(kind, Some(Kind::App | Kind::Popup | Kind::Overlay | Kind::Home)) {
                     if kind == Some(Kind::App) {
                         self.raise_and_focus(win);
                     } else {
@@ -852,7 +899,9 @@ impl<P: Pages> WindowService<P> {
                 canvas.set_clip(r);
                 canvas.fill(r, 0x000000);
             }
-            for &i in &order {
+            // what an opaque window above covers completely is not worth drawing: the windows below it are skipped (a window is opaque when it paints its whole self first, and has no glass)
+            let from = order.iter().rposition(|&i| self.wins[i].covers_opaquely(&r)).unwrap_or(0);
+            for &i in &order[from..] {
                 let w = &self.wins[i];
                 if !w.rect.overlaps(&r) {
                     continue;

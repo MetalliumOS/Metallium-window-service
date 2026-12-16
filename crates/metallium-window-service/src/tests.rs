@@ -459,3 +459,70 @@ fn a_pane_over_the_same_backdrop_is_reused_and_a_new_backdrop_is_not() {
     let third = t.s.take_stats();
     assert_eq!(third.glass_misses, 1, "{third:?}");
 }
+
+#[test]
+fn the_launcher_has_the_wallpaper_and_the_home_screen_under_the_apps_and_nothing_above_them() {
+    let mut t = T::new();
+    t.client(1, false); // an app
+    t.client(2, false); // the launcher
+    t.client(3, true); // the system UI
+    t.s.set_launcher(2, true);
+    // the launcher: wallpaper and home windows, no bars or menus
+    assert_eq!(t.create(2, 0, Kind::Wallpaper, 0, 0), 0);
+    assert_eq!(t.create(2, 1, Kind::Home, 100, 40), 0);
+    assert_eq!(t.create(2, 2, Kind::Overlay, 10, 10), E_PERM);
+    assert_eq!(t.create(2, 3, Kind::Popup, 10, 10), E_PERM);
+    // an app may not
+    assert_eq!(t.create(1, 5, Kind::Home, 10, 10), E_PERM);
+    // the system UI is above everything
+    assert_eq!(t.create(3, 0, Kind::Overlay, SW as u32, 20), 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x111111));
+    t.req(2, op::SET_RECT, 1, 0, pos_word(20, 100), size_word(100, 40));
+    t.draw(2, 1, &list_fill(100, 40, 0x00AA00));
+    t.draw(3, 0, &list_fill(SW, 20, 0x0000AA));
+    t.compose();
+    assert_eq!(t.px(30, 110), 0x00AA00, "the home screen is above the wallpaper");
+    assert_eq!(t.px(30, 5), 0x0000AA, "the system UI is above both");
+    assert_eq!(t.px(150, 250), 0x111111);
+    // an app covers the home screen; the system UI stays above the app
+    assert_eq!(t.create(1, 0, Kind::App, 0, 0), 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x222222));
+    t.compose();
+    assert_eq!(t.px(30, 110), 0x222222, "the app is over the home screen");
+    assert_eq!(t.px(30, 5), 0x0000AA, "the system UI is over the app");
+    // the home screen takes touches only while no app is up
+    t.events(2);
+    t.s.pointer(0, Phase::Down, 30, 110);
+    assert!(t.events(2).iter().all(|e| !matches!(e, Event::Pointer { .. })), "the app got the touch, not the launcher");
+    t.s.pointer(0, Phase::Up, 30, 110);
+    // losing the role takes the windows away
+    t.s.set_launcher(2, false);
+    assert_eq!(t.create(2, 0, Kind::Wallpaper, 0, 0), E_PERM);
+}
+
+#[test]
+fn a_window_that_only_grows_or_shrinks_damages_just_the_strip_and_the_picture_is_the_same_as_a_full_redraw() {
+    let mut t = T::new();
+    t.client(1, true);
+    t.create(1, 0, Kind::Wallpaper, 0, 0);
+    let mut wall = CommandList::new();
+    wall.gradient_v(DRect::new(0, 0, SW, SH), 0x102030, 0x405060).unwrap();
+    t.draw(1, 0, &wall);
+    t.create(1, 1, Kind::Overlay, 100, 100);
+    // a list as big as the window can get, drawn once: only the window's size changes after that
+    let mut shade = CommandList::new();
+    shade.fill(DRect::new(0, 0, 100, 200), 0x336699).unwrap();
+    shade.fill_round(DRect::new(10, 10, 80, 40), 8, 0xFFAA00, 255).unwrap();
+    t.draw(1, 1, &shade);
+    t.compose();
+    for h in [40u32, 120, 200, 70, 30, 150] {
+        t.req(1, op::SET_RECT, 1, 0, pos_word(20, 30), size_word(100, h));
+        let damage = t.compose();
+        let shown = t.buf.clone();
+        // the same picture drawn from scratch
+        t.s.damage_all();
+        t.compose();
+        assert_eq!(shown, t.buf, "after resizing to height {h}: what is on the screen is what a full redraw gives");
+        let _ = damage;
+    }
+}

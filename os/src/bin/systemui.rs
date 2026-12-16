@@ -1,0 +1,280 @@
+//! systemui: the system's own windows on the window service: the status bar, and the shade that is pulled down from it (quick tiles and the notifications the program manager keeps).
+//! It is the desktop (`role = desktop`, a shell client): its windows are overlays, above the apps and the home screen. The wallpaper and the home screen are `home`'s (the launcher).
+#![no_std]
+#![no_main]
+extern crate alloc;
+
+use alloc::{format, vec::Vec};
+use metallium_draw::{CommandList, FaceId, Rect};
+use metallium_programs::app::*;
+use metallium_programs::async_rt::{self, timeout};
+use metallium_programs::notifications::{Entry, Shade};
+use metallium_programs::*;
+use metallium_window::os::Windows;
+use metallium_window::proto::{Event, GlassSpec, Kind, Phase};
+use metallium_window::Window;
+
+#[derive(Default)]
+struct SystemUi;
+
+/// The seconds since boot (the machine has no clock to read here yet), as the home screen shows them too.
+fn clock() -> (i64, i64) {
+    let s = (ticks() / 100) as i64;
+    ((s / 3600) % 24, (s / 60) % 60)
+}
+
+fn status_bar(w: i32, h: i32) -> CommandList {
+    let mut l = CommandList::new();
+    let (hh, mm) = clock();
+    let _ = l.label(h / 4, h / 5, FaceId::Body, 0xFFFFFF, 255, &format!("Metallium  {hh:02}:{mm:02}"));
+    let _ = l.label(w - w / 5, h / 5, FaceId::Body, 0xFFFFFF, 255, "5G  100%");
+    l
+}
+
+const TILES: [&str; 4] = ["Wi-Fi", "Bluetooth", "Airplane", "Torch"];
+
+struct Ui {
+    win: Windows,
+    bar: Window,
+    shade: Option<Window>,
+    size: (i32, i32),
+    bar_h: i32,
+    /// How far down the shade reaches (screen pixels, from the top; at most `full()`), where it is going, and the finger that pulls it: (screen y of the touch, the shade's height then).
+    shade_h: i32,
+    target: i32,
+    pull: Option<(i32, i32)>,
+    tiles: [bool; 4],
+    notes: Vec<Entry>,
+    board: Option<Shade>,
+    seen: u32,
+    /// The shade is drawn with the glass on (at rest) or with a plain translucent fill (while it moves: the picture behind it changes with every frame).
+    glassy: bool,
+    /// What the shade's picture was drawn from has changed since it was drawn, and the height the glass was set for.
+    dirty: bool,
+    glass_h: i32,
+}
+
+impl Ui {
+    fn full(&self) -> i32 {
+        self.size.1 * 3 / 5
+    }
+
+    fn layout(&mut self) {
+        let (w, h) = self.size;
+        self.bar_h = (h / 28).max(40);
+        let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
+        let glass = GlassSpec { radius: 0, blur: 24, tint_alpha: 36, refract: 6, edge: 10, specular: 90, ..GlassSpec::default() };
+        let _ = self.win.set_glass(self.bar, 0, (0, 0, w, self.bar_h), glass);
+        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h), false);
+    }
+
+    /// The shade's window follows `shade_h`: made when it first reaches below the bar, dropped when it is back above it.
+    fn place_shade(&mut self) {
+        let (w, _) = self.size;
+        let below = self.shade_h - self.bar_h;
+        if below < 8 {
+            if let Some(s) = self.shade.take() {
+                self.win.destroy(s);
+            }
+            return;
+        }
+        let s = match self.shade {
+            Some(s) => s,
+            None => match self.win.create(Kind::Overlay, (w as u32, below as u32), None) {
+                Ok(s) => {
+                    let _ = self.win.set_title(s, "Shade");
+                    self.shade = Some(s);
+                    self.glassy = false;
+                    self.dirty = true;
+                    s
+                }
+                Err(_) => return,
+            },
+        };
+        let _ = self.win.set_rect(s, 0, self.bar_h, w as u32, below as u32);
+        self.draw_shade(s, below);
+    }
+
+    fn draw_shade(&mut self, s: Window, h: i32) {
+        let (w, _) = self.size;
+        let at_rest = self.pull.is_none() && self.shade_h == self.target;
+        let flipped = at_rest != self.glassy;
+        let g = GlassSpec { radius: 36, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 8, edge: 14, dispersion: 0, specular: 100, clarity: 120 };
+        if flipped || (at_rest && self.glass_h != h) {
+            self.glassy = at_rest;
+            if at_rest {
+                let _ = self.win.set_glass(s, 0, (0, 0, w, h), g);
+                self.glass_h = h;
+            } else {
+                let _ = self.win.clear_glass(s, 0);
+            }
+        }
+        // while it moves the picture is the same every frame (laid out for the full height, drawn once): the window's size is all that changes, and the compositor redraws only the strip that came or went
+        if !at_rest && !flipped && !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let h = if at_rest { h } else { self.full() - self.bar_h };
+        let mut l = CommandList::new();
+        if !at_rest {
+            // (opaque and square while it moves: nothing blends; the rounded glass comes when it stops)
+            let _ = l.fill(Rect::new(0, 0, w, h), 0x1B2438);
+        }
+        let side = w / 5;
+        let gap = (w - 4 * side) / 5;
+        for (i, name) in TILES.iter().enumerate() {
+            let x = gap + i as i32 * (side + gap);
+            let (c, a) = if self.tiles[i] { (0x2EC4B6, 230) } else { (0xFFFFFF, 50) };
+            let _ = l.fill_round(Rect::new(x, 40, side, side), side / 3, c, a);
+            let _ = l.label(x + side / 8, 40 + side + 14, FaceId::Caption, 0xFFFFFF, 220, name);
+        }
+        let y0 = 40 + side + 70;
+        let _ = l.label(gap, y0, FaceId::Title, 0xFFFFFF, 255, "Notifications");
+        if self.notes.is_empty() {
+            let _ = l.label(gap, y0 + 64, FaceId::Body, 0xFFFFFF, 150, "Nothing new");
+        }
+        for (i, n) in self.notes.iter().take(6).enumerate() {
+            let y = y0 + 64 + i as i32 * 112;
+            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 100), 24, 0xFFFFFF, 36);
+            let _ = l.label(gap, y + 10, FaceId::Caption, 0xFFFFFF, 170, &n.app);
+            let _ = l.label(gap, y + 34, FaceId::Body, 0xFFFFFF, 255, &n.title);
+            if !n.text.is_empty() {
+                let _ = l.label(gap, y + 64, FaceId::Caption, 0xFFFFFF, 200, &n.text);
+            }
+        }
+        let _ = self.win.draw(s, &l, false);
+    }
+
+    fn refresh_notes(&mut self) {
+        let Some(b) = &self.board else { return };
+        let seq = b.sequence();
+        if seq != self.seen && seq & 1 == 0 {
+            self.seen = seq;
+            self.notes = b.snapshot();
+            self.dirty = true;
+            if let Some(s) = self.shade {
+                let h = self.shade_h - self.bar_h;
+                self.draw_shade(s, h);
+            }
+        }
+    }
+
+    /// One animation step (or none): the shade moves a third of the way to where it is going.
+    fn step(&mut self) -> bool {
+        if self.pull.is_some() || self.shade_h == self.target {
+            return false;
+        }
+        let d = self.target - self.shade_h;
+        self.shade_h += if d.abs() <= 6 { d } else { d / 3 };
+        if self.shade_h == self.target && self.target <= self.bar_h {
+            self.shade_h = 0;
+            self.target = 0;
+        }
+        self.place_shade();
+        true
+    }
+
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::Configure { window, w, h, .. } if window == self.bar.0 && w > 0 => {
+                let _ = h;
+            }
+            Event::Pointer { window, phase, x, y, .. } if window == self.bar.0 || self.shade.is_some_and(|s| s.0 == window) => {
+                // (screen y: the bar is at the top, the shade starts under it)
+                let sy = if window == self.bar.0 { y } else { y + self.bar_h };
+                match phase {
+                    Phase::Down => {
+                        self.pull = Some((sy, self.shade_h));
+                        if let Some(s) = self.shade {
+                            if window == s.0 {
+                                // a tile toggles when it is touched
+                                let (w, _) = self.size;
+                                let side = w / 5;
+                                let gap = (w - 4 * side) / 5;
+                                if (40..40 + side).contains(&y) {
+                                    for i in 0..4 {
+                                        let tx = gap + i as i32 * (side + gap);
+                                        if (tx..tx + side).contains(&x) {
+                                            self.tiles[i] = !self.tiles[i];
+                                            self.dirty = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Phase::Move => {
+                        if let Some((y0, h0)) = self.pull {
+                            let h = (h0 + sy - y0).clamp(0, self.full());
+                            if h != self.shade_h && (sy - y0).abs() > 6 {
+                                self.shade_h = h;
+                                self.target = h;
+                                self.place_shade();
+                            }
+                        }
+                    }
+                    Phase::Up | Phase::Cancel => {
+                        if self.pull.take().is_some() {
+                            // a little pull settles to where it was heading, not back: past a third of the way opens it, short of two thirds closes it
+                            self.target = if self.shade_h * 3 > self.full() && self.shade_h >= self.bar_h { self.full() } else { 0 };
+                            if self.target == 0 && self.shade_h == 0 {
+                                return;
+                            }
+                            if self.shade_h == self.target {
+                                self.place_shade();
+                            }
+                        }
+                    }
+                    Phase::Hover => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn setup() -> Option<(Windows, Ui)> {
+    let win = metallium_window::os::connect()?;
+    let (sw, sh) = win.screen();
+    let bar = win.create(Kind::Overlay, (sw, 40), None).ok()?;
+    let _ = win.set_title(bar, "Status bar");
+    let mut ui = Ui { win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, glassy: false, dirty: true, glass_h: 0 };
+    ui.layout();
+    Some((win, ui))
+}
+
+impl UIAbility for SystemUi {
+    fn on_create(&mut self, ctx: &AppContext) {
+        ctx.spawn(async move {
+            let (win, mut ui) = loop {
+                match setup() {
+                    Some(x) => break x,
+                    None => async_rt::sleep(30).await,
+                }
+            };
+            println!("[systemui] up on the window service (notification board {})", if ui.board.is_some() { "attached" } else { "not available" });
+            let mut n = 0u32;
+            loop {
+                // (short waits while the shade moves, longer ones at rest)
+                let wait = if ui.pull.is_some() || ui.shade_h != ui.target { 2 } else { 10 };
+                if let Ok(e) = timeout(wait, win.next_event()).await {
+                    ui.event(e);
+                    while let Some(e) = win.poll_event() {
+                        ui.event(e);
+                    }
+                }
+                ui.step();
+                n += 1;
+                if n % 5 == 0 {
+                    ui.refresh_notes();
+                }
+                if n % 50 == 0 {
+                    let (w, _) = ui.size;
+                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h), false);
+                }
+            }
+        });
+    }
+}
+
+metallium_app!(SystemUi);

@@ -1,5 +1,5 @@
-//! home: the first system UI on the window service. The wallpaper is a photo (an image uploaded to the service), with a status bar and a dock made of glass over it, and a glass card that can be
-//! dragged around. It is the shell client (`role = desktop`), so it may have the wallpaper and overlays.
+//! home: the home screen (the launcher, `role = launcher`) on the window service: the photo wallpaper (an image uploaded to the service), a clock widget, a grid of app icons and a dock, the
+//! widget and the dock made of glass over the photo. Its windows are under the apps; the status bar and the shade are `systemui`'s.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -38,14 +38,41 @@ fn wallpaper(w: i32, h: i32) -> CommandList {
     l
 }
 
-fn status_bar(w: i32, h: i32, t: i32) -> CommandList {
+/// The seconds since boot (the machine has no clock to read here yet), as the system UI shows them too.
+fn clock() -> (i64, i64) {
+    let s = (ticks() / 100) as i64;
+    ((s / 3600) % 24, (s / 60) % 60)
+}
+
+/// The clock widget: the time large, a line under it.
+fn widget_list(w: i32, h: i32) -> CommandList {
     let mut l = CommandList::new();
-    let _ = l.label(h / 4, h / 5, FaceId::Body, 0xFFFFFF, 255, &format!("Metallium  {:02}:{:02}", (t / 600) % 24, (t / 10) % 60));
-    let _ = l.label(w - w / 5, h / 5, FaceId::Body, 0xFFFFFF, 255, "5G  100%");
+    let (hh, mm) = clock();
+    let _ = l.text(w / 12, h / 7, 7, 0xFFFFFF, 255, &format!("{hh:02}:{mm:02}"));
+    let _ = l.label(w / 12, h * 6 / 10, FaceId::Body, 0xFFFFFF, 210, "Metallium-OS");
     l
 }
 
-fn dock(w: i32, h: i32, pressed: Option<usize>) -> CommandList {
+const APPS: [(&str, u32); 8] = [("Phone", 0x2EC4B6), ("Messages", 0x3A86FF), ("Camera", 0xFB5607), ("Photos", 0xFFB703), ("Music", 0xFF006E), ("Files", 0x8338EC), ("Maps", 0x06D6A0), ("Settings", 0x8D99AE)];
+
+/// The icon grid: four to a row, a rounded square and its name under it.
+fn grid_list(w: i32, h: i32, pressed: Option<usize>) -> CommandList {
+    let mut l = CommandList::new();
+    let (cols, rows) = (4, 2);
+    let (cw, ch) = (w / cols, h / rows);
+    // (the icon leaves room for its name under it, in a cell of any shape)
+    let s = cw.min(ch) * 6 / 10;
+    for (i, (name, c)) in APPS.iter().enumerate() {
+        let (col, row) = (i as i32 % cols, i as i32 / cols);
+        let size = if pressed == Some(i) { s - 10 } else { s };
+        let (x, y) = (col * cw + (cw - size) / 2, row * ch + (ch - s) / 4 + (s - size) / 2);
+        let _ = l.fill_round(Rect::new(x, y, size, size), size / 4, *c, 255);
+        let _ = l.label(col * cw + cw / 2 - (name.len() as i32) * 5, y + s + 14, FaceId::Caption, 0xFFFFFF, 235, name);
+    }
+    l
+}
+
+fn dock_list(w: i32, h: i32, pressed: Option<usize>) -> CommandList {
     let mut l = CommandList::new();
     let colors = [0x2EC4B6, 0xFFB703, 0xFB5607, 0x8338EC];
     let s = h * 6 / 10;
@@ -57,72 +84,49 @@ fn dock(w: i32, h: i32, pressed: Option<usize>) -> CommandList {
     l
 }
 
-fn card(w: i32, h: i32, moved: bool) -> CommandList {
-    let mut l = CommandList::new();
-    let _ = l.label(h / 8, h / 8, FaceId::Title, 0xFFFFFF, 255, "Liquid glass");
-    let _ = l.label(h / 8, h / 8 + h / 4, FaceId::Body, 0xFFFFFF, 220, if moved { "Drag me around." } else { "Touch and drag." });
-    let _ = l.label(h / 8, h / 8 + h / 2, FaceId::Caption, 0xFFFFFF, 160, &format!("{w} x {h}"));
-    l
-}
-
 struct Ui {
     win: Windows,
     wall: Window,
-    bar: Window,
+    widget: Window,
+    grid: Window,
     dock: Window,
-    card: Window,
     size: (i32, i32),
-    card_rect: (i32, i32, i32, i32),
-    drag: Option<(i32, i32)>,
-    t: i32,
+    pressed: Option<usize>,
     dock_pressed: Option<usize>,
-    /// The tick of the last event for one of the windows: the wallpaper holds still while someone is using the screen.
-    last_input: i32,
 }
 
 impl Ui {
-    fn layout(&mut self) {
+    /// Where the pieces sit: the widget near the top (under the status bar), the icon grid in the middle, the dock at the bottom.
+    fn rects(&self) -> [(i32, i32, i32, i32); 3] {
         let (w, h) = self.size;
-        let bar_h = (h / 28).max(40);
-        let dock_h = (h / 11).max(120);
-        let (dw, dh) = (w * 9 / 10, dock_h);
-        let _ = self.win.set_rect(self.bar, 0, 0, w as u32, bar_h as u32);
-        let _ = self.win.set_rect(self.dock, (w - dw) / 2, h - dh - h / 40, dw as u32, dh as u32);
-        let (cw, ch) = (w * 3 / 4, h / 6);
-        if self.card_rect.2 != cw {
-            self.card_rect = ((w - cw) / 2, h / 3, cw, ch);
-        }
-        let (x, y, cw, ch) = self.card_rect;
-        let _ = self.win.set_rect(self.card, x, y, cw as u32, ch as u32);
-        let glass = GlassSpec { radius: (bar_h / 2) as u8, blur: 24, tint_alpha: 36, refract: 6, edge: 10, specular: 90, ..GlassSpec::default() };
-        let _ = self.win.set_glass(self.bar, 0, (0, 0, w, bar_h), GlassSpec { radius: 0, ..glass });
-        let _ = self.win.set_glass(self.dock, 0, (0, 0, dw, dh), GlassSpec { radius: (dh / 3).min(255) as u8, blur: 28, tint_alpha: 40, refract: 16, edge: 18, ..GlassSpec::default() });
-        self.card_glass();
-        self.draw_all();
+        let (dw, dh) = (w * 9 / 10, (h / 11).max(120));
+        let widget = (w / 20, (h / 28).max(40) + h / 40, w * 9 / 10, h / 7);
+        let grid = (w / 20, h * 3 / 10, w * 9 / 10, h * 2 / 5);
+        let dock = ((w - dw) / 2, h - dh - h / 40, dw, dh);
+        [widget, grid, dock]
     }
 
-    /// The card's glass: the full look at rest; while it is being dragged the picture behind it changes with every frame, so the bent rim and the colour fringe (the expensive part) wait until it is let go.
-    fn card_glass(&self) {
-        let (_, _, cw, ch) = self.card_rect;
-        let full = GlassSpec { radius: (ch / 4).min(255) as u8, blur: 24, tint_alpha: 30, refract: 20, edge: 24, dispersion: 70, specular: 150, ..GlassSpec::default() };
-        let spec = if self.drag.is_some() { GlassSpec { refract: 0, dispersion: 0, clarity: 0, edge: 12, ..full } } else { full };
-        let _ = self.win.set_glass(self.card, 0, (0, 0, cw, ch), spec);
+    fn layout(&mut self) {
+        let [widget, grid, dock] = self.rects();
+        for (win, r) in [(self.widget, widget), (self.grid, grid), (self.dock, dock)] {
+            let _ = self.win.set_rect(win, r.0, r.1, r.2 as u32, r.3 as u32);
+        }
+        let full = GlassSpec { radius: (widget.3 / 4).min(255) as u8, blur: 24, tint_alpha: 30, refract: 20, edge: 24, dispersion: 70, specular: 150, ..GlassSpec::default() };
+        let _ = self.win.set_glass(self.widget, 0, (0, 0, widget.2, widget.3), full);
+        let _ = self.win.set_glass(self.dock, 0, (0, 0, dock.2, dock.3), GlassSpec { radius: (dock.3 / 3).min(255) as u8, blur: 28, tint_alpha: 40, refract: 16, edge: 18, ..GlassSpec::default() });
+        self.draw_all();
     }
 
     fn draw_all(&mut self) {
         let (w, h) = self.size;
-        let (_, _, cw, ch) = self.card_rect;
-        let (bar_h, dock_h) = ((h / 28).max(40), (h / 11).max(120));
+        let [widget, grid, dock] = self.rects();
         let _ = self.win.draw(self.wall, &wallpaper(w, h), false);
-        let _ = self.win.draw(self.bar, &status_bar(w, bar_h, self.t), false);
-        let _ = self.win.draw(self.dock, &dock(w * 9 / 10, dock_h, self.dock_pressed), false);
-        let _ = self.win.draw(self.card, &card(cw, ch, self.drag.is_some()), false);
+        let _ = self.win.draw(self.widget, &widget_list(widget.2, widget.3), false);
+        let _ = self.win.draw(self.grid, &grid_list(grid.2, grid.3, self.pressed), false);
+        let _ = self.win.draw(self.dock, &dock_list(dock.2, dock.3, self.dock_pressed), false);
     }
 
     fn event(&mut self, e: Event) {
-        if matches!(e, Event::Pointer { .. }) {
-            self.last_input = self.t;
-        }
         match e {
             Event::Configure { window, w, h, .. } if window == self.wall.0 => {
                 if (w as i32, h as i32) != self.size && w > 0 {
@@ -130,51 +134,37 @@ impl Ui {
                     self.layout();
                 }
             }
-            Event::Pointer { window, phase, x, y, .. } if window == self.card.0 => match phase {
-                Phase::Down => {
-                    self.drag = Some((x, y));
-                    self.card_glass();
-                }
-                Phase::Move => {
-                    if let Some((gx, gy)) = self.drag {
-                        let (w, h) = self.size;
-                        let (cx, cy, cw, ch) = self.card_rect;
-                        self.card_rect = ((cx + x - gx).clamp(0, w - cw), (cy + y - gy).clamp(0, h - ch), cw, ch);
-                        let _ = self.win.set_rect(self.card, self.card_rect.0, self.card_rect.1, cw as u32, ch as u32);
-                    }
-                }
-                Phase::Up | Phase::Cancel => {
-                    self.drag = None;
-                    self.card_glass();
-                    let _ = self.win.draw(self.card, &card(self.card_rect.2, self.card_rect.3, false), false);
-                }
-                Phase::Hover => {}
-            },
+            Event::Pointer { window, phase, x, y, .. } if window == self.grid.0 => {
+                let g = self.rects()[1];
+                let (col, row) = ((x * 4 / g.2.max(1)).clamp(0, 3), (y * 2 / g.3.max(1)).clamp(0, 1));
+                self.pressed = if matches!(phase, Phase::Down | Phase::Move) { Some((row * 4 + col) as usize) } else { None };
+                let _ = self.win.draw(self.grid, &grid_list(g.2, g.3, self.pressed), false);
+            }
             Event::Pointer { window, phase, x, .. } if window == self.dock.0 => {
-                let dw = self.size.0 * 9 / 10;
-                let slot = ((x * 4) / dw.max(1)).clamp(0, 3) as usize;
-                self.dock_pressed = if phase == Phase::Down || phase == Phase::Move { Some(slot) } else { None };
-                let _ = self.win.draw(self.dock, &dock(dw, (self.size.1 / 11).max(120), self.dock_pressed), false);
+                let d = self.rects()[2];
+                let slot = ((x * 4) / d.2.max(1)).clamp(0, 3) as usize;
+                self.dock_pressed = if matches!(phase, Phase::Down | Phase::Move) { Some(slot) } else { None };
+                let _ = self.win.draw(self.dock, &dock_list(d.2, d.3, self.dock_pressed), false);
             }
             _ => {}
         }
     }
 }
 
-/// Connect and make the windows; `None` while the window service is not up yet or has not made this program the desktop (the manager says so a moment after the session starts).
+/// Connect and make the windows; `None` while the window service is not up yet or has not made this program the launcher (the manager says so a moment after the session starts).
 fn setup() -> Option<(Windows, Ui)> {
     let win = metallium_window::os::connect()?;
     let (sw, sh) = win.screen();
     let wall = win.create(Kind::Wallpaper, (0, 0), None).ok()?;
-    let made = (win.create(Kind::Overlay, (sw, 40), None), win.create(Kind::Overlay, (sw, 120), None), win.create(Kind::Overlay, (sw / 2, sh / 6), None));
-    let (Ok(bar), Ok(dock), Ok(card)) = made else {
+    let made = (win.create(Kind::Home, (sw / 2, sh / 7), None), win.create(Kind::Home, (sw / 2, sh / 3), None), win.create(Kind::Home, (sw / 2, 120), None));
+    let (Ok(widget), Ok(grid), Ok(dock)) = made else {
         for w in [Some(wall), made.0.ok(), made.1.ok(), made.2.ok()].into_iter().flatten() {
             win.destroy(w);
         }
         return None;
     };
     let _ = win.set_title(wall, "Wallpaper");
-    let mut ui = Ui { win, wall, bar, dock, card, size: (sw as i32, sh as i32), card_rect: (0, 0, 0, 0), drag: None, t: 0, dock_pressed: None, last_input: -1000 };
+    let mut ui = Ui { win, wall, widget, grid, dock, size: (sw as i32, sh as i32), pressed: None, dock_pressed: None };
     ui.layout();
     Some((win, ui))
 }
@@ -198,6 +188,7 @@ impl UIAbility for Home {
             }
             ui.draw_all();
             println!("[home] up on the window service");
+            let mut n = 0u32;
             loop {
                 if let Ok(e) = timeout(10, win.next_event()).await {
                     ui.event(e);
@@ -205,10 +196,10 @@ impl UIAbility for Home {
                         ui.event(e);
                     }
                 }
-                ui.t += 1;
-                let (w, h) = ui.size;
-                if ui.t % 10 == 0 {
-                    let _ = win.draw(ui.bar, &status_bar(w, (h / 28).max(40), ui.t), false);
+                n += 1;
+                if n % 50 == 0 {
+                    let w = ui.rects()[0];
+                    let _ = win.draw(ui.widget, &widget_list(w.2, w.3), false);
                 }
             }
         });

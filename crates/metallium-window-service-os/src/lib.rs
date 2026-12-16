@@ -293,8 +293,10 @@ impl Os {
         if o >= op::MGR_FIRST {
             // the program manager's calls: only the manager, and only to say which program is the shell
             return if Some(sender) == self.cfg.manager && o == op::MGR_SET_SHELL {
-                self.service.connect(w[1] as u32, arg != 0);
-                self.service.set_shell(w[1] as u32, arg != 0);
+                // (the role: 0 none, 1 the desktop, a shell client, 2 the launcher)
+                self.service.connect(w[1] as u32, arg == 1);
+                self.service.set_shell(w[1] as u32, arg == 1);
+                self.service.set_launcher(w[1] as u32, arg == 2);
                 [0, 0, 0]
             } else {
                 [E_PERM, 0, 0]

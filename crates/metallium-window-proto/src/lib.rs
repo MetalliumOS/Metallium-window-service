@@ -87,8 +87,10 @@ pub enum Kind {
     Popup = 1,
     /// Status bar, shade, dock, keyboard (shell clients only): a rectangle of its own, above everything.
     Overlay = 2,
-    /// The wallpaper (shell clients only): the whole screen, below everything.
+    /// The wallpaper (the launcher or a shell client): the whole screen, below everything.
     Wallpaper = 3,
+    /// A piece of the home screen: dock, icons, widgets (the launcher or a shell client). A rectangle of its own above the wallpaper and below the apps; shown only while no app is.
+    Home = 4,
 }
 
 impl Kind {
@@ -98,12 +100,21 @@ impl Kind {
             1 => Kind::Popup,
             2 => Kind::Overlay,
             3 => Kind::Wallpaper,
+            4 => Kind::Home,
             _ => return None,
         })
     }
-    /// Only a shell client may have a window of this kind.
+    /// Only a shell client or the launcher may have a window of this kind.
     pub fn system_only(self) -> bool {
         self != Kind::App
+    }
+    /// Whether a client may have a window of this kind: anyone an app; a shell client every kind (the system's bars and menus, and the home screen when no launcher runs); the launcher the wallpaper and the home screen's pieces.
+    pub fn allowed(self, shell: bool, launcher: bool) -> bool {
+        match self {
+            Kind::App => true,
+            Kind::Wallpaper | Kind::Home => shell || launcher,
+            Kind::Popup | Kind::Overlay => shell,
+        }
     }
 }
 
@@ -512,10 +523,11 @@ mod tests {
 
     #[test]
     fn kinds() {
-        for v in 0..4 {
+        for v in 0..5 {
             assert_eq!(Kind::from_u8(v).map(|k| k as u8), Some(v));
         }
-        assert_eq!(Kind::from_u8(4), None);
+        assert_eq!(Kind::from_u8(5), None);
+        assert!(Kind::Home.allowed(false, true) && !Kind::Overlay.allowed(false, true) && Kind::Overlay.allowed(true, false) && Kind::App.allowed(false, false));
         assert!(!Kind::App.system_only() && Kind::Overlay.system_only() && Kind::Wallpaper.system_only() && Kind::Popup.system_only());
     }
 }
