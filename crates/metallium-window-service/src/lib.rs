@@ -188,6 +188,31 @@ impl Win {
     }
 }
 
+/// Grow every rectangle to take in the panes it touches (`grow`), and join the ones that then overlap, until nothing changes: each pixel is composed once.
+fn merge_grow(rects: &mut Vec<Rect>, panes: &[Rect], grow: &dyn Fn(&mut Vec<Rect>, &[Rect])) {
+    loop {
+        grow(rects, panes);
+        let mut merged = false;
+        let mut i = 0;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                if rects[i].overlaps(&rects[j]) {
+                    rects[i] = rects[i].union(&rects[j]);
+                    rects.swap_remove(j);
+                    merged = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !merged {
+            break;
+        }
+    }
+}
+
 /// A machine's help with glass: something that can shade a pane faster than [`metallium_glass::apply`] (the GPU), maybe with a simpler look.
 pub trait GlassHelper {
     /// Shade the pane `(x, y, w, h)` of `buf` (`stride` words a row; the pixels there are the backdrop) in look `g`, if this helper can; returns whether it did (when `false` the pixels are as they were).
@@ -231,6 +256,10 @@ pub struct WindowService<P: Pages> {
     capture: Vec<(u8, u32)>,
     hover: Option<u32>,
     damage: Damage,
+    /// What changed in the overlays only (the status bar, the shade): the layers under them are as they were.
+    damage_hi: Damage,
+    /// Everything under the overlays as composed (windows of every kind but overlays), kept so that an overlay that moves or changes is drawn over a copy of it instead of over a redraw of it.
+    base: Vec<u32>,
     scratch: Scratch,
     /// Everything redrawn from nothing (the first frame, a changed screen).
     all_dirty: bool,
@@ -256,6 +285,8 @@ impl<P: Pages> WindowService<P> {
             capture: Vec::new(),
             hover: None,
             damage: Damage::default(),
+            damage_hi: Damage::default(),
+            base: Vec::new(),
             scratch: Scratch::new(),
             all_dirty: true,
         }
@@ -528,8 +559,10 @@ impl<P: Pages> WindowService<P> {
                     self.wins[wi].glass[idx] = Some((Rect::new(x, y, gw, gh), GlassSpec::unpack(arg >> 16, w[2])));
                 }
                 let after = self.glass_screen(wi, idx);
-                self.damage.add(before);
-                self.damage.add(after);
+                let hi = self.wins[wi].kind == Kind::Overlay;
+                let dm = if hi { &mut self.damage_hi } else { &mut self.damage };
+                dm.add(before);
+                dm.add(after);
                 [0, 0, 0]
             }
             op::FOCUS => {
@@ -591,7 +624,11 @@ impl<P: Pages> WindowService<P> {
     /// Everything the window shows is drawn again (an image it names changed).
     fn redraw_window(&mut self, wi: usize) {
         let area = self.wins[wi].rect;
-        self.damage.add(area);
+        if self.wins[wi].kind == Kind::Overlay {
+            self.damage_hi.add(area);
+        } else {
+            self.damage.add(area);
+        }
     }
 
     fn show(&mut self, wi: usize, bytes: &[u8], frame: bool) -> [u64; 3] {
@@ -601,6 +638,7 @@ impl<P: Pages> WindowService<P> {
         };
         let new = Frame::new(list, &self.wins[wi].pics, &SoftMeasure);
         let win = &mut self.wins[wi];
+        let hi = win.kind == Kind::Overlay;
         let origin = (win.rect.x, win.rect.y);
         let area = win.rect;
         let dirty: Vec<Rect> = match &win.frame {
@@ -609,8 +647,9 @@ impl<P: Pages> WindowService<P> {
         };
         win.frame = Some(new);
         win.frame_wanted |= frame;
+        let dm = if hi { &mut self.damage_hi } else { &mut self.damage };
         for r in dirty {
-            self.damage.add(r.intersect(&area));
+            dm.add(r.intersect(&area));
         }
         [0, 0, 0]
     }
@@ -661,7 +700,11 @@ impl<P: Pages> WindowService<P> {
     fn remove_window(&mut self, id: u32) {
         if let Some(i) = self.wins.iter().position(|w| w.id == id) {
             let w = self.wins.remove(i);
-            self.damage.add(w.rect);
+            if w.kind == Kind::Overlay {
+                self.damage_hi.add(w.rect);
+            } else {
+                self.damage.add(w.rect);
+            }
             // its children go with it
             let kids: Vec<u32> = self.wins.iter().filter(|x| x.client == w.client && x.parent == Some(w.num)).map(|x| x.id).collect();
             for k in kids {
@@ -711,25 +754,26 @@ impl<P: Pages> WindowService<P> {
             let was_shown = w.told.is_some_and(|t| t.2 & 1 != 0);
             if moved || was_shown != shown {
                 let (old, new) = (w.rect, rect);
+                let dm = if w.kind == Kind::Overlay { &mut self.damage_hi } else { &mut self.damage };
                 w.rect = rect;
                 // a shown window with a picture and no glass whose corner stayed put only grew or shrank: what it shows is drawn from its corner, so only the strip that came or went changes
                 // (the client's own redraw, if it changes the picture, damages what changed in it)
                 if shown && was_shown && w.frame.is_some() && !old.is_empty() && !new.is_empty() && (old.x, old.y) == (new.x, new.y) && w.glass.iter().all(|g| g.is_none()) {
                     let (xa, xb, ya, yb) = (old.w.min(new.w), old.w.max(new.w), old.h.min(new.h), old.h.max(new.h));
                     if xb > xa {
-                        self.damage.add(Rect::new(new.x + xa, new.y, xb - xa, yb));
+                        dm.add(Rect::new(new.x + xa, new.y, xb - xa, yb));
                     }
                     if yb > ya {
-                        self.damage.add(Rect::new(new.x, new.y + ya, xa, yb - ya));
+                        dm.add(Rect::new(new.x, new.y + ya, xa, yb - ya));
                     }
                 } else {
-                    self.damage.add(old);
+                    dm.add(old);
                     if shown {
-                        self.damage.add(new);
+                        dm.add(new);
                     }
                     // a window that moved or came back must be drawn again where it is now
                     if shown && w.frame.is_some() {
-                        self.damage.add(new);
+                        dm.add(new);
                     }
                 }
             }
@@ -833,7 +877,7 @@ impl<P: Pages> WindowService<P> {
     // ---- composing ----
 
     pub fn needs_frame(&self) -> bool {
-        self.all_dirty || !self.damage.rects.is_empty() || self.wins.iter().any(|w| w.frame_wanted)
+        self.all_dirty || !self.damage.rects.is_empty() || !self.damage_hi.rects.is_empty() || self.wins.iter().any(|w| w.frame_wanted)
     }
 
     /// Draw what changed into `buf` (the screen's pixels, `stride` words a row, `screen()` pixels in size). Returns the rectangle to present, if anything was drawn.
@@ -857,139 +901,80 @@ impl<P: Pages> WindowService<P> {
         }
         let live: Vec<u32> = self.wins.iter().map(|w| w.id).collect();
         self.memos.retain(|m| live.contains(&m.win));
+        // the layers: everything under the overlays is composed into `base` (kept between frames), then the overlays are drawn over a copy of it into `buf`
+        if self.base.len() != buf.len() {
+            self.base = alloc::vec![0u32; buf.len()];
+            todo.clear();
+            todo.push(screen);
+        }
+        let todo_hi = core::mem::take(&mut self.damage_hi.rects);
         let order = self.visible_order();
+        let (high, low): (Vec<usize>, Vec<usize>) = order.iter().copied().partition(|&i| self.wins[i].kind == Kind::Overlay);
         // a pane's result depends on what is behind it: a change under one redraws all of it, and what that touches redraws too
         // (the glass reads a margin around its pane, `3 * blur + |refract| + 2` pixels, so that is redrawn with it: the pane's backdrop is then the same in a partial redraw as in a full one)
-        let panes: Vec<Rect> = order
-            .iter()
-            .flat_map(|&i| {
-                let w = &self.wins[i];
-                w.glass
-                    .iter()
-                    .flatten()
-                    .map(|(r, g)| {
-                        let pane = Rect::new(r.x + w.rect.x, r.y + w.rect.y, r.w, r.h).intersect(&w.rect);
-                        let pad = 3 * (g.blur as i32).min(metallium_glass::MAX_BLUR) + (g.refract as i32).abs() + 2;
-                        (pane, Rect::new(pane.x - pad, pane.y - pad, pane.w + 2 * pad, pane.h + 2 * pad).intersect(&screen))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .filter(|(p, _)| !p.is_empty())
-            .map(|(_, grown)| grown)
-            .collect();
-        for r in todo.iter_mut() {
-            *r = r.intersect(&screen);
-            loop {
-                let mut grown = false;
-                for p in &panes {
-                    if r.overlaps(p) && p.union(r) != *r {
-                        *r = r.union(p);
-                        grown = true;
+        let panes_of = |this: &Self, layer: &[usize]| -> Vec<Rect> {
+            layer
+                .iter()
+                .flat_map(|&i| {
+                    let w = &this.wins[i];
+                    w.glass
+                        .iter()
+                        .flatten()
+                        .map(|(r, g)| {
+                            let pane = Rect::new(r.x + w.rect.x, r.y + w.rect.y, r.w, r.h).intersect(&w.rect);
+                            let pad = 3 * (g.blur as i32).min(metallium_glass::MAX_BLUR) + (g.refract as i32).abs() + 2;
+                            (pane, Rect::new(pane.x - pad, pane.y - pad, pane.w + 2 * pad, pane.h + 2 * pad).intersect(&screen))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|(p, _)| !p.is_empty())
+                .map(|(_, grown)| grown)
+                .collect()
+        };
+        let grow = |rects: &mut Vec<Rect>, panes: &[Rect]| {
+            for r in rects.iter_mut() {
+                *r = r.intersect(&screen);
+                loop {
+                    let mut grown = false;
+                    for p in panes {
+                        if r.overlaps(p) && p.union(r) != *r {
+                            *r = r.union(p);
+                            grown = true;
+                        }
+                    }
+                    if !grown {
+                        break;
                     }
                 }
-                if !grown {
-                    break;
-                }
             }
-        }
-        let mut drawn: Option<Rect> = None;
+        };
+        let (panes_low, panes_high) = (panes_of(self, &low), panes_of(self, &high));
+        merge_grow(&mut todo, &panes_low, &grow);
+        // pass 1: what changed under the overlays, into `base`
+        let mut base = core::mem::take(&mut self.base);
+        let mut redo: Vec<Rect> = Vec::new();
         for r in todo.into_iter().filter(|r| !r.is_empty()) {
             {
-                let mut canvas = Canvas::new(buf, sw, sh, stride as i32);
+                let mut canvas = Canvas::new(&mut base, sw, sh, stride as i32);
                 canvas.set_clip(r);
                 canvas.fill(r, 0x000000);
             }
-            // what an opaque window above covers completely is not worth drawing: the windows below it are skipped (a window is opaque when it paints its whole self first, and has no glass)
-            let from = order.iter().rposition(|&i| self.wins[i].covers_opaquely(&r)).unwrap_or(0);
-            for &i in &order[from..] {
-                let w = &self.wins[i];
-                if !w.rect.overlaps(&r) {
-                    continue;
-                }
-                for (slot, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.as_ref().map(|g| (k, g))) {
-                    let pane = Rect::new(gr.x + w.rect.x, gr.y + w.rect.y, gr.w, gr.h).intersect(&w.rect);
-                    if pane.is_empty() || !pane.overlaps(&r) {
-                        continue;
-                    }
-                    let g = Glass {
-                        radius: spec.radius as i32,
-                        blur: spec.blur as i32,
-                        tint: spec.tint,
-                        tint_alpha: spec.tint_alpha as u32,
-                        refract: spec.refract as i32,
-                        edge: spec.edge as i32,
-                        dispersion: spec.dispersion as u32,
-                        specular: spec.specular as u32,
-                        clarity: spec.clarity as u32,
-                    };
-                    let t0 = self.clock.map_or(0, |c| c());
-                    // what the glass reads: the pane and a margin around it (as `apply` takes it), on the screen
-                    let pad = 3 * g.blur.clamp(0, metallium_glass::MAX_BLUR) + g.refract.abs() + 2;
-                    let read = Rect::new(pane.x - pad, pane.y - pad, pane.w + 2 * pad, pane.h + 2 * pad).intersect(&screen);
-                    let hash = hash_rect(buf, stride, read);
-                    let pane_px = (pane.w as usize) * (pane.h as usize);
-                    let known = self.memos.iter().position(|m| m.win == w.id && m.slot == slot);
-                    let hit = known.is_some_and(|k| {
-                        let m = &self.memos[k];
-                        m.pane == pane && m.look == g && m.hash == hash && m.px.len() == pane_px
-                    });
-                    if hit {
-                        let m = &self.memos[known.unwrap_or(0)];
-                        for (row, y) in (pane.y..pane.y + pane.h).enumerate() {
-                            let o = y as usize * stride + pane.x as usize;
-                            buf[o..o + pane.w as usize].copy_from_slice(&m.px[row * pane.w as usize..(row + 1) * pane.w as usize]);
-                        }
-                        self.stats.glass_hits += 1;
-                    } else {
-                        let helped = helper.as_deref_mut().is_some_and(|h| h.pane(buf, stride, (pane.x, pane.y, pane.w, pane.h), &g));
-                        if !helped {
-                            metallium_glass::apply(buf, stride, sw as usize, sh as usize, pane.x, pane.y, pane.w, pane.h, &g, &mut self.scratch);
-                        }
-                        self.stats.glass_misses += 1;
-                        // remember it, if the memos have room (the oldest go first)
-                        let mut px = known.map(|k| core::mem::take(&mut self.memos[k].px)).unwrap_or_default();
-                        if let Some(k) = known {
-                            self.memos.remove(k);
-                        }
-                        while !self.memos.is_empty() && self.memos.iter().map(|m| m.px.len()).sum::<usize>() + pane_px > MEMO_PIXELS {
-                            self.memos.remove(0);
-                        }
-                        if pane_px <= MEMO_PIXELS {
-                            px.clear();
-                            for y in pane.y..pane.y + pane.h {
-                                let o = y as usize * stride + pane.x as usize;
-                                px.extend_from_slice(&buf[o..o + pane.w as usize]);
-                            }
-                            self.memos.push(GlassMemo { win: w.id, slot, pane, look: g, hash, px });
-                        }
-                    }
-                    if let Some(c) = self.clock {
-                        self.stats.glass_ns += c().saturating_sub(t0);
-                        self.stats.glass_px += pane_px as u64;
-                    }
-                }
-                if let Some(f) = &w.frame {
-                    let t0 = self.clock.map_or(0, |c| c());
-                    let mut canvas = Canvas::new(buf, sw, sh, stride as i32);
-                    canvas.set_clip(r.intersect(&w.rect));
-                    render_at(&f.list, &w.pics, &mut canvas, w.rect.x, w.rect.y);
-                    if let Some(c) = self.clock {
-                        self.stats.draw_ns += c().saturating_sub(t0);
-                        let a = r.intersect(&w.rect);
-                        let px = (a.w.max(0) as u64) * (a.h.max(0) as u64);
-                        self.stats.draw_px += px;
-                        let ns = c().saturating_sub(t0);
-                        let slots = &mut self.stats.by_window;
-                        if let Some(k) = slots.iter().position(|e| e.0 == w.id || e.0 == 0) {
-                            slots[k].0 = w.id;
-                            slots[k].1 += ns;
-                            slots[k].2 += px;
-                        }
-                    }
-                }
+            self.compose_rect(&mut base, stride, r, &low, &mut helper);
+            redo.push(r);
+        }
+        // pass 2: the overlays, over a copy of `base`, wherever the layers under them changed or they did
+        redo.extend(todo_hi);
+        merge_grow(&mut redo, &panes_high, &grow);
+        let mut drawn: Option<Rect> = None;
+        for r in redo.into_iter().filter(|r| !r.is_empty()) {
+            for y in r.y..r.bottom() {
+                let o = y as usize * stride + r.x as usize;
+                buf[o..o + r.w as usize].copy_from_slice(&base[o..o + r.w as usize]);
             }
+            self.compose_rect(buf, stride, r, &high, &mut helper);
             drawn = Some(drawn.map_or(r, |d| d.union(&r)));
         }
+        self.base = base;
         self.stats.frames += drawn.is_some() as u32;
         // the frames that were asked about are on their way to the screen
         let mut told: Vec<(u32, u8)> = Vec::new();
@@ -1001,6 +986,101 @@ impl<P: Pages> WindowService<P> {
             self.push_event(c, Event::FrameDone { window: n });
         }
         drawn
+    }
+
+    /// Draw the windows `order` (indexes, bottom to top) into `buf` over the rectangle `r` of the screen (the caller has cleared or filled `r`), with glass and the memos.
+    fn compose_rect(&mut self, buf: &mut [u32], stride: usize, r: Rect, order: &[usize], helper: &mut Option<&mut dyn GlassHelper>) {
+        let (sw, sh) = self.screen;
+        let screen = Rect::new(0, 0, sw, sh);
+        // what an opaque window above covers completely is not worth drawing: the windows below it are skipped (a window is opaque when it paints its whole self first, and has no glass)
+        let from = order.iter().rposition(|&i| self.wins[i].covers_opaquely(&r)).unwrap_or(0);
+        for &i in &order[from..] {
+            let w = &self.wins[i];
+            if !w.rect.overlaps(&r) {
+                continue;
+            }
+            for (slot, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.as_ref().map(|g| (k, g))) {
+                let pane = Rect::new(gr.x + w.rect.x, gr.y + w.rect.y, gr.w, gr.h).intersect(&w.rect);
+                if pane.is_empty() || !pane.overlaps(&r) {
+                    continue;
+                }
+                let g = Glass {
+                    radius: spec.radius as i32,
+                    blur: spec.blur as i32,
+                    tint: spec.tint,
+                    tint_alpha: spec.tint_alpha as u32,
+                    refract: spec.refract as i32,
+                    edge: spec.edge as i32,
+                    dispersion: spec.dispersion as u32,
+                    specular: spec.specular as u32,
+                    clarity: spec.clarity as u32,
+                };
+                let t0 = self.clock.map_or(0, |c| c());
+                // what the glass reads: the pane and a margin around it (as `apply` takes it), on the screen
+                let pad = 3 * g.blur.clamp(0, metallium_glass::MAX_BLUR) + g.refract.abs() + 2;
+                let read = Rect::new(pane.x - pad, pane.y - pad, pane.w + 2 * pad, pane.h + 2 * pad).intersect(&screen);
+                let hash = hash_rect(buf, stride, read);
+                let pane_px = (pane.w as usize) * (pane.h as usize);
+                let known = self.memos.iter().position(|m| m.win == w.id && m.slot == slot);
+                let hit = known.is_some_and(|k| {
+                    let m = &self.memos[k];
+                    m.pane == pane && m.look == g && m.hash == hash && m.px.len() == pane_px
+                });
+                if hit {
+                    let m = &self.memos[known.unwrap_or(0)];
+                    for (row, y) in (pane.y..pane.y + pane.h).enumerate() {
+                        let o = y as usize * stride + pane.x as usize;
+                        buf[o..o + pane.w as usize].copy_from_slice(&m.px[row * pane.w as usize..(row + 1) * pane.w as usize]);
+                    }
+                    self.stats.glass_hits += 1;
+                } else {
+                    let helped = helper.as_deref_mut().is_some_and(|h| h.pane(buf, stride, (pane.x, pane.y, pane.w, pane.h), &g));
+                    if !helped {
+                        metallium_glass::apply(buf, stride, sw as usize, sh as usize, pane.x, pane.y, pane.w, pane.h, &g, &mut self.scratch);
+                    }
+                    self.stats.glass_misses += 1;
+                    // remember it, if the memos have room (the oldest go first)
+                    let mut px = known.map(|k| core::mem::take(&mut self.memos[k].px)).unwrap_or_default();
+                    if let Some(k) = known {
+                        self.memos.remove(k);
+                    }
+                    while !self.memos.is_empty() && self.memos.iter().map(|m| m.px.len()).sum::<usize>() + pane_px > MEMO_PIXELS {
+                        self.memos.remove(0);
+                    }
+                    if pane_px <= MEMO_PIXELS {
+                        px.clear();
+                        for y in pane.y..pane.y + pane.h {
+                            let o = y as usize * stride + pane.x as usize;
+                            px.extend_from_slice(&buf[o..o + pane.w as usize]);
+                        }
+                        self.memos.push(GlassMemo { win: w.id, slot, pane, look: g, hash, px });
+                    }
+                }
+                if let Some(c) = self.clock {
+                    self.stats.glass_ns += c().saturating_sub(t0);
+                    self.stats.glass_px += pane_px as u64;
+                }
+            }
+            if let Some(f) = &w.frame {
+                let t0 = self.clock.map_or(0, |c| c());
+                let mut canvas = Canvas::new(buf, sw, sh, stride as i32);
+                canvas.set_clip(r.intersect(&w.rect));
+                render_at(&f.list, &w.pics, &mut canvas, w.rect.x, w.rect.y);
+                if let Some(c) = self.clock {
+                    self.stats.draw_ns += c().saturating_sub(t0);
+                    let a = r.intersect(&w.rect);
+                    let px = (a.w.max(0) as u64) * (a.h.max(0) as u64);
+                    self.stats.draw_px += px;
+                    let ns = c().saturating_sub(t0);
+                    let slots = &mut self.stats.by_window;
+                    if let Some(k) = slots.iter().position(|e| e.0 == w.id || e.0 == 0) {
+                        slots[k].0 = w.id;
+                        slots[k].1 += ns;
+                        slots[k].2 += px;
+                    }
+                }
+            }
+        }
     }
 }
 

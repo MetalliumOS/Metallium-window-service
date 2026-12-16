@@ -526,3 +526,34 @@ fn a_window_that_only_grows_or_shrinks_damages_just_the_strip_and_the_picture_is
         let _ = damage;
     }
 }
+
+#[test]
+fn an_overlay_that_moves_is_drawn_over_the_kept_picture_of_what_is_under_it() {
+    let mut t = T::new();
+    t.s.set_clock(|| 1);
+    t.client(1, true);
+    t.create(1, 0, Kind::Wallpaper, 0, 0);
+    let mut wall = CommandList::new();
+    wall.gradient_v(DRect::new(0, 0, SW, SH), 0x102030, 0x405060).unwrap();
+    t.draw(1, 0, &wall);
+    t.create(1, 1, Kind::Overlay, 100, 60);
+    t.req(1, op::SET_RECT, 1, 0, pos_word(10, 10), size_word(100, 60));
+    assert_eq!(t.glass(1, 1, 0, (0, 0, 100, 60), GlassSpec::default()), 0);
+    let mut sheet = CommandList::new();
+    sheet.fill_round(DRect::new(5, 5, 50, 20), 6, 0xFFAA00, 255).unwrap();
+    t.draw(1, 1, &sheet);
+    t.compose();
+    let wall_id = 1; // (the first window the service made)
+    t.s.take_stats();
+    for (x, y) in [(30, 40), (50, 90), (90, 150), (20, 200)] {
+        t.req(1, op::SET_RECT, 1, 0, pos_word(x, y), size_word(100, 60));
+        t.compose();
+        let shown = t.buf.clone();
+        let st = t.s.take_stats();
+        assert!(st.by_window.iter().all(|e| e.0 != wall_id || e.2 == 0), "the wallpaper was not drawn again: {:?}", st.by_window);
+        t.s.damage_all();
+        t.compose();
+        t.s.take_stats();
+        assert_eq!(shown, t.buf, "moved to ({x}, {y}): what is on the screen is what a full redraw gives");
+    }
+}
