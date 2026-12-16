@@ -47,16 +47,15 @@ struct Ui {
     notes: Vec<Entry>,
     board: Option<Shade>,
     seen: u32,
-    /// The shade is drawn with the glass on (at rest) or with a plain translucent fill (while it moves: the picture behind it changes with every frame).
-    glassy: bool,
     /// What the shade's picture was drawn from has changed since it was drawn, and the height the glass was set for.
     dirty: bool,
     glass_h: i32,
 }
 
 impl Ui {
+    /// How far down the shade reaches when it is open: the whole screen (its window starts under the status bar).
     fn full(&self) -> i32 {
-        self.size.1 * 3 / 5
+        self.size.1
     }
 
     fn layout(&mut self) {
@@ -84,7 +83,7 @@ impl Ui {
                 Ok(s) => {
                     let _ = self.win.set_title(s, "Shade");
                     self.shade = Some(s);
-                    self.glassy = false;
+                    self.glass_h = 0;
                     self.dirty = true;
                     s
                 }
@@ -97,29 +96,18 @@ impl Ui {
 
     fn draw_shade(&mut self, s: Window, h: i32) {
         let (w, _) = self.size;
-        let at_rest = self.pull.is_none() && self.shade_h == self.target;
-        let flipped = at_rest != self.glassy;
-        let g = GlassSpec { radius: 36, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 8, edge: 14, dispersion: 0, specular: 100, clarity: 0 };
-        if flipped || (at_rest && self.glass_h != h) {
-            self.glassy = at_rest;
-            if at_rest {
-                let _ = self.win.set_glass(s, 0, (0, 0, w, h), g);
-                self.glass_h = h;
-            } else {
-                let _ = self.win.clear_glass(s, 0);
-            }
+        // the glass follows the window's size (square corners, over the whole window): blurred at rest and while it moves
+        if self.glass_h != h {
+            let g = GlassSpec { radius: 0, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 8, edge: 14, dispersion: 0, specular: 100, clarity: 0 };
+            let _ = self.win.set_glass(s, 0, (0, 0, w, h), g);
+            self.glass_h = h;
         }
-        // while it moves the picture is the same every frame (laid out for the full height, drawn once): the window's size is all that changes, and the compositor redraws only the strip that came or went
-        if !at_rest && !flipped && !self.dirty {
+        // the picture is laid out for the full height and drawn once: while it moves only the window's size changes
+        if !self.dirty {
             return;
         }
         self.dirty = false;
-        let h = if at_rest { h } else { self.full() - self.bar_h };
         let mut l = CommandList::new();
-        if !at_rest {
-            // (opaque and square while it moves: nothing blends; the rounded glass comes when it stops)
-            let _ = l.fill(Rect::new(0, 0, w, h), 0x1B2438);
-        }
         let side = w / 5;
         let gap = (w - 4 * side) / 5;
         for (i, name) in TILES.iter().enumerate() {
@@ -133,7 +121,7 @@ impl Ui {
         if self.notes.is_empty() {
             let _ = l.label(gap, y0 + 64, FaceId::Body, 0xFFFFFF, 150, "Nothing new");
         }
-        for (i, n) in self.notes.iter().take(6).enumerate() {
+        for (i, n) in self.notes.iter().take(14).enumerate() {
             let y = y0 + 64 + i as i32 * 112;
             let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 100), 24, 0xFFFFFF, 36);
             let _ = l.label(gap, y + 10, FaceId::Caption, 0xFFFFFF, 170, &n.app);
@@ -238,7 +226,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let (sw, sh) = win.screen();
     let bar = win.create(Kind::Overlay, (sw, 40), None).ok()?;
     let _ = win.set_title(bar, "Status bar");
-    let mut ui = Ui { win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, glassy: false, dirty: true, glass_h: 0 };
+    let mut ui = Ui { win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0 };
     ui.layout();
     Some((win, ui))
 }
