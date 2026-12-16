@@ -59,6 +59,10 @@ pub mod op {
     pub const IMAGE_COMMIT: u8 = 15;
     /// Forget the image `arg`.
     pub const IMAGE_DROP: u8 = 16;
+    /// Keep this window's picture as a layer: `arg` = 1 on, 0 off. A layer window has glass over the rectangle it will fill (`(0, 0, w, h)` of its own, drawn once); when the compositor
+    /// can, it keeps the finished picture of that whole rectangle (the glass, the content over it) and shows the part of it the window's size lets through, so a window that grows or shrinks
+    /// (a pull-down shade) costs nothing to draw while it moves. What the window shows is then the top left of that picture, cut at the window's size.
+    pub const SET_LAYER: u8 = 17;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 0 not; `w1` = the client's number.

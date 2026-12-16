@@ -557,3 +557,103 @@ fn an_overlay_that_moves_is_drawn_over_the_kept_picture_of_what_is_under_it() {
         assert_eq!(shown, t.buf, "moved to ({x}, {y}): what is on the screen is what a full redraw gives");
     }
 }
+
+/// A machine that keeps one picture: what `layer_capture` is given, copied.
+struct Keeper {
+    px: Vec<u32>,
+    rect: (i32, i32, i32, i32),
+    captures: u32,
+}
+
+impl crate::GlassHelper for Keeper {
+    fn pane(&mut self, _: &mut [u32], _: usize, _: (i32, i32, i32, i32), _: &metallium_glass::Glass) -> bool {
+        false
+    }
+    fn layer_capture(&mut self, buf: &[u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
+        self.px.clear();
+        for r in y..y + h {
+            let o = r as usize * stride + x as usize;
+            self.px.extend_from_slice(&buf[o..o + w as usize]);
+        }
+        self.rect = (x, y, w, h);
+        self.captures += 1;
+        true
+    }
+}
+
+impl Keeper {
+    /// What the screen shows after a compose: the finished picture's rectangle copied from `shadow`, then the kept picture over the rows the layers say.
+    fn show(&self, screen: &mut [u32], shadow: &[u32], drawn: Option<Rect>, layers: &[Rect]) {
+        if let Some(d) = drawn {
+            for y in d.y..d.bottom() {
+                let o = (y * SW + d.x) as usize;
+                screen[o..o + d.w as usize].copy_from_slice(&shadow[o..o + d.w as usize]);
+            }
+        }
+        let (lx, ly, lw, _) = self.rect;
+        for v in layers {
+            for y in v.y..v.bottom() {
+                for x in v.x..v.right() {
+                    screen[(y * SW + x) as usize] = self.px[((y - ly) * lw + (x - lx)) as usize];
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_layer_window_that_grows_and_shrinks_is_not_composed_again_and_shows_what_a_fresh_compose_shows() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &stripes(SW, SH));
+    t.create(2, 0, Kind::Overlay, 120, 100);
+    assert_eq!(t.req(2, op::SET_LAYER, 0, 1, 0, 0)[0], 0);
+    let full_h = 150;
+    t.req(2, op::SET_RECT, 0, 0, pos_word(30, 40), size_word(120, 20));
+    assert_eq!(t.glass(2, 0, 0, (0, 0, 120, full_h), GlassSpec::default()), 0);
+    let mut l = CommandList::new();
+    l.fill(DRect::new(10, 10, 30, 12), 0xFF8800).unwrap();
+    l.fill(DRect::new(50, 100, 30, 12), 0x00AAFF).unwrap();
+    t.draw(2, 0, &l);
+    let mut k = Keeper { px: Vec::new(), rect: (0, 0, 0, 0), captures: 0 };
+    let mut screen = std::vec![0u32; (SW * SH) as usize];
+    let mut frame = |t: &mut T, k: &mut Keeper, screen: &mut Vec<u32>| {
+        let d = t.s.compose_with(&mut t.buf, SW as usize, Some(k));
+        let layers: Vec<Rect> = t.s.layers().to_vec();
+        k.show(screen, &t.buf, d, &layers);
+    };
+    frame(&mut t, &mut k, &mut screen);
+    assert_eq!(k.captures, 1);
+    t.s.take_stats();
+    for h in [40, 70, 110, 150, 120, 90, 30, 60] {
+        t.req(2, op::SET_RECT, 0, 0, pos_word(30, 40), size_word(120, h as u32));
+        frame(&mut t, &mut k, &mut screen);
+        assert_eq!(k.captures, 1, "moving the window's size does not make the picture again (h = {h})");
+        let st = t.s.take_stats();
+        assert!(st.glass_misses == 0, "no glass was shaded for h = {h}: {st:?}");
+        // a fresh service in the same state shows the same
+        let mut fresh = T::new();
+        fresh.client(1, false);
+        fresh.client(2, true);
+        fresh.create(1, 0, Kind::App, 0, 0);
+        fresh.draw(1, 0, &stripes(SW, SH));
+        fresh.create(2, 0, Kind::Overlay, 120, 100);
+        fresh.req(2, op::SET_LAYER, 0, 1, 0, 0);
+        fresh.req(2, op::SET_RECT, 0, 0, pos_word(30, 40), size_word(120, h as u32));
+        fresh.glass(2, 0, 0, (0, 0, 120, full_h), GlassSpec::default());
+        fresh.draw(2, 0, &l);
+        let mut k2 = Keeper { px: Vec::new(), rect: (0, 0, 0, 0), captures: 0 };
+        let mut screen2 = std::vec![0u32; (SW * SH) as usize];
+        frame(&mut fresh, &mut k2, &mut screen2);
+        assert!(!t.s.layers().is_empty(), "h = {h}: the layer is shown");
+        assert_eq!(screen[((40 + h - 1) * SW + 60) as usize] & 0xFFFFFF != 0, true);
+        assert_eq!(screen[((40 + h) * SW + 60) as usize], t.buf[((40 + h) * SW + 60) as usize], "h = {h}: below the window is the picture under it");
+        assert!(screen == screen2, "h = {h}: what the screen shows is what a fresh compose shows");
+    }
+    // without a machine's help the window is drawn the ordinary way, all of it
+    t.s.damage_all();
+    t.compose();
+    assert_eq!(t.px(35, 45) != 0, true);
+}

@@ -82,6 +82,8 @@ impl Ui {
             None => match self.win.create(Kind::Overlay, (w as u32, below as u32), None) {
                 Ok(s) => {
                     let _ = self.win.set_title(s, "Shade");
+                    // the compositor keeps the finished picture: from here on only the window's size changes while the shade moves
+                    let _ = self.win.set_layer(s, true);
                     self.shade = Some(s);
                     self.glass_h = 0;
                     self.dirty = true;
@@ -96,11 +98,13 @@ impl Ui {
 
     fn draw_shade(&mut self, s: Window, h: i32) {
         let (w, _) = self.size;
-        // the glass follows the window's size (square corners, over the whole window): blurred at rest and while it moves
-        if self.glass_h != h {
+        let _ = h;
+        // the glass covers the whole screen under the bar (square corners), set once: the window's size says how much of it shows, blurred at rest and while it moves
+        let fh = self.full() - self.bar_h;
+        if self.glass_h != fh {
             let g = GlassSpec { radius: 0, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 8, edge: 14, dispersion: 0, specular: 100, clarity: 0 };
-            let _ = self.win.set_glass(s, 0, (0, 0, w, h), g);
-            self.glass_h = h;
+            let _ = self.win.set_glass(s, 0, (0, 0, w, fh), g);
+            self.glass_h = fh;
         }
         // the picture is laid out for the full height and drawn once: while it moves only the window's size changes
         if !self.dirty {
@@ -112,7 +116,8 @@ impl Ui {
         let gap = (w - 4 * side) / 5;
         for (i, name) in TILES.iter().enumerate() {
             let x = gap + i as i32 * (side + gap);
-            let (c, a) = if self.tiles[i] { (0x2EC4B6, 230) } else { (0xFFFFFF, 50) };
+            // (solid colours: a blended fill costs much more per pixel than a plain one, and the shade is drawn again with every frame of its pull)
+            let (c, a) = if self.tiles[i] { (0x2EC4B6, 255) } else { (0x3B4660, 255) };
             let _ = l.fill_round(Rect::new(x, 40, side, side), side / 3, c, a);
             let _ = l.label(x + side / 8, 40 + side + 14, FaceId::Caption, 0xFFFFFF, 220, name);
         }
@@ -123,7 +128,7 @@ impl Ui {
         }
         for (i, n) in self.notes.iter().take(14).enumerate() {
             let y = y0 + 64 + i as i32 * 112;
-            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 100), 24, 0xFFFFFF, 36);
+            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 100), 24, 0x2E3850, 255);
             let _ = l.label(gap, y + 10, FaceId::Caption, 0xFFFFFF, 170, &n.app);
             let _ = l.label(gap, y + 34, FaceId::Body, 0xFFFFFF, 255, &n.title);
             if !n.text.is_empty() {

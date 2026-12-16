@@ -115,6 +115,8 @@ struct Win {
     /// What the client was last told, to send a CONFIGURE only when it changes.
     told: Option<(i32, i32, u32)>,
     told_focus: bool,
+    /// Its picture is kept whole (see `op::SET_LAYER`).
+    layer: bool,
 }
 
 /// What changed on the screen and has not been composed yet: a few rectangles, merged when they touch.
@@ -217,6 +219,10 @@ fn merge_grow(rects: &mut Vec<Rect>, panes: &[Rect], grow: &dyn Fn(&mut Vec<Rect
 pub trait GlassHelper {
     /// Shade the pane `(x, y, w, h)` of `buf` (`stride` words a row; the pixels there are the backdrop) in look `g`, if this helper can; returns whether it did (when `false` the pixels are as they were).
     fn pane(&mut self, buf: &mut [u32], stride: usize, pane: (i32, i32, i32, i32), g: &Glass) -> bool;
+    /// Keep the rectangle `(x, y, w, h)` of `buf` (a finished picture) for later: the machine can show any part of it again without it being composed. Returns whether it did.
+    fn layer_capture(&mut self, _buf: &[u32], _stride: usize, _rect: (i32, i32, i32, i32)) -> bool {
+        false
+    }
 }
 
 /// The most pixels the memos hold (4 bytes each).
@@ -260,6 +266,16 @@ pub struct WindowService<P: Pages> {
     damage_hi: Damage,
     /// Everything under the overlays as composed (windows of every kind but overlays), kept so that an overlay that moves or changes is drawn over a copy of it instead of over a redraw of it.
     base: Vec<u32>,
+    /// Counts what changes the finished picture of a layer window: its own content, and anything else that is drawn (not the window only growing or shrinking).
+    layer_gen: u64,
+    /// The layer picture the machine holds: which window, at which generation, over which rectangle.
+    layer_cache: Option<(u32, u64, Rect)>,
+    /// What the machine is to copy from the layer picture onto the screen after this compose (the part of it the window shows).
+    layer_draws: Vec<Rect>,
+    /// Where the layer window was shown by the machine the last time (to draw it normally if that stops).
+    layer_shown: Option<Rect>,
+    /// Failed attempts to keep a layer, in a row.
+    layer_fails: u32,
     scratch: Scratch,
     /// Everything redrawn from nothing (the first frame, a changed screen).
     all_dirty: bool,
@@ -287,6 +303,11 @@ impl<P: Pages> WindowService<P> {
             damage: Damage::default(),
             damage_hi: Damage::default(),
             base: Vec::new(),
+            layer_gen: 0,
+            layer_cache: None,
+            layer_draws: Vec::new(),
+            layer_shown: None,
+            layer_fails: 0,
             scratch: Scratch::new(),
             all_dirty: true,
         }
@@ -317,6 +338,7 @@ impl<P: Pages> WindowService<P> {
     /// Draw everything again on the next `compose` (the display driver restarted, or the buffer cannot be trusted).
     pub fn damage_all(&mut self) {
         self.all_dirty = true;
+        self.layer_cache = None;
     }
 
     pub fn pages(&mut self) -> &mut P {
@@ -560,9 +582,21 @@ impl<P: Pages> WindowService<P> {
                 }
                 let after = self.glass_screen(wi, idx);
                 let hi = self.wins[wi].kind == Kind::Overlay;
+                self.layer_gen += 1;
                 let dm = if hi { &mut self.damage_hi } else { &mut self.damage };
                 dm.add(before);
                 dm.add(after);
+                [0, 0, 0]
+            }
+            op::SET_LAYER => {
+                if self.wins[wi].kind != Kind::Overlay {
+                    return [E_INVAL, 0, 0];
+                }
+                self.wins[wi].layer = arg & 1 != 0;
+                self.layer_gen += 1;
+                self.layer_cache = None;
+                let area = self.wins[wi].rect;
+                self.damage_hi.add(area);
                 [0, 0, 0]
             }
             op::FOCUS => {
@@ -610,6 +644,7 @@ impl<P: Pages> WindowService<P> {
             pics: Pics::default(),
             glass: [None; MAX_GLASS],
             frame_wanted: false,
+            layer: false,
             stamp: self.stamp,
             told: None,
             told_focus: false,
@@ -624,6 +659,7 @@ impl<P: Pages> WindowService<P> {
     /// Everything the window shows is drawn again (an image it names changed).
     fn redraw_window(&mut self, wi: usize) {
         let area = self.wins[wi].rect;
+        self.layer_gen += 1;
         if self.wins[wi].kind == Kind::Overlay {
             self.damage_hi.add(area);
         } else {
@@ -637,6 +673,7 @@ impl<P: Pages> WindowService<P> {
             Err(_) => return [E_INVAL, 0, 0],
         };
         let new = Frame::new(list, &self.wins[wi].pics, &SoftMeasure);
+        self.layer_gen += 1;
         let win = &mut self.wins[wi];
         let hi = win.kind == Kind::Overlay;
         let origin = (win.rect.x, win.rect.y);
@@ -700,6 +737,7 @@ impl<P: Pages> WindowService<P> {
     fn remove_window(&mut self, id: u32) {
         if let Some(i) = self.wins.iter().position(|w| w.id == id) {
             let w = self.wins.remove(i);
+            self.layer_gen += 1;
             if w.kind == Kind::Overlay {
                 self.damage_hi.add(w.rect);
             } else {
@@ -754,11 +792,14 @@ impl<P: Pages> WindowService<P> {
             let was_shown = w.told.is_some_and(|t| t.2 & 1 != 0);
             if moved || was_shown != shown {
                 let (old, new) = (w.rect, rect);
+                // (a layer window that only grows or shrinks leaves its kept picture as it is)
+                let keeps = w.layer && (old.x, old.y) == (new.x, new.y);
+                self.layer_gen += !keeps as u64;
                 let dm = if w.kind == Kind::Overlay { &mut self.damage_hi } else { &mut self.damage };
                 w.rect = rect;
                 // a shown window with a picture and no glass whose corner stayed put only grew or shrank: what it shows is drawn from its corner, so only the strip that came or went changes
                 // (the client's own redraw, if it changes the picture, damages what changed in it)
-                if shown && was_shown && w.frame.is_some() && !old.is_empty() && !new.is_empty() && (old.x, old.y) == (new.x, new.y) && w.glass.iter().all(|g| g.is_none()) {
+                if shown && was_shown && w.frame.is_some() && !old.is_empty() && !new.is_empty() && (old.x, old.y) == (new.x, new.y) && (keeps || w.glass.iter().all(|g| g.is_none())) {
                     let (xa, xb, ya, yb) = (old.w.min(new.w), old.w.max(new.w), old.h.min(new.h), old.h.max(new.h));
                     if xb > xa {
                         dm.add(Rect::new(new.x + xa, new.y, xb - xa, yb));
@@ -950,6 +991,15 @@ impl<P: Pages> WindowService<P> {
         };
         let (panes_low, panes_high) = (panes_of(self, &low), panes_of(self, &high));
         merge_grow(&mut todo, &panes_low, &grow);
+        // a layer window (one whose finished picture the machine keeps): found now, to see whether what is under it changed
+        self.layer_draws.clear();
+        let cand = if helper.is_some() && self.layer_fails < 3 { self.layer_candidate(&high, screen) } else { None };
+        if let Some((lw, _, _, g)) = cand {
+            let _ = lw;
+            if todo.iter().any(|r| r.overlaps(&g)) {
+                self.layer_gen += 1;
+            }
+        }
         // pass 1: what changed under the overlays, into `base`
         let mut base = core::mem::take(&mut self.base);
         let mut redo: Vec<Rect> = Vec::new();
@@ -962,8 +1012,58 @@ impl<P: Pages> WindowService<P> {
             self.compose_rect(&mut base, stride, r, &low, &mut helper);
             redo.push(r);
         }
+        // the layer: kept picture of the window (made now if it is not there or is old), shown by the machine after this compose; the window is not composed here then
+        let mut high_draw = high.clone();
+        let mut layer_on = false;
+        if let Some((lw, pos, l, g)) = cand {
+            let id = self.wins[lw].id;
+            let have = self.layer_cache == Some((id, self.layer_gen, l));
+            let mut built = have;
+            if !have {
+                // the picture of the whole rectangle, composed over the picture under it as an ordinary pane would be
+                for y in g.y..g.bottom() {
+                    let o = y as usize * stride + g.x as usize;
+                    buf[o..o + g.w as usize].copy_from_slice(&base[o..o + g.w as usize]);
+                }
+                let saved = self.wins[lw].rect;
+                let origin = self.wins[lw].asked.map_or((saved.x, saved.y), |a| (a.x, a.y));
+                self.wins[lw].rect = Rect::new(origin.0, origin.1, l.right() - origin.0, l.bottom() - origin.1);
+                self.compose_rect(buf, stride, g, &high[..=pos], &mut helper);
+                self.wins[lw].rect = saved;
+                built = helper.as_deref_mut().is_some_and(|h| h.layer_capture(buf, stride, (l.x, l.y, l.w, l.h)));
+                // what was composed there is the picture of the window, not what the screen shows: it is composed again below
+                redo.push(g);
+                if built {
+                    self.layer_cache = Some((id, self.layer_gen, l));
+                    self.layer_fails = 0;
+                } else {
+                    self.layer_cache = None;
+                    self.layer_fails += 1;
+                }
+            }
+            if built {
+                layer_on = true;
+                high_draw.retain(|&i| i != lw);
+                let v = self.wins[lw].rect.intersect(&l);
+                if !v.is_empty() {
+                    self.layer_draws.push(v);
+                }
+                self.layer_shown = Some(v);
+            }
+        }
+        if !layer_on {
+            // not kept (or no longer): the window is drawn as any other, all of it where it was last shown by the machine and where it is
+            if let Some(v) = self.layer_shown.take() {
+                redo.push(v);
+            }
+            if let Some(lw) = high.iter().copied().find(|&i| self.wins[i].layer) {
+                let w = self.wins[lw].rect;
+                redo.push(w);
+            }
+        }
         // pass 2: the overlays, over a copy of `base`, wherever the layers under them changed or they did
         redo.extend(todo_hi);
+        let panes_high: Vec<Rect> = if layer_on { panes_of(self, &high_draw) } else { panes_high };
         merge_grow(&mut redo, &panes_high, &grow);
         let mut drawn: Option<Rect> = None;
         for r in redo.into_iter().filter(|r| !r.is_empty()) {
@@ -971,7 +1071,7 @@ impl<P: Pages> WindowService<P> {
                 let o = y as usize * stride + r.x as usize;
                 buf[o..o + r.w as usize].copy_from_slice(&base[o..o + r.w as usize]);
             }
-            self.compose_rect(buf, stride, r, &high, &mut helper);
+            self.compose_rect(buf, stride, r, &high_draw, &mut helper);
             drawn = Some(drawn.map_or(r, |d| d.union(&r)));
         }
         self.base = base;
@@ -986,6 +1086,37 @@ impl<P: Pages> WindowService<P> {
             self.push_event(c, Event::FrameDone { window: n });
         }
         drawn
+    }
+
+    /// The layer window that can be kept this time, if any: its index, its place in `high`, the rectangle of its whole picture, and that grown by what its glass reads.
+    /// None when no overlay is a layer, it has no glass or picture, or a window above it covers some of it (then it is composed as any other).
+    fn layer_candidate(&self, high: &[usize], screen: Rect) -> Option<(usize, usize, Rect, Rect)> {
+        let pos = high.iter().position(|&i| self.wins[i].layer)?;
+        let w = &self.wins[high[pos]];
+        let (gr, g) = w.glass.iter().flatten().next()?;
+        w.frame.as_ref()?;
+        let origin = w.asked.map_or((w.rect.x, w.rect.y), |a| (a.x, a.y));
+        let l = Rect::new(origin.0, origin.1, gr.x + gr.w, gr.y + gr.h).intersect(&screen);
+        if l.is_empty() || l.w * l.h > 2_700_000 {
+            return None;
+        }
+        if high[pos + 1..].iter().any(|&i| self.wins[i].rect.overlaps(&l)) {
+            return None;
+        }
+        let pad = 3 * (g.blur as i32).min(metallium_glass::MAX_BLUR) + (g.refract as i32).abs() + 2;
+        Some((high[pos], pos, l, Rect::new(l.x - pad, l.y - pad, l.w + 2 * pad, l.h + 2 * pad).intersect(&screen)))
+    }
+
+    /// What the machine is to copy from the kept layer picture onto the screen now (after it copied what `compose` drew): rectangles of the screen.
+    pub fn layers(&self) -> &[Rect] {
+        &self.layer_draws
+    }
+
+    /// The machine could not show the layer picture: draw the window the ordinary way from now on.
+    pub fn layers_failed(&mut self) {
+        self.layer_fails = 3;
+        self.layer_cache = None;
+        self.all_dirty = true;
     }
 
     /// Draw the windows `order` (indexes, bottom to top) into `buf` over the rectangle `r` of the screen (the caller has cleared or filled `r`), with glass and the memos.

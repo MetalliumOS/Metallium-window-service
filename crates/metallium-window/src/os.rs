@@ -132,6 +132,9 @@ impl Windows {
     pub fn clear_glass(&self, w: Window, index: usize) -> Result<(), Error> {
         self.with(|c, t| c.clear_glass(t, w, index))
     }
+    pub fn set_layer(&self, w: Window, on: bool) -> Result<(), Error> {
+        self.with(|c, t| c.set_layer(t, w, on))
+    }
     pub fn focus(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.focus(t, w))
     }

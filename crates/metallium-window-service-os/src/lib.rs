@@ -31,6 +31,8 @@ const HELLO_REFUSED: u64 = 2;
 const BACK_BUFFER: u64 = 12;
 /// The display driver's pane op (`GPU_GLASS`, `proto::gpu` in the kernel's driver runtime; this crate pins an older runtime, so the number is here), and the back buffer's number in the drawing ops.
 const GPU_GLASS: u64 = 46;
+/// `GPU_LAYER`: keep a finished picture on the GPU (sub-op 0) and draw parts of it later (sub-op 1).
+const GPU_LAYER: u64 = 47;
 const GPU_BACK_ID: u64 = 4;
 /// Panes a driver may refuse in a row before the compositor stops asking (an older driver answers 1 to the op).
 const GLASS_REFUSALS: u32 = 3;
@@ -184,6 +186,18 @@ struct GpuGlass<'a> {
 }
 
 impl GlassHelper for GpuGlass<'_> {
+    fn layer_capture(&mut self, buf: &[u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32)) -> bool {
+        let (sw, sh) = self.screen;
+        if x < 0 || y < 0 || x + w > sw || y + h > sh || w < 1 || h < 1 || w * h > 2_700_000 {
+            return false;
+        }
+        // (the display driver reads the picture from the buffer being drawn)
+        copy_rect(buf, self.draw, stride as i32, sw, sh, SwRect::new(x, y, w, h));
+        let w0 = GPU_LAYER | self.buffer << BUFFER_SHIFT;
+        let w1 = x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48;
+        matches!(call(self.gpu, [w0, w1, 0]), (0, r) if r[0] == 0)
+    }
+
     fn pane(&mut self, buf: &mut [u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), g: &metallium_window_service::glass::Glass) -> bool {
         let (sw, sh) = self.screen;
         if *self.refusals >= GLASS_REFUSALS || g.dispersion != 0 || g.clarity != 0 || g.blur < 3 || w < 8 || h < 8 || w * h > 2_700_000 || x < 0 || y < 0 || x + w > sw || y + h > sh {
@@ -441,6 +455,18 @@ impl Os {
             }
             for r in &touched {
                 copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
+            }
+            // the kept pictures of layer windows go on top of what was copied: the GPU draws them from its own memory, so they cost the CPU nothing
+            let layers: Vec<SwRect> = self.service.layers().iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).collect();
+            let mut layer_failed = false;
+            for r in &layers {
+                let w0 = GPU_LAYER | (if f.draw == 1 { GPU_BACK_ID } else { 0 }) << BUFFER_SHIFT | 1 << 16;
+                let w1 = r.x as u64 | (r.y as u64) << 16 | (r.w as u64) << 32 | (r.h as u64) << 48;
+                layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, 0]), (0, a) if a[0] == 0);
+            }
+            if layer_failed {
+                metallium_driver_rt::println!("[window-service] the display driver could not draw a kept layer: the window is drawn the ordinary way from now on");
+                self.service.layers_failed();
             }
             self.copy_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
             let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).collect();
