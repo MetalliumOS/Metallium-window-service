@@ -39,6 +39,8 @@ struct Ui {
     shade: Option<Window>,
     size: (i32, i32),
     bar_h: i32,
+    /// The shade's window was just made: the bar is to be emptied before it is shown.
+    shade_made: bool,
     /// How far down the shade reaches (screen pixels, from the top; at most `full()`), where it is going, and the finger that pulls it: (screen y of the touch, the shade's height then).
     shade_h: i32,
     target: i32,
@@ -70,10 +72,12 @@ impl Ui {
     /// The shade's window follows `shade_h`: made when it first reaches below the bar, dropped when it is back above it.
     fn place_shade(&mut self) {
         let (w, _) = self.size;
-        let below = self.shade_h - self.bar_h;
+        let below = self.shade_h;
         if below < 8 {
             if let Some(s) = self.shade.take() {
                 self.win.destroy(s);
+                // the bar comes back
+                self.layout();
             }
             return;
         }
@@ -87,12 +91,19 @@ impl Ui {
                     self.shade = Some(s);
                     self.glass_h = 0;
                     self.dirty = true;
+                    self.shade_made = true;
                     s
                 }
                 Err(_) => return,
             },
         };
-        let _ = self.win.set_rect(s, 0, self.bar_h, w as u32, below as u32);
+        // the shade covers the bar: the bar shows nothing meanwhile (not even blurred under the shade's glass)
+        if self.shade_made {
+            self.shade_made = false;
+            let _ = self.win.clear_glass(self.bar, 0);
+            let _ = self.win.draw(self.bar, &CommandList::new(), false);
+        }
+        let _ = self.win.set_rect(s, 0, 0, w as u32, below as u32);
         self.draw_shade(s, below);
     }
 
@@ -100,9 +111,9 @@ impl Ui {
         let (w, _) = self.size;
         let _ = h;
         // the glass covers the whole screen under the bar (square corners), set once: the window's size says how much of it shows, blurred at rest and while it moves
-        let fh = self.full() - self.bar_h;
+        let fh = self.full();
         if self.glass_h != fh {
-            let g = GlassSpec { radius: 0, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 8, edge: 14, dispersion: 0, specular: 100, clarity: 0 };
+            let g = GlassSpec { radius: 0, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
             let _ = self.win.set_glass(s, 0, (0, 0, w, fh), g);
             self.glass_h = fh;
         }
@@ -118,10 +129,10 @@ impl Ui {
             let x = gap + i as i32 * (side + gap);
             // (solid colours: a blended fill costs much more per pixel than a plain one, and the shade is drawn again with every frame of its pull)
             let (c, a) = if self.tiles[i] { (0x2EC4B6, 255) } else { (0x3B4660, 255) };
-            let _ = l.fill_round(Rect::new(x, 40, side, side), side / 3, c, a);
-            let _ = l.label(x + side / 8, 40 + side + 14, FaceId::Caption, 0xFFFFFF, 220, name);
+            let _ = l.fill_round(Rect::new(x, self.bar_h + 40, side, side), side / 3, c, a);
+            let _ = l.label(x + side / 8, self.bar_h + 40 + side + 14, FaceId::Caption, 0xFFFFFF, 220, name);
         }
-        let y0 = 40 + side + 70;
+        let y0 = self.bar_h + 40 + side + 70;
         let _ = l.label(gap, y0, FaceId::Title, 0xFFFFFF, 255, "Notifications");
         if self.notes.is_empty() {
             let _ = l.label(gap, y0 + 64, FaceId::Body, 0xFFFFFF, 150, "Nothing new");
@@ -146,7 +157,7 @@ impl Ui {
             self.notes = b.snapshot();
             self.dirty = true;
             if let Some(s) = self.shade {
-                let h = self.shade_h - self.bar_h;
+                let h = self.shade_h;
                 self.draw_shade(s, h);
             }
         }
@@ -173,8 +184,8 @@ impl Ui {
                 let _ = h;
             }
             Event::Pointer { window, phase, x, y, .. } if window == self.bar.0 || self.shade.is_some_and(|s| s.0 == window) => {
-                // (screen y: the bar is at the top, the shade starts under it)
-                let sy = if window == self.bar.0 { y } else { y + self.bar_h };
+                // (the shade covers the screen from the top, the bar too, so a window's y is the screen's)
+                let sy = y;
                 match phase {
                     Phase::Down => {
                         self.pull = Some((sy, self.shade_h));
@@ -184,7 +195,7 @@ impl Ui {
                                 let (w, _) = self.size;
                                 let side = w / 5;
                                 let gap = (w - 4 * side) / 5;
-                                if (40..40 + side).contains(&y) {
+                                if (self.bar_h + 40..self.bar_h + 40 + side).contains(&y) {
                                     for i in 0..4 {
                                         let tx = gap + i as i32 * (side + gap);
                                         if (tx..tx + side).contains(&x) {
@@ -231,7 +242,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let (sw, sh) = win.screen();
     let bar = win.create(Kind::Overlay, (sw, 40), None).ok()?;
     let _ = win.set_title(bar, "Status bar");
-    let mut ui = Ui { win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0 };
+    let mut ui = Ui { win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0 };
     ui.layout();
     Some((win, ui))
 }
