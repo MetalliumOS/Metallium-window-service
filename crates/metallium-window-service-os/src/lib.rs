@@ -16,7 +16,7 @@ use metallium_driver_rt::proto::input::{ev, INPUT_POLL, INPUT_WAIT};
 use metallium_driver_rt::{call, mem_map, svc, va, CAP_GRANT, CAP_REVOKE, CLOCK, IPC_RECV, IPC_REPLY, MEM_MAP, SLEEP, SLEEP_US, SYSINFO};
 use metallium_surface::{copy_rect, BufferDesc, Format, Note, Outcome, Presenter, Proto, Rect as SwRect, Transport};
 use metallium_window_proto::{op, session, Phase, E_NOSPC, E_PERM};
-use metallium_window_service::{Pages, WindowService};
+use metallium_window_service::{GlassHelper, Pages, WindowService};
 
 const SHM_CREATE: u64 = 37;
 const FENCE_CREATE: u64 = 50;
@@ -29,6 +29,11 @@ const GPU_PROTOCOL: u64 = 1;
 const INPUT_PROTOCOL: u64 = 1;
 const HELLO_REFUSED: u64 = 2;
 const BACK_BUFFER: u64 = 12;
+/// The display driver's pane op (`GPU_GLASS`, `proto::gpu` in the kernel's driver runtime; this crate pins an older runtime, so the number is here), and the back buffer's number in the drawing ops.
+const GPU_GLASS: u64 = 46;
+const GPU_BACK_ID: u64 = 4;
+/// Panes a driver may refuse in a row before the compositor stops asking (an older driver answers 1 to the op).
+const GLASS_REFUSALS: u32 = 3;
 const BACK_SLOT: u64 = 14;
 const BUFFER_SHIFT: u64 = 8;
 const BACK_HANDLE_OFFSET: usize = 0x40_0000;
@@ -164,6 +169,45 @@ fn driver_speaks(ep: u64, op: u64, ours: u64) -> Result<(), u64> {
     }
 }
 
+/// The GPU's help with glass: a pane's backdrop is written to the buffer being drawn, the display driver shades the pane there, and the result is read back into the picture being composed.
+/// Only panes the GPU's simpler look can stand in for (no colour fringe, no sharp-to-blurred fade) are offered.
+struct GpuGlass<'a> {
+    gpu: u64,
+    draw: &'a mut [u32],
+    buffer: u64,
+    refusals: &'a mut u32,
+    screen: (i32, i32),
+    /// The panes the GPU shaded: they hold its result in the buffer being drawn and must be copied there again from the finished picture (the content above them is not in it).
+    touched: Vec<SwRect>,
+}
+
+impl GlassHelper for GpuGlass<'_> {
+    fn pane(&mut self, buf: &mut [u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), g: &metallium_window_service::glass::Glass) -> bool {
+        let (sw, sh) = self.screen;
+        if *self.refusals >= GLASS_REFUSALS || g.dispersion != 0 || g.clarity != 0 || g.blur < 3 || w < 8 || h < 8 || w * h > 350_000 || x < 0 || y < 0 || x + w > sw || y + h > sh {
+            return false;
+        }
+        let r = SwRect::new(x, y, w, h);
+        copy_rect(buf, self.draw, stride as i32, sw, sh, r);
+        let blur = g.blur.clamp(3, 255) as u64;
+        let w0 = GPU_GLASS | self.buffer << BUFFER_SHIFT | blur << 16 | (g.radius.clamp(0, 255) as u64) << 24;
+        let w1 = x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48;
+        let w2 = (g.tint & 0xFF_FFFF) as u64 | (g.tint_alpha.min(255) as u64) << 24 | ((g.refract.clamp(-127, 127) as i8 as u8) as u64) << 32 | (g.edge.clamp(0, 255) as u64) << 40;
+        match call(self.gpu, [w0, w1, w2]) {
+            (0, r0) if r0[0] == 0 => {
+                *self.refusals = 0;
+                copy_rect(self.draw, buf, stride as i32, sw, sh, r);
+                self.touched.push(r);
+                true
+            }
+            _ => {
+                *self.refusals += 1;
+                false
+            }
+        }
+    }
+}
+
 /// The compositor on the machine, one step at a time.
 pub struct Os {
     pub service: WindowService<OsPages>,
@@ -182,6 +226,8 @@ pub struct Os {
     /// Time spent presenting (ns) since the last report, and when that was (ms).
     present_ns: u64,
     report_at: u64,
+    /// How many panes in a row the display driver would not shade.
+    glass_refusals: u32,
 }
 
 fn now_ms() -> u64 {
@@ -225,7 +271,7 @@ impl Os {
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let mut service = WindowService::new(w, h, OsPages::default());
         service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0 }
+        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0 }
     }
 
     fn handle(&mut self, sender: u32, w: [u64; 3]) -> [u64; 3] {
@@ -353,18 +399,25 @@ impl Os {
             }
             // everything is composed in an ordinary (cached) buffer, which always holds the whole current picture, and only what changed is copied to the buffer being drawn: the
             // scanout memory is slow to read and the glass reads the picture behind it over and over
-            let drawn = self.service.compose(&mut self.shadow, self.w as usize);
             let to_draw: &mut [u32] = match self.fb2.as_deref_mut() {
                 Some(fb2) if f.draw == 1 => fb2,
                 _ => &mut *self.fb,
             };
+            // with two buffers flipped between frames the GPU may shade panes in the one being drawn (it is not on the screen); with one it would flash on the screen
+            let mut gpu_glass = GpuGlass { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer: if f.draw == 1 { GPU_BACK_ID } else { 0 }, refusals: &mut self.glass_refusals, screen: (w, h), touched: Vec::new() };
+            let two = self.presenter.flipping();
+            let drawn = self.service.compose_with(&mut self.shadow, self.w as usize, if two { Some(&mut gpu_glass) } else { None });
+            let touched = core::mem::take(&mut gpu_glass.touched);
             for r in &f.catch_up {
                 copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
             }
             for r in &drawn {
                 copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(r.x, r.y, r.w, r.h));
             }
-            let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).collect();
+            for r in &touched {
+                copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
+            }
+            let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).collect();
             let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             let outcome = self.presenter.end_frame(&changed);
             self.present_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0);

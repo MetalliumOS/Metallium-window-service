@@ -22,6 +22,7 @@ use metallium_gfx::{Canvas, Rect};
 use metallium_glass::{Glass, Scratch};
 use metallium_window_proto::*;
 
+pub use metallium_glass as glass;
 pub use metallium_window_proto as proto;
 
 const MAX_CLIENTS: usize = 32;
@@ -167,6 +168,12 @@ struct GlassMemo {
     look: Glass,
     hash: u64,
     px: Vec<u32>,
+}
+
+/// A machine's help with glass: something that can shade a pane faster than [`metallium_glass::apply`] (the GPU), maybe with a simpler look.
+pub trait GlassHelper {
+    /// Shade the pane `(x, y, w, h)` of `buf` (`stride` words a row; the pixels there are the backdrop) in look `g`, if this helper can; returns whether it did (when `false` the pixels are as they were).
+    fn pane(&mut self, buf: &mut [u32], stride: usize, pane: (i32, i32, i32, i32), g: &Glass) -> bool;
 }
 
 /// The most pixels the memos hold (4 bytes each).
@@ -783,6 +790,11 @@ impl<P: Pages> WindowService<P> {
     /// Draw what changed into `buf` (the screen's pixels, `stride` words a row, `screen()` pixels in size). Returns the rectangle to present, if anything was drawn.
     /// Windows that asked to be told when their frame was shown are told now (the caller presents what this returns right after).
     pub fn compose(&mut self, buf: &mut [u32], stride: usize) -> Option<Rect> {
+        self.compose_with(buf, stride, None)
+    }
+
+    /// [`compose`](Self::compose) with a machine's help for glass: a pane the `helper` takes is left to it (see [`GlassHelper`]); one it does not take is shaded here as ever.
+    pub fn compose_with(&mut self, buf: &mut [u32], stride: usize, mut helper: Option<&mut dyn GlassHelper>) -> Option<Rect> {
         let (sw, sh) = self.screen;
         let screen = Rect::new(0, 0, sw, sh);
         if stride < sw as usize || buf.len() < (sh as usize - 1) * stride + sw as usize {
@@ -878,7 +890,10 @@ impl<P: Pages> WindowService<P> {
                         }
                         self.stats.glass_hits += 1;
                     } else {
-                        metallium_glass::apply(buf, stride, sw as usize, sh as usize, pane.x, pane.y, pane.w, pane.h, &g, &mut self.scratch);
+                        let helped = helper.as_deref_mut().is_some_and(|h| h.pane(buf, stride, (pane.x, pane.y, pane.w, pane.h), &g));
+                        if !helped {
+                            metallium_glass::apply(buf, stride, sw as usize, sh as usize, pane.x, pane.y, pane.w, pane.h, &g, &mut self.scratch);
+                        }
                         self.stats.glass_misses += 1;
                         // remember it, if the memos have room (the oldest go first)
                         let mut px = known.map(|k| core::mem::take(&mut self.memos[k].px)).unwrap_or_default();
