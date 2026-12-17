@@ -530,6 +530,34 @@ fn a_window_that_only_grows_or_shrinks_damages_just_the_strip_and_the_picture_is
 }
 
 #[test]
+fn a_window_that_slides_in_from_the_screens_edge_is_redrawn_whole_not_only_where_it_grew() {
+    // its rectangle is cut to the screen, so its corner stays at 0 while its content moves: only a strip is not enough
+    let mut t = T::new();
+    t.client(2, false);
+    t.client(3, true);
+    t.s.set_launcher(2, true);
+    t.create(2, 0, Kind::Wallpaper, 0, 0);
+    let mut wall = CommandList::new();
+    wall.gradient_v(DRect::new(0, 0, SW, SH), 0x102030, 0x405060).unwrap();
+    t.draw(2, 0, &wall);
+    t.create(2, 1, Kind::Home, 100, 60);
+    let mut icons = CommandList::new();
+    for k in 0..4 {
+        icons.fill_round(DRect::new(5 + k * 24, 10, 20, 20), 5, 0xFFAA00 + k as u32 * 0x30, 255).unwrap();
+    }
+    t.draw(2, 1, &icons);
+    t.compose();
+    for x in [-90, -70, -40, -20, -5, 0] {
+        t.req(2, op::SET_RECT, 1, 0, pos_word(x, 100), size_word(100, 60));
+        t.compose();
+        let shown = t.buf.clone();
+        t.s.damage_all();
+        t.compose();
+        assert_eq!(shown, t.buf, "at x = {x}: what is on the screen is what a full redraw gives");
+    }
+}
+
+#[test]
 fn an_overlay_that_moves_is_drawn_over_the_kept_picture_of_what_is_under_it() {
     let mut t = T::new();
     t.s.set_clock(|| 1);

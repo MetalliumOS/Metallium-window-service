@@ -127,6 +127,8 @@ struct Win {
     rev: u64,
     /// Where the window's coordinates start while it is drawn the ordinary way at a slid place (no kept pictures to show it with).
     page_at: Option<(i32, i32)>,
+    /// Where its coordinates started when its rectangle last changed (the rectangle is cut to the screen, so a window sliding in from the edge keeps its corner while its content moves).
+    last_origin: Option<(i32, i32)>,
 }
 
 impl Win {
@@ -327,6 +329,8 @@ pub struct WindowService<P: Pages> {
     /// What each page's kept picture was made from: its window, how often it changed, and how often what is under it did.
     page_cache: [Option<(u32, u64, u64)>; metallium_window_proto::PAGE_SLOTS as usize],
     base_rev: u64,
+    /// The wallpaper drawn once, whole: it never changes while things move over it, and drawing it again (a picture scaled up) cost about 5 ns a pixel in every frame.
+    wall_px: Option<((u32, u64, i32, i32), Vec<u32>)>,
     pager_dirty: bool,
     scratch: Scratch,
     /// Everything redrawn from nothing (the first frame, a changed screen).
@@ -426,6 +430,7 @@ impl<P: Pages> WindowService<P> {
             page_fails: 0,
             page_cache: [None; metallium_window_proto::PAGE_SLOTS as usize],
             base_rev: 0,
+            wall_px: None,
             pager_dirty: false,
             scratch: Scratch::new(),
             all_dirty: true,
@@ -691,11 +696,14 @@ impl<P: Pages> WindowService<P> {
                 let pics = &mut self.wins[wi].pics;
                 pics.done.retain(|d| d.0 != up.0);
                 pics.done.push(up);
+                // (what the window shows may have changed with its pictures: a kept copy of it is old)
+                self.wins[wi].rev += 1;
                 self.redraw_window(wi);
                 [0, 0, 0]
             }
             op::IMAGE_DROP => {
                 self.wins[wi].pics.done.retain(|d| d.0 != arg as u32);
+                self.wins[wi].rev += 1;
                 self.redraw_window(wi);
                 [0, 0, 0]
             }
@@ -842,6 +850,7 @@ impl<P: Pages> WindowService<P> {
             page_shift: None,
             rev: 0,
             page_at: None,
+            last_origin: None,
             stamp: self.stamp,
             told: None,
             told_focus: false,
@@ -1001,9 +1010,12 @@ impl<P: Pages> WindowService<P> {
                 self.layer_gen += !keeps as u64;
                 let dm = if w.is_high() { &mut self.damage_hi } else { &mut self.damage };
                 w.rect = rect;
+                let origin = w.origin();
+                let same_origin = w.last_origin == Some(origin);
+                w.last_origin = Some(origin);
                 // a shown window with a picture and no glass whose corner stayed put only grew or shrank: what it shows is drawn from its corner, so only the strip that came or went changes
                 // (the client's own redraw, if it changes the picture, damages what changed in it)
-                if shown && was_shown && w.frame.is_some() && !old.is_empty() && !new.is_empty() && (old.x, old.y) == (new.x, new.y) && (keeps || w.glass.iter().all(|g| g.is_none())) {
+                if shown && was_shown && w.frame.is_some() && !old.is_empty() && !new.is_empty() && (old.x, old.y) == (new.x, new.y) && same_origin && (keeps || w.glass.iter().all(|g| g.is_none())) {
                     let (xa, xb, ya, yb) = (old.w.min(new.w), old.w.max(new.w), old.h.min(new.h), old.h.max(new.h));
                     if xb > xa {
                         dm.add(Rect::new(new.x + xa, new.y, xb - xa, yb));
@@ -1011,7 +1023,7 @@ impl<P: Pages> WindowService<P> {
                     if yb > ya {
                         dm.add(Rect::new(new.x, new.y + ya, xa, yb - ya));
                     }
-                } else if explicit && shown && was_shown && !old.is_empty() && !new.is_empty() && (old.x, old.w) == (new.x, new.w) && old.overlaps(&new) {
+                } else if explicit && shown && was_shown && !old.is_empty() && !new.is_empty() && (old.x, old.w) == (new.x, new.w) && same_origin && old.overlaps(&new) {
                     // a kept window slid its edges up or down: what changed is the strip each edge swept
                     for (a, b) in [(old.y, new.y), (old.bottom(), new.bottom())] {
                         if a != b {
@@ -1269,10 +1281,9 @@ impl<P: Pages> WindowService<P> {
                 let key = (self.wins[pi].id, self.wins[pi].rev, self.base_rev);
                 if self.page_cache[slot as usize] != Some(key) {
                     let g = Rect::new(home.x - 96, home.y - 96, home.w + 192, home.h + 192).intersect(&screen);
-                    for y in g.y..g.bottom() {
-                        let o = y as usize * stride + g.x as usize;
-                        buf[o..o + g.w as usize].copy_from_slice(&base[o..o + g.w as usize]);
-                    }
+                    // (the picture's backdrop is the wallpaper alone: the icons of the pages that slide by it are not part of it, or they would be blurred into the card and slide with it)
+                    let walls: Vec<usize> = self.visible_order().into_iter().filter(|&i| self.wins[i].kind == Kind::Wallpaper).collect();
+                    self.compose_rect(buf, stride, g, &walls, &mut helper);
                     let saved = self.wins[pi].rect;
                     self.wins[pi].rect = home;
                     self.compose_rect(buf, stride, g, &[pi], &mut helper);
@@ -1446,6 +1457,40 @@ impl<P: Pages> WindowService<P> {
         for &i in &order[from..] {
             let w = &self.wins[i];
             if !w.rect.overlaps(&r) {
+                continue;
+            }
+            if w.kind == Kind::Wallpaper && w.frame.is_some() && w.glass.iter().all(|g| g.is_none()) && w.rect == screen && w.origin() == (0, 0) {
+                let t0 = self.clock.map_or(0, |c| c());
+                let key = (w.id, w.rev, sw, sh);
+                if self.wall_px.as_ref().map(|c| c.0) != Some(key) {
+                    let mut px = alloc::vec![0u32; (sw * sh) as usize];
+                    if let Some(f) = &w.frame {
+                        let mut canvas = Canvas::new(&mut px, sw, sh, sw);
+                        canvas.set_clip(screen);
+                        render_at(&f.list, &w.pics, &mut canvas, 0, 0);
+                    }
+                    self.wall_px = Some((key, px));
+                }
+                let a = r.intersect(&screen);
+                if let Some((_, px)) = &self.wall_px {
+                    for y in a.y..a.bottom() {
+                        let (o, so) = (y as usize * stride + a.x as usize, y as usize * sw as usize + a.x as usize);
+                        buf[o..o + a.w as usize].copy_from_slice(&px[so..so + a.w as usize]);
+                    }
+                }
+                if let Some(c) = self.clock {
+                    let ns = c().saturating_sub(t0);
+                    let px = (a.w.max(0) as u64) * (a.h.max(0) as u64);
+                    self.stats.draw_ns += ns;
+                    self.stats.draw_px += px;
+                    let id = self.wins[i].id;
+                    let slots = &mut self.stats.by_window;
+                    if let Some(k) = slots.iter().position(|e| e.0 == id || e.0 == 0) {
+                        slots[k].0 = id;
+                        slots[k].1 += ns;
+                        slots[k].2 += px;
+                    }
+                }
                 continue;
             }
             for (slot, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.as_ref().map(|g| (k, g))) {

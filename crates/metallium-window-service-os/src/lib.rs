@@ -36,6 +36,9 @@ const GPU_LAYER: u64 = 47;
 const GPU_BACK_ID: u64 = 4;
 /// Panes a driver may refuse in a row before the compositor stops asking (an older driver answers 1 to the op).
 const GLASS_REFUSALS: u32 = 3;
+/// Debugging builds only (METALLIUM_SCREEN_DEBUG set when building): screenshots and recordings of the screen into the log, and a line about every finger. The log can end up in
+/// places that last (the phone's pstore), so a build that is shared must not have them: what is on the screen would be in it.
+const SCREEN_DEBUG: bool = option_env!("METALLIUM_SCREEN_DEBUG").is_some();
 const BACK_SLOT: u64 = 14;
 const BUFFER_SHIFT: u64 = 8;
 const BACK_HANDLE_OFFSET: usize = 0x40_0000;
@@ -250,8 +253,12 @@ impl GlassHelper for GpuGlass<'_> {
                 self.touched.push(r);
                 true
             }
-            _ => {
+            (st, r0) => {
                 *self.refusals += 1;
+                static SAID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 10 {
+                    metallium_driver_rt::println!("[window-service] the display driver did not shade a pane ({w}x{h} at {x},{y}): status {st}, reply {}", r0[0]);
+                }
                 false
             }
         }
@@ -278,14 +285,57 @@ pub struct Os {
     report_at: u64,
     /// How many panes in a row the display driver would not shade.
     glass_refusals: u32,
+    /// Debug: a finger's moves while it is down (when it went down, the last move's time and x, moves, longest gap, largest step, frames at the start, x at the start, gaps over 30 ms).
+    finger: (u64, u64, i32, u32, u64, i32, u32, i32, u32),
+    frames_total: u32,
     /// Wrong passphrases in a row at the lock screen, and when (ms) the next try is allowed.
     verify_fails: u32,
     verify_after: u64,
     /// Time spent copying the picture to the buffer being drawn (ns) since the last report.
     copy_ns: u64,
+    /// Of that: waiting for the display driver to draw kept pictures, and the copies of last frame's changes (the other buffer catching up), ns.
+    blit_ns: u64,
+    catch_ns: u64,
+    copied_px: u64,
     /// What the kept pictures drawn into each display buffer covered, until they are drawn there again.
     blit_prev: [Vec<SwRect>; 2],
+    /// Screenshots (a debugging aid): the buffer on the screen, whether the volume keys are down, when to take one after a kept picture went away (ms, 0: none), how many were taken.
+    front: usize,
+    vol: u8,
+    had_layer: bool,
+    slide_n: u32,
+    /// A recording of a finger the host typed (tracking id 10, `scripts/phone-ctl.py`): the frames put on the screen from its touch down to a moment after it lifts, an eighth of the size, and when the recording ends.
+    rec: Vec<(u64, Vec<u16>)>,
+    rec_on: bool,
+    /// Whether the host's fingers are recorded (toggled by its finger at 40,0).
+    rec_enabled: bool,
+    rec_end: u64,
+    slide_shot: bool,
+    shot_at: u64,
+    shots: u32,
     gpu_times: [u64; 4],
+}
+
+/// `r` without `c`: up to four rectangles.
+fn subtract_rect(r: SwRect, c: &SwRect) -> Vec<SwRect> {
+    let (x0, y0, x1, y1) = (r.x.max(c.x), r.y.max(c.y), (r.x + r.w).min(c.x + c.w), (r.y + r.h).min(c.y + c.h));
+    if x0 >= x1 || y0 >= y1 {
+        return alloc::vec![r];
+    }
+    let mut out = Vec::new();
+    if y0 > r.y {
+        out.push(SwRect::new(r.x, r.y, r.w, y0 - r.y));
+    }
+    if y1 < r.y + r.h {
+        out.push(SwRect::new(r.x, y1, r.w, r.y + r.h - y1));
+    }
+    if x0 > r.x {
+        out.push(SwRect::new(r.x, y0, x0 - r.x, y1 - y0));
+    }
+    if x1 < r.x + r.w {
+        out.push(SwRect::new(x1, y0, r.x + r.w - x1, y1 - y0));
+    }
+    out
 }
 
 fn now_ms() -> u64 {
@@ -329,7 +379,7 @@ impl Os {
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let mut service = WindowService::new(w, h, OsPages::default());
         service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, blit_prev: [Vec::new(), Vec::new()], gpu_times: [0; 4] }
+        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, blit_ns: 0, catch_ns: 0, copied_px: 0, blit_prev: [Vec::new(), Vec::new()], front: 0, vol: 0, had_layer: false, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, slide_n: 0, slide_shot: false, shot_at: 0, shots: 0, gpu_times: [0; 4] }
     }
 
     /// `LOCK_VERIFY`: the lock screen's passphrase goes to the session service as the session's own screen task (this one: it logged the session in), which checks it against the user's key slot.
@@ -422,7 +472,19 @@ impl Os {
         let value = (e >> 32) as u32 as i32;
         let at = |v: i32| (((v as u32 & 0xFFFF) as i32) * (w - 1) / 32767, (((v as u32) >> 16) as i32) * (h - 1) / 32767);
         match kind {
-            ev::KEY => self.service.key(code as u32, value != 0, 0),
+            ev::KEY => {
+                // both volume keys together: a screenshot of both screen buffers into the log (see `screenshot`)
+                match code {
+                    115 => self.vol = self.vol & !1 | (value != 0) as u8,
+                    114 => self.vol = self.vol & !2 | ((value != 0) as u8) << 1,
+                    _ => {}
+                }
+                if self.vol == 3 {
+                    self.vol = 0;
+                    self.screenshot(true);
+                }
+                self.service.key(code as u32, value != 0, 0)
+            }
             ev::MOVE => {
                 let (x, y) = at(value);
                 self.mouse.0 = x;
@@ -435,6 +497,26 @@ impl Os {
             }
             ev::TOUCH => {
                 let id = (code & 0xF) as u8;
+                if id == 10 {
+                    match (code >> 4) & 0xF {
+                        0 if at(value) == (0, 0) => {
+                            // (the host's finger put down in the top left corner: a screenshot now, of the buffer on the screen, the composed picture and the other buffer)
+                            self.screenshot(true);
+                            return;
+                        }
+                        0 if (38..=42).contains(&at(value).0) && at(value).1 == 0 => {
+                            self.rec_enabled = !self.rec_enabled;
+                            return;
+                        }
+                        0 if self.rec_enabled => {
+                            self.rec.clear();
+                            self.rec_on = true;
+                            self.rec_end = 0;
+                        }
+                        2 | 3 if self.rec_on => self.rec_end = now_ms() + 700,
+                        _ => {}
+                    }
+                }
                 let phase = match (code >> 4) & 0xF {
                     0 => Phase::Down,
                     1 => Phase::Move,
@@ -442,6 +524,31 @@ impl Os {
                     _ => Phase::Cancel,
                 };
                 let (x, y) = at(value);
+                {
+                    let now = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+                    let f = &mut self.finger;
+                    match phase {
+                        Phase::Down => *f = (now, now, x, 0, 0, 0, self.frames_total, x, 0),
+                        Phase::Move if f.0 != 0 => {
+                            let gap = now.saturating_sub(f.1);
+                            f.4 = f.4.max(gap);
+                            f.8 += (gap > 30_000_000) as u32;
+                            f.5 = f.5.max((x - f.2).abs());
+                            f.1 = now;
+                            f.2 = x;
+                            f.3 += 1;
+                        }
+                        _ if f.0 != 0 && SCREEN_DEBUG => {
+                            let ms = now.saturating_sub(f.0) / 1_000_000;
+                            metallium_driver_rt::println!(
+                                "[window-service] finger {}: {} ms, moved {} px sideways in {} moves (longest gap {} ms, {} gaps over 30 ms, largest step {} px), {} frames",
+                                id, ms, x - f.7, f.3, f.4 / 1_000_000, f.8, f.5, self.frames_total.wrapping_sub(f.6)
+                            );
+                            f.0 = 0;
+                        }
+                        _ => {}
+                    }
+                }
                 self.service.pointer(id.max(1), phase, x, y);
             }
             _ => {}
@@ -451,12 +558,21 @@ impl Os {
     /// Serve what is waiting (requests, input, timers) and present what changed. Returns whether anything happened.
     pub fn step(&mut self) -> bool {
         let mut busy = false;
+        // (a program changes several windows for one frame with a request each, every one waiting for its answer: once something came, a moment more is given for the rest
+        // before the frame is drawn, or each of them waited for a frame of its own: the pages of the home screen moved at a quarter of the screen's rate)
+        let (mut last, start) = (0u64, svc(CLOCK, 0, 0, 0, 0, 0)[0]);
         loop {
             let r = svc(IPC_RECV, self.cfg.display, 1, 0, 0, 0);
             let st = r[0] as i64;
             if st == E_AGAIN || st < 0 {
+                let now = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+                if st == E_AGAIN && last != 0 && now.saturating_sub(last) < 400_000 && now.saturating_sub(start) < 3_000_000 {
+                    core::hint::spin_loop();
+                    continue;
+                }
                 break;
             }
+            last = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             busy = true;
             let reply = self.handle(r[1] as u32, [r[2], r[3], r[4]]);
             if r[5] != 0 {
@@ -464,7 +580,14 @@ impl Os {
             }
         }
         let mut held = core::mem::take(&mut self.waiting);
+        // (input is taken for at most 2 ms before a frame is drawn: with a finger down the input driver reads the touchscreen again at every ask, so there is always
+        // something new, and waiting until there was nothing drew no frame at all until the finger was lifted)
+        let in0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
         loop {
+            if held[0] & 0xFF == 0 && svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(in0) > 2_000_000 {
+                busy = true;
+                break;
+            }
             let (st, rep) = if held[0] & 0xFF != 0 { (0, core::mem::take(&mut held)) } else { call(self.cfg.input, [INPUT_POLL, 0, 0]) };
             let n = if st == 0 { (rep[0] & 0xFF) as usize } else { 0 };
             if n == 0 {
@@ -490,6 +613,23 @@ impl Os {
             self.render_frame();
             busy = true;
         }
+        if self.rec_on && self.rec_end != 0 && now_ms() >= self.rec_end {
+            self.rec_on = false;
+            self.rec_end = 0;
+            self.dump_recording();
+        }
+        if self.slide_shot {
+            self.slide_shot = false;
+            if self.shots < 30 {
+                self.screenshot(false);
+            }
+        }
+        if self.shot_at != 0 && now_ms() >= self.shot_at && !self.service.needs_frame() {
+            self.shot_at = 0;
+            if self.shots < 30 {
+                self.screenshot(false);
+            }
+        }
         // where the time goes, every 5 s in which frames were drawn
         if now.saturating_sub(self.report_at) >= 5000 {
             self.report_at = now;
@@ -512,14 +652,116 @@ impl Os {
                     use core::fmt::Write;
                     let _ = write!(line, " w{}: {} ms {} kpx;", e.0, ms(e.1), e.2 / 1000);
                 }
-                metallium_driver_rt::println!("[window-service]   drawing by window:{} copying to the screen buffer {} ms; GPU panes {}: backdrop out {} ms, driver {} ms, result back {} ms", line, ms(self.copy_ns), self.gpu_times[3], ms(self.gpu_times[0]), ms(self.gpu_times[1]), ms(self.gpu_times[2]));
+                metallium_driver_rt::println!("[window-service]   drawing by window:{} copying to the screen buffer {} ms (catching up {} ms, kept pictures {} ms, {} kpx copied); GPU panes {}: backdrop out {} ms, driver {} ms, result back {} ms", line, ms(self.copy_ns), ms(self.catch_ns), ms(self.blit_ns), self.copied_px / 1000, self.gpu_times[3], ms(self.gpu_times[0]), ms(self.gpu_times[1]), ms(self.gpu_times[2]));
                 metallium_driver_rt::println!("[window-service]   kept pictures: {} made, {} drawn; failures in a row: layer {}, pages {}", KEPT_MADE.swap(0, core::sync::atomic::Ordering::Relaxed), KEPT_DRAWN.swap(0, core::sync::atomic::Ordering::Relaxed), self.service.keep_failures().0, self.service.keep_failures().1);
                 self.gpu_times = [0; 4];
             }
             self.present_ns = 0;
             self.copy_ns = 0;
+            // (the GPU's glass is tried again: a few refusals in a row are not a reason to do all panes here for good)
+            if self.glass_refusals >= GLASS_REFUSALS {
+                metallium_driver_rt::println!("[window-service] the display driver refused {} panes in a row: trying it again", self.glass_refusals);
+            }
+            self.glass_refusals = 0;
+            self.blit_ns = 0;
+            self.catch_ns = 0;
+            self.copied_px = 0;
         }
         busy
+    }
+
+    /// A screenshot into the log, an eighth of the size: `[shot] begin <buffer> <width> <height>` then `[shot] <row> <x> <hex>` lines (4 hex digits a pixel, RGB 5-6-5) and `[shot] end`.
+    /// `scripts/phone-shot.py` makes a picture of them. `both`: the buffer that is not on the screen too. The log is the only way out of the phone, so this is slow (a few seconds).
+    fn screenshot(&mut self, both: bool) {
+        if !SCREEN_DEBUG {
+            return;
+        }
+        self.shots += 1;
+        let (w, h) = (self.w as usize, self.service.screen().1 as usize);
+        // the buffer on the screen, the composed picture (what the buffers should hold), and with `both` the buffer that is not on the screen; an eighth of the size
+        // (the log drops lines when a lot is sent at once: each line waits a millisecond)
+        let step = 8;
+        let mut order: alloc::vec::Vec<(usize, &str)> = alloc::vec![(self.front, "front"), (2, "shadow")];
+        if both {
+            order.push((1 - self.front, "back"));
+        }
+        for (which, name) in order {
+            let buf: &[u32] = match (which, self.fb2.as_deref()) {
+                (2, _) => &self.shadow,
+                (1, Some(b)) => b,
+                _ => &*self.fb,
+            };
+            if which != 2 {
+                metallium_driver_rt::dma::flush(buf.as_ptr() as usize, w * h * 4);
+            }
+            metallium_driver_rt::println!("[shot] begin {} {} {} {}", which, w / step, h / step, name);
+            let mut line = alloc::string::String::new();
+            for row in 0..h / step {
+                for x0 in (0..w / step).step_by(60) {
+                    line.clear();
+                    for x in x0..(x0 + 60).min(w / step) {
+                        let p = buf[row * step * w + x * step];
+                        let v = ((p >> 8) & 0xF800) | ((p >> 5) & 0x07E0) | ((p >> 3) & 0x001F);
+                        use core::fmt::Write;
+                        let _ = write!(line, "{v:04x}");
+                    }
+                    metallium_driver_rt::println!("[shot] {row} {x0} {line}");
+                    let t = now_ms();
+                    while now_ms() == t {}
+                }
+            }
+            metallium_driver_rt::println!("[shot] end {which}");
+        }
+    }
+
+    /// The frame just put on the screen, an eighth of its size (RGB 5-6-5), into the recording.
+    fn record_frame(&mut self) {
+        if !SCREEN_DEBUG {
+            return;
+        }
+        let (w, h) = (self.w as usize, self.service.screen().1 as usize);
+        let buf: &[u32] = match self.fb2.as_deref() {
+            Some(b) if self.front == 1 => b,
+            _ => &*self.fb,
+        };
+        // (the GPU wrote this memory: what the CPU's caches hold of it is dropped first, or an old picture of the buffer is read)
+        metallium_driver_rt::dma::flush(buf.as_ptr() as usize, w * h * 4);
+        let mut f = Vec::with_capacity((w / 8) * (h / 8));
+        for row in 0..h / 8 {
+            for x in 0..w / 8 {
+                let p = buf[row * 8 * w + x * 8];
+                f.push((((p >> 8) & 0xF800) | ((p >> 5) & 0x07E0) | ((p >> 3) & 0x001F)) as u16);
+            }
+        }
+        self.rec.push((now_ms(), f));
+    }
+
+    /// The recording into the log: `[shot] begin 3 <w> <h> rec<n>_<ms since the first frame>` per frame, as `screenshot` writes them. Slow (about a second a frame): the screen waits.
+    fn dump_recording(&mut self) {
+        if !SCREEN_DEBUG {
+            return;
+        }
+        let (w, h) = (self.w as usize / 8, self.service.screen().1 as usize / 8);
+        let t0 = self.rec.first().map_or(0, |f| f.0);
+        let rec = core::mem::take(&mut self.rec);
+        metallium_driver_rt::println!("[shot] recording of {} frames", rec.len());
+        for (n, (t, f)) in rec.iter().enumerate() {
+            metallium_driver_rt::println!("[shot] begin 3 {} {} rec{:02}_{}", w, h, n, t - t0);
+            let mut line = alloc::string::String::new();
+            for row in 0..h {
+                for x0 in (0..w).step_by(60) {
+                    line.clear();
+                    for x in x0..(x0 + 60).min(w) {
+                        use core::fmt::Write;
+                        let _ = write!(line, "{:04x}", f[row * w + x]);
+                    }
+                    metallium_driver_rt::println!("[shot] {row} {x0} {line}");
+                    let t = now_ms();
+                    while now_ms() == t {}
+                }
+            }
+            metallium_driver_rt::println!("[shot] end 3");
+        }
     }
 
     fn render_frame(&mut self) {
@@ -543,7 +785,9 @@ impl Os {
             let c0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             for r in &f.catch_up {
                 copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
+                self.copied_px += (r.w * r.h) as u64;
             }
+            self.catch_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
             for r in &drawn {
                 copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(r.x, r.y, r.w, r.h));
             }
@@ -554,30 +798,58 @@ impl Os {
             let layers: Vec<_> = self.service.layers().to_vec();
             let mut layer_failed = false;
             KEPT_DRAWN.fetch_add(layers.len() as u32, core::sync::atomic::Ordering::Relaxed);
+            // (a kept picture that has just gone away: a screenshot a moment later shows what it left behind)
+            if layers.is_empty() && self.had_layer {
+                self.shot_at = now_ms() + 1500;
+            }
+            if !layers.is_empty() {
+                self.shot_at = 0;
+            }
+            self.had_layer = !layers.is_empty();
+            // (the eighth frame in a row that has kept pictures drawn: a screenshot of what that frame put on the screen, to see a swipe in the middle)
+            self.slide_n = if layers.is_empty() { 0 } else { self.slide_n + 1 };
             // (what the pictures drawn two frames ago covered in this buffer is the composed picture again before they are drawn where they are now)
             let which = f.draw as usize & 1;
+            let mut also: Vec<SwRect> = Vec::new();
+            let now_at: Vec<SwRect> = layers.iter().map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
             for r in core::mem::take(&mut self.blit_prev[which]) {
-                copy_rect(&self.shadow, to_draw, self.w, w, h, r);
+                // (only what the pictures leave: the places they are drawn at now are overwritten anyway)
+                let mut left = alloc::vec![r];
+                for c in &now_at {
+                    left = left.into_iter().flat_map(|p| subtract_rect(p, c)).collect();
+                }
+                for p in left {
+                    copy_rect(&self.shadow, to_draw, self.w, w, h, p);
+                    also.push(p);
+                }
             }
-            self.blit_prev[which] = layers.iter().map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
+            also.extend(now_at.iter().copied());
+            self.blit_prev[which] = now_at;
+            let b0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             for d in &layers {
                 let w0 = GPU_LAYER | (if f.draw == 1 { GPU_BACK_ID } else { 0 }) << BUFFER_SHIFT | 1 << 16 | (d.slot as u64) << 24;
                 let w1 = d.dst.x as u64 | (d.dst.y as u64) << 16 | (d.dst.w as u64) << 32 | (d.dst.h as u64) << 48;
                 let w2 = (d.sx as u64 & 0xffff) | (d.sy as u64 & 0xffff) << 16;
                 layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, w2]), (0, a) if a[0] == 0);
             }
+            self.blit_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(b0);
             for r in self.service.restores() {
-                copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(r.x, r.y, r.w, r.h));
+                let r = SwRect::new(r.x, r.y, r.w, r.h);
+                copy_rect(&self.shadow, to_draw, self.w, w, h, r);
+                also.push(r);
             }
             if layer_failed {
                 metallium_driver_rt::println!("[window-service] the display driver could not draw a kept layer: the window is drawn the ordinary way from now on");
                 self.service.layers_failed();
             }
             self.copy_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
-            let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).collect();
-            // (what the kept pictures cover is not in this list: the presenter would copy it into the other buffer, where nothing takes it away again)
+            // (the panel only refreshes the rectangles it is told: what the kept pictures cover, what they left and what was repainted round them are in the list as well)
+            let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).chain(also).collect();
             let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             let outcome = self.presenter.end_frame(&changed);
+            if matches!(outcome, Outcome::Presented) {
+                self.front = f.draw as usize & 1;
+            }
             self.present_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0);
             for note in self.presenter.take_notes() {
                 match note {
@@ -586,7 +858,13 @@ impl Os {
                 }
             }
             match outcome {
-                Outcome::Presented => return,
+                Outcome::Presented => {
+                    self.frames_total = self.frames_total.wrapping_add(1);
+                    if self.rec_on && self.rec.len() < 45 {
+                        self.record_frame();
+                    }
+                    return;
+                }
                 Outcome::Redraw => continue,
                 Outcome::FellBack => {
                     self.service.damage_all();

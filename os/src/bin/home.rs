@@ -109,12 +109,22 @@ fn page_geometry(p: usize, w: i32, sh: i32, top: i32) -> PageGeometry {
     }
 }
 
+/// The strip of the page area a page's window covers (top, height, in the page area's coordinates): just its grid of icons, so that moving the window by hand costs the compositor
+/// that much and not the whole page (a page without icons keeps a token strip).
+fn page_band(p: usize, w: i32, sh: i32, top: i32) -> (i32, i32) {
+    match page_geometry(p, w, sh, top).grid {
+        Some(g) => ((g.y - 24).max(0), g.h + 48),
+        None => (0, 8),
+    }
+}
+
 /// What a page's own window draws: its icons (the cards are windows of their own).
 fn page_list(p: usize, w: i32, sh: i32, top: i32, pressed: Option<usize>) -> CommandList {
     let mut l = CommandList::new();
     let g = page_geometry(p, w, sh, top);
     if let Some(gr) = g.grid {
-        icons(&mut l, gr, 4, if p == 0 { &ALL_APPS[..8] } else { &ALL_APPS[8..] }, pressed);
+        let (y0, _) = page_band(p, w, sh, top);
+        icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), 4, if p == 0 { &ALL_APPS[..8] } else { &ALL_APPS[8..] }, pressed);
     }
     l
 }
@@ -217,10 +227,6 @@ struct Ui {
 }
 
 impl Ui {
-    fn page_h(&self) -> i32 {
-        self.dock_rect().1 - self.bar_h - 8
-    }
-
     /// The dock's window: the dots strip over the pill.
     fn dock_rect(&self) -> (i32, i32, i32, i32) {
         let (w, h) = self.size;
@@ -266,12 +272,13 @@ impl Ui {
     /// The pages are windows that slide: page `p` is `p * width - scroll` from the left (one that is off the screen on both counts is left where it was).
     fn place_pages(&mut self) {
         let (w, _) = self.size;
-        let ph = self.page_h();
+        let h = self.size.1;
         for p in 0..PAGES {
+            let (by, bh) = page_band(p, w, h, self.bar_h);
             let x = p as i32 * w - self.scroll;
             let off = |x: i32| x >= w || x + w <= 0;
             if self.sent_x[p] != x && !(off(x) && self.sent_x[p] != i32::MIN && off(self.sent_x[p])) {
-                let _ = self.win.set_rect(self.pages[p], x, self.bar_h, w as u32, ph as u32);
+                let _ = self.win.set_rect(self.pages[p], x, self.bar_h + by, w as u32, bh as u32);
                 self.sent_x[p] = x;
             }
         }
@@ -397,8 +404,13 @@ impl Ui {
             }
             Event::Pointer { window, phase, x, y, .. } if self.pages.iter().any(|p| p.0 == window) || self.cards.iter().any(|c| c.1 .0 == window) => {
                 // (the finger's place on the screen: a page's coordinates are where the page is, a card's start at its home place)
+                let mut y = y;
                 let (p, sx, sy, on_card) = match self.pages.iter().position(|q| q.0 == window) {
-                    Some(p) => (p, x + p as i32 * w - self.scroll, y + self.bar_h, false),
+                    Some(p) => {
+                        // (a page's window is a strip: its coordinates are put back to the page area's)
+                        y += page_band(p, w, h, self.bar_h).0;
+                        (p, x + p as i32 * w - self.scroll, y + self.bar_h, false)
+                    }
                     None => {
                         let c = self.cards.iter().find(|c| c.1 .0 == window).copied().unwrap_or((0, self.wall, Rect::default()));
                         (c.0, x + c.2.x, y + c.2.y, true)
@@ -447,6 +459,9 @@ impl Ui {
                                 let base = (scroll0 + w / 2) / w;
                                 let idx = if dx < -w / 5 { base + 1 } else if dx > w / 5 { base - 1 } else { base };
                                 self.scroll_to = idx.clamp(0, PAGES as i32 - 1) * w;
+                            } else {
+                                // (a touch that came while the pages were still settling and lifted without a swipe: the pages go on to the nearest page, not stay where they were caught)
+                                self.scroll_to = ((self.scroll + w / 2) / w).clamp(0, PAGES as i32 - 1) * w;
                             }
                         }
                         self.touch = Touch::None;
