@@ -268,6 +268,8 @@ pub struct Os {
     waiting: [u64; 3],
     /// Where the mouse is and whether its button is down (the driver reports them separately).
     mouse: (i32, i32, bool),
+    /// A touchscreen has sent a finger: its driver sends each finger as a pointer too (for the greeter, which reads the pointer), and that copy is not a second pointer.
+    touchscreen: bool,
     /// Time spent presenting (ns) since the last report, and when that was (ms).
     present_ns: u64,
     report_at: u64,
@@ -342,7 +344,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0 };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -468,6 +470,7 @@ impl Os {
                 }
                 self.service.key(code as u32, value != 0, 0)
             }
+            ev::MOVE | ev::BUTTON if self.touchscreen => {}
             ev::MOVE => {
                 let (x, y) = at(value);
                 self.mouse.0 = x;
@@ -479,6 +482,12 @@ impl Os {
                 self.service.pointer(0, if value != 0 { Phase::Down } else { Phase::Up }, self.mouse.0, self.mouse.1);
             }
             ev::TOUCH => {
+                if !self.touchscreen && self.mouse.2 {
+                    // (the copy of the first finger came before the finger itself: its press ends here, or it would stay down)
+                    self.mouse.2 = false;
+                    self.service.pointer(0, Phase::Cancel, self.mouse.0, self.mouse.1);
+                }
+                self.touchscreen = true;
                 let id = (code & 0xF) as u8;
                 if id == 10 {
                     match (code >> 4) & 0xF {

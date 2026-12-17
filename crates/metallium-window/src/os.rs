@@ -147,6 +147,9 @@ impl Windows {
     pub fn set_page(&self, w: Window, slot: u8, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
         self.with(|c, t| c.set_page(t, w, slot, rect))
     }
+    pub fn clear_page(&self, w: Window) -> Result<(), Error> {
+        self.with(|c, t| c.clear_page(t, w))
+    }
     pub fn shift_page(&self, w: Window, dx: Option<i32>) -> Result<(), Error> {
         self.with(|c, t| c.shift_page(t, w, dx))
     }

@@ -190,6 +190,11 @@ impl Connection {
         check(t.call([word0(op::SET_PAGE, w.0, slot as u64 | 1 << 8), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
     }
 
+    /// Make the window `w` an ordinary window again, no page of the pager.
+    pub fn clear_page(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
+        check(t.call([word0(op::SET_PAGE, w.0, 0), 0, 0])).map(|_| ())
+    }
+
     /// Slide the page: `Some(dx)` shows its picture `dx` pixels right of its home rectangle, `None` makes it an ordinary window again.
     pub fn shift_page(&mut self, t: &mut dyn Transport, w: Window, dx: Option<i32>) -> Result<(), Error> {
         check(t.call([word0(op::SHIFT_PAGE, w.0, dx.is_some() as u64), dx.unwrap_or(0) as u32 as u64, 0])).map(|_| ())

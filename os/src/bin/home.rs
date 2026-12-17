@@ -1,5 +1,5 @@
-//! home: the home screen (the launcher, `role = launcher`) on the window service: the photo wallpaper (an image uploaded to the service), three pages that slide sideways (a clock widget and icons,
-//! glass cards, more icons), the dock (a row of pinned apps at the bottom, with nothing behind them, that stays while the pages slide), and the app drawer, a glass card pulled up from the
+//! home: the home screen (the launcher, `role = launcher`) on the window service: the photo wallpaper (an image uploaded to the service), pages that slide sideways (three at first: a clock
+//! widget and icons, glass cards, more icons; a pinch in shows them all, with buttons to add a page or delete one, up to five), the dock (a row of pinned apps at the bottom, with nothing behind them, that stays while the pages slide), and the app drawer, a glass card pulled up from the
 //! lower half of the screen. The pages and the dock are under the apps; the drawer is an overlay. The status bar and the shade are `systemui`'s.
 #![no_std]
 #![no_main]
@@ -45,7 +45,9 @@ fn clock() -> (i64, i64) {
     ((s / 3600) % 24, (s / 60) % 60)
 }
 
-const PAGES: usize = 3;
+/// The most pages there can be, and how many there are at first.
+const MAX_PAGES: usize = 5;
+const FIRST_PAGES: usize = 3;
 const LAYOUT_PATH: &str = "/data/home-layout";
 
 const ALL_APPS: [(&str, u32); 16] = [
@@ -101,7 +103,7 @@ const SLOTS: usize = (COLS * ROWS) as usize;
 const FOLDER_MAX: usize = 9;
 /// The dock's places, and its row in [`Slots`] (after the pages'): a page's grid of which only the first row is used.
 const DOCK_SLOTS: usize = 4;
-const DOCK: usize = PAGES;
+const DOCK: usize = MAX_PAGES;
 /// The apps pinned to the dock at first: Phone, Messages, Browser, Camera.
 const DOCK_APPS: [u8; DOCK_SLOTS] = [0, 1, 11, 2];
 /// How long a finger stays still before it is a long press (ticks of 10 ms).
@@ -113,11 +115,20 @@ const MENU_ITEMS: [&str; 2] = ["New folder", "Reset layout"];
 
 /// The cards of each page, in order from the top (card 0 is the clock, 1 to 3 are the ones of the second page); a removed card is left out. The layout menu's reset brings them back.
 fn default_cards() -> Vec<Vec<u8>> {
-    Vec::from([Vec::from([0u8]), Vec::from([1u8, 2, 3]), Vec::new()])
+    let mut v = Vec::from([Vec::from([0u8]), Vec::from([1u8, 2, 3])]);
+    v.resize(MAX_PAGES, Vec::new());
+    v
+}
+
+/// Which pages have an icon grid: all but the second at first (it has the cards); a page that is added has one.
+fn default_grids() -> [bool; MAX_PAGES] {
+    let mut g = [true; MAX_PAGES];
+    g[1] = false;
+    g
 }
 
 /// The places of each page, then the dock's ([`DOCK`]).
-type Slots = [[Option<Item>; SLOTS]; PAGES + 1];
+type Slots = [[Option<Item>; SLOTS]; MAX_PAGES + 1];
 
 /// How many places page `p` (or the dock) has.
 fn places(p: usize) -> usize {
@@ -129,7 +140,7 @@ fn places(p: usize) -> usize {
 }
 
 fn default_slots() -> Slots {
-    let mut s: Slots = [[None; SLOTS]; PAGES + 1];
+    let mut s: Slots = [[None; SLOTS]; MAX_PAGES + 1];
     for (i, a) in DOCK_APPS.iter().enumerate() {
         s[DOCK][i] = Some(Item::App(*a));
     }
@@ -227,21 +238,6 @@ fn glass_card(_radius_div: i32, r: Rect) -> GlassSpec {
     GlassSpec { radius: (r.h / 6).min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }
 }
 
-/// Where the pieces of page `p` sit, in the page window's own coordinates (the window starts under the status bar): the glass cards, and the icon grid if it has one.
-struct PageGeometry {
-    cards: Vec<Rect>,
-    grid: Option<Rect>,
-}
-
-fn page_geometry(p: usize, w: i32, sh: i32, top: i32) -> PageGeometry {
-    let _ = top;
-    match p {
-        0 => PageGeometry { cards: Vec::from([card_base(0, w, sh)]), grid: Some(grid_rect(w, sh)) },
-        1 => PageGeometry { cards: (1..4).map(|id| card_base(id, w, sh)).collect(), grid: None },
-        _ => PageGeometry { cards: Vec::new(), grid: Some(grid_rect(w, sh)) },
-    }
-}
-
 /// The icon grid of a page (in the page's coordinates): the same place on every page that has one, under the clock's first place. Its rows are close together; cards snap to them.
 fn grid_rect(w: i32, sh: i32) -> Rect {
     let cw = w * 9 / 10;
@@ -269,22 +265,49 @@ fn card_base(id: u8, w: i32, sh: i32) -> Rect {
 
 /// The strip of the page area a page's window covers (top, height, in the page area's coordinates): just its grid of icons, so that moving the window by hand costs the compositor
 /// that much and not the whole page (a page without icons keeps a token strip).
-fn page_band(p: usize, w: i32, sh: i32, top: i32) -> (i32, i32) {
-    match page_geometry(p, w, sh, top).grid {
-        Some(g) => ((g.y - 24).max(0), g.h + 48),
-        None => (0, 8),
-    }
+fn page_band(w: i32, sh: i32) -> (i32, i32) {
+    let g = grid_rect(w, sh);
+    ((g.y - 24).max(0), g.h + 48)
 }
 
 /// What a page's own window draws: its icons (the cards are windows of their own).
-fn page_list(p: usize, w: i32, sh: i32, top: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>) -> CommandList {
+fn page_list(w: i32, sh: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>) -> CommandList {
     let mut l = CommandList::new();
-    let g = page_geometry(p, w, sh, top);
-    if let Some(gr) = g.grid {
-        let (y0, _) = page_band(p, w, sh, top);
-        slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target);
-    }
+    let gr = grid_rect(w, sh);
+    let (y0, _) = page_band(w, sh);
+    slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target);
     l
+}
+
+/// Where the pages' pictures are in the overview (a row of up to three, a second row under it), and its two buttons, Add page and Delete page.
+fn overview_rects(n: usize, w: i32, h: i32, bar_h: i32) -> (Vec<Rect>, Rect, Rect) {
+    let n = n.max(1) as i32;
+    let gap = w / 24;
+    let bh = (h / 16).max(110);
+    let bw = (w - 3 * gap) / 2;
+    let by = h - bh - h / 24;
+    let add = Rect::new(gap, by, bw, bh);
+    let del = Rect::new(2 * gap + bw, by, bw, bh);
+    let (cols, rows) = (n.min(3), (n + 2) / 3);
+    let (top, bottom) = (bar_h + h / 24, by - h / 30);
+    // (the pages are the screen made smaller, all by the same amount: as large as fits, and no more than about two fifths)
+    let fit_w = (w - gap * (cols + 1)) / cols;
+    let fit_h = (bottom - top - gap * (rows - 1)) / rows;
+    let k = (fit_w * 1000 / w).min(fit_h * 1000 / h).min(420);
+    let (tw, th) = (w * k / 1000, h * k / 1000);
+    let y0 = top + (bottom - top - (rows * th + (rows - 1) * gap)) / 2;
+    let mut v = Vec::new();
+    for i in 0..n {
+        let (r, c) = (i / 3, i % 3);
+        let in_row = (n - r * 3).min(3);
+        let x0 = (w - (in_row * tw + (in_row - 1) * gap)) / 2;
+        v.push(Rect::new(x0 + c * (tw + gap), y0 + r * (th + gap), tw, th));
+    }
+    (v, add, del)
+}
+
+fn button_glass(r: Rect) -> GlassSpec {
+    GlassSpec { radius: (r.h / 3).min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }
 }
 
 /// What the card window of page `p` shows, in its own coordinates: the cards of the page are `panes` (also in its coordinates).
@@ -433,6 +456,31 @@ enum Pop {
     Menu(usize, Rect),
     /// An open folder, at this rectangle.
     Folder(usize, Rect),
+    /// Every page at once (a pinch in), this one chosen: the Delete button takes it away, a touch on it shows it.
+    Overview(usize),
+}
+
+/// A second finger while the first is down: its id, its place on the screen, its last event (window, place in it), and how far from the first it came down (squared). It is only
+/// watched: the first finger's swipe or press goes on, and the two make a pinch only once they have come closer (see `check_pinch`).
+#[derive(Clone, Copy)]
+struct Second {
+    id: u8,
+    at: (i32, i32),
+    raw: (u8, i32, i32),
+    d0: i64,
+}
+
+fn isqrt(v: i64) -> i64 {
+    let mut r = 0i64;
+    while (r + 1) * (r + 1) <= v {
+        r += 1;
+    }
+    r
+}
+
+fn dist2(a: (i32, i32), b: (i32, i32)) -> i64 {
+    let (dx, dy) = ((a.0 - b.0) as i64, (a.1 - b.1) as i64);
+    dx * dx + dy * dy
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -449,7 +497,16 @@ enum Touch {
 struct Ui {
     win: Windows,
     wall: Window,
-    pages: [Window; PAGES],
+    /// The icon strip of each page (those past `npages` are not used), how many pages there are, and which have an icon grid.
+    pages: [Window; MAX_PAGES],
+    npages: usize,
+    page_grid: [bool; MAX_PAGES],
+    second: Option<Second>,
+    /// The two fingers made a pinch: the rest of them is not a touch of the screen.
+    pinched: bool,
+    /// The first finger's last place on the screen (a second one may make a pinch with it), and where a finger went down in the overview.
+    fpos: Option<(i32, i32)>,
+    ov_down: Option<(i32, i32)>,
     /// The glass cards, each a window of its own that the machine keeps as a picture while the pages slide: (page, number on the page, window, home place on the screen).
     cards: Vec<(usize, Window, Rect)>,
     /// The cards each page shows (see `default_cards`), and the card in the hand.
@@ -517,7 +574,7 @@ impl Ui {
 
     fn page_now(&self) -> usize {
         let w = self.size.0.max(1);
-        (((self.scroll + w / 2) / w).clamp(0, PAGES as i32 - 1)) as usize
+        (((self.scroll + w / 2) / w).clamp(0, self.npages as i32 - 1)) as usize
     }
 
     fn layout(&mut self) {
@@ -528,11 +585,13 @@ impl Ui {
         let _ = self.win.clear_glass(self.dock, 0);
         for k in 0..self.cards.len() {
             let (p, win, _) = self.cards[k];
-            let Some((bbox, panes)) = card_group(&self.card_rects(p)) else {
-                // (every card of the page is removed: the window has no size)
+            let group = if p < self.npages { card_group(&self.card_rects(p)) } else { None };
+            let Some((bbox, panes)) = group else {
+                // (every card of the page is removed, or there is no such page: the window has no size and does not slide)
                 for i in 0..4 {
                     let _ = self.win.clear_glass(win, i);
                 }
+                let _ = self.win.clear_page(win);
                 let _ = self.win.set_rect(win, 0, 0, 0, 0);
                 self.cards[k].2 = Rect::default();
                 continue;
@@ -552,15 +611,16 @@ impl Ui {
             }
         }
         // the icon strips: pages of the pager too (kept with transparency: they have no glass), each at its home place, which is the screen's left edge
-        self.slides = self.cards.clone();
-        for p in 0..PAGES {
-            if page_geometry(p, w, h, self.bar_h).grid.is_none() {
+        self.slides = self.cards.iter().copied().filter(|c| !c.2.is_empty()).collect();
+        for p in 0..MAX_PAGES {
+            if p >= self.npages || !self.page_grid[p] {
+                let _ = self.win.clear_page(self.pages[p]);
                 let _ = self.win.set_rect(self.pages[p], 0, 0, 0, 0);
                 continue;
             }
-            let (by, bh) = page_band(p, w, h, self.bar_h);
+            let (by, bh) = page_band(w, h);
             let home = Rect::new(0, self.bar_h + by, w, bh);
-            let _ = self.win.set_page(self.pages[p], self.slides.len() as u8, (home.x, home.y, home.w as u32, home.h as u32));
+            let _ = self.win.set_page(self.pages[p], (MAX_PAGES + p) as u8, (home.x, home.y, home.w as u32, home.h as u32));
             self.slides.push((p, self.pages[p], home));
         }
         self.sent_cx = Vec::new();
@@ -596,7 +656,7 @@ impl Ui {
             self.slid = true;
             self.placed = true;
         } else if self.slid || !self.placed {
-            let cur = (self.scroll / w.max(1)).clamp(0, PAGES as i32 - 1) as usize;
+            let cur = (self.scroll / w.max(1)).clamp(0, self.npages as i32 - 1) as usize;
             for k in 0..self.slides.len() {
                 let (p, win, home) = self.slides[k];
                 if p == cur {
@@ -661,7 +721,9 @@ impl Ui {
         }
         let (w, h) = self.size;
         let (pressed, hidden, target) = self.marks(p);
-        let _ = self.win.draw(self.pages[p], &page_list(p, w, h, self.bar_h, &self.slots[p], &self.folders, pressed, hidden, target), false);
+        if p < self.npages && self.page_grid[p] {
+            let _ = self.win.draw(self.pages[p], &page_list(w, h, &self.slots[p], &self.folders, pressed, hidden, target), false);
+        }
     }
 
     /// The grid of page `p` (or the dock's) in the screen's coordinates.
@@ -670,7 +732,11 @@ impl Ui {
         if p == DOCK {
             return Some(dock_grid(w, h));
         }
-        page_geometry(p, w, h, self.bar_h).grid.map(|g| Rect::new(g.x, g.y + self.bar_h, g.w, g.h))
+        if p >= self.npages || !self.page_grid[p] {
+            return None;
+        }
+        let g = grid_rect(w, h);
+        Some(Rect::new(g.x, g.y + self.bar_h, g.w, g.h))
     }
 
     /// The place of page `p` (or the dock) under (x, y) on the screen.
@@ -694,6 +760,7 @@ impl Ui {
             self.pop = Pop::None;
             let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
             let _ = self.win.clear_glass(self.menu, 0);
+            let _ = self.win.clear_glass(self.menu, 1);
         }
     }
 
@@ -746,7 +813,7 @@ impl Ui {
             }
         }
         let g = grid_rect(w, h);
-        if page_geometry(p, w, h, self.bar_h).grid.is_some() {
+        if self.page_grid[p] {
             obstacles.push(g);
         }
         let d = self.dock_rect();
@@ -778,7 +845,7 @@ impl Ui {
 
     /// An empty place: on `page` first, then on the other pages that have a grid.
     fn free_place(&self, page: usize) -> Option<(usize, usize)> {
-        let order = core::iter::once(page).chain((0..PAGES).filter(move |&q| q != page));
+        let order = core::iter::once(page).chain((0..self.npages).filter(move |&q| q != page));
         for q in order {
             if self.grid_on_screen(q).is_some() {
                 if let Some(i) = self.slots[q][..places(q)].iter().position(|c| c.is_none()) {
@@ -807,6 +874,10 @@ impl Ui {
                 self.slots = default_slots();
                 self.card_ids = default_cards();
                 self.card_y = [None; 4];
+                self.npages = FIRST_PAGES;
+                self.page_grid = default_grids();
+                self.scroll = self.scroll.min((FIRST_PAGES as i32 - 1) * self.size.0);
+                self.scroll_to = self.scroll_to.min((FIRST_PAGES as i32 - 1) * self.size.0);
                 self.folders.clear();
                 self.folder_seq = 0;
                 self.close_pop();
@@ -1074,7 +1145,8 @@ impl Ui {
 
     fn save(&self) {
         let mut t = String::new();
-        for p in 0..=DOCK {
+        t.push_str(&format!("g {}\n", self.page_grid[..self.npages].iter().map(|g| if *g { "1" } else { "0" }).collect::<Vec<_>>().join("")));
+        for p in (0..self.npages).chain([DOCK]) {
             for i in 0..places(p) {
                 match self.slots[p][i] {
                     Some(Item::App(a)) => t.push_str(&format!("s {p} {i} a{a}\n")),
@@ -1087,7 +1159,7 @@ impl Ui {
             let apps: Vec<String> = f.apps.iter().map(|a| format!("{a}")).collect();
             t.push_str(&format!("f {i} {}|{}\n", f.name, apps.join(",")));
         }
-        for (p, ids) in self.card_ids.iter().enumerate() {
+        for (p, ids) in self.card_ids.iter().enumerate().take(self.npages) {
             let ids: Vec<String> = ids.iter().map(|&c| match self.card_y[c as usize % 4] {
                 Some(y) => format!("{c}:{y}"),
                 None => format!("{c}"),
@@ -1102,7 +1174,10 @@ impl Ui {
 
     fn load(&mut self) {
         let Ok(t) = fs::read_to_string(LAYOUT_PATH) else { return };
-        let mut slots: Slots = [[None; SLOTS]; PAGES + 1];
+        let mut slots: Slots = [[None; SLOTS]; MAX_PAGES + 1];
+        // (a layout from before pages could be added has no `g` line: the first three)
+        let (mut npages, mut grids) = (FIRST_PAGES, default_grids());
+        let mut g_seen = false;
         let mut dock_seen = false;
         let mut folders: Vec<Folder> = Vec::new();
         let mut seq = 0;
@@ -1113,7 +1188,11 @@ impl Ui {
             let mut it = line.split(' ');
             match it.next() {
                 Some("s") => {
-                    let (Some(p), Some(i), Some(v)) = (it.next().and_then(|x| x.parse::<usize>().ok()), it.next().and_then(|x| x.parse::<usize>().ok()), it.next()) else { continue };
+                    let (Some(mut p), Some(i), Some(v)) = (it.next().and_then(|x| x.parse::<usize>().ok()), it.next().and_then(|x| x.parse::<usize>().ok()), it.next()) else { continue };
+                    // (a layout from before pages could be added, which has no `g` line (it comes first), had three pages and the dock after them)
+                    if !g_seen && p == FIRST_PAGES {
+                        p = DOCK;
+                    }
                     if p > DOCK || i >= places(p) {
                         continue;
                     }
@@ -1137,7 +1216,7 @@ impl Ui {
                     folders.push(Folder { name: String::from(name), apps });
                 }
                 Some("c") => {
-                    let Some(p) = it.next().and_then(|x| x.parse::<usize>().ok()).filter(|p| *p < PAGES) else { continue };
+                    let Some(p) = it.next().and_then(|x| x.parse::<usize>().ok()).filter(|p| *p < MAX_PAGES) else { continue };
                     let mut ids: Vec<u8> = Vec::new();
                     for e in it.next().unwrap_or("").split(',') {
                         let (c, y) = match e.split_once(':') {
@@ -1154,6 +1233,16 @@ impl Ui {
                     cards[p] = ids;
                 }
                 Some("n") => seq = it.next().and_then(|x| x.parse().ok()).unwrap_or(0),
+                Some("g") => {
+                    let g = it.next().unwrap_or("").as_bytes();
+                    g_seen = true;
+                    if (1..=MAX_PAGES).contains(&g.len()) && g.iter().all(|b| *b == b'0' || *b == b'1') {
+                        npages = g.len();
+                        for (i, b) in g.iter().enumerate() {
+                            grids[i] = *b == b'1';
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1166,6 +1255,11 @@ impl Ui {
                     k += 1;
                 }
             }
+        }
+        // (nothing is on a page that is not there)
+        for p in npages..MAX_PAGES {
+            slots[p] = [None; SLOTS];
+            cards[p].clear();
         }
         // (a place that names a folder that is not there is empty)
         for p in 0..=DOCK {
@@ -1182,7 +1276,11 @@ impl Ui {
         self.card_ids = cards;
         self.card_y = ys;
         self.folder_seq = seq;
-        println!("[home] layout loaded");
+        self.npages = npages;
+        self.page_grid = grids;
+        let icons: Vec<usize> = (0..=DOCK).filter(|&p| p < npages || p == DOCK).map(|p| self.slots[p].iter().filter(|c| c.is_some()).count()).collect();
+        let cards: Vec<usize> = self.card_ids.iter().take(npages).map(|c| c.len()).collect();
+        println!("[home] layout loaded: {npages} pages, icons on each and the dock {icons:?}, cards on each {cards:?}");
     }
 
     fn draw_card(&mut self, k: usize) {
@@ -1194,7 +1292,7 @@ impl Ui {
     fn draw_all(&mut self) {
         let (w, h) = self.size;
         let _ = self.win.draw(self.wall, &wallpaper(w, h), false);
-        for p in 0..PAGES {
+        for p in 0..self.npages {
             self.draw_page(p);
         }
         for k in 0..self.cards.len() {
@@ -1226,7 +1324,7 @@ impl Ui {
         if let (Some(a), Some((d, t0)), None) = (self.drag, self.edge, self.cdrag) {
             let w = self.size.0.max(1);
             if self.scroll == self.scroll_to && ticks().saturating_sub(t0) >= 40 {
-                let np = (self.page_now() as i32 + d).clamp(0, PAGES as i32 - 1);
+                let np = (self.page_now() as i32 + d).clamp(0, self.npages as i32 - 1);
                 self.scroll_to = np * w;
                 self.edge = Some((d, ticks()));
             }
@@ -1237,7 +1335,7 @@ impl Ui {
         if let (Some(c), Some((d, t0))) = (self.cdrag, self.edge) {
             let w = self.size.0.max(1);
             if self.scroll == self.scroll_to && ticks().saturating_sub(t0) >= 40 {
-                let np = (self.page_now() as i32 + d).clamp(0, PAGES as i32 - 1);
+                let np = (self.page_now() as i32 + d).clamp(0, self.npages as i32 - 1);
                 self.scroll_to = np * w;
                 self.edge = Some((d, ticks()));
             }
@@ -1263,29 +1361,86 @@ impl Ui {
         moving || self.touch != Touch::None
     }
 
-    /// One finger at a time: a second finger that comes down while one is on the screen is not heard (it would take the first one's icon out of its hand, or its swipe).
+    /// One finger at a time: a second finger that comes down while one is on the screen is only watched (it would take the first one's icon out of its hand, or its swipe), for a
+    /// pinch (`check_pinch`). If the first one lifts while the second is still down (a quick swipe that came down just before the last one lifted), the second is the finger from then on.
     fn event(&mut self, e: Event) {
-        let mut ends = false;
-        if let Event::Pointer { id, phase, .. } = e {
+        let Event::Pointer { window, id, phase, x, y } = e else {
+            self.event_one(e);
+            return;
+        };
+        let at = self.to_screen(window, x, y);
+        if let Some(mut s) = self.second.filter(|s| s.id == id) {
             match phase {
-                Phase::Down => {
-                    if self.finger.is_some_and(|f| f != id) {
-                        return;
+                Phase::Move => {
+                    if let Some(a) = at {
+                        s.at = a;
                     }
-                    self.finger = Some(id);
+                    s.raw = (window, x, y);
+                    self.second = Some(s);
+                    self.check_pinch();
                 }
-                Phase::Hover => {}
-                _ => {
-                    if self.finger != Some(id) {
-                        return;
+                Phase::Up | Phase::Cancel => {
+                    if !self.pinched {
+                        let a = self.fpos.unwrap_or(s.at);
+                        println!("[home] two fingers, no pinch: {} px apart at first, {} px at the end", isqrt(s.d0), isqrt(dist2(a, s.at)));
                     }
-                    ends = matches!(phase, Phase::Up | Phase::Cancel);
+                    self.second = None;
+                    if self.finger.is_none() {
+                        self.pinched = false;
+                    }
                 }
+                _ => {}
+            }
+            return;
+        }
+        let mut ends = false;
+        match phase {
+            Phase::Down => {
+                if self.finger.is_some_and(|f| f != id) {
+                    // (one finger reported twice, at the same place, is not a second finger)
+                    let copy = matches!((self.fpos, at), (Some(a), Some(b)) if dist2(a, b) < 30 * 30);
+                    if let (None, Some(a), Some(b), false) = (self.second, self.fpos, at, copy) {
+                        self.second = Some(Second { id, at: b, raw: (window, x, y), d0: dist2(a, b) });
+                        // (two fingers: the first one does not start anything new now, no long press, no drawer, no swipe; what it was doing already goes on)
+                        self.hold = None;
+                        self.pending = None;
+                    }
+                    return;
+                }
+                // (a new touch: nothing of an earlier pinch is left, even if an end of it was lost)
+                self.second = None;
+                self.pinched = false;
+                self.finger = Some(id);
+                self.fpos = at;
+            }
+            Phase::Hover => {}
+            _ => {
+                if self.finger != Some(id) {
+                    return;
+                }
+                if at.is_some() {
+                    self.fpos = at;
+                }
+                ends = matches!(phase, Phase::Up | Phase::Cancel);
             }
         }
-        self.event_one(e);
+        if !self.pinched {
+            self.event_one(e);
+        }
+        if phase == Phase::Move {
+            self.check_pinch();
+        }
         if ends {
             self.finger = None;
+            if self.pinched {
+                if self.second.is_none() {
+                    self.pinched = false;
+                }
+            } else if let Some(s) = self.second.take() {
+                self.finger = Some(s.id);
+                self.fpos = Some(s.at);
+                self.event_one(Event::Pointer { window: s.raw.0, id: s.id, phase: Phase::Down, x: s.raw.1, y: s.raw.2 });
+            }
         }
     }
 
@@ -1332,7 +1487,7 @@ impl Ui {
                     match self.pages.iter().position(|q| q.0 == window) {
                         Some(p) => {
                             // (a page's window is a strip at its home place, the screen's left edge: its coordinates are put back to the page area's)
-                            y += page_band(p, w, h, self.bar_h).0;
+                            y += page_band(w, h).0;
                             (p, x, y + self.bar_h, false)
                         }
                         None => {
@@ -1370,6 +1525,9 @@ impl Ui {
                     Phase::Up | Phase::Cancel if matches!(self.touch, Touch::Drawer { .. }) => self.settle_drawer(),
                     Phase::Move => {
                         if let Touch::Page { x0, y0, scroll0, sideways, p: tp } = self.touch {
+                            if sideways.is_none() && self.second.is_some() {
+                                return;
+                            }
                             let (dx, dy) = (sx - x0, sy - y0);
                             if dx.abs() > SLOP || dy.abs() > SLOP {
                                 self.hold = None;
@@ -1399,7 +1557,7 @@ impl Ui {
                             }
                             self.touch = Touch::Page { x0, y0, scroll0, sideways: side, p: tp };
                             if side == Some(true) {
-                                self.scroll = (scroll0 - dx).clamp(0, (PAGES as i32 - 1) * w);
+                                self.scroll = (scroll0 - dx).clamp(0, (self.npages as i32 - 1) * w);
                                 self.place_pages();
                             }
                         }
@@ -1425,10 +1583,10 @@ impl Ui {
                                 let dx = sx - x0;
                                 let base = (scroll0 + w / 2) / w;
                                 let idx = if dx < -w / 5 { base + 1 } else if dx > w / 5 { base - 1 } else { base };
-                                self.scroll_to = idx.clamp(0, PAGES as i32 - 1) * w;
+                                self.scroll_to = idx.clamp(0, self.npages as i32 - 1) * w;
                             } else {
                                 // (a touch that came while the pages were still settling and lifted without a swipe: the pages go on to the nearest page, not stay where they were caught)
-                                self.scroll_to = ((self.scroll + w / 2) / w).clamp(0, PAGES as i32 - 1) * w;
+                                self.scroll_to = ((self.scroll + w / 2) / w).clamp(0, self.npages as i32 - 1) * w;
                             }
                         }
                         self.touch = Touch::None;
@@ -1440,8 +1598,10 @@ impl Ui {
                     Phase::Hover => {}
                 }
             }
-            Event::Pointer { window, phase, y, .. } if window == self.menu.0 => {
-                if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
+            Event::Pointer { window, phase, x, y, .. } if window == self.menu.0 => {
+                if let Pop::Overview(sel) = self.pop {
+                    self.overview_touch(phase, x, y, sel);
+                } else if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
                     let i = (y - 12).div_euclid(MENU_ITEM_H);
                     if (0..MENU_ITEMS.len() as i32).contains(&i) && self.menu_enabled(page)[i as usize] {
                         self.menu_action(page, i as usize);
@@ -1472,6 +1632,189 @@ impl Ui {
         let _ = w;
     }
 
+    // ---- the pinch and the overview of the pages
+
+    /// A finger's place on the screen, from the place in the window it went down on (`None` for a window that is not part of the home screen).
+    fn to_screen(&self, window: u8, x: i32, y: i32) -> Option<(i32, i32)> {
+        let (w, h) = self.size;
+        if window == self.wall.0 || (window == self.menu.0 && matches!(self.pop, Pop::Overview(_))) {
+            Some((x, y))
+        } else if window == self.dock.0 {
+            Some((x, y + self.dock_rect().1))
+        } else if self.pages.iter().any(|p| p.0 == window) {
+            Some((x, y + page_band(w, h).0 + self.bar_h))
+        } else {
+            self.cards.iter().find(|c| c.1 .0 == window).map(|c| (x + c.2.x, y + c.2.y))
+        }
+    }
+
+    /// Two fingers make a pinch when nothing else has them: no drawer, no menu or folder, nothing in the hand.
+    fn can_pinch(&self) -> bool {
+        self.open == 0 && self.open_to == 0 && !self.swallow && self.drag.is_none() && self.cdrag.is_none() && matches!(self.pop, Pop::None | Pop::Overview(_)) && !matches!(self.touch, Touch::Drawer { .. })
+    }
+
+    /// Two fingers that came down at least a fifth of the screen's width apart and have come closer (to seven tenths of that) show every page; in the overview, two that move apart
+    /// (to 1.4 times, and at least a third of the width) close it. What the first finger was doing (a swipe, a press) stops, and the pages go to the nearest one.
+    fn check_pinch(&mut self) {
+        let (Some(s), Some(a), Some(_), false) = (self.second, self.fpos, self.finger, self.pinched) else { return };
+        if !self.can_pinch() {
+            return;
+        }
+        let w = self.size.0 as i64;
+        let d = dist2(a, s.at);
+        let overview = matches!(self.pop, Pop::Overview(_));
+        let go = if overview { d * 100 > s.d0 * 196 && d > w * w / 9 } else { s.d0 >= w * w / 25 && d * 100 < s.d0 * 49 };
+        if !go {
+            return;
+        }
+        self.pinched = true;
+        self.hold = None;
+        self.pending = None;
+        if let Some((pp, _)) = self.pressed.take() {
+            self.draw_page(pp);
+        }
+        self.touch = Touch::None;
+        self.ov_down = None;
+        let wi = self.size.0.max(1);
+        self.scroll_to = ((self.scroll + wi / 2) / wi).clamp(0, self.npages as i32 - 1) * wi;
+        println!("[home] pinch: {} px apart at first, {} px now", isqrt(s.d0), isqrt(d));
+        if overview {
+            self.close_overview();
+        } else {
+            self.open_overview();
+        }
+    }
+
+    /// Every page at once: the pages, the cards and the dock are hidden, and the menu's window covers the screen with the pages made small and the two buttons.
+    fn open_overview(&mut self) {
+        let w = self.size.0;
+        let sel = self.page_now();
+        self.close_pop();
+        self.scroll = sel as i32 * w;
+        self.scroll_to = self.scroll;
+        for k in 0..self.slides.len() {
+            let win = self.slides[k].1;
+            let _ = self.win.shift_page(win, None);
+            let _ = self.win.set_rect(win, 0, 0, 0, 0);
+        }
+        self.sent_cx = Vec::new();
+        self.slid = false;
+        self.placed = true;
+        let _ = self.win.set_rect(self.dock, 0, 0, 0, 0);
+        self.pop = Pop::Overview(sel);
+        self.draw_overview();
+        println!("[home] overview of {} pages", self.npages);
+    }
+
+    fn draw_overview(&mut self) {
+        let Pop::Overview(sel) = self.pop else { return };
+        let (w, h) = self.size;
+        let (thumbs, add, del) = overview_rects(self.npages, w, h, self.bar_h);
+        let _ = self.win.set_rect(self.menu, 0, 0, w as u32, h as u32);
+        let _ = self.win.set_glass(self.menu, 0, (add.x, add.y, add.w, add.h), button_glass(add));
+        let _ = self.win.set_glass(self.menu, 1, (del.x, del.y, del.w, del.h), button_glass(del));
+        let mut l = CommandList::new();
+        // (a page made small: a faint pane the size of the screen, its cards fainter panes, its icons small squares; the chosen one is lighter and has a bar under it)
+        for (p, t) in thumbs.iter().enumerate() {
+            let map = |r: Rect| Rect::new(t.x + r.x * t.w / w, t.y + r.y * t.h / h, (r.w * t.w / w).max(1), (r.h * t.h / h).max(1));
+            let _ = l.fill_round(*t, t.w / 10, 0xFFFFFF, if p == sel { 64 } else { 26 });
+            for c in self.card_rects(p) {
+                let m = map(Rect::new(c.x, c.y + self.bar_h, c.w, c.h));
+                let _ = l.fill_round(m, m.h / 6, 0xFFFFFF, 90);
+            }
+            if let Some(g) = self.grid_on_screen(p) {
+                let (_, _, s) = cell_geometry(g);
+                for i in 0..SLOTS {
+                    let Some(item) = self.slots[p][i] else { continue };
+                    let f = slot_rect(g, i);
+                    item_icon(&mut l, map(Rect::new(f.x, f.y, s, s)), item, &self.folders);
+                }
+            }
+            if p == sel {
+                let _ = l.fill_round(Rect::new(t.x + t.w * 3 / 8, t.bottom() + 16, t.w / 4, 8), 4, 0xFFFFFF, 230);
+            }
+        }
+        for (r, text, on) in [(add, "Add page", self.npages < MAX_PAGES), (del, "Delete page", self.npages > 1)] {
+            // (a faint light inside the glass: the buttons lie over the dark lake, where the glass alone hardly shows)
+            let _ = l.fill_round(r, r.h / 3, 0xFFFFFF, if on { 34 } else { 14 });
+            let _ = l.label(r.x + r.w / 2 - text.len() as i32 * 7, r.y + r.h / 2 - 18, FaceId::Title, 0xFFFFFF, if on { 255 } else { 110 }, text);
+        }
+        let _ = self.win.draw(self.menu, &l, false);
+    }
+
+    /// The overview closes on the chosen page: everything is placed again (there may be pages more or fewer).
+    fn close_overview(&mut self) {
+        let Pop::Overview(sel) = self.pop else { return };
+        self.close_pop();
+        self.ov_down = None;
+        self.scroll = sel.min(self.npages - 1) as i32 * self.size.0;
+        self.scroll_to = self.scroll;
+        self.layout();
+    }
+
+    /// A tap in the overview: a button, a page (chosen, or shown if it is chosen already), or the space round them (the chosen page is shown).
+    fn overview_touch(&mut self, phase: Phase, x: i32, y: i32, sel: usize) {
+        match phase {
+            Phase::Down => self.ov_down = Some((x, y)),
+            Phase::Up => {
+                let Some((x0, y0)) = self.ov_down.take() else { return };
+                if (x - x0).abs() > SLOP || (y - y0).abs() > SLOP {
+                    return;
+                }
+                let (w, h) = self.size;
+                let (thumbs, add, del) = overview_rects(self.npages, w, h, self.bar_h);
+                if add.contains(x, y) {
+                    if self.npages < MAX_PAGES {
+                        // (a new page at the end, with an icon grid and nothing on it, chosen)
+                        let p = self.npages;
+                        self.slots[p] = [None; SLOTS];
+                        self.card_ids[p].clear();
+                        self.page_grid[p] = true;
+                        self.npages += 1;
+                        self.pop = Pop::Overview(p);
+                        self.save();
+                        self.draw_overview();
+                    }
+                } else if del.contains(x, y) {
+                    if self.npages > 1 {
+                        self.delete_page(sel);
+                        self.pop = Pop::Overview(sel.min(self.npages - 1));
+                        self.save();
+                        self.draw_overview();
+                    }
+                } else if let Some(p) = thumbs.iter().position(|t| t.contains(x, y)) {
+                    if p == sel {
+                        self.close_overview();
+                    } else {
+                        self.pop = Pop::Overview(p);
+                        self.draw_overview();
+                    }
+                } else {
+                    self.close_overview();
+                }
+            }
+            Phase::Cancel => self.ov_down = None,
+            _ => {}
+        }
+    }
+
+    /// Page `p` goes, and what was on it (its icons and folders, which stay in the drawer, and its cards, which the layout menu's reset brings back); the pages after it move up one.
+    fn delete_page(&mut self, p: usize) {
+        if self.npages <= 1 || p >= self.npages {
+            return;
+        }
+        for q in p..self.npages - 1 {
+            self.slots[q] = self.slots[q + 1];
+            self.page_grid[q] = self.page_grid[q + 1];
+        }
+        self.card_ids.remove(p);
+        self.card_ids.push(Vec::new());
+        let last = self.npages - 1;
+        self.slots[last] = [None; SLOTS];
+        self.page_grid[last] = true;
+        self.npages -= 1;
+    }
+
     /// The finger lifted: the drawer goes on the way it was being taken (up opens it, down closes it); a touch that did not move leaves it as it was.
     fn settle_drawer(&mut self) {
         if let Touch::Drawer { open0, moved, .. } = self.touch {
@@ -1489,8 +1832,8 @@ fn setup() -> Option<(Windows, Ui)> {
     let wall = win.create(Kind::Wallpaper, (0, 0), None).ok()?;
     let mut made: Vec<Window> = Vec::new();
     let mut ok = true;
-    let ncards: usize = PAGES;
-    for _ in 0..PAGES + 1 + ncards {
+    // (an icon strip and a card window for each page there can be, and the dock)
+    for _ in 0..2 * MAX_PAGES + 1 {
         match win.create(Kind::Home, (sw / 2, sh / 3), None) {
             Ok(w) => made.push(w),
             Err(_) => ok = false,
@@ -1517,20 +1860,20 @@ fn setup() -> Option<(Windows, Ui)> {
     let _ = win.set_rect(drawer, 0, 0, 0, 0);
     let _ = win.set_title(wall, "Wallpaper");
     let _ = win.set_title(drawer, "App drawer");
-    let pages = [made[0], made[1], made[2]];
-    let mut cards = Vec::new();
-    for p in 0..PAGES {
-        {
-            let win = made[PAGES + 1 + cards.len()];
-            cards.push((p, win, Rect::default()));
-        }
-    }
+    let pages: [Window; MAX_PAGES] = core::array::from_fn(|p| made[p]);
+    let cards = (0..MAX_PAGES).map(|p| (p, made[MAX_PAGES + 1 + p], Rect::default())).collect();
     let mut ui = Ui {
         win,
         wall,
         pages,
+        npages: FIRST_PAGES,
+        page_grid: default_grids(),
+        second: None,
+        pinched: false,
+        fpos: None,
+        ov_down: None,
         cards,
-        dock: made[3],
+        dock: made[MAX_PAGES],
         drawer,
         menu,
         dragw,
