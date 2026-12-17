@@ -1273,6 +1273,13 @@ impl Ui {
                         }
                     }
                     Phase::Move if self.touch == Touch::Drag => self.drag_move(sx, sy),
+                    Phase::Move if matches!(self.touch, Touch::Drawer { .. }) => {
+                        if let Touch::Drawer { y0, open0, .. } = self.touch {
+                            self.open = (open0 + y0 - sy).clamp(0, self.open_max());
+                            self.place_drawer();
+                        }
+                    }
+                    Phase::Up | Phase::Cancel if matches!(self.touch, Touch::Drawer { .. }) => self.settle_drawer(),
                     Phase::Move => {
                         if let Touch::Page { x0, y0, scroll0, sideways, p: tp } = self.touch {
                             let (dx, dy) = (sx - x0, sy - y0);
@@ -1289,6 +1296,18 @@ impl Ui {
                             } else if side.is_none() && dy.abs() > SLOP {
                                 side = Some(false);
                                 self.pending = None;
+                                // (a swipe up that starts in the lower half of the screen pulls the app drawer up)
+                                if dy < 0 && y0 > h / 2 && self.drag.is_none() && self.cdrag.is_none() {
+                                    if let Some((pp, _)) = self.pressed.take() {
+                                        self.draw_page(pp);
+                                    }
+                                    self.hold = None;
+                                    self.touch = Touch::Drawer { y0, open0: self.open, moved: true };
+                                    self.open_to = self.open;
+                                    self.open = (self.open + y0 - sy).clamp(0, self.open_max());
+                                    self.place_drawer();
+                                    return;
+                                }
                             }
                             self.touch = Touch::Page { x0, y0, scroll0, sideways: side, p: tp };
                             if side == Some(true) {

@@ -644,6 +644,11 @@ impl Os {
         if self.service.needs_frame() {
             self.render_frame();
             busy = true;
+        } else if now_ms().saturating_sub(self.idle_since) > 400 && self.service.wants_prebuild() {
+            // (nothing happens: a hidden drawer's pictures are made now, so pulling it does not wait for them)
+            self.service.prebuild();
+            self.render_frame();
+            busy = true;
         }
         if self.rec_on && self.rec_end != 0 && now_ms() >= self.rec_end {
             self.rec_on = false;

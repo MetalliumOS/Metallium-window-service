@@ -327,6 +327,12 @@ pub struct WindowService<P: Pages> {
     layer_gen: u64,
     /// The layer picture the machine holds: which window, at which generation, over which rectangle.
     layer_cache: Option<(u32, u64, Rect)>,
+    /// The same for the layer that slides (its pictures are in their own slots: a shade and a drawer keep theirs side by side).
+    slide_cache: Option<(u32, u64, Rect)>,
+    /// The next compose makes a hidden sliding layer's pictures (asked by the machine while nothing happens: the pull that shows it then does not wait).
+    prebuild: bool,
+    /// `layer_gen` when that was last tried (not again until something changes).
+    prebuilt_gen: u64,
     /// What the machine is to copy from the layer picture onto the screen after this compose (the part of it the window shows).
     layer_draws: Vec<LayerDraw>,
     /// Rectangles of the screen the machine copies from the composed picture over the kept pictures it drew (what lies outside the rounded shapes of a slid page's panes).
@@ -433,6 +439,9 @@ impl<P: Pages> WindowService<P> {
             base: Vec::new(),
             layer_gen: 0,
             layer_cache: None,
+            slide_cache: None,
+            prebuild: false,
+            prebuilt_gen: u64::MAX,
             layer_draws: Vec::new(),
             restores: Vec::new(),
             layer_shown: None,
@@ -473,6 +482,7 @@ impl<P: Pages> WindowService<P> {
     pub fn damage_all(&mut self) {
         self.all_dirty = true;
         self.layer_cache = None;
+        self.slide_cache = None;
     }
 
     pub fn pages(&mut self) -> &mut P {
@@ -763,6 +773,7 @@ impl<P: Pages> WindowService<P> {
                 self.wins[wi].layer_rect = if lw > 0 && lh > 0 { Some(rect_of(x, y, lw as i32, lh as i32)) } else { None };
                 self.layer_gen += 1;
                 self.layer_cache = None;
+                self.slide_cache = None;
                 let area = self.wins[wi].rect;
                 self.damage_hi.add(area);
                 [0, 0, 0]
@@ -898,7 +909,8 @@ impl<P: Pages> WindowService<P> {
         // (the kept layer picture is old when this window is the layer's or lies where the picture is: a status bar's clock drawn above a drawer's card does not make it again)
         let r = self.wins[wi].rect;
         let id = self.wins[wi].id;
-        if self.layer_cache.is_none_or(|(lid, _, l)| lid == id || r.overlaps(&l) || r.is_empty()) {
+        let kept = [self.layer_cache, self.slide_cache];
+        if kept.iter().all(|k| k.is_none()) || kept.iter().flatten().any(|&(lid, _, l)| lid == id || r.overlaps(&l) || r.is_empty()) {
             self.layer_gen += 1;
         }
         let win = &mut self.wins[wi];
@@ -1174,7 +1186,7 @@ impl<P: Pages> WindowService<P> {
     // ---- composing ----
 
     pub fn needs_frame(&self) -> bool {
-        self.all_dirty || self.pager_dirty || !self.damage.rects.is_empty() || !self.damage_hi.rects.is_empty() || self.wins.iter().any(|w| w.frame_wanted)
+        self.all_dirty || self.prebuild || self.pager_dirty || !self.damage.rects.is_empty() || !self.damage_hi.rects.is_empty() || self.wins.iter().any(|w| w.frame_wanted)
     }
 
     /// Draw what changed into `buf` (the screen's pixels, `stride` words a row, `screen()` pixels in size). Returns the rectangle to present, if anything was drawn.
@@ -1252,8 +1264,9 @@ impl<P: Pages> WindowService<P> {
         self.restores.clear();
         let cand = if helper.is_some() && self.layer_fails < 3 { self.layer_candidate(&high, screen) } else { None };
         // (a kept picture is old when what was under it changed, whether the window is shown now or not)
-        let near = cand.map(|c| c.3).or_else(|| self.layer_cache.map(|(_, _, l)| Rect::new(l.x - 256, l.y - 256, l.w + 512, l.h + 512)));
-        if near.is_some_and(|g| todo.iter().any(|r| r.overlaps(&g))) {
+        let pad = |l: Rect| Rect::new(l.x - 256, l.y - 256, l.w + 512, l.h + 512);
+        let near: Vec<Rect> = cand.map(|c| c.3).into_iter().chain(self.layer_cache.map(|(_, _, l)| pad(l))).chain(self.slide_cache.map(|(_, _, l)| pad(l))).collect();
+        if near.iter().any(|g| todo.iter().any(|r| r.overlaps(g))) {
             self.layer_gen += 1;
         }
         // pass 1: what changed under the overlays, into `base`
@@ -1386,16 +1399,13 @@ impl<P: Pages> WindowService<P> {
         let mut dropped = false;
         if let Some((lw, pos, l, g)) = cand {
             let id = self.wins[lw].id;
-            let have = self.layer_cache == Some((id, self.layer_gen, l));
+            let slide = self.wins[lw].layer_slide;
+            let have = if slide { self.slide_cache } else { self.layer_cache } == Some((id, self.layer_gen, l));
             let mut built = have;
             if !have && self.wins[lw].layer_slide {
                 // A layer that slides: (1) the whole screen as it is under the window, blurred and tinted with the window's glass, kept in its own slot; (2) the window's content without its
                 // glass, kept with transparency. Shown, the part of (1) where the card is now goes under (2): the blur is of what is behind the card wherever it is, and nothing is blurred again.
-                for y in 0..sh {
-                    let o = y as usize * stride;
-                    buf[o..o + sw as usize].copy_from_slice(&base[o..o + sw as usize]);
-                }
-                self.compose_rect(buf, stride, screen, &high[..pos], &mut helper);
+                // (2) is kept first: a picture of another size makes the machine drop the others, and (1) is always the screen's size.
                 let glass = self.wins[lw].glass.iter().flatten().next().map(|(_, s)| *s).unwrap_or_default();
                 let g = Glass {
                     radius: 0,
@@ -1408,18 +1418,8 @@ impl<P: Pages> WindowService<P> {
                     specular: 0,
                     clarity: 0,
                 };
-                let helped = helper.as_deref_mut().is_some_and(|h| h.pane(buf, stride, (0, 0, sw, sh), &g));
-                if !helped {
-                    metallium_glass::apply(buf, stride, sw as usize, sh as usize, 0, 0, sw, sh, &g, &mut self.scratch);
-                }
-                let mut ok = helper.as_deref_mut().is_some_and(|h| {
-                    let ok = h.layer_capture(buf, stride, (0, 0, sw, sh), metallium_window_proto::BLUR_SLOT);
-                    if h.layers_dropped() {
-                        dropped = true;
-                    }
-                    ok
-                });
-                if ok {
+                let mut ok_c = false;
+                {
                     let saved = (self.wins[lw].rect, self.wins[lw].glass);
                     self.wins[lw].rect = l;
                     self.wins[lw].glass = [None; MAX_GLASS];
@@ -1445,21 +1445,39 @@ impl<P: Pages> WindowService<P> {
                         }
                     }
                     (self.wins[lw].rect, self.wins[lw].glass) = saved;
-                    ok = helper.as_deref_mut().is_some_and(|h| {
-                        let ok = h.layer_capture(buf, stride, (l.x, l.y, l.w, l.h), metallium_window_proto::OVERLAY_SLOT);
+                    ok_c = helper.as_deref_mut().is_some_and(|h| {
+                        let ok = h.layer_capture(buf, stride, (l.x, l.y, l.w, l.h), metallium_window_proto::SLIDE_SLOT);
                         if h.layers_dropped() {
                             dropped = true;
                         }
                         ok
                     });
                 }
+                // (then the blurred screen: the picture of another size above made the machine drop the others, this one is always the screen's size)
+                for y in 0..sh {
+                    let o = y as usize * stride;
+                    buf[o..o + sw as usize].copy_from_slice(&base[o..o + sw as usize]);
+                }
+                self.compose_rect(buf, stride, screen, &high[..pos], &mut helper);
+                let helped = helper.as_deref_mut().is_some_and(|h| h.pane(buf, stride, (0, 0, sw, sh), &g));
+                if !helped {
+                    metallium_glass::apply(buf, stride, sw as usize, sh as usize, 0, 0, sw, sh, &g, &mut self.scratch);
+                }
+                let ok_b = helper.as_deref_mut().is_some_and(|h| {
+                    let ok = h.layer_capture(buf, stride, (0, 0, sw, sh), metallium_window_proto::BLUR_SLOT);
+                    if h.layers_dropped() {
+                        dropped = true;
+                    }
+                    ok
+                });
+                let ok = ok_c && ok_b;
                 redo.push(screen);
                 built = ok;
                 if ok {
-                    self.layer_cache = Some((id, self.layer_gen, l));
+                    self.slide_cache = Some((id, self.layer_gen, l));
                     self.layer_fails = 0;
                 } else {
-                    self.layer_cache = None;
+                    self.slide_cache = None;
                     self.layer_fails += 1;
                 }
             } else if !have {
@@ -1494,12 +1512,12 @@ impl<P: Pages> WindowService<P> {
                 layer_on = true;
                 high_draw.retain(|&i| i != lw);
                 let wr = self.wins[lw].rect;
-                let slide = self.wins[lw].layer_slide;
                 let v = if slide { wr.intersect(&screen) } else { wr.intersect(&l) };
                 if !v.is_empty() {
                     let (sx, sy) = if slide { (v.x - wr.x, v.y - wr.y) } else { (v.x - l.x, v.y - l.y) };
                     let under = if slide { Some(metallium_window_proto::BLUR_SLOT) } else { None };
-                    self.layer_draws.push(LayerDraw { slot: metallium_window_proto::OVERLAY_SLOT, dst: v, sx, sy, blend: false, under });
+                    let slot = if slide { metallium_window_proto::SLIDE_SLOT } else { metallium_window_proto::OVERLAY_SLOT };
+                    self.layer_draws.push(LayerDraw { slot, dst: v, sx, sy, blend: false, under });
                 }
                 self.layer_shown = Some(v);
                 if slide && !v.is_empty() && self.wins[lw].layer_round > 0 {
@@ -1519,7 +1537,11 @@ impl<P: Pages> WindowService<P> {
         if pages_dropped || dropped {
             // (keeping a picture of another size made the machine drop the others: they are made again when needed)
             self.page_cache = [None; metallium_window_proto::PAGE_SLOTS as usize];
-            if pages_dropped {
+            // (and the other layer's: what was dropped is all but the picture just kept)
+            if pages_dropped || cand.is_some_and(|c| !self.wins[c.0].layer_slide) {
+                self.slide_cache = None;
+            }
+            if pages_dropped || cand.is_some_and(|c| self.wins[c.0].layer_slide) {
                 self.layer_cache = None;
             }
         }
@@ -1528,9 +1550,8 @@ impl<P: Pages> WindowService<P> {
             if let Some(v) = self.layer_shown.take() {
                 redo.push(v);
             }
-            if let Some(lw) = high.iter().copied().find(|&i| self.wins[i].layer) {
-                let w = self.wins[lw].rect;
-                redo.push(w);
+            for lw in high.iter().copied().filter(|&i| self.wins[i].layer) {
+                redo.push(self.wins[lw].rect);
             }
         }
         // pass 2: the overlays, over a copy of `base`, wherever the layers under them changed or they did
@@ -1547,6 +1568,7 @@ impl<P: Pages> WindowService<P> {
             drawn = Some(drawn.map_or(r, |d| d.union(&r)));
         }
         self.base = base;
+        self.prebuild = false;
         self.stats.frames += drawn.is_some() as u32;
         // the frames that were asked about are on their way to the screen
         let mut told: Vec<(u32, u8)> = Vec::new();
@@ -1563,14 +1585,18 @@ impl<P: Pages> WindowService<P> {
     /// The layer window that can be kept this time, if any: its index, its place in `high`, the rectangle of its whole picture, and that grown by what its glass reads.
     /// None when no overlay is a layer, it has no glass or picture, or a window above it covers some of it (then it is composed as any other).
     fn layer_candidate(&self, high: &[usize], screen: Rect) -> Option<(usize, usize, Rect, Rect)> {
-        let pos = high.iter().position(|&i| self.wins[i].layer && !self.wins[i].rect.is_empty())?;
+        // (the topmost layer window that nothing above it covers: a shade pulled over a drawer is kept, and the drawer under it is drawn the ordinary way)
+        (0..high.len()).rev().filter(|&p| self.wins[high[p]].layer && (!self.wins[high[p]].rect.is_empty() || self.hidden_slide(high[p]))).find_map(|p| self.layer_candidate_at(high, p, screen))
+    }
+
+    fn layer_candidate_at(&self, high: &[usize], pos: usize, screen: Rect) -> Option<(usize, usize, Rect, Rect)> {
         let w = &self.wins[high[pos]];
         let (gr, g) = w.glass.iter().flatten().next()?;
         w.frame.as_ref()?;
         let origin = w.origin();
         let l = w.layer_rect.unwrap_or(Rect::new(origin.0, origin.1, gr.x + gr.w, gr.y + gr.h)).intersect(&screen);
         // (a window with no size shows nothing: its picture is kept as it is, and not made)
-        if l.is_empty() || w.rect.is_empty() || l.w * l.h > 2_700_000 {
+        if l.is_empty() || (w.rect.is_empty() && !self.hidden_slide(high[pos])) || l.w * l.h > 2_700_000 {
             return None;
         }
         if high[pos + 1..].iter().any(|&i| self.wins[i].rect.overlaps(&l)) {
@@ -1578,6 +1604,29 @@ impl<P: Pages> WindowService<P> {
         }
         let pad = 3 * (g.blur as i32).min(metallium_glass::MAX_BLUR) + (g.refract as i32).abs() + 2;
         Some((high[pos], pos, l, Rect::new(l.x - pad, l.y - pad, l.w + 2 * pad, l.h + 2 * pad).intersect(&screen)))
+    }
+
+    /// A sliding layer window that is hidden now and whose pictures are being made while nothing happens.
+    fn hidden_slide(&self, i: usize) -> bool {
+        let w = &self.wins[i];
+        self.prebuild && w.layer_slide && w.layer_rect.is_some() && w.rect.is_empty()
+    }
+
+    /// Whether a hidden sliding layer's pictures are old (the machine asks while nothing happens, then calls [`prebuild`](Self::prebuild)).
+    pub fn wants_prebuild(&self) -> bool {
+        if self.layer_fails >= 3 || self.prebuilt_gen == self.layer_gen {
+            return false;
+        }
+        let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
+        self.wins.iter().any(|w| {
+            w.layer && w.layer_slide && w.rect.is_empty() && w.frame.is_some() && w.glass.iter().any(|g| g.is_some()) && w.layer_rect.is_some_and(|l| self.slide_cache != Some((w.id, self.layer_gen, l.intersect(&screen))))
+        })
+    }
+
+    /// Make a hidden sliding layer's pictures on the next compose.
+    pub fn prebuild(&mut self) {
+        self.prebuild = true;
+        self.prebuilt_gen = self.layer_gen;
     }
 
     /// What the machine is to copy from the kept layer picture onto the screen now (after it copied what `compose` drew): rectangles of the screen.
@@ -1600,6 +1649,7 @@ impl<P: Pages> WindowService<P> {
         self.layer_fails = 3;
         self.page_fails = 3;
         self.layer_cache = None;
+        self.slide_cache = None;
         self.page_cache = [None; metallium_window_proto::PAGE_SLOTS as usize];
         self.all_dirty = true;
     }
