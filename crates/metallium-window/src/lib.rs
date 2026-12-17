@@ -179,6 +179,12 @@ impl Connection {
         check(t.call([word0(op::SET_LAYER, w.0, 1 | (radius as u64) << 8), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
     }
 
+    /// A kept picture that *slides*: `rect` is where the picture is made, the window's rectangle is where it is shown (the picture's top left at the window's top left, cut at the screen's edge),
+    /// and `radius` rounds the corners of the window's rectangle (see `op::SET_LAYER`).
+    pub fn set_layer_slide(&mut self, t: &mut dyn Transport, w: Window, rect: (i32, i32, u32, u32), radius: u8) -> Result<(), Error> {
+        check(t.call([word0(op::SET_LAYER, w.0, 1 | (radius as u64) << 8 | 1 << 16), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
+    }
+
     /// Make the `Home` window `w` page `slot` of the launcher's pager, its home rectangle `rect` (see `op::SET_PAGE`).
     pub fn set_page(&mut self, t: &mut dyn Transport, w: Window, slot: u8, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
         check(t.call([word0(op::SET_PAGE, w.0, slot as u64 | 1 << 8), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())

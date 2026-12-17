@@ -138,6 +138,9 @@ impl Windows {
     pub fn set_layer_rect_round(&self, w: Window, rect: (i32, i32, u32, u32), radius: u8) -> Result<(), Error> {
         self.with(|c, t| c.set_layer_rect_round(t, w, rect, radius))
     }
+    pub fn set_layer_slide(&self, w: Window, rect: (i32, i32, u32, u32), radius: u8) -> Result<(), Error> {
+        self.with(|c, t| c.set_layer_slide(t, w, rect, radius))
+    }
     pub fn set_layer_rect(&self, w: Window, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
         self.with(|c, t| c.set_layer_rect(t, w, rect))
     }

@@ -290,34 +290,32 @@ fn card_group(cards: &[Rect]) -> Option<(Rect, Vec<Rect>)> {
     Some((bbox, cards.iter().map(|c| Rect::new(c.x - bbox.x, c.y - bbox.y, c.w, c.h)).collect()))
 }
 
-/// The dock: the page dots above, the pill with four icons.
-fn dock_list(w: i32, h: i32, pressed: Option<usize>, page: usize) -> CommandList {
+/// The page dots: the strip at the bottom of the screen (also where the app drawer is pulled up from).
+fn dock_list(w: i32, h: i32, page: usize) -> CommandList {
     let mut l = CommandList::new();
     for i in 0..PAGES {
         let cx = w / 2 + (i as i32 - (PAGES as i32 - 1) / 2) * 36;
         let on = i == page;
         let r = if on { 9 } else { 6 };
-        let _ = l.fill_round(Rect::new(cx - r, DOTS / 2 - r, 2 * r, 2 * r), r, 0xFFFFFF, if on { 255 } else { 120 });
-    }
-    let colors = [0x2EC4B6, 0xFFB703, 0xFB5607, 0x8338EC];
-    let ph = h - DOTS;
-    let s = ph * 6 / 10;
-    for (i, c) in colors.iter().enumerate() {
-        let cx = w * (2 * i as i32 + 1) / 8;
-        let r = if pressed == Some(i) { s / 2 - 6 } else { s / 2 };
-        // (a circle is a rounded square with the biggest radius: that fill is several times faster than a disc, and the dock is drawn again whenever a page slides near it)
-        let _ = l.fill_round(Rect::new(cx - r, DOTS + ph / 2 - r, 2 * r, 2 * r), r, *c, 255);
+        let _ = l.fill_round(Rect::new(cx - r, h - DOTS - r, 2 * r, 2 * r), r, 0xFFFFFF, if on { 255 } else { 120 });
     }
     l
 }
 
-/// The drawer's picture, the whole screen (the window shows the part the pull lets through): the title and every app.
-fn drawer_list(w: i32, h: i32, bar_h: i32) -> CommandList {
+/// The drawer's card on the screen when it is all the way up: a gap to the sides, the status bar and the bottom.
+fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
+    let g = w / 22;
+    let top = bar_h + g;
+    Rect::new(g, top, w - 2 * g, h - top - g)
+}
+
+/// The drawer's picture (the card's own coordinates): the title and every app.
+fn drawer_list(cw: i32, ch: i32) -> CommandList {
     let mut l = CommandList::new();
-    let _ = l.label(w / 12, bar_h + 40, FaceId::Display, 0xFFFFFF, 255, "Apps");
-    let cols = if w > h { 8 } else { 4 };
-    let top = bar_h + 150;
-    icons(&mut l, Rect::new(w / 20, top, w * 9 / 10, (h - top - h / 12).min(((ALL_APPS.len() as i32 + cols - 1) / cols) * (w / cols * 6 / 10 + 120))), cols, &ALL_APPS, None);
+    let _ = l.label(cw / 12, 56, FaceId::Display, 0xFFFFFF, 255, "Apps");
+    let cols = if cw > ch { 8 } else { 4 };
+    let top = 150;
+    icons(&mut l, Rect::new(cw / 20, top, cw * 9 / 10, (ch - top - 40).min(((ALL_APPS.len() as i32 + cols - 1) / cols) * (cw / cols * 6 / 10 + 120))), cols, &ALL_APPS, None);
     l
 }
 
@@ -484,7 +482,6 @@ struct Ui {
     pending: Option<(usize, usize, u64)>,
     touch: Touch,
     pressed: Option<(usize, usize)>,
-    dock_pressed: Option<usize>,
     shown_page: usize,
     minute: i64,
 }
@@ -493,8 +490,14 @@ impl Ui {
     /// The dock's window: the dots strip over the pill.
     fn dock_rect(&self) -> (i32, i32, i32, i32) {
         let (w, h) = self.size;
-        let (dw, dh) = (w * 9 / 10, (h / 11).max(120));
-        ((w - dw) / 2, h - dh - h / 40 - DOTS, dw, dh + DOTS)
+        let hh = (h / 14).max(120);
+        (0, h - hh, w, hh)
+    }
+
+    /// How far the drawer is pulled when it is all the way up: from the bottom of the screen to the card's top.
+    fn open_max(&self) -> i32 {
+        let (w, h) = self.size;
+        h - drawer_card(w, h, self.bar_h).y
     }
 
     fn page_now(&self) -> usize {
@@ -507,8 +510,7 @@ impl Ui {
         self.bar_h = (h / 28).max(40);
         let d = self.dock_rect();
         let _ = self.win.set_rect(self.dock, d.0, d.1, d.2 as u32, d.3 as u32);
-        let pill = Rect::new(0, DOTS, d.2, d.3 - DOTS);
-        let _ = self.win.set_glass(self.dock, 0, (pill.x, pill.y, pill.w, pill.h), GlassSpec { radius: (pill.h / 3).min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+        let _ = self.win.clear_glass(self.dock, 0);
         for k in 0..self.cards.len() {
             let (p, win, _) = self.cards[k];
             let Some((bbox, panes)) = card_group(&self.card_rects(p)) else {
@@ -548,10 +550,11 @@ impl Ui {
         }
         self.sent_cx = Vec::new();
         self.placed = false;
-        // the drawer: its picture is the whole screen (kept by the compositor), blurred and tinted; the window shows the lower `open` rows of it
-        let _ = self.win.set_layer_rect(self.drawer, (0, 0, w as u32, h as u32));
-        let g = GlassSpec { radius: 0, blur: 36, tint: 0x0B1020, tint_alpha: 120, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
-        let _ = self.win.set_glass(self.drawer, 0, (0, 0, w, h), g);
+        // the drawer: a card whose picture (kept by the compositor) is made once at its place when it is all the way up, blurred and tinted; while it is pulled the window is that picture, moved
+        let c = drawer_card(w, h, self.bar_h);
+        let _ = self.win.set_layer_slide(self.drawer, (c.x, c.y, c.w as u32, c.h as u32), 56);
+        let g = GlassSpec { radius: 56, blur: 36, tint: 0x0B1020, tint_alpha: 120, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        let _ = self.win.set_glass(self.drawer, 0, (0, 0, c.w, c.h), g);
         self.sent_open = -1;
         self.place_pages();
         self.place_drawer();
@@ -610,13 +613,14 @@ impl Ui {
         if self.open < 8 {
             let _ = self.win.set_rect(self.drawer, 0, 0, 0, 0);
         } else {
-            let _ = self.win.set_rect(self.drawer, 0, h - self.open, w as u32, self.open as u32);
+            let c = drawer_card(w, h, self.bar_h);
+            let _ = self.win.set_rect(self.drawer, c.x, h - self.open, c.w as u32, c.h as u32);
         }
     }
 
     fn draw_dock(&mut self) {
         let d = self.dock_rect();
-        let _ = self.win.draw(self.dock, &dock_list(d.2, d.3, self.dock_pressed, self.shown_page), false);
+        let _ = self.win.draw(self.dock, &dock_list(d.2, d.3, self.shown_page), false);
     }
 
     fn draw_page(&mut self, p: usize) {
@@ -1125,7 +1129,8 @@ impl Ui {
             self.draw_card(k);
         }
         self.draw_dock();
-        let _ = self.win.draw(self.drawer, &drawer_list(w, h, self.bar_h), false);
+        let c = drawer_card(w, h, self.bar_h);
+        let _ = self.win.draw(self.drawer, &drawer_list(c.w, c.h), false);
     }
 
     /// One animation step: the pages and the drawer ease towards where they are going.
@@ -1220,6 +1225,12 @@ impl Ui {
                 if matches!(phase, Phase::Up | Phase::Cancel) {
                     self.swallow = false;
                 }
+                return;
+            }
+            // (a touch outside the drawer card, while the drawer is up, closes it)
+            if phase == Phase::Down && self.open > 8 && window != self.drawer.0 && window != self.dock.0 {
+                self.open_to = 0;
+                self.swallow = true;
                 return;
             }
             if phase == Phase::Down && self.pop != Pop::None && window != self.menu.0 {
@@ -1346,25 +1357,18 @@ impl Ui {
                     }
                 }
             }
-            Event::Pointer { window, phase, x, y, .. } if window == self.dock.0 => {
-                let d = self.dock_rect();
+            Event::Pointer { window, phase, y, .. } if window == self.dock.0 => {
                 match phase {
                     Phase::Down => {
                         self.touch = Touch::Drawer { y0: y, open0: self.open, moved: false };
                         self.open_to = self.open;
-                        let slot = ((x * 4) / d.2.max(1)).clamp(0, 3) as usize;
-                        self.dock_pressed = Some(slot);
-                        self.draw_dock();
                     }
                     Phase::Move => {
                         if let Touch::Drawer { y0, open0, moved } = self.touch {
                             let dy = y0 - y;
                             let moved = moved || dy.abs() > 12;
                             if moved {
-                                if self.dock_pressed.take().is_some() {
-                                    self.draw_dock();
-                                }
-                                self.open = (open0 + dy).clamp(0, h);
+                                self.open = (open0 + dy).clamp(0, self.open_max());
                                 self.place_drawer();
                             }
                             self.touch = Touch::Drawer { y0, open0, moved };
@@ -1372,9 +1376,6 @@ impl Ui {
                     }
                     Phase::Up | Phase::Cancel => {
                         self.settle_drawer();
-                        if self.dock_pressed.take().is_some() {
-                            self.draw_dock();
-                        }
                     }
                     Phase::Hover => {}
                 }
@@ -1388,7 +1389,7 @@ impl Ui {
                     // (the drawer's own coordinates are the screen's, and it moves: the finger's place on the screen is what counts)
                     if let Touch::Drawer { y0, open0, .. } = self.touch {
                         let dy = y0 - y;
-                        self.open = (open0 + dy).clamp(0, h);
+                        self.open = (open0 + dy).clamp(0, self.open_max());
                         self.place_drawer();
                         self.touch = Touch::Drawer { y0, open0, moved: true };
                     }
@@ -1404,7 +1405,7 @@ impl Ui {
     /// The finger lifted: the drawer goes on the way it was being taken (up opens it, down closes it); a touch that did not move leaves it as it was.
     fn settle_drawer(&mut self) {
         if let Touch::Drawer { open0, moved, .. } = self.touch {
-            let h = self.size.1;
+            let h = self.open_max();
             self.open_to = if !moved { open0 } else if self.open > open0 { h } else if self.open < open0 { 0 } else { open0 };
         }
         self.touch = Touch::None;
@@ -1492,7 +1493,6 @@ fn setup() -> Option<(Windows, Ui)> {
         pending: None,
         touch: Touch::None,
         pressed: None,
-        dock_pressed: None,
         shown_page: 0,
         minute: -1,
     };
