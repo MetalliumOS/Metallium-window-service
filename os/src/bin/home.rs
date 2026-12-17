@@ -1,6 +1,6 @@
 //! home: the home screen (the launcher, `role = launcher`) on the window service: the photo wallpaper (an image uploaded to the service), three pages that slide sideways (a clock widget and icons,
-//! glass cards, more icons), a dock with the page dots, and the app drawer that rises from the dock (a kept glass picture the compositor shows more or less of, like the shade). The pages and the dock
-//! are under the apps; the drawer is the launcher's one overlay. The status bar and the shade are `systemui`'s.
+//! glass cards, more icons), the dock (a row of pinned apps at the bottom, with nothing behind them, that stays while the pages slide), and the app drawer, a glass card pulled up from the
+//! lower half of the screen. The pages and the dock are under the apps; the drawer is an overlay. The status bar and the shade are `systemui`'s.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -99,6 +99,11 @@ const COLS: i32 = 4;
 const ROWS: i32 = 2;
 const SLOTS: usize = (COLS * ROWS) as usize;
 const FOLDER_MAX: usize = 9;
+/// The dock's places, and its row in [`Slots`] (after the pages'): a page's grid of which only the first row is used.
+const DOCK_SLOTS: usize = 4;
+const DOCK: usize = PAGES;
+/// The apps pinned to the dock at first: Phone, Messages, Browser, Camera.
+const DOCK_APPS: [u8; DOCK_SLOTS] = [0, 1, 11, 2];
 /// How long a finger stays still before it is a long press (ticks of 10 ms).
 const HOLD_TICKS: u64 = 45;
 /// How far a finger may wander before the touch is a swipe and not a press (pixels: a finger that stays is never quite still).
@@ -111,16 +116,38 @@ fn default_cards() -> Vec<Vec<u8>> {
     Vec::from([Vec::from([0u8]), Vec::from([1u8, 2, 3]), Vec::new()])
 }
 
-type Slots = [[Option<Item>; SLOTS]; PAGES];
+/// The places of each page, then the dock's ([`DOCK`]).
+type Slots = [[Option<Item>; SLOTS]; PAGES + 1];
+
+/// How many places page `p` (or the dock) has.
+fn places(p: usize) -> usize {
+    if p == DOCK {
+        DOCK_SLOTS
+    } else {
+        SLOTS
+    }
+}
 
 fn default_slots() -> Slots {
-    let mut s: Slots = [[None; SLOTS]; PAGES];
-    // (two places on each page are free, for a folder or an icon taken from another page; the apps that are not here are in the drawer)
-    for i in 0..SLOTS - 2 {
-        s[0][i] = Some(Item::App(i as u8));
-        s[2][i] = Some(Item::App((SLOTS + i) as u8));
+    let mut s: Slots = [[None; SLOTS]; PAGES + 1];
+    for (i, a) in DOCK_APPS.iter().enumerate() {
+        s[DOCK][i] = Some(Item::App(*a));
+    }
+    // (the other apps on the first and the third page, two places on each left free, for a folder or an icon taken from another page; all of them are in the drawer too)
+    let rest: Vec<u8> = (0..ALL_APPS.len() as u8).filter(|a| !DOCK_APPS.contains(a)).collect();
+    for (k, a) in rest.iter().enumerate() {
+        let (page, i) = if k < SLOTS - 2 { (0, k) } else { (2, k - (SLOTS - 2)) };
+        if i < SLOTS - 2 {
+            s[page][i] = Some(Item::App(*a));
+        }
     }
     s
+}
+
+/// The dock's grid on the screen: a page's grid at the bottom (the same icons and spacing; only its first row is used, the second would be under the screen's edge).
+fn dock_grid(w: i32, h: i32) -> Rect {
+    let pitch = row_pitch(w);
+    Rect::new(w / 20, h - pitch + pitch / 10, w * 9 / 10, pitch * ROWS)
 }
 
 /// The size of an icon in a grid inside `r`, and the cell's width and height.
@@ -368,11 +395,13 @@ struct Hold {
 enum Hover {
     None,
     Remove,
-    Slot(usize),
+    /// A place of a page or of the dock: (page or [`DOCK`], place).
+    Slot(usize, usize),
 }
 
 #[derive(Clone, Copy)]
 struct Drag {
+    /// Where the icon was taken from (a page or [`DOCK`]).
     page: usize,
     /// The page shown under the finger now (the icon can be carried to another page).
     cur: usize,
@@ -473,11 +502,11 @@ struct Ui {
 }
 
 impl Ui {
-    /// The dock's window: the dots strip over the pill.
+    /// The dock's window: the whole width, from the top of its icons to the bottom of the screen (a swipe up on it pulls the drawer).
     fn dock_rect(&self) -> (i32, i32, i32, i32) {
         let (w, h) = self.size;
-        let hh = (h / 14).max(120);
-        (0, h - hh, w, hh)
+        let y = dock_grid(w, h).y;
+        (0, y, w, h - y)
     }
 
     /// How far the drawer is pulled when it is all the way up: from the bottom of the screen to the card's top.
@@ -604,23 +633,58 @@ impl Ui {
         }
     }
 
+    /// The dock: its icons and their names over the wallpaper, nothing behind them.
     fn draw_dock(&mut self) {
-        // (an invisible strip at the bottom of the screen: the app drawer is pulled up from it)
-        let _ = self.win.draw(self.dock, &CommandList::new(), false);
+        let (w, h) = self.size;
+        let (pressed, hidden, target) = self.marks(DOCK);
+        let g = dock_grid(w, h);
+        let mut l = CommandList::new();
+        slot_icons(&mut l, Rect::new(g.x, 0, g.w, g.h), &self.slots[DOCK], &self.folders, pressed, hidden, target);
+        let _ = self.win.draw(self.dock, &l, false);
+    }
+
+    /// The place of page `p` (or the dock) shown pressed, the one whose icon is in the hand, and the one the icon in the hand is over.
+    fn marks(&self, p: usize) -> (Option<usize>, Option<usize>, Option<usize>) {
+        let pressed = self.pressed.filter(|x| x.0 == p).map(|x| x.1);
+        let hidden = self.drag.filter(|d| d.page == p).map(|d| d.from);
+        let target = self.drag.and_then(|d| match d.hover {
+            Hover::Slot(q, t) if q == p => Some(t),
+            _ => None,
+        });
+        (pressed, hidden, target)
     }
 
     fn draw_page(&mut self, p: usize) {
+        if p == DOCK {
+            self.draw_dock();
+            return;
+        }
         let (w, h) = self.size;
-        let pressed = self.pressed.filter(|x| x.0 == p).map(|x| x.1);
-        let hidden = self.drag.filter(|d| d.page == p).map(|d| d.from);
-        let target = self.drag.filter(|d| d.cur == p).and_then(|d| if let Hover::Slot(t) = d.hover { Some(t) } else { None });
+        let (pressed, hidden, target) = self.marks(p);
         let _ = self.win.draw(self.pages[p], &page_list(p, w, h, self.bar_h, &self.slots[p], &self.folders, pressed, hidden, target), false);
     }
 
-    /// The grid of page `p` in the screen's coordinates.
+    /// The grid of page `p` (or the dock's) in the screen's coordinates.
     fn grid_on_screen(&self, p: usize) -> Option<Rect> {
         let (w, h) = self.size;
+        if p == DOCK {
+            return Some(dock_grid(w, h));
+        }
         page_geometry(p, w, h, self.bar_h).grid.map(|g| Rect::new(g.x, g.y + self.bar_h, g.w, g.h))
+    }
+
+    /// The place of page `p` (or the dock) under (x, y) on the screen.
+    fn slot_hit(&self, p: usize, x: i32, y: i32) -> Option<usize> {
+        self.grid_on_screen(p).and_then(|g| slot_at(g, x, y)).filter(|&i| i < places(p))
+    }
+
+    /// The page to show for `p`: itself, or for the dock the page that is shown now.
+    fn page_for(&self, p: usize) -> usize {
+        if p == DOCK {
+            self.page_now()
+        } else {
+            p
+        }
     }
 
     // ---- long press: the menu, taking icons, folders
@@ -717,7 +781,7 @@ impl Ui {
         let order = core::iter::once(page).chain((0..PAGES).filter(move |&q| q != page));
         for q in order {
             if self.grid_on_screen(q).is_some() {
-                if let Some(i) = self.slots[q].iter().position(|c| c.is_none()) {
+                if let Some(i) = self.slots[q][..places(q)].iter().position(|c| c.is_none()) {
                     return Some((q, i));
                 }
             }
@@ -735,7 +799,7 @@ impl Ui {
                     self.slots[q][i] = Some(Item::Folder(self.folders.len() as u8 - 1));
                     self.draw_page(q);
                     // (the page that has the new folder comes into view)
-                    self.scroll_to = q as i32 * self.size.0;
+                    self.scroll_to = self.page_for(q) as i32 * self.size.0;
                     self.save();
                 }
             }
@@ -765,7 +829,7 @@ impl Ui {
             }
             let Some(g) = self.grid_on_screen(hd.page) else { return };
             let size = slot_rect(g, from).w * 12 / 10;
-            self.drag = Some(Drag { page: hd.page, cur: hd.page, from, item, fx: hd.x0, fy: hd.y0, size, hover: Hover::None });
+            self.drag = Some(Drag { page: hd.page, cur: self.page_for(hd.page), from, item, fx: hd.x0, fy: hd.y0, size, hover: Hover::None });
             self.touch = Touch::Drag;
             let mut l = CommandList::new();
             item_icon(&mut l, Rect::new(size / 24, size / 24, size * 11 / 12, size * 11 / 12), item, &self.folders);
@@ -910,26 +974,31 @@ impl Ui {
         if self.scroll % w == 0 {
             d.cur = self.page_now();
         }
+        // (the dock is there whichever page is shown, also while the pages slide)
+        let over = |q: usize, t: usize| if q == d.page && t == d.from { Hover::None } else { Hover::Slot(q, t) };
         let hover = if fy < rr.bottom() + 40 {
             Hover::Remove
+        } else if let Some(t) = self.slot_hit(DOCK, fx, fy) {
+            over(DOCK, t)
         } else if self.scroll % w != 0 {
             Hover::None
         } else {
-            match self.grid_on_screen(d.cur).and_then(|g| slot_at(g, fx, fy)) {
-                Some(t) if !(d.cur == d.page && t == d.from) => Hover::Slot(t),
-                _ => Hover::None,
-            }
+            self.slot_hit(d.cur, fx, fy).map_or(Hover::None, |t| over(d.cur, t))
         };
         if hover != d.hover || d.cur != old_cur {
             let was_remove = d.hover == Hover::Remove;
+            let mut redraw: Vec<usize> = Vec::from([d.page, d.cur, old_cur]);
+            for h in [d.hover, hover] {
+                if let Hover::Slot(q, _) = h {
+                    redraw.push(q);
+                }
+            }
+            redraw.sort_unstable();
+            redraw.dedup();
             d.hover = hover;
             self.drag = Some(d);
-            self.draw_page(d.page);
-            if d.cur != d.page {
-                self.draw_page(d.cur);
-            }
-            if old_cur != d.cur && old_cur != d.page {
-                self.draw_page(old_cur);
+            for q in redraw {
+                self.draw_page(q);
             }
             if was_remove || hover == Hover::Remove {
                 let _ = self.win.draw(self.menu, &remove_list(rr, hover == Hover::Remove), false);
@@ -950,12 +1019,13 @@ impl Ui {
         let _ = self.win.clear_glass(self.menu, 0);
         let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
         self.edge = None;
-        let (src, dest) = (d.page, d.cur);
+        let src = d.page;
+        let dest = if let Hover::Slot(q, _) = d.hover { q } else { d.cur };
         let mut stay = src;
         if !cancel {
             match d.hover {
                 Hover::Remove => self.slots[src][d.from] = None,
-                Hover::Slot(t) => {
+                Hover::Slot(_, t) => {
                     stay = dest;
                     match (self.slots[dest][t], d.item) {
                         (None, _) => {
@@ -987,12 +1057,16 @@ impl Ui {
             }
             self.save();
         }
-        // (the page it was dropped on stays in view; with no place it was dropped on, the page it came from)
+        // (the page it was dropped on stays in view; with no place it was dropped on, the page it came from; the dock is on every page: the page shown stays)
         let w = self.size.0;
-        self.scroll_to = if cancel || d.hover == Hover::None || d.hover == Hover::Remove { src as i32 * w } else { stay as i32 * w };
+        let show = if cancel || d.hover == Hover::None || d.hover == Hover::Remove { src } else { stay };
+        self.scroll_to = self.page_for(show) as i32 * w;
         self.draw_page(src);
         if dest != src {
             self.draw_page(dest);
+        }
+        if d.cur != src && d.cur != dest {
+            self.draw_page(d.cur);
         }
     }
 
@@ -1000,8 +1074,8 @@ impl Ui {
 
     fn save(&self) {
         let mut t = String::new();
-        for p in 0..PAGES {
-            for i in 0..SLOTS {
+        for p in 0..=DOCK {
+            for i in 0..places(p) {
                 match self.slots[p][i] {
                     Some(Item::App(a)) => t.push_str(&format!("s {p} {i} a{a}\n")),
                     Some(Item::Folder(f)) => t.push_str(&format!("s {p} {i} f{f}\n")),
@@ -1028,7 +1102,8 @@ impl Ui {
 
     fn load(&mut self) {
         let Ok(t) = fs::read_to_string(LAYOUT_PATH) else { return };
-        let mut slots: Slots = [[None; SLOTS]; PAGES];
+        let mut slots: Slots = [[None; SLOTS]; PAGES + 1];
+        let mut dock_seen = false;
         let mut folders: Vec<Folder> = Vec::new();
         let mut seq = 0;
         let mut cards = default_cards();
@@ -1039,9 +1114,10 @@ impl Ui {
             match it.next() {
                 Some("s") => {
                     let (Some(p), Some(i), Some(v)) = (it.next().and_then(|x| x.parse::<usize>().ok()), it.next().and_then(|x| x.parse::<usize>().ok()), it.next()) else { continue };
-                    if p >= PAGES || i >= SLOTS {
+                    if p > DOCK || i >= places(p) {
                         continue;
                     }
+                    dock_seen |= p == DOCK;
                     let n = v.get(1..).and_then(|x| x.parse::<u8>().ok());
                     slots[p][i] = match (v.as_bytes().first(), n) {
                         (Some(b'a'), Some(n)) if (n as usize) < ALL_APPS.len() => Some(Item::App(n)),
@@ -1081,8 +1157,18 @@ impl Ui {
                 _ => {}
             }
         }
+        // (a layout from before the dock: it gets the apps of the first dock that are not on a page)
+        if !dock_seen {
+            let mut k = 0;
+            for a in DOCK_APPS {
+                if !slots.iter().flatten().any(|c| *c == Some(Item::App(a))) {
+                    slots[DOCK][k] = Some(Item::App(a));
+                    k += 1;
+                }
+            }
+        }
         // (a place that names a folder that is not there is empty)
-        for p in 0..PAGES {
+        for p in 0..=DOCK {
             for i in 0..SLOTS {
                 if let Some(Item::Folder(f)) = slots[p][i] {
                     if f as usize >= folders.len() {
@@ -1214,7 +1300,7 @@ impl Ui {
                 return;
             }
             // (a touch outside the drawer card, while the drawer is up, closes it)
-            if phase == Phase::Down && self.open > 8 && window != self.drawer.0 && window != self.dock.0 {
+            if phase == Phase::Down && self.open > 8 && window != self.drawer.0 {
                 self.open_to = 0;
                 self.swallow = true;
                 return;
@@ -1234,11 +1320,14 @@ impl Ui {
                     self.layout();
                 }
             }
-            Event::Pointer { window, phase, x, y, .. } if window == self.wall.0 || self.pages.iter().any(|p| p.0 == window) || self.cards.iter().any(|c| c.1 .0 == window) => {
+            Event::Pointer { window, phase, x, y, .. } if window == self.wall.0 || window == self.dock.0 || self.pages.iter().any(|p| p.0 == window) || self.cards.iter().any(|c| c.1 .0 == window) => {
                 // (the finger's place on the screen: a page's coordinates are where the page is, a card's start at its home place, the wallpaper's are the screen's)
                 let mut y = y;
                 let (p, sx, sy, on_card) = if window == self.wall.0 {
                     (self.page_now(), x, y, true)
+                } else if window == self.dock.0 {
+                    // (the dock's coordinates start at its window's top)
+                    (DOCK, x, y + self.dock_rect().1, false)
                 } else {
                     match self.pages.iter().position(|q| q.0 == window) {
                         Some(p) => {
@@ -1258,11 +1347,10 @@ impl Ui {
                         self.drag_drop(true);
                         self.scroll_to = self.scroll;
                         self.touch = Touch::Page { x0: sx, y0: sy, scroll0: self.scroll, sideways: None, p };
-                        let g = page_geometry(p, w, h, self.bar_h);
                         self.pending = None;
                         self.hold = Some(Hold { x0: sx, y0: sy, t0: ticks(), page: p, slot: None });
-                        if let (Some(gr), false) = (g.grid, on_card) {
-                            if let Some(i) = slot_at(gr, x, y) {
+                        if !on_card {
+                            if let Some(i) = self.slot_hit(p, sx, sy) {
                                 if let Some(hd) = self.hold.as_mut() {
                                     hd.slot = Some(i);
                                 }
@@ -1360,29 +1448,6 @@ impl Ui {
                     } else if y < 0 || y > r.h {
                         self.close_pop();
                     }
-                }
-            }
-            Event::Pointer { window, phase, y, .. } if window == self.dock.0 => {
-                match phase {
-                    Phase::Down => {
-                        self.touch = Touch::Drawer { y0: y, open0: self.open, moved: false };
-                        self.open_to = self.open;
-                    }
-                    Phase::Move => {
-                        if let Touch::Drawer { y0, open0, moved } = self.touch {
-                            let dy = y0 - y;
-                            let moved = moved || dy.abs() > 12;
-                            if moved {
-                                self.open = (open0 + dy).clamp(0, self.open_max());
-                                self.place_drawer();
-                            }
-                            self.touch = Touch::Drawer { y0, open0, moved };
-                        }
-                    }
-                    Phase::Up | Phase::Cancel => {
-                        self.settle_drawer();
-                    }
-                    Phase::Hover => {}
                 }
             }
             Event::Pointer { window, phase, y, .. } if window == self.drawer.0 => match phase {
