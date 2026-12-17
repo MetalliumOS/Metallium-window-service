@@ -138,6 +138,7 @@ struct GpuLink {
 
 impl Transport for GpuLink {
     fn call(&mut self, words: [u64; 3]) -> Option<[u64; 3]> {
+        publish();
         let (st, r) = call(self.gpu, words);
         (st == 0).then_some(r)
     }
@@ -213,6 +214,7 @@ impl GlassHelper for GpuGlass<'_> {
         copy_rect(buf, self.draw, stride as i32, sw, sh, SwRect::new(x, y, w, h));
         let w0 = GPU_LAYER | self.buffer << BUFFER_SHIFT | (slot as u64) << 24;
         let w1 = x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48;
+        publish();
         match call(self.gpu, [w0, w1, 0]) {
             (0, r) if r[0] == 0 => true,
             (0, r) if r[0] == 3 => {
@@ -244,6 +246,7 @@ impl GlassHelper for GpuGlass<'_> {
         let w0 = GPU_GLASS | self.buffer << BUFFER_SHIFT | blur << 16 | (g.radius.clamp(0, 255) as u64) << 24;
         let w1 = x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48;
         let w2 = (g.tint & 0xFF_FFFF) as u64 | (g.tint_alpha.min(255) as u64) << 24 | ((g.refract.clamp(-127, 127) as i8 as u8) as u64) << 32 | (g.edge.clamp(0, 255) as u64) << 40;
+        publish();
         let answer = call(self.gpu, [w0, w1, w2]);
         let t2 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
         match answer {
@@ -325,6 +328,16 @@ pub struct Os {
 }
 
 /// `r` without `c`: up to four rectangles.
+/// The screen's buffers are write-combining memory (nothing of them in the caches; the display driver does no cache maintenance on them): what this CPU wrote may
+/// still be on its way to memory, so it waits for that before the driver or the GPU is asked to read them.
+fn publish() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a barrier only: no operands, no memory or registers changed.
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack))
+    };
+}
+
 fn overlaps(a: &SwRect, b: &SwRect) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h && a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
 }
@@ -815,6 +828,7 @@ impl Os {
                 self.copied_px += (w * h) as u64;
                 let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | (UNDER_SLOT as u64) << 24;
                 let w1 = (w as u64) << 32 | (h as u64) << 48;
+                publish();
                 self.under_ok = matches!(call(self.cfg.gpu, [w0, w1, 0]), (0, r) if r[0] == 0 || r[0] == 3);
                 self.unders += 1;
                 whole = true;
@@ -872,6 +886,7 @@ impl Os {
             }
             also.extend(now_at.iter().copied());
             self.blit_prev[which] = now_at;
+            publish();
             let b0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             for d in &layers {
                 let w1 = d.dst.x as u64 | (d.dst.y as u64) << 16 | (d.dst.w as u64) << 32 | (d.dst.h as u64) << 48;
@@ -903,6 +918,7 @@ impl Os {
             // (the panel only refreshes the rectangles it is told: what the kept pictures cover, what they left and what was repainted round them are in the list as well)
             let changed: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).chain(also).collect();
             let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+            publish();
             let outcome = self.presenter.end_frame(&changed);
             if matches!(outcome, Outcome::Presented) {
                 self.front = f.draw as usize & 1;
