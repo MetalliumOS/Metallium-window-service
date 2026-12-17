@@ -74,6 +74,9 @@ pub mod op {
     pub const SET_PAGE: u8 = 20;
     /// Slide a page: `arg` bit 0 = slid (clear: the page is an ordinary window again), `w1` = how many pixels right of its home rectangle the picture is shown (negative: left; as a 32-bit two's complement).
     pub const SHIFT_PAGE: u8 = 21;
+    /// Show a window scaled (an animation that makes a window smaller or larger without drawing it again): `arg` bit 0 = on, `w1` = a position word and `w2` = a size word naming the
+    /// rectangle of the screen its picture (what it shows when not scaled) is fitted into; its glass panes are scaled with it. A scaled window gets no touches. Bit 0 clear: as before.
+    pub const SET_SCALE: u8 = 22;
     /// From a shell client: ask the lock screen to lock now (it gets the power key's press, as if that had been pressed).
     pub const LOCK: u8 = 18;
     /// From the lock screen client only: is the passphrase (`arg` bytes in the scratch area, at most 128) the logged-in user's? `[0, 0, 0]` yes, `E_LOGIN` no (wrong passphrase, or too many tries in a row: `w1` then = the ticks to wait),

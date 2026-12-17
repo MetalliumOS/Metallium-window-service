@@ -108,6 +108,8 @@ const DOCK: usize = MAX_PAGES;
 const DOCK_APPS: [u8; DOCK_SLOTS] = [0, 1, 11, 2];
 /// How long a finger stays still before it is a long press (ticks of 10 ms).
 const HOLD_TICKS: u64 = 45;
+/// How long the overview takes to open or close (ticks of 10 ms).
+const OV_TICKS: u64 = 28;
 /// How far a finger may wander before the touch is a swipe and not a press (pixels: a finger that stays is never quite still).
 const SLOP: i32 = 24;
 const MENU_ITEM_H: i32 = 120;
@@ -507,6 +509,8 @@ struct Ui {
     /// The first finger's last place on the screen (a second one may make a pinch with it), and where a finger went down in the overview.
     fpos: Option<(i32, i32)>,
     ov_down: Option<(i32, i32)>,
+    /// The overview opening (`true`) or closing, since this tick.
+    ov_anim: Option<(u64, bool)>,
     /// The glass cards, each a window of its own that the machine keeps as a picture while the pages slide: (page, number on the page, window, home place on the screen).
     cards: Vec<(usize, Window, Rect)>,
     /// The cards each page shows (see `default_cards`), and the card in the hand.
@@ -632,6 +636,14 @@ impl Ui {
         let _ = self.win.set_glass(self.drawer, 0, (0, 0, c.w, c.h), g);
         self.sent_open = -1;
         self.place_pages();
+        // (nothing is scaled or has a pane but in the overview; this comes after the windows are placed, so that none shows at its own place for a moment)
+        for p in 0..MAX_PAGES {
+            let _ = self.win.clear_glass(self.pages[p], 0);
+            let _ = self.win.set_scale(self.pages[p], None);
+        }
+        for k in 0..self.cards.len() {
+            let _ = self.win.set_scale(self.cards[k].1, None);
+        }
         self.place_drawer();
         self.draw_all();
     }
@@ -762,6 +774,7 @@ impl Ui {
             let _ = self.win.clear_glass(self.menu, 0);
             let _ = self.win.clear_glass(self.menu, 1);
         }
+        self.ov_anim = None;
     }
 
     fn show_panel(&mut self, r: Rect, radius: i32, list: &CommandList) {
@@ -1306,6 +1319,23 @@ impl Ui {
     /// One animation step: the pages and the drawer ease towards where they are going.
     fn step(&mut self) -> bool {
         let mut moving = false;
+        // (the overview opening or closing: eased, quick at first)
+        if let Some((t0, opening)) = self.ov_anim {
+            let k = (ticks().saturating_sub(t0) * 1000 / OV_TICKS).min(1000) as i64;
+            let u = 1000 - k;
+            let e = (1000 - u * u * u / 1_000_000) as i32;
+            if k >= 1000 {
+                self.ov_anim = None;
+                if opening {
+                    self.place_overview(1000);
+                } else {
+                    self.finish_close();
+                }
+            } else {
+                self.place_overview(if opening { e } else { 1000 - e });
+            }
+            moving = true;
+        }
         if let Some(hd) = self.hold {
             if matches!(self.touch, Touch::Page { sideways: None, .. }) && ticks().saturating_sub(hd.t0) >= HOLD_TICKS {
                 self.hold = None;
@@ -1446,6 +1476,13 @@ impl Ui {
 
     fn event_one(&mut self, e: Event) {
         let (w, h) = self.size;
+        // (in the overview the pages are scaled pictures that get no touches: a touch lands on the wallpaper, or on the buttons' band)
+        if let (Pop::Overview(sel), Event::Pointer { window, phase, x, y, .. }) = (self.pop, e) {
+            if let Some((sx, sy)) = self.to_screen(window, x, y) {
+                self.overview_touch(phase, sx, sy, sel);
+            }
+            return;
+        }
         if let Event::Pointer { window, phase, .. } = e {
             // (a finger that closes the menu or a folder does nothing else; its rest is not a touch of the screen)
             if self.swallow {
@@ -1598,10 +1635,8 @@ impl Ui {
                     Phase::Hover => {}
                 }
             }
-            Event::Pointer { window, phase, x, y, .. } if window == self.menu.0 => {
-                if let Pop::Overview(sel) = self.pop {
-                    self.overview_touch(phase, x, y, sel);
-                } else if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
+            Event::Pointer { window, phase, y, .. } if window == self.menu.0 => {
+                if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
                     let i = (y - 12).div_euclid(MENU_ITEM_H);
                     if (0..MENU_ITEMS.len() as i32).contains(&i) && self.menu_enabled(page)[i as usize] {
                         self.menu_action(page, i as usize);
@@ -1637,8 +1672,10 @@ impl Ui {
     /// A finger's place on the screen, from the place in the window it went down on (`None` for a window that is not part of the home screen).
     fn to_screen(&self, window: u8, x: i32, y: i32) -> Option<(i32, i32)> {
         let (w, h) = self.size;
-        if window == self.wall.0 || (window == self.menu.0 && matches!(self.pop, Pop::Overview(_))) {
+        if window == self.wall.0 {
             Some((x, y))
+        } else if window == self.menu.0 && matches!(self.pop, Pop::Overview(_)) {
+            Some((x, y + overview_rects(self.npages, w, h, self.bar_h).1.y))
         } else if window == self.dock.0 {
             Some((x, y + self.dock_rect().1))
         } else if self.pages.iter().any(|p| p.0 == window) {
@@ -1657,7 +1694,7 @@ impl Ui {
     /// (to 1.4 times, and at least a third of the width) close it. What the first finger was doing (a swipe, a press) stops, and the pages go to the nearest one.
     fn check_pinch(&mut self) {
         let (Some(s), Some(a), Some(_), false) = (self.second, self.fpos, self.finger, self.pinched) else { return };
-        if !self.can_pinch() {
+        if !self.can_pinch() || self.ov_anim.is_some() {
             return;
         }
         let w = self.size.0 as i64;
@@ -1685,77 +1722,171 @@ impl Ui {
         }
     }
 
-    /// Every page at once: the pages, the cards and the dock are hidden, and the menu's window covers the screen with the pages made small and the two buttons.
+    /// Every page at once: the pages' own windows (their icons and cards), made smaller by the compositor, each over a glass pane, with the buttons under them. It opens from the
+    /// page shown, which shrinks into its place while the others come in from the sides (see `step`); nothing is drawn again for that.
     fn open_overview(&mut self) {
         let w = self.size.0;
         let sel = self.page_now();
         self.close_pop();
         self.scroll = sel as i32 * w;
         self.scroll_to = self.scroll;
+        self.pop = Pop::Overview(sel);
+        self.prep_overview();
+        self.place_overview(0);
+        self.ov_anim = Some((ticks(), true));
+        println!("[home] overview of {} pages", self.npages);
+    }
+
+    /// The windows made ready for the overview: every page's icon strip and card window at its home place (as ordinary windows, not slid), the buttons' band, the bar under the
+    /// chosen page.
+    fn prep_overview(&mut self) {
+        let (w, h) = self.size;
+        let (by, bh) = page_band(w, h);
         for k in 0..self.slides.len() {
-            let win = self.slides[k].1;
-            let _ = self.win.shift_page(win, None);
-            let _ = self.win.set_rect(win, 0, 0, 0, 0);
+            let _ = self.win.shift_page(self.slides[k].1, None);
         }
         self.sent_cx = Vec::new();
         self.slid = false;
         self.placed = true;
-        let _ = self.win.set_rect(self.dock, 0, 0, 0, 0);
-        self.pop = Pop::Overview(sel);
-        self.draw_overview();
-        println!("[home] overview of {} pages", self.npages);
+        for p in 0..MAX_PAGES {
+            let win = self.pages[p];
+            if p < self.npages {
+                let _ = self.win.set_rect(win, 0, self.bar_h + by, w as u32, bh as u32);
+                if !self.page_grid[p] {
+                    // (a page without icons: its strip only carries the pane)
+                    let _ = self.win.draw(win, &CommandList::new(), false);
+                }
+            } else {
+                let _ = self.win.set_rect(win, 0, 0, 0, 0);
+                let _ = self.win.set_scale(win, None);
+                let _ = self.win.clear_glass(win, 0);
+            }
+        }
+        for k in 0..self.cards.len() {
+            let (p, win, home) = self.cards[k];
+            if p < self.npages && !home.is_empty() {
+                let _ = self.win.set_rect(win, home.x, home.y, home.w as u32, home.h as u32);
+            } else {
+                let _ = self.win.set_rect(win, 0, 0, 0, 0);
+                let _ = self.win.set_scale(win, None);
+            }
+        }
+        // the buttons' band: the menu's window, which rises from under the screen's edge
+        let (thumbs, add, del) = overview_rects(self.npages, w, h, self.bar_h);
+        let mut l = CommandList::new();
+        for (r, text, on) in [(add, "Add page", self.npages < MAX_PAGES), (del, "Delete page", self.npages > 1)] {
+            let r = Rect::new(r.x, 0, r.w, r.h);
+            // (a faint light inside the glass: the buttons lie over the dark lake, where the glass alone hardly shows)
+            let _ = l.fill_round(r, r.h / 3, 0xFFFFFF, if on { 34 } else { 14 });
+            let _ = l.label(r.x + r.w / 2 - text.len() as i32 * 7, r.h / 2 - 18, FaceId::Title, 0xFFFFFF, if on { 255 } else { 110 }, text);
+        }
+        let _ = self.win.set_glass(self.menu, 0, (add.x, 0, add.w, add.h), button_glass(add));
+        let _ = self.win.set_glass(self.menu, 1, (del.x, 0, del.w, del.h), button_glass(del));
+        let _ = self.win.draw(self.menu, &l, false);
+        // the bar under the chosen page: the landing place's window (no card is in the hand now)
+        let tw = thumbs.first().map_or(w / 4, |t| t.w);
+        let mut b = CommandList::new();
+        let _ = b.fill_round(Rect::new(0, 0, tw / 4, 8), 4, 0xFFFFFF, 230);
+        let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
+        let _ = self.win.draw(self.ghost, &b, false);
     }
 
-    fn draw_overview(&mut self) {
+    /// The overview `t` thousandths of the way from the home screen (0: the page shown at its place, the size of the screen, the pages beside it to its sides, the dock in its place, the
+    /// buttons under the screen's edge) to itself (1000): only windows placed and scaled, and the panes' glass set.
+    fn place_overview(&mut self, t: i32) {
         let Pop::Overview(sel) = self.pop else { return };
         let (w, h) = self.size;
-        let (thumbs, add, del) = overview_rects(self.npages, w, h, self.bar_h);
-        let _ = self.win.set_rect(self.menu, 0, 0, w as u32, h as u32);
-        let _ = self.win.set_glass(self.menu, 0, (add.x, add.y, add.w, add.h), button_glass(add));
-        let _ = self.win.set_glass(self.menu, 1, (del.x, del.y, del.w, del.h), button_glass(del));
-        let mut l = CommandList::new();
-        // (a page made small: a faint pane the size of the screen, its cards fainter panes, its icons small squares; the chosen one is lighter and has a bar under it)
-        for (p, t) in thumbs.iter().enumerate() {
-            let map = |r: Rect| Rect::new(t.x + r.x * t.w / w, t.y + r.y * t.h / h, (r.w * t.w / w).max(1), (r.h * t.h / h).max(1));
-            let _ = l.fill_round(*t, t.w / 10, 0xFFFFFF, if p == sel { 64 } else { 26 });
-            for c in self.card_rects(p) {
-                let m = map(Rect::new(c.x, c.y + self.bar_h, c.w, c.h));
-                let _ = l.fill_round(m, m.h / 6, 0xFFFFFF, 90);
-            }
-            if let Some(g) = self.grid_on_screen(p) {
-                let (_, _, s) = cell_geometry(g);
-                for i in 0..SLOTS {
-                    let Some(item) = self.slots[p][i] else { continue };
-                    let f = slot_rect(g, i);
-                    item_icon(&mut l, map(Rect::new(f.x, f.y, s, s)), item, &self.folders);
+        let lerp = |a: i32, b: i32| a + (b - a) * t / 1000;
+        let (thumbs, add, _) = overview_rects(self.npages, w, h, self.bar_h);
+        let (by, bh) = page_band(w, h);
+        let strip = Rect::new(0, self.bar_h + by, w, bh);
+        for (p, &end) in thumbs.iter().enumerate() {
+            let r = Rect::new(lerp((p as i32 - sel as i32) * w, end.x), lerp(0, end.y), lerp(w, end.w).max(1), lerp(h, end.h).max(1));
+            let map = |q: Rect| Rect::new(r.x + q.x * r.w / w, r.y + q.y * r.h / h, (q.w * r.w / w).max(1), (q.h * r.h / h).max(1));
+            let win = self.pages[p];
+            let s = map(strip);
+            let _ = self.win.set_scale(win, Some((s.x, s.y, s.w as u32, s.h as u32)));
+            // (the page's pane: the screen's size in the strip's coordinates, a frosted glass that comes in as the page shrinks; the chosen one lighter)
+            let pane = GlassSpec { radius: (w / 10).min(255) as u8, blur: lerp(0, 24) as u8, tint: 0xFFFFFF, tint_alpha: lerp(0, if p == sel { 64 } else { 30 }) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+            let _ = self.win.set_glass(win, 0, (0, -strip.y, w, h), pane);
+            for k in 0..self.cards.len() {
+                let (cp, cw, home) = self.cards[k];
+                if cp == p && !home.is_empty() {
+                    let c = map(home);
+                    let _ = self.win.set_scale(cw, Some((c.x, c.y, c.w as u32, c.h as u32)));
                 }
             }
             if p == sel {
-                let _ = l.fill_round(Rect::new(t.x + t.w * 3 / 8, t.bottom() + 16, t.w / 4, 8), 4, 0xFFFFFF, 230);
+                if t >= 1000 {
+                    let _ = self.win.set_rect(self.ghost, end.x + end.w * 3 / 8, end.bottom() + 16, (end.w / 4).max(1) as u32, 8);
+                } else {
+                    let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
+                }
             }
         }
-        for (r, text, on) in [(add, "Add page", self.npages < MAX_PAGES), (del, "Delete page", self.npages > 1)] {
-            // (a faint light inside the glass: the buttons lie over the dark lake, where the glass alone hardly shows)
-            let _ = l.fill_round(r, r.h / 3, 0xFFFFFF, if on { 34 } else { 14 });
-            let _ = l.label(r.x + r.w / 2 - text.len() as i32 * 7, r.y + r.h / 2 - 18, FaceId::Title, 0xFFFFFF, if on { 255 } else { 110 }, text);
+        // (the dock sinks under the screen's edge in the first half, then the buttons rise from under it)
+        let d = self.dock_rect();
+        let early = (2 * t).min(1000);
+        let late = (t - 400).max(0) * 1000 / 600;
+        if early >= 1000 {
+            let _ = self.win.set_rect(self.dock, 0, 0, 0, 0);
+        } else {
+            let _ = self.win.set_rect(self.dock, d.0, d.1 + (h - d.1) * early / 1000, d.2 as u32, d.3 as u32);
         }
-        let _ = self.win.draw(self.menu, &l, false);
+        let _ = self.win.set_rect(self.menu, 0, h + (add.y - h) * late / 1000, w as u32, add.h as u32);
     }
 
-    /// The overview closes on the chosen page: everything is placed again (there may be pages more or fewer).
+    fn draw_overview(&mut self) {
+        self.place_overview(1000);
+    }
+
+    /// A page added or deleted in the overview: the windows hold other pages now; they are placed as at rest, then made ready for the overview again.
+    fn overview_again(&mut self) {
+        self.layout();
+        self.prep_overview();
+        self.place_overview(1000);
+    }
+
+    /// The overview closes on the chosen page: it grows back to the screen's size (see `step`), then everything is placed as it was (there may be pages more or fewer).
     fn close_overview(&mut self) {
+        if !matches!(self.pop, Pop::Overview(_)) || matches!(self.ov_anim, Some((_, false))) {
+            return;
+        }
+        self.ov_down = None;
+        self.ov_anim = Some((ticks(), false));
+    }
+
+    fn finish_close(&mut self) {
         let Pop::Overview(sel) = self.pop else { return };
-        self.close_pop();
         self.ov_down = None;
         self.scroll = sel.min(self.npages - 1) as i32 * self.size.0;
         self.scroll_to = self.scroll;
-        self.layout();
+        // the windows placed as at rest (nothing is drawn again: a page added or deleted was laid out when it was), then the scales taken away: the page shown is where its
+        // scaled picture was, the others have no size by then
+        for p in 0..MAX_PAGES {
+            if p >= self.npages || !self.page_grid[p] {
+                let _ = self.win.set_rect(self.pages[p], 0, 0, 0, 0);
+            }
+        }
+        self.placed = false;
+        self.place_pages();
+        let d = self.dock_rect();
+        let _ = self.win.set_rect(self.dock, d.0, d.1, d.2 as u32, d.3 as u32);
+        for p in 0..MAX_PAGES {
+            let _ = self.win.clear_glass(self.pages[p], 0);
+            let _ = self.win.set_scale(self.pages[p], None);
+        }
+        for k in 0..self.cards.len() {
+            let _ = self.win.set_scale(self.cards[k].1, None);
+        }
+        let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
+        self.close_pop();
     }
 
     /// A tap in the overview: a button, a page (chosen, or shown if it is chosen already), or the space round them (the chosen page is shown).
     fn overview_touch(&mut self, phase: Phase, x: i32, y: i32, sel: usize) {
         match phase {
-            Phase::Down => self.ov_down = Some((x, y)),
+            Phase::Down if self.ov_anim.is_none() => self.ov_down = Some((x, y)),
             Phase::Up => {
                 let Some((x0, y0)) = self.ov_down.take() else { return };
                 if (x - x0).abs() > SLOP || (y - y0).abs() > SLOP {
@@ -1773,14 +1904,14 @@ impl Ui {
                         self.npages += 1;
                         self.pop = Pop::Overview(p);
                         self.save();
-                        self.draw_overview();
+                        self.overview_again();
                     }
                 } else if del.contains(x, y) {
                     if self.npages > 1 {
                         self.delete_page(sel);
                         self.pop = Pop::Overview(sel.min(self.npages - 1));
                         self.save();
-                        self.draw_overview();
+                        self.overview_again();
                     }
                 } else if let Some(p) = thumbs.iter().position(|t| t.contains(x, y)) {
                     if p == sel {
@@ -1872,6 +2003,7 @@ fn setup() -> Option<(Windows, Ui)> {
         pinched: false,
         fpos: None,
         ov_down: None,
+        ov_anim: None,
         cards,
         dock: made[MAX_PAGES],
         drawer,
@@ -1934,8 +2066,9 @@ impl UIAbility for Home {
             ui.draw_all();
             println!("[home] up on the window service");
             loop {
-                let busy = ui.touch != Touch::None || ui.scroll != ui.scroll_to || ui.open != ui.open_to;
-                if let Ok(e) = timeout(if busy { 2 } else { 10 }, win.next_event()).await {
+                let busy = ui.touch != Touch::None || ui.scroll != ui.scroll_to || ui.open != ui.open_to || ui.ov_anim.is_some();
+                // (the overview opening or closing: a step every tick, the finest the clock has)
+                if let Ok(e) = timeout(if ui.ov_anim.is_some() { 1 } else if busy { 2 } else { 10 }, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
                         ui.event(e);

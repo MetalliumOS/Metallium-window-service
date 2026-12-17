@@ -127,6 +127,8 @@ struct Win {
     /// A page of the launcher's pager (see `op::SET_PAGE`): its slot and home rectangle, and how far right of home it is slid (`None`: it is an ordinary window).
     page: Option<(u8, Rect)>,
     page_shift: Option<i32>,
+    /// Shown fitted into this rectangle of the screen (`op::SET_SCALE`).
+    scale: Option<Rect>,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
 }
@@ -533,6 +535,20 @@ impl<P: Pages> WindowService<P> {
                 self.dirty = true;
                 [0, 0, 0]
             }
+            op::SET_SCALE => {
+                self.wins[wi].scale = if arg & 1 != 0 {
+                    let (x, y) = split_pos(w[1]);
+                    let (sw, sh) = split_size(w[2]);
+                    if sw == 0 || sh == 0 {
+                        return [E_INVAL, 0, 0];
+                    }
+                    Some(rect_of(x, y, sw as i32, sh as i32))
+                } else {
+                    None
+                };
+                self.dirty = true;
+                [0, 0, 0]
+            }
             op::FOCUS => {
                 let id = self.wins[wi].id;
                 self.raise_and_focus(id);
@@ -584,6 +600,7 @@ impl<P: Pages> WindowService<P> {
             layer_slide: false,
             page: None,
             page_shift: None,
+            scale: None,
             stamp: self.stamp,
             told: None,
             told_focus: false,
@@ -761,7 +778,7 @@ impl<P: Pages> WindowService<P> {
         if let Some(l) = self.locked() {
             return Some(l);
         }
-        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.rect.contains(x, y)).map(|w| w.id)
+        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && w.rect.contains(x, y)).map(|w| w.id)
     }
 
     fn deliver_pointer(&mut self, win: u32, id: u8, phase: Phase, x: i32, y: i32) {

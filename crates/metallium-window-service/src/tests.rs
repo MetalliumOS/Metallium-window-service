@@ -587,3 +587,42 @@ fn pictures_lost_with_the_gpu_are_made_and_sent_again_to_the_cpu() {
     assert!(t.soft.uploads >= 1);
 }
 
+
+#[test]
+fn a_scaled_window_is_its_picture_fitted_into_the_rectangle_and_gets_no_touches() {
+    let mut t = T::new();
+    t.client(2, true);
+    t.create(2, 0, Kind::Overlay, 100, 80);
+    t.req(2, op::SET_RECT, 0, 0, pos_word(20, 30), size_word(100, 80));
+    let mut l = CommandList::new();
+    // (the left half red, the right half blue)
+    l.fill(DRect::new(0, 0, 50, 80), 0xFF0000).unwrap();
+    l.fill(DRect::new(50, 0, 50, 80), 0x0000FF).unwrap();
+    t.draw(2, 0, &l);
+    t.compose();
+    let uploads = t.soft.uploads;
+    // half the size, its top left at (100, 50)
+    assert_eq!(t.req(2, op::SET_SCALE, 0, 1, pos_word(100, 50), size_word(50, 40))[0], 0);
+    t.compose();
+    assert_eq!(t.soft.uploads, uploads, "scaling draws nothing again");
+    assert_eq!(t.px(110, 60), 0xFF0000);
+    assert_eq!(t.px(140, 80), 0x0000FF);
+    assert_eq!(t.px(155, 60), 0, "nothing right of the rectangle");
+    assert_eq!(t.px(40, 50), 0, "nothing at the window's own place");
+    // a touch where it is not scaled, or where it is shown, reaches nothing
+    t.events(2);
+    t.s.pointer(1, Phase::Down, 40, 50);
+    t.s.pointer(1, Phase::Up, 40, 50);
+    t.s.pointer(2, Phase::Down, 110, 60);
+    t.s.pointer(2, Phase::Up, 110, 60);
+    assert!(!t.events(2).iter().any(|e| matches!(e, Event::Pointer { .. })), "a scaled window gets no touches");
+    // partly off the screen: what is on it shows; unscaled again: at its own place
+    assert_eq!(t.req(2, op::SET_SCALE, 0, 1, pos_word(-25, 0), size_word(50, 40))[0], 0);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0x0000FF);
+    assert_eq!(t.req(2, op::SET_SCALE, 0, 0, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!(t.px(40, 50), 0xFF0000);
+    assert_eq!(t.px(110, 60), 0x0000FF);
+    assert_eq!(t.req(2, op::SET_SCALE, 0, 1, pos_word(0, 0), size_word(0, 10))[0], E_INVAL, "an empty rectangle is refused");
+}

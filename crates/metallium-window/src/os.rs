@@ -147,6 +147,9 @@ impl Windows {
     pub fn set_page(&self, w: Window, slot: u8, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
         self.with(|c, t| c.set_page(t, w, slot, rect))
     }
+    pub fn set_scale(&self, w: Window, rect: Option<(i32, i32, u32, u32)>) -> Result<(), Error> {
+        self.with(|c, t| c.set_scale(t, w, rect))
+    }
     pub fn clear_page(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.clear_page(t, w))
     }

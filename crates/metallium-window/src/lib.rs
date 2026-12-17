@@ -190,6 +190,12 @@ impl Connection {
         check(t.call([word0(op::SET_PAGE, w.0, slot as u64 | 1 << 8), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
     }
 
+    /// Show window `w` fitted into `rect` of the screen (`None`: unscaled again; see `op::SET_SCALE`).
+    pub fn set_scale(&mut self, t: &mut dyn Transport, w: Window, rect: Option<(i32, i32, u32, u32)>) -> Result<(), Error> {
+        let r = rect.unwrap_or((0, 0, 0, 0));
+        check(t.call([word0(op::SET_SCALE, w.0, rect.is_some() as u64), pos_word(r.0, r.1), size_word(r.2, r.3)])).map(|_| ())
+    }
+
     /// Make the window `w` an ordinary window again, no page of the pager.
     pub fn clear_page(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::SET_PAGE, w.0, 0), 0, 0])).map(|_| ())

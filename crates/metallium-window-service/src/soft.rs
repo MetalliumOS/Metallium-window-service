@@ -76,6 +76,26 @@ impl SoftFrame<'_> {
     }
 }
 
+impl SoftFrame<'_> {
+    /// The part `(sx, sy, w, h)` of picture `p` fitted into `(x, y, dw, dh)` of the screen (nearest pixel), clipped to it.
+    fn scaled(&mut self, p: &[u32], pw: i32, ph: i32, (sx, sy, w, h): (i32, i32, i32, i32), (x, y, dw, dh): (i32, i32, i32, i32), blend: bool) {
+        let (sw, shh) = self.size;
+        let (w, h) = (w.min(pw - sx), h.min(ph - sy));
+        if w <= 0 || h <= 0 || dw <= 0 || dh <= 0 || sx < 0 || sy < 0 {
+            return;
+        }
+        for r in y.max(0)..(y + dh).min(shh) {
+            let row = ((sy + (r - y) * h / dh) * pw) as usize;
+            let to = r as usize * self.stride;
+            for c in x.max(0)..(x + dw).min(sw) {
+                let s = p[row + (sx + (c - x) * w / dw) as usize];
+                let d = &mut self.buf[to + c as usize];
+                *d = if blend { over(s, *d) } else { s & 0xFF_FFFF };
+            }
+        }
+    }
+}
+
 impl SceneGpu for SoftFrame<'_> {
     fn make(&mut self, id: u8, w: i32, h: i32) -> bool {
         let Some(slot) = self.soft.pics.get_mut(id as usize) else { return false };
@@ -129,6 +149,11 @@ impl SceneGpu for SoftFrame<'_> {
                     let (sx, sy) = size(e[2]);
                     let (x, y) = place(e[3]);
                     let (w, h) = size(e[4]);
+                    if e[0] & 0xFF == 1 && (e[0] >> 16) & 1 == 1 {
+                        let (dw, dh) = size(e[5]);
+                        self.scaled(p, *pw, *ph, (sx, sy, w, h), (x, y, dw, dh), (e[0] >> 8) & 1 == 1);
+                        continue;
+                    }
                     if e[0] & 0xFF == 1 {
                         self.copy(p, *pw, *ph, (sx, sy, w, h), (x, y), (e[0] >> 8) & 1 == 1);
                         continue;

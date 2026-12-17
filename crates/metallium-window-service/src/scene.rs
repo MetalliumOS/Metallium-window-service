@@ -41,6 +41,14 @@ impl Entry {
         e
     }
 
+    /// [`Entry::picture`] drawn scaled (filtered) onto `dest`, which may be partly off the screen.
+    pub fn scaled(id: u8, src: Rect, dest: Rect, blend: bool) -> [u32; 8] {
+        let mut e = Self::picture(id, (src.x, src.y), (dest.x, dest.y), (src.w, src.h), blend);
+        e[0] |= 1 << 16;
+        e[5] = dest.w as u32 & 0xFFFF | (dest.h as u32 & 0xFFFF) << 16;
+        e
+    }
+
     /// A glass pane over `r` (blur, tint, corner radius, rim).
     pub fn glass(r: Rect, g: &GlassSpec) -> [u32; 8] {
         let k = g.blur as u32 | (g.radius as u32 & 0xFF) << 8 | (g.edge as u32 & 0xFF) << 16 | (g.refract as i8 as u8 as u32) << 24;
@@ -113,6 +121,24 @@ impl<P: Pages> WindowService<P> {
             }
             ok &= self.scene_picture(i, size, gpu);
             let w = &self.wins[i];
+            if let Some(d) = w.scale {
+                // fitted into `d`: the glass panes and the whole picture, scaled
+                let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
+                let (kx, ky) = (|v: i32| v * d.w / size.0, |v: i32| v * d.h / size.1);
+                for (gr, spec) in w.glass.iter().flatten() {
+                    let r = Rect::new(d.x + kx(gr.x), d.y + ky(gr.y), kx(gr.w), ky(gr.h));
+                    if r.intersect(&screen).is_empty() || r.w < 8 || r.h < 8 || spec.blur < 3 {
+                        continue;
+                    }
+                    let mut spec = *spec;
+                    spec.radius = kx(spec.radius as i32).clamp(0, 255) as _;
+                    entries.push(Entry::glass(r, &spec));
+                }
+                if let (Some((id, pw, ph)), false) = (w.scene.pic, d.intersect(&screen).is_empty()) {
+                    entries.push(Entry::scaled(id, Rect::new(0, 0, pw, ph), d, w.kind != Kind::Wallpaper));
+                }
+                continue;
+            }
             for (gr, spec) in w.glass.iter().flatten() {
                 // (a pane shows only where its window does: a shade pulled part of the way is glass down to its finger, not over the whole screen)
                 let mut r = Rect::new(gr.x + at.0, gr.y + at.1, gr.w, gr.h).intersect(&shows);

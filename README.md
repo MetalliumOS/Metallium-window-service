@@ -20,6 +20,8 @@ The window protocol, the compositor core and the client library of MetalliumOS: 
 
 **How the pages move.** A page is a pager window (`SET_PAGE`, `SHIFT_PAGE`) with its picture on the GPU (drawn over black and over white, which gives each pixel's alpha): while the pages slide, only where the scene puts each picture changes, so a frame is a few GPU draws and no CPU drawing. At rest only the page shown is drawn. Input is read with a 2 ms budget per frame so drawing never waits for the finger.
 
+**The overview's animation.** A window can be shown scaled (`SET_SCALE`: its picture fitted into a rectangle of the screen, its glass panes with it; the GPU draws the picture filtered, nothing is drawn again, and a scaled window gets no touches). The pinch's overview is the pages' own windows scaled: the page shown shrinks from the screen's size into its place over a frosted pane while the others come in from the sides, the dock sinks and the buttons rise, in about a quarter of a second; closing plays it backwards.
+
 **Debugging builds.** `METALLIUM_SCREEN_DEBUG=1` at build time adds screenshots, recordings and a per-finger timing line to the service (for the phone's `scripts/phone-ctl.py` and `phone-shot.py` in Metallium-fajita); never share such an image. `METALLIUM_AUTOLOGIN=<user>:<passphrase>` puts a passphrase into the image for a throwaway account: never push or share one.
 
 The roles: the program manager tells the compositor which program is which (`MGR_SET_SHELL`: 1 the desktop, 2 the launcher). A launcher may have wallpaper and home windows, not bars or menus; the desktop may have every kind.
