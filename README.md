@@ -1,6 +1,6 @@
 # Metallium-window-service
 
-> Part of Metallium-OS. Licensed Apache-2.0 OR MIT. **Local repository so far: no GitHub repository exists yet.**
+> Part of [Metallium-OS](https://github.com/MetalliumOS). Licensed Apache-2.0 OR MIT.
 
 The window protocol, the compositor core and the client library of Metallium-OS: what sits between the apps and the screen, with liquid glass built in.
 
