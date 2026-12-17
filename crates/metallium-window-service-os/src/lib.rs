@@ -233,17 +233,26 @@ impl SceneGpu for GpuScene<'_> {
         }
         true
     }
-    fn scene(&mut self, entries: &[[u32; 8]]) -> bool {
+    fn scene(&mut self, entries: &[[u32; 8]], rects: &[[u32; 2]]) -> bool {
         let (sw, sh) = self.screen;
         let n = entries.len().min(256);
-        // (the entries at the buffer's end)
-        let at = (sw * sh) as usize - n * 8;
+        // (the driver takes at most 4096 rectangles: a scene with more is not drawn, and the caller goes back to the ordinary way)
+        let m = rects.len();
+        if m > 4096 {
+            metallium_driver_rt::println!("[window-service] a scene with {m} tile rectangles: too many");
+            return false;
+        }
+        // (the entries at the buffer's end, the rectangles right after them)
+        let at = (sw * sh) as usize - n * 8 - m * 2;
         for (k, e) in entries[..n].iter().enumerate() {
             self.draw[at + k * 8..at + k * 8 + 8].copy_from_slice(e);
         }
+        for (k, r) in rects.iter().enumerate() {
+            self.draw[at + n * 8 + k * 2..at + n * 8 + k * 2 + 2].copy_from_slice(r);
+        }
         publish();
         let w0 = GPU_SCENE | self.buffer << BUFFER_SHIFT | self.buffer << 16;
-        let ok = matches!(call(self.gpu, [w0, (at * 4) as u64, n as u64]), (0, r) if r[0] == 0);
+        let ok = matches!(call(self.gpu, [w0, (at * 4) as u64, n as u64 | (m as u64) << 16]), (0, r) if r[0] == 0);
         if !ok {
             metallium_driver_rt::println!("[window-service] the display driver did not draw a scene of {n}");
         }

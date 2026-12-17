@@ -12,8 +12,8 @@ pub trait SceneGpu {
     fn free(&mut self, id: u8);
     /// Put `px` (`w` x `h`, premultiplied 0xAARRGGBB, row after row) into picture `id` with its top left at `at`.
     fn upload(&mut self, id: u8, at: (i32, i32), w: i32, h: i32, px: &[u32]) -> bool;
-    /// Draw the frame from `entries` (see [`Entry`]) and get it ready to present.
-    fn scene(&mut self, entries: &[[u32; 8]]) -> bool;
+    /// Draw the frame from `entries` (see [`Entry`]) and get it ready to present. `rects` are the parts of pictures [`Entry::tiles`] entries name (x | y << 16, w | h << 16).
+    fn scene(&mut self, entries: &[[u32; 8]], rects: &[[u32; 2]]) -> bool;
 }
 
 /// The scene's entries as the display driver reads them (`GPU_SCENE`: 8 words each).
@@ -29,6 +29,18 @@ impl Entry {
         [1 | (blend as u32) << 8, id as u32, sx as u32 & 0xFFFF | (sy as u32 & 0xFFFF) << 16, x as u16 as u32 | (y as u16 as u32) << 16, w as u32 & 0xFFFF | (h as u32 & 0xFFFF) << 16, 0, 0, 0]
     }
 
+    /// [`Entry::picture`] (always blended) drawn only where it has something: `rects[first..]`, `opaque` rectangles of opaque pixels (drawn without blending) then `mixed` ones; the
+    /// rest of the picture is transparent and costs nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tiles(id: u8, src: (i32, i32), at: (i32, i32), size: (i32, i32), first: u32, opaque: u32, mixed: u32) -> [u32; 8] {
+        let mut e = Self::picture(id, src, at, size, true);
+        e[0] = 3 | 1 << 8;
+        e[5] = first;
+        e[6] = opaque;
+        e[7] = mixed;
+        e
+    }
+
     /// A glass pane over `r` (blur, tint, corner radius, rim).
     pub fn glass(r: Rect, g: &GlassSpec) -> [u32; 8] {
         let k = g.blur as u32 | (g.radius as u32 & 0xFF) << 8 | (g.edge as u32 & 0xFF) << 16 | (g.refract as i8 as u8 as u32) << 24;
@@ -39,11 +51,24 @@ impl Entry {
 /// How many pictures the GPU holds for windows (`GPU_PICTURE` ids 0 to 62).
 pub const SCENE_PICS: usize = 63;
 
+/// The side of the squares a picture's emptiness is kept for.
+pub const TILE: i32 = 64;
+/// A tile with nothing in it, one with see-through pixels, one whose pixels are all opaque.
+const EMPTY: u8 = 0;
+/// How many tiles `v` pixels take.
+fn tiles_in(v: i32) -> i32 {
+    (v + TILE - 1) / TILE
+}
+const MIXED: u8 = 1;
+const OPAQUE: u8 = 2;
+
 /// A window's picture on the GPU: its id and size, and what of it is old (in the window's own coordinates; `None`: all of it).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ScenePic {
     pub(crate) pic: Option<(u8, i32, i32)>,
     pub(crate) old: Option<Vec<Rect>>,
+    /// Per [`TILE`] square of the picture, row after row: [`EMPTY`], [`MIXED`] or [`OPAQUE`] (empty until the whole picture was drawn once).
+    pub(crate) tiles: Vec<u8>,
 }
 
 impl<P: Pages> WindowService<P> {
@@ -52,8 +77,9 @@ impl<P: Pages> WindowService<P> {
         let (sw, sh) = self.screen;
         let screen = Rect::new(0, 0, sw, sh);
         let w = &self.wins[i];
-        if let Some((_, home)) = w.page {
-            let at = (home.x + w.page_shift.unwrap_or(0), home.y);
+        // (a page of the pager is placed by its shift while the pages slide; at rest it is an ordinary window, and the pages not shown have no size)
+        if let (Some((_, home)), Some(dx)) = (w.page, w.page_shift) {
+            let at = (home.x + dx, home.y);
             return (at, Rect::new(at.0, at.1, home.w, home.h).intersect(&screen), (home.w, home.h));
         }
         let size = match w.layer_rect {
@@ -88,6 +114,7 @@ impl<P: Pages> WindowService<P> {
         }
         let order = self.visible_order();
         let mut entries: Vec<[u32; 8]> = alloc::vec![Entry::clear(0)];
+        let mut rects: Vec<[u32; 2]> = Vec::new();
         let mut ok = true;
         for &i in &order {
             let (at, shows, size) = self.scene_place(i);
@@ -118,12 +145,22 @@ impl<P: Pages> WindowService<P> {
             }
             if let Some((id, pw, ph)) = w.scene.pic {
                 let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
-                if !src.is_empty() {
-                    entries.push(Entry::picture(id, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), w.kind != Kind::Wallpaper));
+                let blend = w.kind != Kind::Wallpaper;
+                if src.is_empty() {
+                } else if blend && w.scene.tiles.len() == (tiles_in(pw) * tiles_in(ph)) as usize {
+                    // only the tiles with something in them: opaque ones then the others (each kind as rectangles, a row's neighbours joined, rows that match joined)
+                    let first = rects.len() as u32;
+                    let o = tile_rects(&w.scene.tiles, pw, ph, src, OPAQUE, &mut rects);
+                    let m = tile_rects(&w.scene.tiles, pw, ph, src, MIXED, &mut rects);
+                    if o + m > 0 {
+                        entries.push(Entry::tiles(id, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), first, o, m));
+                    }
+                } else {
+                    entries.push(Entry::picture(id, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), blend));
                 }
             }
         }
-        ok &= gpu.scene(&entries);
+        ok &= gpu.scene(&entries, &rects);
         self.stats.frames += 1;
         let mut told: Vec<(u32, u8)> = Vec::new();
         for w in self.wins.iter_mut().filter(|w| w.frame_wanted) {
@@ -149,14 +186,22 @@ impl<P: Pages> WindowService<P> {
                 return false;
             }
             self.scene_ids[id] = true;
-            self.wins[i].scene = ScenePic { pic: Some((id as u8, size.0, size.1)), old: None };
+            let (tx, ty) = (tiles_in(size.0), tiles_in(size.1));
+            self.wins[i].scene = ScenePic { pic: Some((id as u8, size.0, size.1)), old: None, tiles: alloc::vec![EMPTY; (tx * ty) as usize] };
         }
         let Some((id, pw, ph)) = self.wins[i].scene.pic else { return false };
         let whole = Rect::new(0, 0, pw, ph);
+        // (what is drawn again is whole tiles, so that each one's emptiness is known again)
+        let to_tiles = |r: Rect| {
+            let (x0, y0) = (r.x.div_euclid(TILE) * TILE, r.y.div_euclid(TILE) * TILE);
+            let (x1, y1) = ((r.right() + TILE - 1).div_euclid(TILE) * TILE, (r.bottom() + TILE - 1).div_euclid(TILE) * TILE);
+            Rect::new(x0, y0, x1 - x0, y1 - y0).intersect(&whole)
+        };
         let old: Vec<Rect> = match self.wins[i].scene.old.take() {
             None => alloc::vec![whole],
-            Some(v) => v.into_iter().map(|r| r.intersect(&whole)).filter(|r| !r.is_empty()).collect(),
+            Some(v) => v.into_iter().map(|r| to_tiles(r.intersect(&whole))).filter(|r| !r.is_empty()).collect(),
         };
+        let cols = tiles_in(pw);
         self.wins[i].scene.old = Some(Vec::new());
         let mut ok = true;
         for r in merge_rects(old) {
@@ -174,6 +219,25 @@ impl<P: Pages> WindowService<P> {
             for (b, wh) in black.iter_mut().zip(white.iter()) {
                 *b = premultiplied(*b, *wh);
             }
+            // each tile of `r` (it is made of whole tiles, or reaches the picture's edge): empty, opaque or neither
+            let tiles = &mut self.wins[i].scene.tiles;
+            for ty in (r.y / TILE)..(r.bottom() + TILE - 1) / TILE {
+                for tx in (r.x / TILE)..(r.right() + TILE - 1) / TILE {
+                    let t = Rect::new(tx * TILE, ty * TILE, TILE, TILE).intersect(&r);
+                    let (mut any, mut all) = (false, true);
+                    for y in t.y..t.bottom() {
+                        let row = ((y - r.y) * r.w + (t.x - r.x)) as usize;
+                        for &p in &black[row..row + t.w as usize] {
+                            let a = p >> 24;
+                            any |= a != 0;
+                            all &= a == 0xFF;
+                        }
+                    }
+                    if let Some(v) = tiles.get_mut((ty * cols + tx) as usize) {
+                        *v = if !any { EMPTY } else if all { OPAQUE } else { MIXED };
+                    }
+                }
+            }
             ok &= gpu.upload(id, (r.x, r.y), r.w, r.h, &black);
         }
         ok
@@ -187,6 +251,49 @@ impl<P: Pages> WindowService<P> {
             _ => s.old = None,
         }
     }
+}
+
+/// The tiles of kind `kind` of a `pw` x `ph` picture's map that `src` (picture coordinates) reaches, as rectangles of the picture (clipped to `src`) added to `out`: the tiles of a row
+/// next to each other joined, and a row's rectangle joined with the one above when they match. Returns how many were added.
+fn tile_rects(tiles: &[u8], pw: i32, ph: i32, src: Rect, kind: u8, out: &mut Vec<[u32; 2]>) -> u32 {
+    let cols = tiles_in(pw);
+    let (c0, c1) = (src.x.max(0) / TILE, (src.right().min(pw) + TILE - 1) / TILE);
+    let (r0, r1) = (src.y.max(0) / TILE, (src.bottom().min(ph) + TILE - 1) / TILE);
+    let start = out.len();
+    // (the rectangles still open below the previous row: index in `out`, and its column span)
+    let mut open: Vec<(usize, i32, i32)> = Vec::new();
+    for ty in r0..r1 {
+        let mut next: Vec<(usize, i32, i32)> = Vec::new();
+        let mut tx = c0;
+        while tx < c1 {
+            if tiles[(ty * cols + tx) as usize] != kind {
+                tx += 1;
+                continue;
+            }
+            let a = tx;
+            while tx < c1 && tiles[(ty * cols + tx) as usize] == kind {
+                tx += 1;
+            }
+            let r = Rect::new(a * TILE, ty * TILE, (tx - a) * TILE, TILE).intersect(&src);
+            if r.is_empty() {
+                continue;
+            }
+            // the same columns as a rectangle that ended on the row above: it grows down
+            if let Some(&(k, _, _)) = open.iter().find(|&&(k, oa, ob)| oa == a && ob == tx && {
+                let [p, s] = out[k];
+                (p & 0xFFFF) as i32 == r.x && (s & 0xFFFF) as i32 == r.w && ((p >> 16) + (s >> 16)) as i32 == r.y
+            }) {
+                let s = out[k][1];
+                out[k][1] = (s & 0xFFFF) | (((s >> 16) as i32 + r.h) as u32) << 16;
+                next.push((k, a, tx));
+            } else {
+                out.push([r.x as u32 | (r.y as u32) << 16, r.w as u32 | (r.h as u32) << 16]);
+                next.push((out.len() - 1, a, tx));
+            }
+        }
+        open = next;
+    }
+    (out.len() - start) as u32
 }
 
 /// Rectangles that overlap joined into one, so nothing is drawn twice.

@@ -1037,6 +1037,8 @@ struct SoftScene {
     pics: std::collections::BTreeMap<u8, (i32, i32, Vec<u32>)>,
     screen: Vec<u32>,
     uploads: usize,
+    /// Pixels drawn from tile rectangles in the last scene.
+    tile_px: usize,
 }
 
 impl SceneGpu for SoftScene {
@@ -1058,11 +1060,38 @@ impl SceneGpu for SoftScene {
         self.uploads += 1;
         true
     }
-    fn scene(&mut self, entries: &[[u32; 8]]) -> bool {
+    fn scene(&mut self, entries: &[[u32; 8]], rects: &[[u32; 2]]) -> bool {
         self.screen = std::vec![0; (SW * SH) as usize];
+        self.tile_px = 0;
         for e in entries {
             match e[0] & 0xFF {
                 0 => self.screen.iter_mut().for_each(|p| *p = e[1]),
+                3 => {
+                    // only the rectangles named (picture coordinates), clipped to the part of the picture the entry shows
+                    let (pw, _, p) = &self.pics[&(e[1] as u8)];
+                    let (sx, sy) = ((e[2] & 0xFFFF) as i32, (e[2] >> 16) as i32);
+                    let (x, y) = ((e[3] & 0xFFFF) as u16 as i16 as i32, (e[3] >> 16) as u16 as i16 as i32);
+                    let (w, h) = ((e[4] & 0xFFFF) as i32, (e[4] >> 16) as i32);
+                    for (k, r) in rects[e[5] as usize..(e[5] + e[6] + e[7]) as usize].iter().enumerate() {
+                        let opaque = (k as u32) < e[6];
+                        let (rx, ry, rw, rh) = ((r[0] & 0xFFFF) as i32, (r[0] >> 16) as i32, (r[1] & 0xFFFF) as i32, (r[1] >> 16) as i32);
+                        for py in ry.max(sy)..(ry + rh).min(sy + h) {
+                            for px in rx.max(sx)..(rx + rw).min(sx + w) {
+                                let (dx, dy) = (x + px - sx, y + py - sy);
+                                if dx < 0 || dy < 0 || dx >= SW || dy >= SH {
+                                    continue;
+                                }
+                                let s = p[(py * pw + px) as usize];
+                                if opaque {
+                                    assert_eq!(s >> 24, 0xFF, "a pixel of an opaque tile is not opaque");
+                                }
+                                let d = &mut self.screen[(dy * SW + dx) as usize];
+                                *d = blend_premultiplied(s, *d);
+                                self.tile_px += 1;
+                            }
+                        }
+                    }
+                }
                 1 => {
                     let (pw, _, p) = &self.pics[&(e[1] as u8)];
                     let (sx, sy) = ((e[2] & 0xFFFF) as i32, (e[2] >> 16) as i32);
@@ -1111,6 +1140,8 @@ fn the_scene_path_shows_what_the_ordinary_way_shows_and_sends_only_what_changed(
     std::mem::swap(&mut cpu.s, &mut t.s);
     let differ = (0..(SW * SH) as usize).filter(|&i| (cpu.buf[i] & 0xFFFFFF).abs_diff(g.screen[i] & 0xFFFFFF) > 0x030303).count();
     assert!(differ < 10, "{differ} pixels differ between the scene and the ordinary way");
+    // the app's picture is drawn only where it has something: its two bands (two rows of tiles), not the empty rest of the screen; the overlay is opaque
+    assert!(g.tile_px > 0 && g.tile_px <= (SW * 2 * crate::scene::TILE + 80 * 60) as usize, "{} pixels drawn from tiles", g.tile_px);
     // a small change sends only its part again
     let uploads = g.uploads;
     let mut l2 = list_fill(SW, 40, 0x2050A0);
@@ -1120,4 +1151,49 @@ fn the_scene_path_shows_what_the_ordinary_way_shows_and_sends_only_what_changed(
     assert!(t.s.compose_scene(&mut g));
     assert_eq!(g.uploads, uploads + 1, "one part sent again");
     assert_eq!(g.screen[(12 * SW + 12) as usize] & 0xFFFFFF, 0xFFFFFF);
+}
+
+#[test]
+fn the_scene_path_shows_only_the_page_shown_at_rest_and_every_page_while_they_slide() {
+    let mut t = T::new();
+    t.client(2, false);
+    t.s.set_launcher(2, true);
+    t.create(2, 0, Kind::Wallpaper, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x303030));
+    let colors = [0xAA2222u32, 0x22AA22, 0x2222AA];
+    for p in 0..3u8 {
+        assert_eq!(t.create(2, 1 + p, Kind::Home, SW as u32, 60), 0);
+        assert_eq!(t.req(2, op::SET_PAGE, 1 + p, p as u64 | 1 << 8, pos_word(0, 100), size_word(SW as u32, 60))[0], 0);
+        let mut l = CommandList::new();
+        l.fill(DRect::new(10 + 20 * p as i32, 10, 15, 20), colors[p as usize]).unwrap();
+        t.draw(2, 1 + p, &l);
+    }
+    t.req(2, op::SET_RECT, 1, 0, pos_word(0, 100), size_word(SW as u32, 60));
+    for p in 1..3u8 {
+        t.req(2, op::SET_RECT, 1 + p, 0, pos_word(0, 0), size_word(0, 0));
+    }
+    let mut g = SoftScene::default();
+    assert!(t.s.compose_scene(&mut g));
+    let px = |g: &SoftScene, x: i32, y: i32| g.screen[(y * SW + x) as usize] & 0xFFFFFF;
+    assert_eq!(px(&g, 15, 120), 0xAA2222, "page 0 is shown");
+    assert_eq!(px(&g, 35, 120), 0x303030, "page 1, not shown, is not drawn over it");
+    assert_eq!(px(&g, 55, 120), 0x303030, "nor page 2");
+    // slid by -5: page 0's square (10..25) is at 5..20; page 1 starts at SW - 5, off the screen but for its first columns, where it has nothing
+    for p in 0..3u8 {
+        let x = (p as i32 * SW - 5) as u32;
+        assert_eq!(t.req(2, op::SHIFT_PAGE, 1 + p, 1, x as u64, 0)[0], 0);
+    }
+    assert!(t.s.compose_scene(&mut g));
+    assert_eq!(px(&g, 7, 120), 0xAA2222, "page 0 is drawn moved");
+    assert_eq!(px(&g, 22, 120), 0x303030, "and not where it was");
+    assert_eq!(px(&g, 35, 120), 0x303030, "page 1 is not over page 0");
+    // at rest on page 1
+    for p in 0..3u8 {
+        t.req(2, op::SHIFT_PAGE, 1 + p, 0, 0, 0);
+    }
+    t.req(2, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(0, 0));
+    t.req(2, op::SET_RECT, 2, 0, pos_word(0, 100), size_word(SW as u32, 60));
+    assert!(t.s.compose_scene(&mut g));
+    assert_eq!(px(&g, 15, 120), 0x303030, "page 0 is gone");
+    assert_eq!(px(&g, 35, 120), 0x22AA22, "page 1 is shown");
 }
