@@ -2,13 +2,25 @@ extern crate std;
 use super::*;
 use metallium_draw::Rect as DRect;
 use metallium_gfx::Rect;
-use metallium_window_service::{HeapPages, Pages, WindowService};
+use metallium_window_service::{HeapPages, Pages, SoftFrame, SoftScene, WindowService};
 
 /// The service in the same process: what a program's system calls would reach.
 struct Loop {
     s: WindowService<HeapPages>,
     id: u32,
     waits: std::vec::Vec<(usize, u32)>,
+    soft: SoftScene,
+}
+
+impl Loop {
+    /// A frame, when one is wanted: the scene drawn by the CPU into `buf` (240 x 320, the whole screen).
+    fn compose(&mut self, buf: &mut [u32]) -> Option<Rect> {
+        if !self.s.needs_frame() {
+            return None;
+        }
+        assert!(self.s.compose_scene(&mut SoftFrame { soft: &mut self.soft, buf, stride: 240, size: (240, 320) }));
+        Some(Rect::new(0, 0, 240, 320))
+    }
 }
 
 impl Transport for Loop {
@@ -26,7 +38,7 @@ impl Transport for Loop {
 fn setup(shell: bool) -> Loop {
     let mut s = WindowService::new(240, 320, HeapPages::default());
     assert!(s.connect(1, shell));
-    Loop { s, id: 1, waits: std::vec::Vec::new() }
+    Loop { s, id: 1, waits: std::vec::Vec::new(), soft: SoftScene::default() }
 }
 
 fn px(buf: &[u32], x: usize, y: usize) -> u32 {
@@ -48,7 +60,7 @@ fn a_program_opens_a_window_draws_and_hears_back() {
     l.fill(DRect::new(0, 0, 240, 320), 0x204080).unwrap();
     c.draw(&mut t, w, &l, true).unwrap();
     let mut buf = std::vec![0u32; 240 * 320];
-    assert_eq!(t.s.compose(&mut buf, 240), Some(Rect::new(0, 0, 240, 320)));
+    assert_eq!(t.compose(&mut buf), Some(Rect::new(0, 0, 240, 320)));
     assert_eq!(px(&buf, 10, 10), 0x204080);
     assert_eq!(c.events(&mut t), std::vec![Event::FrameDone { window: 0 }]);
     // nothing to read: wait goes to the system; with an event waiting it does not
@@ -59,7 +71,7 @@ fn a_program_opens_a_window_draws_and_hears_back() {
     assert_eq!(t.waits.len(), 1);
     assert_eq!(c.next_event(&mut t), Some(Event::Key { window: 0, code: 7, down: true, mods: 0 }));
     c.destroy(&mut t, w);
-    t.s.compose(&mut buf, 240);
+    t.compose(&mut buf);
     assert_eq!(px(&buf, 10, 10), 0);
 }
 
@@ -77,7 +89,7 @@ fn a_large_list_goes_in_pieces() {
     assert!(wire::encode(&l).unwrap().len() > session::SCRATCH_BYTES, "the test needs a list that does not fit one request");
     c.draw(&mut t, w, &l, false).unwrap();
     let mut buf = std::vec![0u32; 240 * 320];
-    t.s.compose(&mut buf, 240);
+    t.compose(&mut buf);
     assert_eq!(px(&buf, 1, 1), 0xFFFFFF);
 }
 
@@ -115,17 +127,17 @@ fn a_shell_client_puts_glass_over_the_app_and_it_shows() {
     c.set_rect(&mut t, dock, 20, 240, 200, 60).unwrap();
     c.draw(&mut t, dock, &CommandList::new(), false).unwrap();
     let mut buf = std::vec![0u32; 240 * 320];
-    t.s.compose(&mut buf, 240);
+    t.compose(&mut buf);
     let plain: std::vec::Vec<u32> = buf.clone();
     c.set_glass(&mut t, dock, 0, (0, 0, 200, 60), GlassSpec { radius: 30, tint_alpha: 0, specular: 0, ..GlassSpec::default() }).unwrap();
-    t.s.compose(&mut buf, 240);
+    t.compose(&mut buf);
     assert_eq!(px(&buf, 5, 5), px(&plain, 5, 5), "outside the dock nothing changes");
     let row = |b: &[u32]| (b[270 * 240 + 100..270 * 240 + 140].iter().map(|p| p & 0xFF).max().unwrap(), b[270 * 240 + 100..270 * 240 + 140].iter().map(|p| p & 0xFF).min().unwrap());
     let (a, b) = (row(&plain), row(&buf));
     assert!(a.0 - a.1 > 200 && b.0 - b.1 < 80, "{a:?} -> {b:?}: the stripes behind the dock are blurred");
     // clearing it brings the stripes back
     c.clear_glass(&mut t, dock, 0).unwrap();
-    t.s.compose(&mut buf, 240);
+    t.compose(&mut buf);
     assert!(buf == plain);
 }
 
@@ -138,8 +150,8 @@ fn bye_removes_every_window() {
     l.fill(DRect::new(0, 0, 240, 320), 0xFFFFFF).unwrap();
     c.draw(&mut t, w, &l, false).unwrap();
     let mut buf = std::vec![0u32; 240 * 320];
-    t.s.compose(&mut buf, 240);
+    t.compose(&mut buf);
     c.bye(&mut t);
-    t.s.compose(&mut buf, 240);
+    t.compose(&mut buf);
     assert_eq!(px(&buf, 10, 10), 0);
 }

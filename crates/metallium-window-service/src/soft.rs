@@ -1,0 +1,176 @@
+//! Scenes drawn by the CPU: for a machine whose display driver keeps no pictures (no GPU, or one that was given up), and for the tests. The same entries as the GPU's, drawn
+//! the same way: pictures replaced or blended (premultiplied), only the rectangles a tiles entry names, glass shaded with `metallium_glass` (the blur, tint, rim and corners
+//! the entry carries; no colour fringe, rim line or sharp rim, as on the GPU).
+
+use super::*;
+use metallium_glass::{Glass, Scratch};
+
+/// The pictures of a CPU-drawn scene, kept between frames.
+pub struct SoftScene {
+    pics: Vec<Option<(i32, i32, Vec<u32>)>>,
+    scratch: Scratch,
+    /// Uploads taken, and pixels drawn from tile rectangles in the last scene (for the tests).
+    pub uploads: usize,
+    pub tile_px: usize,
+}
+
+impl Default for SoftScene {
+    fn default() -> Self {
+        SoftScene { pics: (0..SCENE_PICS).map(|_| None).collect(), scratch: Scratch::default(), uploads: 0, tile_px: 0 }
+    }
+}
+
+/// A [`SoftScene`] drawing into `buf` (`stride` words a row, `size` pixels: the screen): the [`SceneGpu`] to give [`WindowService::compose_scene`].
+pub struct SoftFrame<'a> {
+    pub soft: &'a mut SoftScene,
+    pub buf: &'a mut [u32],
+    pub stride: usize,
+    pub size: (i32, i32),
+}
+
+/// `src` (premultiplied, alpha in the top byte) over `dst` (opaque 0x00RRGGBB).
+fn over(src: u32, dst: u32) -> u32 {
+    let a = src >> 24;
+    if a == 0xFF {
+        return src & 0xFF_FFFF;
+    }
+    let ch = |v: u32, s: u32| (v >> s) & 0xFF;
+    let c = |s: u32| ((ch(src, s) + (ch(dst, s) * (255 - a) + 127) / 255).min(255)) << s;
+    c(16) | c(8) | c(0)
+}
+
+fn place(v: u32) -> (i32, i32) {
+    ((v & 0xFFFF) as u16 as i16 as i32, (v >> 16) as u16 as i16 as i32)
+}
+
+fn size(v: u32) -> (i32, i32) {
+    ((v & 0xFFFF) as i32, (v >> 16) as i32)
+}
+
+impl SoftFrame<'_> {
+    /// The part `(sx, sy, w, h)` of picture `p` (`pw` wide) at `(x, y)` of the screen, clipped to it: blended, or replacing what is there.
+    #[allow(clippy::too_many_arguments)]
+    fn copy(&mut self, p: &[u32], pw: i32, ph: i32, (sx, sy, w, h): (i32, i32, i32, i32), (x, y): (i32, i32), blend: bool) -> usize {
+        let (sw, shh) = self.size;
+        // (what is both inside the picture and on the screen)
+        let (c0, c1) = (0.max(-sx).max(-x), w.min(pw - sx).min(sw - x));
+        let (r0, r1) = (0.max(-sy).max(-y), h.min(ph - sy).min(shh - y));
+        if c0 >= c1 || r0 >= r1 {
+            return 0;
+        }
+        for r in r0..r1 {
+            let from = ((sy + r) * pw + sx) as usize;
+            let to = (y + r) as usize * self.stride + x as usize;
+            let (src, dst) = (&p[from + c0 as usize..from + c1 as usize], &mut self.buf[to + c0 as usize..to + c1 as usize]);
+            if blend {
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = over(s, *d);
+                }
+            } else {
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = s & 0xFF_FFFF;
+                }
+            }
+        }
+        ((c1 - c0) * (r1 - r0)) as usize
+    }
+}
+
+impl SceneGpu for SoftFrame<'_> {
+    fn make(&mut self, id: u8, w: i32, h: i32) -> bool {
+        let Some(slot) = self.soft.pics.get_mut(id as usize) else { return false };
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        *slot = Some((w, h, alloc::vec![0; (w * h) as usize]));
+        true
+    }
+
+    fn free(&mut self, id: u8) {
+        if let Some(slot) = self.soft.pics.get_mut(id as usize) {
+            *slot = None;
+        }
+    }
+
+    fn upload(&mut self, id: u8, (x, y): (i32, i32), w: i32, h: i32, px: &[u32]) -> bool {
+        let Some(Some((pw, ph, p))) = self.soft.pics.get_mut(id as usize) else { return false };
+        if x < 0 || y < 0 || w < 0 || h < 0 || x + w > *pw || y + h > *ph || px.len() < (w * h) as usize {
+            return false;
+        }
+        for r in 0..h {
+            let to = ((y + r) * *pw + x) as usize;
+            p[to..to + w as usize].copy_from_slice(&px[(r * w) as usize..((r + 1) * w) as usize]);
+        }
+        self.soft.uploads += 1;
+        true
+    }
+
+    fn scene(&mut self, entries: &[[u32; 8]], rects: &[[u32; 2]]) -> bool {
+        let (sw, sh) = self.size;
+        if sw <= 0 || sh <= 0 || self.stride < sw as usize || self.buf.len() < (sh as usize - 1) * self.stride + sw as usize {
+            return false;
+        }
+        self.soft.tile_px = 0;
+        // (the pictures are taken out while they are drawn from, and put back at the end)
+        let mut pics = core::mem::take(&mut self.soft.pics);
+        let mut ok = true;
+        for e in entries {
+            match e[0] & 0xFF {
+                0 => {
+                    for row in 0..sh as usize {
+                        self.buf[row * self.stride..row * self.stride + sw as usize].fill(e[1] & 0xFF_FFFF);
+                    }
+                }
+                1 | 3 => {
+                    let Some(Some((pw, ph, p))) = pics.get(e[1] as usize) else {
+                        ok = false;
+                        continue;
+                    };
+                    let (sx, sy) = size(e[2]);
+                    let (x, y) = place(e[3]);
+                    let (w, h) = size(e[4]);
+                    if e[0] & 0xFF == 1 {
+                        self.copy(p, *pw, *ph, (sx, sy, w, h), (x, y), (e[0] >> 8) & 1 == 1);
+                        continue;
+                    }
+                    // only the rectangles named (picture coordinates), clipped to the part of the picture the entry shows; the opaque ones first
+                    let (first, opaque, mixed) = (e[5] as usize, e[6] as usize, e[7] as usize);
+                    let Some(list) = rects.get(first..first + opaque + mixed) else {
+                        ok = false;
+                        continue;
+                    };
+                    for (k, r) in list.iter().enumerate() {
+                        let (rx, ry) = size(r[0]);
+                        let (rw, rh) = size(r[1]);
+                        let (x0, y0, x1, y1) = (rx.max(sx), ry.max(sy), (rx + rw).min(sx + w), (ry + rh).min(sy + h));
+                        if x0 >= x1 || y0 >= y1 {
+                            continue;
+                        }
+                        debug_assert!(k >= opaque || (y0..y1).all(|py| (x0..x1).all(|px| p[(py * pw + px) as usize] >> 24 == 0xFF)), "a pixel of an opaque tile is not opaque");
+                        self.soft.tile_px += self.copy(p, *pw, *ph, (x0, y0, x1 - x0, y1 - y0), (x + x0 - sx, y + y0 - sy), k >= opaque);
+                    }
+                }
+                2 => {
+                    let k = e[1];
+                    let (x, y) = place(e[3]);
+                    let (w, h) = size(e[4]);
+                    let g = Glass {
+                        blur: (k & 0xFF) as i32,
+                        radius: ((k >> 8) & 0xFF) as i32,
+                        edge: ((k >> 16) & 0xFF) as i32,
+                        refract: (k >> 24) as u8 as i8 as i32,
+                        tint: e[2] & 0xFF_FFFF,
+                        tint_alpha: e[2] >> 24,
+                        dispersion: 0,
+                        specular: 0,
+                        clarity: 0,
+                    };
+                    metallium_glass::apply(self.buf, self.stride, sw as usize, sh as usize, x, y, w, h, &g, &mut self.soft.scratch);
+                }
+                _ => ok = false,
+            }
+        }
+        self.soft.pics = core::mem::take(&mut pics);
+        ok
+    }
+}

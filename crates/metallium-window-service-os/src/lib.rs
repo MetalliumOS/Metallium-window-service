@@ -1,7 +1,8 @@
 //! The window service on Metallium-OS.
 //!
 //! [`run`] is the screen task's loop: it serves the display endpoint (a call from a program is a window request, answered at once), reads the input driver, drops the windows
-//! of programs that ended, and shows what [`WindowService::compose`] drew through the display driver (flush, asynchronous flush or flip: `metallium-surface`).
+//! of programs that ended, and shows each frame [`WindowService::compose_scene`] drew (by the GPU, or by the CPU where the display driver keeps no pictures) through the
+//! display driver (flush, asynchronous flush or flip: `metallium-surface`).
 //! A program's session page is a shared-memory object this task makes and gives to the program's task when it says HELLO.
 //!
 //! This crate has the `unsafe`: memory the kernel mapped at an address is turned into slices. Programs write that memory too, so only whole words are read or written, and
@@ -16,7 +17,7 @@ use metallium_driver_rt::proto::input::{ev, INPUT_POLL, INPUT_WAIT};
 use metallium_driver_rt::{call, mem_map, svc, va, CAP_GRANT, CAP_REVOKE, CLOCK, IPC_RECV, IPC_REPLY, MEM_MAP, SLEEP, SLEEP_US, SYSINFO};
 use metallium_surface::{copy_rect, BufferDesc, Format, Note, Outcome, Presenter, Proto, Rect as SwRect, Transport};
 use metallium_window_proto::{op, ring, session, Phase, E_INVAL, E_LOGIN, E_NOSPC, E_PERM};
-use metallium_window_service::{GlassHelper, Pages, SceneGpu, WindowService};
+use metallium_window_service::{Pages, SceneGpu, SoftFrame, SoftScene, WindowService};
 
 const SHM_CREATE: u64 = 37;
 const FENCE_CREATE: u64 = 50;
@@ -29,15 +30,8 @@ const GPU_PROTOCOL: u64 = 1;
 const INPUT_PROTOCOL: u64 = 1;
 const HELLO_REFUSED: u64 = 2;
 const BACK_BUFFER: u64 = 12;
-/// The display driver's pane op (`GPU_GLASS`, `proto::gpu` in the kernel's driver runtime; this crate pins an older runtime, so the number is here), and the back buffer's number in the drawing ops.
-const GPU_GLASS: u64 = 46;
-/// `GPU_LAYER`: keep a finished picture on the GPU (sub-op 0) and draw parts of it later (sub-op 1).
-const GPU_LAYER: u64 = 47;
+/// The back buffer's number in the display driver's drawing ops.
 const GPU_BACK_ID: u64 = 4;
-/// Panes a driver may refuse in a row before the compositor stops asking (an older driver answers 1 to the op).
-const GLASS_REFUSALS: u32 = 3;
-/// The display driver's slot for the picture under the pages that slide (`GPU_LAYER`; the compositor's are 0 to 5).
-const UNDER_SLOT: u8 = 6;
 /// Debugging builds only (METALLIUM_SCREEN_DEBUG set when building): screenshots and recordings of the screen into the log, and a line about every finger. The log can end up in
 /// places that last (the phone's pstore), so a build that is shared must not have them: what is on the screen would be in it.
 const SCREEN_DEBUG: bool = option_env!("METALLIUM_SCREEN_DEBUG").is_some();
@@ -177,15 +171,11 @@ fn driver_speaks(ep: u64, op: u64, ours: u64) -> Result<(), u64> {
     }
 }
 
-/// The GPU's help with glass: a pane's backdrop is written to the buffer being drawn, the display driver shades the pane there, and the result is read back into the picture being composed.
-/// Only panes the GPU's simpler look can stand in for (no colour fringe, no sharp-to-blurred fade) are offered.
 /// `GPU_PICTURE` and `GPU_SCENE` (the display driver's window pictures and frames: see `docs/gpu-compositor.md`).
 const GPU_PICTURE: u64 = 48;
 const GPU_SCENE: u64 = 49;
-/// Builds with `METALLIUM_GPU_SCENE=1` compose with the GPU: each window a picture it keeps, each frame a scene.
-/// The picture id tried at the start (the last one the scene path uses).
+/// The picture id tried at the start, to see whether the display driver keeps pictures (the last one the scenes use).
 const SCENE_PROBE: u8 = (metallium_window_service::SCENE_PICS - 1) as u8;
-const GPU_SCENE_BUILD: bool = option_env!("METALLIUM_GPU_SCENE").is_some();
 
 /// The scene path's link to the display driver: what is sent goes through the buffer being drawn (the scene's result replaces all of it at the end).
 struct GpuScene<'a> {
@@ -260,108 +250,17 @@ impl SceneGpu for GpuScene<'_> {
     }
 }
 
-struct GpuGlass<'a> {
-    gpu: u64,
-    draw: &'a mut [u32],
-    buffer: u64,
-    refusals: &'a mut u32,
-    /// Nanoseconds spent writing the backdrop out, waiting for the driver, and reading the result back (and panes done), since the last report.
-    times: &'a mut [u64; 4],
-    screen: (i32, i32),
-    /// The panes the GPU shaded: they hold its result in the buffer being drawn and must be copied there again from the finished picture (the content above them is not in it).
-    touched: Vec<SwRect>,
-    /// The driver dropped the pictures kept in the other slots when it kept the last one.
-    dropped: bool,
-    /// The same, for the machine (the compositor takes `dropped`): the picture under the sliding pages went too.
-    lost: bool,
-}
-
-/// Pictures kept and pictures drawn from the kept ones since the last report.
-static KEPT_MADE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static KEPT_DRAWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-impl GlassHelper for GpuGlass<'_> {
-    fn layers_dropped(&mut self) -> bool {
-        core::mem::take(&mut self.dropped)
-    }
-
-    fn layer_capture(&mut self, buf: &[u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), slot: u8) -> bool {
-        KEPT_MADE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let (sw, sh) = self.screen;
-        if x < 0 || y < 0 || x + w > sw || y + h > sh || w < 1 || h < 1 || w * h > 2_700_000 {
-            return false;
-        }
-        // (the display driver reads the picture from the buffer being drawn)
-        copy_rect(buf, self.draw, stride as i32, sw, sh, SwRect::new(x, y, w, h));
-        let w0 = GPU_LAYER | self.buffer << BUFFER_SHIFT | (slot as u64) << 24;
-        let w1 = x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48;
-        publish();
-        match call(self.gpu, [w0, w1, 0]) {
-            (0, r) if r[0] == 0 => true,
-            (0, r) if r[0] == 3 => {
-                self.dropped = true;
-                self.lost = true;
-                true
-            }
-            (st, r) => {
-                // (said a few times: the window is then drawn the ordinary way)
-                static SAID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                if SAID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 6 {
-                    metallium_driver_rt::println!("[window-service] the display driver did not keep a picture ({w}x{h} at {x},{y}, slot {slot}): status {st}, reply {}", r[0]);
-                }
-                false
-            }
-        }
-    }
-
-    fn pane(&mut self, buf: &mut [u32], stride: usize, (x, y, w, h): (i32, i32, i32, i32), g: &metallium_window_service::glass::Glass) -> bool {
-        let (sw, sh) = self.screen;
-        if *self.refusals >= GLASS_REFUSALS || g.dispersion != 0 || g.clarity != 0 || g.blur < 3 || w < 8 || h < 8 || w * h > 2_700_000 || x < 0 || y < 0 || x + w > sw || y + h > sh {
-            return false;
-        }
-        let r = SwRect::new(x, y, w, h);
-        let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-        copy_rect(buf, self.draw, stride as i32, sw, sh, r);
-        let t1 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-        let blur = g.blur.clamp(3, 255) as u64;
-        let w0 = GPU_GLASS | self.buffer << BUFFER_SHIFT | blur << 16 | (g.radius.clamp(0, 255) as u64) << 24;
-        let w1 = x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48;
-        let w2 = (g.tint & 0xFF_FFFF) as u64 | (g.tint_alpha.min(255) as u64) << 24 | ((g.refract.clamp(-127, 127) as i8 as u8) as u64) << 32 | (g.edge.clamp(0, 255) as u64) << 40;
-        publish();
-        let answer = call(self.gpu, [w0, w1, w2]);
-        let t2 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-        match answer {
-            (0, r0) if r0[0] == 0 => {
-                *self.refusals = 0;
-                copy_rect(self.draw, buf, stride as i32, sw, sh, r);
-                let t3 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-                self.times[0] += t1.saturating_sub(t0);
-                self.times[1] += t2.saturating_sub(t1);
-                self.times[2] += t3.saturating_sub(t2);
-                self.times[3] += 1;
-                self.touched.push(r);
-                true
-            }
-            (st, r0) => {
-                *self.refusals += 1;
-                static SAID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                if SAID.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 10 {
-                    metallium_driver_rt::println!("[window-service] the display driver did not shade a pane ({w}x{h} at {x},{y}): status {st}, reply {}", r0[0]);
-                }
-                false
-            }
-        }
-    }
-}
-
 /// The compositor on the machine, one step at a time.
 pub struct Os {
     pub service: WindowService<OsPages>,
     cfg: Config,
     fb: &'static mut [u32],
     fb2: Option<&'static mut [u32]>,
-    /// The picture as composed (cached memory).
+    /// Where the CPU draws its scenes (cached memory: the glass reads what is under it, and the screen's buffers are slow to read), copied to the screen after each.
+    /// Empty while the GPU draws them.
     shadow: Vec<u32>,
+    /// The CPU's pictures, once it draws the scenes (`None`: the GPU does).
+    soft: Option<SoftScene>,
     w: i32,
     presenter: Presenter<GpuLink>,
     idle_since: u64,
@@ -372,46 +271,27 @@ pub struct Os {
     /// Time spent presenting (ns) since the last report, and when that was (ms).
     present_ns: u64,
     report_at: u64,
-    /// How many panes in a row the display driver would not shade.
-    glass_refusals: u32,
-    /// Frames are scenes the GPU draws (a `METALLIUM_GPU_SCENE` build whose display driver takes them).
-    scene_on: bool,
+    /// Pixels sent to the GPU's pictures since the last report.
     scene_px: u64,
-    /// The GPU's slot `UNDER_SLOT` holds the composed picture as it is (without the pages that slide), and how many times it was taken since the last report.
-    under_ok: bool,
-    unders: u32,
     /// Debug: a finger's moves while it is down (when it went down, the last move's time and x, moves, longest gap, largest step, frames at the start, x at the start, gaps over 30 ms).
     finger: (u64, u64, i32, u32, u64, i32, u32, i32, u32),
     frames_total: u32,
     /// Wrong passphrases in a row at the lock screen, and when (ms) the next try is allowed.
     verify_fails: u32,
     verify_after: u64,
-    /// Time spent copying the picture to the buffer being drawn (ns) since the last report.
+    /// Time spent drawing scenes (ns) since the last report: the pictures brought up to date and the scene drawn (and, by the CPU, copied to the screen).
     copy_ns: u64,
-    /// Of that: waiting for the display driver to draw kept pictures, and the copies of last frame's changes (the other buffer catching up), ns.
-    blit_ns: u64,
-    catch_ns: u64,
-    copied_px: u64,
-    /// What the kept pictures drawn into each display buffer covered, until they are drawn there again.
-    blit_prev: [Vec<SwRect>; 2],
-    /// Screenshots (a debugging aid): the buffer on the screen, whether the volume keys are down, when to take one after a kept picture went away (ms, 0: none), how many were taken.
+    /// Screenshots (a debugging aid): the buffer on the screen, and whether the volume keys are down.
     front: usize,
     vol: u8,
-    had_layer: bool,
-    slide_n: u32,
     /// A recording of a finger the host typed (tracking id 10, `scripts/phone-ctl.py`): the frames put on the screen from its touch down to a moment after it lifts, an eighth of the size, and when the recording ends.
     rec: Vec<(u64, Vec<u16>)>,
     rec_on: bool,
     /// Whether the host's fingers are recorded (toggled by its finger at 40,0).
     rec_enabled: bool,
     rec_end: u64,
-    slide_shot: bool,
-    shot_at: u64,
-    shots: u32,
-    gpu_times: [u64; 4],
 }
 
-/// `r` without `c`: up to four rectangles.
 /// The screen's buffers are write-combining memory (nothing of them in the caches; the display driver does no cache maintenance on them): what this CPU wrote may
 /// still be on its way to memory, so it waits for that before the driver or the GPU is asked to read them.
 fn publish() {
@@ -420,31 +300,6 @@ fn publish() {
     unsafe {
         core::arch::asm!("dsb sy", options(nostack))
     };
-}
-
-fn overlaps(a: &SwRect, b: &SwRect) -> bool {
-    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h && a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
-}
-
-fn subtract_rect(r: SwRect, c: &SwRect) -> Vec<SwRect> {
-    let (x0, y0, x1, y1) = (r.x.max(c.x), r.y.max(c.y), (r.x + r.w).min(c.x + c.w), (r.y + r.h).min(c.y + c.h));
-    if x0 >= x1 || y0 >= y1 {
-        return alloc::vec![r];
-    }
-    let mut out = Vec::new();
-    if y0 > r.y {
-        out.push(SwRect::new(r.x, r.y, r.w, y0 - r.y));
-    }
-    if y1 < r.y + r.h {
-        out.push(SwRect::new(r.x, y1, r.w, r.y + r.h - y1));
-    }
-    if x0 > r.x {
-        out.push(SwRect::new(r.x, y0, x0 - r.x, y1 - y0));
-    }
-    if x1 < r.x + r.w {
-        out.push(SwRect::new(x1, y0, r.x + r.w - x1, y1 - y0));
-    }
-    out
 }
 
 fn now_ms() -> u64 {
@@ -486,17 +341,28 @@ impl Os {
         let proto = Proto { flush2: GPU_FLUSH2, flip: GPU_FLIP, async_flag: PRESENT_ASYNC, buffer_shift: BUFFER_SHIFT as u32, back_buffer: BACK_BUFFER };
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
-        let mut service = WindowService::new(w, h, OsPages::default());
-        service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        let mut os = Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, scene_on: false, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, under_ok: false, unders: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, blit_ns: 0, catch_ns: 0, copied_px: 0, blit_prev: [Vec::new(), Vec::new()], front: 0, vol: 0, had_layer: false, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, slide_n: 0, slide_shot: false, shot_at: 0, shots: 0, gpu_times: [0; 4] };
-        // (the scene path when the build asks for it and the display driver makes a picture: else frames are composed the ordinary way)
-        if GPU_SCENE_BUILD && os.fb2.is_some() {
+        let service = WindowService::new(w, h, OsPages::default());
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0 };
+        // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
+        let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
-            os.scene_on = matches!(call(os.cfg.gpu, [w0, 1 | 1 << 16, 0]), (0, r) if r[0] == 0);
+            let made = matches!(call(os.cfg.gpu, [w0, 1 | 1 << 16, 0]), (0, r) if r[0] == 0);
             let _ = call(os.cfg.gpu, [GPU_PICTURE | 1 << 16 | (SCENE_PROBE as u64) << 24, 0, 0]);
-            metallium_driver_rt::println!("[window-service] frames: {}", if os.scene_on { "scenes drawn by the GPU from window pictures" } else { "composed the ordinary way (the display driver keeps no pictures)" });
+            made
+        };
+        if !gpu {
+            os.to_cpu();
         }
+        metallium_driver_rt::println!("[window-service] frames: scenes drawn by the {} from window pictures", if gpu { "GPU" } else { "CPU (the display driver keeps no pictures)" });
         os
+    }
+
+    /// The CPU draws the scenes from now on (the GPU keeps no pictures, or refused a scene): the windows' pictures are made again for it.
+    fn to_cpu(&mut self) {
+        let (w, h) = self.service.screen();
+        self.shadow = alloc::vec![0u32; (w * h) as usize];
+        self.soft = Some(SoftScene::default());
+        self.service.scene_lost();
     }
 
     /// `LOCK_VERIFY`: the lock screen's passphrase goes to the session service as the session's own screen task (this one: it logged the session in), which checks it against the user's key slot.
@@ -736,28 +602,11 @@ impl Os {
         if self.service.needs_frame() {
             self.render_frame();
             busy = true;
-        } else if !self.scene_on && now_ms().saturating_sub(self.idle_since) > 400 && self.service.wants_prebuild() {
-            // (nothing happens: a hidden drawer's pictures are made now, so pulling it does not wait for them)
-            self.service.prebuild();
-            self.render_frame();
-            busy = true;
         }
         if self.rec_on && self.rec_end != 0 && now_ms() >= self.rec_end {
             self.rec_on = false;
             self.rec_end = 0;
             self.dump_recording();
-        }
-        if self.slide_shot {
-            self.slide_shot = false;
-            if self.shots < 30 {
-                self.screenshot(false);
-            }
-        }
-        if self.shot_at != 0 && now_ms() >= self.shot_at && !self.service.needs_frame() {
-            self.shot_at = 0;
-            if self.shots < 30 {
-                self.screenshot(false);
-            }
         }
         // where the time goes, every 5 s in which frames were drawn
         if now.saturating_sub(self.report_at) >= 5000 {
@@ -766,35 +615,18 @@ impl Os {
             if s.frames > 0 {
                 let ms = |ns: u64| ns / 1_000_000;
                 metallium_driver_rt::println!(
-                    "[window-service] {} frames: glass {} ms ({} kpx, {} panes worked out, {} reused), drawing {} ms ({} kpx), presenting {} ms",
+                    "[window-service] {} frames by the {}: drawing {} ms ({} kpx of pictures drawn again, {} kpx sent), presenting {} ms",
                     s.frames,
-                    ms(s.glass_ns),
-                    s.glass_px / 1000,
-                    s.glass_misses,
-                    s.glass_hits,
-                    ms(s.draw_ns),
-                    s.draw_px / 1000,
+                    if self.soft.is_some() { "CPU" } else { "GPU" },
+                    ms(self.copy_ns),
+                    s.redrawn_px / 1000,
+                    self.scene_px / 1000,
                     ms(self.present_ns)
                 );
-                let mut line = alloc::string::String::new();
-                for e in s.by_window.iter().filter(|e| e.0 != 0) {
-                    use core::fmt::Write;
-                    let _ = write!(line, " w{}: {} ms {} kpx;", e.0, ms(e.1), e.2 / 1000);
-                }
-                metallium_driver_rt::println!("[window-service]   drawing by window:{} copying to the screen buffer {} ms (catching up {} ms, kept pictures {} ms, {} kpx copied); GPU panes {}: backdrop out {} ms, driver {} ms, result back {} ms", line, ms(self.copy_ns), ms(self.catch_ns), ms(self.blit_ns), self.copied_px / 1000, self.gpu_times[3], ms(self.gpu_times[0]), ms(self.gpu_times[1]), ms(self.gpu_times[2]));
-                metallium_driver_rt::println!("[window-service]   kept pictures: {} made, {} drawn, picture under the sliding pages taken {} times; failures in a row: layer {}, pages {}", KEPT_MADE.swap(0, core::sync::atomic::Ordering::Relaxed), KEPT_DRAWN.swap(0, core::sync::atomic::Ordering::Relaxed), core::mem::take(&mut self.unders), self.service.keep_failures().0, self.service.keep_failures().1);
-                self.gpu_times = [0; 4];
             }
             self.present_ns = 0;
             self.copy_ns = 0;
-            // (the GPU's glass is tried again: a few refusals in a row are not a reason to do all panes here for good)
-            if self.glass_refusals >= GLASS_REFUSALS {
-                metallium_driver_rt::println!("[window-service] the display driver refused {} panes in a row: trying it again", self.glass_refusals);
-            }
-            self.glass_refusals = 0;
-            self.blit_ns = 0;
-            self.catch_ns = 0;
-            self.copied_px = 0;
+            self.scene_px = 0;
         }
         busy
     }
@@ -805,12 +637,14 @@ impl Os {
         if !SCREEN_DEBUG {
             return;
         }
-        self.shots += 1;
         let (w, h) = (self.w as usize, self.service.screen().1 as usize);
-        // the buffer on the screen, the composed picture (what the buffers should hold), and with `both` the buffer that is not on the screen; an eighth of the size
+        // the buffer on the screen, the CPU's picture (when it draws), and with `both` the buffer that is not on the screen; an eighth of the size
         // (the log drops lines when a lot is sent at once: each line waits a millisecond)
         let step = 8;
-        let mut order: alloc::vec::Vec<(usize, &str)> = alloc::vec![(self.front, "front"), (2, "shadow")];
+        let mut order: alloc::vec::Vec<(usize, &str)> = alloc::vec![(self.front, "front")];
+        if !self.shadow.is_empty() {
+            order.push((2, "shadow"));
+        }
         if both {
             order.push((1 - self.front, "back"));
         }
@@ -900,152 +734,38 @@ impl Os {
             if f.everything {
                 self.service.damage_all();
             }
-            // everything is composed in an ordinary (cached) buffer, which always holds the whole current picture, and only what changed is copied to the buffer being drawn: the
-            // scanout memory is slow to read and the glass reads the picture behind it over and over
             let to_draw: &mut [u32] = match self.fb2.as_deref_mut() {
                 Some(fb2) if f.draw == 1 => fb2,
                 _ => &mut *self.fb,
             };
-            let changed: Vec<SwRect> = if self.scene_on {
-                let c0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-                let buffer = if f.draw == 1 { GPU_BACK_ID } else { 0 };
-                let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer, screen: (w, h), sent_px: 0 };
-                let ok = self.service.compose_scene(&mut g);
-                self.scene_px += g.sent_px;
-                self.copy_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
-                if !ok {
-                    metallium_driver_rt::println!("[window-service] a scene failed: frames are composed the ordinary way from now on");
-                    self.scene_on = false;
-                    self.service.damage_all();
-                    continue;
-                }
-                alloc::vec![SwRect::new(0, 0, w, h)]
-            } else {
-            // with two buffers flipped between frames the GPU may shade panes in the one being drawn (it is not on the screen); with one it would flash on the screen
-            let mut gpu_glass = GpuGlass { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer: if f.draw == 1 { GPU_BACK_ID } else { 0 }, refusals: &mut self.glass_refusals, times: &mut self.gpu_times, screen: (w, h), touched: Vec::new(), dropped: false, lost: false };
-            let two = self.presenter.flipping();
-            let drawn = self.service.compose_with(&mut self.shadow, self.w as usize, if two { Some(&mut gpu_glass) } else { None });
-            let touched = core::mem::take(&mut gpu_glass.touched);
-            if gpu_glass.lost {
-                self.under_ok = false;
-            }
-            let buffer = if f.draw == 1 { GPU_BACK_ID } else { 0 };
-            // the kept pictures of layer windows go on top of what is copied below: the GPU draws them from its own memory, so they cost the CPU nothing
-            let layers: Vec<_> = self.service.layers().to_vec();
             let c0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-            // Pictures with transparency (icons that slide) are blended over the composed picture, so that must be in the buffer under them first. The GPU keeps it too (slot 6,
-            // the whole screen, taken again only when something under the pictures changed) and draws it there: copied by the CPU it was about 1 Mpx a picture, twice a frame.
-            let blended: Vec<SwRect> = layers.iter().filter(|d| d.blend).map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
-            let fresh: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).collect();
-            let mut whole = false;
-            // (a change made while nothing was blended is not in the GPU's picture either)
-            if blended.is_empty() && !fresh.is_empty() {
-                self.under_ok = false;
-            }
-            if !blended.is_empty() && two && (!self.under_ok || fresh.iter().any(|r| blended.iter().any(|b| overlaps(r, b)))) {
-                copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(0, 0, w, h));
-                self.copied_px += (w * h) as u64;
-                let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | (UNDER_SLOT as u64) << 24;
-                let w1 = (w as u64) << 32 | (h as u64) << 48;
-                publish();
-                self.under_ok = matches!(call(self.cfg.gpu, [w0, w1, 0]), (0, r) if r[0] == 0 || r[0] == 3);
-                self.unders += 1;
-                whole = true;
-            }
-            let under = !blended.is_empty() && self.under_ok;
-            // (what the pictures cover is not copied: they are drawn over it, or, blended ones, over the picture under them from the GPU)
-            let covered: Vec<SwRect> = layers.iter().filter(|d| under || !d.blend).map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
-            let minus = |r: SwRect| -> Vec<SwRect> {
-                let mut left = alloc::vec![r];
-                for c in &covered {
-                    left = left.into_iter().flat_map(|p| subtract_rect(p, c)).collect();
+            let ok = match self.soft.as_mut() {
+                None => {
+                    // (the GPU draws the scene straight into the buffer being drawn)
+                    let buffer = if f.draw == 1 { GPU_BACK_ID } else { 0 };
+                    let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer, screen: (w, h), sent_px: 0 };
+                    let ok = self.service.compose_scene(&mut g);
+                    self.scene_px += g.sent_px;
+                    ok
                 }
-                left
+                Some(soft) => {
+                    // (the CPU draws it into the cached picture, which is then copied whole to the buffer being drawn)
+                    let ok = self.service.compose_scene(&mut SoftFrame { soft, buf: &mut self.shadow, stride: self.w as usize, size: (w, h) });
+                    copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(0, 0, w, h));
+                    ok
+                }
             };
-            if !whole {
-                for r in &f.catch_up {
-                    for p in minus(*r) {
-                        copy_rect(&self.shadow, to_draw, self.w, w, h, p);
-                        self.copied_px += (p.w * p.h) as u64;
-                    }
-                }
-            }
-            self.catch_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
-            if !whole {
-                for r in &fresh {
-                    copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
-                }
-            }
-            let mut layer_failed = false;
-            KEPT_DRAWN.fetch_add(layers.len() as u32, core::sync::atomic::Ordering::Relaxed);
-            if !layers.is_empty() {
-                self.shot_at = 0;
-            }
-            self.had_layer = !layers.is_empty();
-            // (the eighth frame in a row that has kept pictures drawn: a screenshot of what that frame put on the screen, to see a swipe in the middle)
-            self.slide_n = if layers.is_empty() { 0 } else { self.slide_n + 1 };
-            // (what the pictures drawn two frames ago covered in this buffer is the composed picture again before they are drawn where they are now)
-            let which = f.draw as usize & 1;
-            let mut also: Vec<SwRect> = Vec::new();
-            let now_at: Vec<SwRect> = layers.iter().map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
-            // (a picture that replaces what is under it covers it whole; one blended over it, with transparency, needs the composed picture under it first)
-            for r in core::mem::take(&mut self.blit_prev[which]) {
-                // (only what the pictures leave: the places they are drawn at now are covered anyway)
-                for p in minus(r) {
-                    if !whole {
-                        copy_rect(&self.shadow, to_draw, self.w, w, h, p);
-                    }
-                    also.push(p);
-                }
-            }
-            if !under {
-                for r in &blended {
-                    copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
-                }
-            }
-            also.extend(now_at.iter().copied());
-            self.blit_prev[which] = now_at;
-            publish();
-            let b0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-            for d in &layers {
-                let w1 = d.dst.x as u64 | (d.dst.y as u64) << 16 | (d.dst.w as u64) << 32 | (d.dst.h as u64) << 48;
-                let w2 = (d.sx as u64 & 0xffff) | (d.sy as u64 & 0xffff) << 16;
-                if let Some(u) = d.under {
-                    // (the blurred screen where the card is now (that picture is the whole screen: its part at the same place), then the card's content blended over it)
-                    let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 1 << 16 | (u as u64) << 24;
-                    let wu = (d.dst.x as u64 & 0xffff) | (d.dst.y as u64 & 0xffff) << 16;
-                    layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, wu]), (0, a) if a[0] == 0);
-                    let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 1 << 16 | (d.slot as u64) << 24 | 1 << 32;
-                    layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, w2]), (0, a) if a[0] == 0);
+            self.copy_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
+            if !ok {
+                if self.soft.is_some() {
+                    metallium_driver_rt::println!("[window-service] the CPU could not draw a scene");
+                } else {
+                    metallium_driver_rt::println!("[window-service] the display driver refused a scene: the CPU draws them from now on");
+                    self.to_cpu();
                     continue;
                 }
-                if d.blend && under {
-                    // (the picture under it from the same place of the screen, then this one blended over it: one call, one cleaning of the caches)
-                    let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 2 << 16 | (d.slot as u64) << 24 | (UNDER_SLOT as u64) << 40;
-                    if !matches!(call(self.cfg.gpu, [w0, w1, w2]), (0, a) if a[0] == 0) {
-                        copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h));
-                        self.under_ok = false;
-                    } else {
-                        continue;
-                    }
-                }
-                let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 1 << 16 | (d.slot as u64) << 24 | (d.blend as u64) << 32;
-                layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, w2]), (0, a) if a[0] == 0);
             }
-            self.blit_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(b0);
-            for r in self.service.restores() {
-                let r = SwRect::new(r.x, r.y, r.w, r.h);
-                copy_rect(&self.shadow, to_draw, self.w, w, h, r);
-                also.push(r);
-            }
-            if layer_failed {
-                metallium_driver_rt::println!("[window-service] the display driver could not draw a kept layer: the window is drawn the ordinary way from now on");
-                self.service.layers_failed();
-            }
-            self.copy_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
-            // (the panel only refreshes the rectangles it is told: what the kept pictures cover, what they left and what was repainted round them are in the list as well)
-            drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).chain(also).collect()
-            };
+            let changed = alloc::vec![SwRect::new(0, 0, w, h)];
             let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             publish();
             let outcome = self.presenter.end_frame(&changed);

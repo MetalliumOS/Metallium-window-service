@@ -95,20 +95,10 @@ impl<P: Pages> WindowService<P> {
         (at, shows.intersect(&screen), size)
     }
 
-    /// Something must be drawn for the scene path (as [`needs_frame`](Self::needs_frame)).
-    pub fn scene_wanted(&self) -> bool {
-        self.needs_frame()
-    }
-
-    /// Draw a frame with the GPU (see the module): the windows' pictures brought up to date, then the scene. `false` when the GPU refused something (the caller then draws
-    /// frames the ordinary way, after [`damage_all`](Self::damage_all)).
+    /// Draw a frame (see the module): the windows' pictures brought up to date, then the scene, the whole screen. `false` when `gpu` refused something (the caller then
+    /// gives the GPU up, calls [`scene_lost`](Self::scene_lost) and draws with [`SoftScene`](crate::SoftScene) from then on).
     pub fn compose_scene(&mut self, gpu: &mut dyn SceneGpu) -> bool {
-        // (the damage is what the ordinary way redraws: here every frame is the whole screen from the pictures)
-        self.damage.rects.clear();
-        self.damage_hi.rects.clear();
-        self.all_dirty = false;
-        self.pager_dirty = false;
-        self.prebuild = false;
+        self.dirty = false;
         for id in core::mem::take(&mut self.scene_frees) {
             gpu.free(id);
         }
@@ -238,6 +228,7 @@ impl<P: Pages> WindowService<P> {
                     }
                 }
             }
+            self.stats.redrawn_px += n as u64;
             ok &= gpu.upload(id, (r.x, r.y), r.w, r.h, &black);
         }
         ok
