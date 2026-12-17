@@ -3,7 +3,7 @@ name = "metallium-desktop-boot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The window service's side of the Metallium-OS desktop contract (Metallium-kernel docs/DESKTOP-INTERFACE.md): metallium_desktop_run"
+description = "The window service's side of the MetalliumOS desktop contract (Metallium-kernel docs/DESKTOP-INTERFACE.md): metallium_desktop_run"
 
 [dependencies]
 metallium-window-service-os = { path = "../metallium-window-service-os" }

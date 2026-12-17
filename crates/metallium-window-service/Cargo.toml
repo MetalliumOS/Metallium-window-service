@@ -3,7 +3,7 @@ name = "metallium-window-service"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The compositor core of Metallium-OS: windows, layers, glass, input routing, damage; no system calls"
+description = "The compositor core of MetalliumOS: windows, layers, glass, input routing, damage; no system calls"
 
 [dependencies]
 metallium-window-proto = { path = "../metallium-window-proto" }

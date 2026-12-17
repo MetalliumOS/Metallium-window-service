@@ -1,4 +1,4 @@
-# The window service's programs as Metallium-OS programs (`.map` packages). Its own workspace: `no_std` position-independent programs for aarch64-unknown-none-softfloat, built by
+# The window service's programs as MetalliumOS programs (`.map` packages). Its own workspace: `no_std` position-independent programs for aarch64-unknown-none-softfloat, built by
 # Metallium-kernel's Makefile (`make run-window DESKTOP=<this repository>`), not by `cargo test --workspace`.
 [package]
 name = "window-service-programs"

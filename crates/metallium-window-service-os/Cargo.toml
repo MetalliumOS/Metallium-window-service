@@ -3,7 +3,7 @@ name = "metallium-window-service-os"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The window service on Metallium-OS: session pages in shared memory, the endpoint, the display driver, the input driver"
+description = "The window service on MetalliumOS: session pages in shared memory, the endpoint, the display driver, the input driver"
 
 [dependencies]
 metallium-window-service = { path = "../metallium-window-service" }

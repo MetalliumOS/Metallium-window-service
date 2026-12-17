@@ -3,7 +3,7 @@ name = "metallium-window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The program side of the Metallium-OS window protocol, and ctx.window() for applications"
+description = "The program side of the MetalliumOS window protocol, and ctx.window() for applications"
 
 [dependencies]
 metallium-window-proto = { path = "../metallium-window-proto" }
@@ -16,7 +16,7 @@ metallium-draw-soft.workspace = true
 metallium-gfx.workspace = true
 
 [features]
-# The Metallium-OS side: `OsTransport` (system calls) and `ctx.window()`. Needs the OS's programs crate next to this repository until it has a published address.
+# The MetalliumOS side: `OsTransport` (system calls) and `ctx.window()`. Needs the OS's programs crate next to this repository until it has a published address.
 os = ["dep:metallium-programs"]
 
 [lints.rust]

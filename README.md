@@ -1,14 +1,14 @@
 # Metallium-window-service
 
-> Part of [Metallium-OS](https://github.com/MetalliumOS). Licensed Apache-2.0 OR MIT.
+> Part of [MetalliumOS](https://github.com/MetalliumOS). Licensed Apache-2.0 OR MIT.
 
-The window protocol, the compositor core and the client library of Metallium-OS: what sits between the apps and the screen, with blur and glass built in. It runs on QEMU and on the OnePlus 6T ([Metallium-fajita](https://github.com/MetalliumOS/Metallium-fajita)), where the GPU does the heavy drawing.
+The window protocol, the compositor core and the client library of MetalliumOS: what sits between the apps and the screen, with blur and glass built in. It runs on QEMU and on the OnePlus 6T ([Metallium-fajita](https://github.com/MetalliumOS/Metallium-fajita)), where the GPU does the heavy drawing.
 
 | Crate | What it is | State |
 |---|---|---|
 | `metallium-window-proto` | The protocol: requests (3-word calls), events (a ring in a shared session page, no endpoint per client), window kinds (app, popup, overlay, wallpaper), glass specs. No `unsafe`, no system calls. | 8 tests |
 | `metallium-window-service` | The compositor core, with no system calls: clients and windows, layers (wallpaper, the one app on top, popups, overlays), command-list windows (`metallium-draw`), glass regions (`metallium-glass`) applied to what is composed below, input routing with capture and focus, damage. A partial redraw gives exactly the pixels of a full one (random scenes, 60 rounds). | 24 tests, incl. 20 000 random requests that never panic, the pager (kept pictures, transparency) and the glass |
-| `metallium-window-service-os` | The service on Metallium-OS: session pages as shared memory (given to the program's task at HELLO), the display endpoint, input (mouse, keys, touch), the display driver through `metallium-surface` (flush, async flush with a fence, flip between two buffers), dead programs' windows dropped. | runs in QEMU and on the phone |
+| `metallium-window-service-os` | The service on MetalliumOS: session pages as shared memory (given to the program's task at HELLO), the display endpoint, input (mouse, keys, touch), the display driver through `metallium-surface` (flush, async flush with a fence, flip between two buffers), dead programs' windows dropped. | runs in QEMU and on the phone |
 | `metallium-desktop-boot` | The desktop contract (`metallium_desktop_run`): `make run-window DESKTOP=<this repository>`. | runs in QEMU and on the phone |
 | `metallium-window` | The program side: `Connection` over a `Transport`; with the `os` feature, `OsTransport` and `ctx.window()` for SDK applications (async `next_event`). | 5 tests against the real service; `os` feature compiles for `aarch64-unknown-none-softfloat` |
 
