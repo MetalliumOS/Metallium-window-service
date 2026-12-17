@@ -23,6 +23,8 @@ use metallium_glass::{Glass, Scratch};
 use metallium_window_proto::*;
 
 pub use metallium_glass as glass;
+mod scene;
+pub use scene::{Entry, SceneGpu, SCENE_PICS};
 pub use metallium_window_proto as proto;
 
 const MAX_CLIENTS: usize = 32;
@@ -133,6 +135,8 @@ struct Win {
     page_at: Option<(i32, i32)>,
     /// Where its coordinates started when its rectangle last changed (the rectangle is cut to the screen, so a window sliding in from the edge keeps its corner while its content moves).
     last_origin: Option<(i32, i32)>,
+    /// Its picture on the GPU, for the scene path.
+    scene: scene::ScenePic,
 }
 
 impl Win {
@@ -329,6 +333,9 @@ pub struct WindowService<P: Pages> {
     layer_cache: Option<(u32, u64, Rect)>,
     /// The same for the layer that slides (its pictures are in their own slots: a shade and a drawer keep theirs side by side).
     slide_cache: Option<(u32, u64, Rect)>,
+    /// The scene path's picture ids in use, and pictures to free before the next scene.
+    scene_ids: [bool; SCENE_PICS],
+    scene_frees: Vec<u8>,
     /// The next compose makes a hidden sliding layer's pictures (asked by the machine while nothing happens: the pull that shows it then does not wait).
     prebuild: bool,
     /// `layer_gen` when that was last tried (not again until something changes).
@@ -440,6 +447,8 @@ impl<P: Pages> WindowService<P> {
             layer_gen: 0,
             layer_cache: None,
             slide_cache: None,
+            scene_ids: [false; SCENE_PICS],
+            scene_frees: Vec::new(),
             prebuild: false,
             prebuilt_gen: u64::MAX,
             layer_draws: Vec::new(),
@@ -867,6 +876,7 @@ impl<P: Pages> WindowService<P> {
             pics: Pics::default(),
             glass: [None; MAX_GLASS],
             frame_wanted: false,
+            scene: scene::ScenePic::default(),
             layer: false,
             layer_rect: None,
             layer_round: 0,
@@ -892,6 +902,7 @@ impl<P: Pages> WindowService<P> {
         let area = self.wins[wi].rect;
         self.layer_gen += 1;
         self.wins[wi].rev += 1;
+        self.scene_old(wi, None);
         self.base_rev += (self.wins[wi].kind == Kind::Wallpaper) as u64;
         if self.wins[wi].is_high() {
             self.damage_hi.add(area);
@@ -919,10 +930,15 @@ impl<P: Pages> WindowService<P> {
         let hi = win.is_high();
         let origin = win.origin();
         let area = win.rect;
-        let dirty: Vec<Rect> = match &win.frame {
-            Some(old) => old.diff(&new).into_iter().map(|r| Rect::new(r.x + origin.0, r.y + origin.1, r.w, r.h)).collect(),
+        let local: Option<Vec<Rect>> = win.frame.as_ref().map(|old| old.diff(&new).into_iter().map(|r| Rect::new(r.x, r.y, r.w, r.h)).collect());
+        let dirty: Vec<Rect> = match &local {
+            Some(v) => v.iter().map(|r| Rect::new(r.x + origin.0, r.y + origin.1, r.w, r.h)).collect(),
             None => alloc::vec![area],
         };
+        match local {
+            Some(v) => v.into_iter().for_each(|r| if let Some(o) = win.scene.old.as_mut() { o.push(r) }),
+            None => win.scene.old = None,
+        }
         win.frame = Some(new);
         win.frame_wanted |= frame;
         let dm = if hi { &mut self.damage_hi } else { &mut self.damage };
@@ -978,6 +994,10 @@ impl<P: Pages> WindowService<P> {
     fn remove_window(&mut self, id: u32) {
         if let Some(i) = self.wins.iter().position(|w| w.id == id) {
             let w = self.wins.remove(i);
+            if let Some((id, _, _)) = w.scene.pic {
+                self.scene_frees.push(id);
+                self.scene_ids[id as usize] = false;
+            }
             self.layer_gen += 1;
             if w.is_high() {
                 self.damage_hi.add(w.rect);

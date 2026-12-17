@@ -1029,3 +1029,95 @@ fn blend_premultiplied(src: u32, dst: u32) -> u32 {
     let c = |s: u32| ((ch(src, s) + (ch(dst, s) * (255 - a) + 127) / 255).min(255)) << s;
     c(16) | c(8) | c(0)
 }
+
+/// A software stand-in for the GPU's scene path: pictures kept as pixel arrays, the scene drawn the way the display driver draws it (pictures replaced or blended premultiplied;
+/// glass shaded with the same library as the ordinary way).
+#[derive(Default)]
+struct SoftScene {
+    pics: std::collections::BTreeMap<u8, (i32, i32, Vec<u32>)>,
+    screen: Vec<u32>,
+    uploads: usize,
+}
+
+impl SceneGpu for SoftScene {
+    fn make(&mut self, id: u8, w: i32, h: i32) -> bool {
+        self.pics.insert(id, (w, h, std::vec![0; (w * h) as usize]));
+        true
+    }
+    fn free(&mut self, id: u8) {
+        self.pics.remove(&id);
+    }
+    fn upload(&mut self, id: u8, (x, y): (i32, i32), w: i32, h: i32, px: &[u32]) -> bool {
+        let Some((pw, ph, p)) = self.pics.get_mut(&id) else { return false };
+        assert!(x >= 0 && y >= 0 && x + w <= *pw && y + h <= *ph, "an upload outside its picture");
+        for r in 0..h {
+            for c in 0..w {
+                p[((y + r) * *pw + x + c) as usize] = px[(r * w + c) as usize];
+            }
+        }
+        self.uploads += 1;
+        true
+    }
+    fn scene(&mut self, entries: &[[u32; 8]]) -> bool {
+        self.screen = std::vec![0; (SW * SH) as usize];
+        for e in entries {
+            match e[0] & 0xFF {
+                0 => self.screen.iter_mut().for_each(|p| *p = e[1]),
+                1 => {
+                    let (pw, _, p) = &self.pics[&(e[1] as u8)];
+                    let (sx, sy) = ((e[2] & 0xFFFF) as i32, (e[2] >> 16) as i32);
+                    let (x, y) = ((e[3] & 0xFFFF) as u16 as i16 as i32, (e[3] >> 16) as u16 as i16 as i32);
+                    let (w, h) = ((e[4] & 0xFFFF) as i32, (e[4] >> 16) as i32);
+                    for r in 0..h {
+                        for c in 0..w {
+                            let (dx, dy) = (x + c, y + r);
+                            if dx < 0 || dy < 0 || dx >= SW || dy >= SH {
+                                continue;
+                            }
+                            let s = p[((sy + r) * pw + sx + c) as usize];
+                            let d = &mut self.screen[(dy * SW + dx) as usize];
+                            *d = if (e[0] >> 8) & 1 == 1 { blend_premultiplied(s, *d) } else { s & 0xFFFFFF };
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+#[test]
+fn the_scene_path_shows_what_the_ordinary_way_shows_and_sends_only_what_changed() {
+    let mut t = T::new();
+    t.client(1, true);
+    t.client(2, false);
+    // a wallpaper, an app with a half-transparent band, and an overlay placed partly off the screen
+    assert_eq!(t.create(1, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(1, 0, &stripes(SW, SH));
+    assert_eq!(t.create(2, 0, Kind::App, 0, 0), 0);
+    let mut l = list_fill(SW, 40, 0x2050A0);
+    l.fill_blend(DRect::new(0, 60, SW, 50), 0xFF8000, 128).unwrap();
+    t.draw(2, 0, &l);
+    assert_eq!(t.create(1, 1, Kind::Overlay, 80, 60), 0);
+    t.req(1, op::SET_RECT, 1, 0, pos_word(-20, 200), size_word(80, 60));
+    t.draw(1, 1, &list_fill(80, 60, 0x30C030));
+    let mut g = SoftScene::default();
+    assert!(t.s.compose_scene(&mut g));
+    let mut cpu = T::new();
+    std::mem::swap(&mut cpu.s, &mut t.s);
+    cpu.s.damage_all();
+    cpu.compose();
+    std::mem::swap(&mut cpu.s, &mut t.s);
+    let differ = (0..(SW * SH) as usize).filter(|&i| (cpu.buf[i] & 0xFFFFFF).abs_diff(g.screen[i] & 0xFFFFFF) > 0x030303).count();
+    assert!(differ < 10, "{differ} pixels differ between the scene and the ordinary way");
+    // a small change sends only its part again
+    let uploads = g.uploads;
+    let mut l2 = list_fill(SW, 40, 0x2050A0);
+    l2.fill_blend(DRect::new(0, 60, SW, 50), 0xFF8000, 128).unwrap();
+    l2.fill(DRect::new(10, 10, 5, 5), 0xFFFFFF).unwrap();
+    t.draw(2, 0, &l2);
+    assert!(t.s.compose_scene(&mut g));
+    assert_eq!(g.uploads, uploads + 1, "one part sent again");
+    assert_eq!(g.screen[(12 * SW + 12) as usize] & 0xFFFFFF, 0xFFFFFF);
+}
