@@ -47,8 +47,6 @@ fn clock() -> (i64, i64) {
 
 const PAGES: usize = 3;
 const LAYOUT_PATH: &str = "/data/home-layout";
-/// The strip of the dock's window above the pill: the page dots.
-const DOTS: i32 = 44;
 
 const ALL_APPS: [(&str, u32); 16] = [
     ("Phone", 0x2EC4B6),
@@ -288,18 +286,6 @@ fn card_group(cards: &[Rect]) -> Option<(Rect, Vec<Rect>)> {
     let first = *cards.first()?;
     let bbox = cards.iter().fold(first, |a, c| a.union(c));
     Some((bbox, cards.iter().map(|c| Rect::new(c.x - bbox.x, c.y - bbox.y, c.w, c.h)).collect()))
-}
-
-/// The page dots: the strip at the bottom of the screen (also where the app drawer is pulled up from).
-fn dock_list(w: i32, h: i32, page: usize) -> CommandList {
-    let mut l = CommandList::new();
-    for i in 0..PAGES {
-        let cx = w / 2 + (i as i32 - (PAGES as i32 - 1) / 2) * 36;
-        let on = i == page;
-        let r = if on { 9 } else { 6 };
-        let _ = l.fill_round(Rect::new(cx - r, h - DOTS - r, 2 * r, 2 * r), r, 0xFFFFFF, if on { 255 } else { 120 });
-    }
-    l
 }
 
 /// The drawer's card on the screen when it is all the way up: a gap to the sides, the status bar and the bottom.
@@ -619,8 +605,8 @@ impl Ui {
     }
 
     fn draw_dock(&mut self) {
-        let d = self.dock_rect();
-        let _ = self.win.draw(self.dock, &dock_list(d.2, d.3, self.shown_page), false);
+        // (an invisible strip at the bottom of the screen: the app drawer is pulled up from it)
+        let _ = self.win.draw(self.dock, &CommandList::new(), false);
     }
 
     fn draw_page(&mut self, p: usize) {
@@ -1184,7 +1170,7 @@ impl Ui {
         }
         if !matches!(self.touch, Touch::Drawer { .. }) && self.open != self.open_to {
             let d = self.open_to - self.open;
-            self.open += if d.abs() <= 8 { d } else { d / 3 };
+            self.open += if d.abs() <= 24 { d } else { d / 2 };
             self.place_drawer();
             moving = true;
         }

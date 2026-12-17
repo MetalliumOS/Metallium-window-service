@@ -895,7 +895,12 @@ impl<P: Pages> WindowService<P> {
             Err(_) => return [E_INVAL, 0, 0],
         };
         let new = Frame::new(list, &self.wins[wi].pics, &SoftMeasure);
-        self.layer_gen += 1;
+        // (the kept layer picture is old when this window is the layer's or lies where the picture is: a status bar's clock drawn above a drawer's card does not make it again)
+        let r = self.wins[wi].rect;
+        let id = self.wins[wi].id;
+        if self.layer_cache.is_none_or(|(lid, _, l)| lid == id || r.overlaps(&l) || r.is_empty()) {
+            self.layer_gen += 1;
+        }
         let win = &mut self.wins[wi];
         win.rev += 1;
         self.base_rev += (win.kind == Kind::Wallpaper) as u64;
