@@ -533,6 +533,13 @@ impl Os {
                             self.rec_enabled = !self.rec_enabled;
                             return;
                         }
+                        // (the end of those two touches goes nowhere either: the host's finger is the one finger 10, and a `pickup` in the middle must go on holding)
+                        1 | 2 | 3 if SCREEN_DEBUG && (at(value) == (0, 0) || ((38..=42).contains(&at(value).0) && at(value).1 == 0)) => {
+                            if self.rec_on && (code >> 4) & 0xF >= 2 {
+                                self.rec_end = now_ms() + 700;
+                            }
+                            return;
+                        }
                         0 if self.rec_enabled => {
                             self.rec.clear();
                             self.rec_on = true;

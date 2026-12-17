@@ -5,7 +5,7 @@
 #![no_main]
 extern crate alloc;
 
-use alloc::{format, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use metallium_draw::{CommandList, FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
@@ -46,6 +46,7 @@ fn clock() -> (i64, i64) {
 }
 
 const PAGES: usize = 3;
+const LAYOUT_PATH: &str = "/data/home-layout";
 /// The strip of the dock's window above the pill: the page dots.
 const DOTS: i32 = 44;
 
@@ -80,6 +81,114 @@ fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[(&str, u32)], pressed:
         let (x, y) = (r.x + col * cw + (cw - size) / 2, r.y + row * ch + (ch - s) / 4 + (s - size) / 2);
         let _ = l.fill_round(Rect::new(x, y, size, size), size / 4, *c, 255);
         let _ = l.label(r.x + col * cw + cw / 2 - (name.len() as i32) * 7, y + s + 18 + (s - size) / 2, FaceId::Title, 0xFFFFFF, 240, name);
+    }
+}
+
+/// What a place on a page holds: an app (its number in [`ALL_APPS`]) or a folder (its number in `Ui::folders`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Item {
+    App(u8),
+    Folder(u8),
+}
+
+struct Folder {
+    name: String,
+    apps: Vec<u8>,
+}
+
+/// The icon grid of a page: four columns, two rows, a place for each (a place can be empty: taking an icon away leaves a gap, as on Android).
+const COLS: i32 = 4;
+const ROWS: i32 = 2;
+const SLOTS: usize = (COLS * ROWS) as usize;
+const FOLDER_MAX: usize = 9;
+/// How long a finger stays still before it is a long press (ticks of 10 ms).
+const HOLD_TICKS: u64 = 45;
+/// How far a finger may wander before the touch is a swipe and not a press (pixels: a finger that stays is never quite still).
+const SLOP: i32 = 24;
+const MENU_ITEM_H: i32 = 120;
+const MENU_ITEMS: [&str; 2] = ["New folder", "Reset layout"];
+
+type Slots = [[Option<Item>; SLOTS]; PAGES];
+
+fn default_slots() -> Slots {
+    let mut s: Slots = [[None; SLOTS]; PAGES];
+    // (two places on each page are free, for a folder or an icon taken from another page; the apps that are not here are in the drawer)
+    for i in 0..SLOTS - 2 {
+        s[0][i] = Some(Item::App(i as u8));
+        s[2][i] = Some(Item::App((SLOTS + i) as u8));
+    }
+    s
+}
+
+/// The size of an icon in a grid inside `r`, and the cell's width and height.
+fn cell_geometry(r: Rect) -> (i32, i32, i32) {
+    let (cw, ch) = (r.w / COLS, r.h / ROWS);
+    (cw, ch, cw.min(ch) * 6 / 10)
+}
+
+/// The rounded square of place `i` of the grid `r` (at its full size).
+fn slot_rect(r: Rect, i: usize) -> Rect {
+    let (cw, ch, s) = cell_geometry(r);
+    let (col, row) = (i as i32 % COLS, i as i32 / COLS);
+    Rect::new(r.x + col * cw + (cw - s) / 2, r.y + row * ch + (ch - s) / 4, s, s)
+}
+
+/// The place of the grid `r` under (x, y), if any.
+fn slot_at(r: Rect, x: i32, y: i32) -> Option<usize> {
+    if !r.contains(x, y) {
+        return None;
+    }
+    let (col, row) = (((x - r.x) * COLS / r.w.max(1)).clamp(0, COLS - 1), ((y - r.y) * ROWS / r.h.max(1)).clamp(0, ROWS - 1));
+    Some((row * COLS + col) as usize)
+}
+
+/// An app's or a folder's icon in the square `r` (a folder: a translucent square with the first four apps in it).
+fn item_icon(l: &mut CommandList, r: Rect, item: Item, folders: &[Folder]) {
+    match item {
+        Item::App(a) => {
+            let _ = l.fill_round(r, r.w / 4, ALL_APPS[a as usize % ALL_APPS.len()].1, 255);
+        }
+        Item::Folder(f) => {
+            let _ = l.fill_round(r, r.w / 4, 0xFFFFFF, 80);
+            let pad = r.w / 9;
+            let mini = (r.w - 3 * pad) / 2;
+            if let Some(f) = folders.get(f as usize) {
+                for (k, a) in f.apps.iter().take(4).enumerate() {
+                    let (mx, my) = (r.x + pad + (k as i32 % 2) * (mini + pad), r.y + pad + (k as i32 / 2) * (mini + pad));
+                    let _ = l.fill_round(Rect::new(mx, my, mini, mini), mini / 4, ALL_APPS[*a as usize % ALL_APPS.len()].1, 255);
+                }
+            }
+        }
+    }
+}
+
+fn item_name<'a>(item: Item, folders: &'a [Folder]) -> &'a str {
+    match item {
+        Item::App(a) => ALL_APPS[a as usize % ALL_APPS.len()].0,
+        Item::Folder(f) => folders.get(f as usize).map_or("Folder", |f| f.name.as_str()),
+    }
+}
+
+/// A page's icons: `pressed` is drawn smaller, `hidden` is the place whose icon is in the finger (an empty outline stays), `target` is the place the finger is over (lit).
+fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>) {
+    let (cw, _, s) = cell_geometry(r);
+    for i in 0..SLOTS {
+        let full = slot_rect(r, i);
+        if target == Some(i) {
+            let g = s / 6;
+            let _ = l.fill_round(full.inflate(g), s / 4 + g, 0xFFFFFF, 70);
+        }
+        let Some(item) = cells[i] else { continue };
+        if hidden == Some(i) {
+            let _ = l.fill_round(full, s / 4, 0xFFFFFF, 28);
+            continue;
+        }
+        let size = if pressed == Some(i) { s - 10 } else { s };
+        let ir = Rect::new(full.x + (s - size) / 2, full.y + (s - size) / 2, size, size);
+        item_icon(l, ir, item, folders);
+        let name = item_name(item, folders);
+        let _ = l.label(full.x + s / 2 - (name.len() as i32) * 7, full.y + s + 18 + (s - size) / 2, FaceId::Title, 0xFFFFFF, 240, name);
+        let _ = cw;
     }
 }
 
@@ -119,12 +228,12 @@ fn page_band(p: usize, w: i32, sh: i32, top: i32) -> (i32, i32) {
 }
 
 /// What a page's own window draws: its icons (the cards are windows of their own).
-fn page_list(p: usize, w: i32, sh: i32, top: i32, pressed: Option<usize>) -> CommandList {
+fn page_list(p: usize, w: i32, sh: i32, top: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>) -> CommandList {
     let mut l = CommandList::new();
     let g = page_geometry(p, w, sh, top);
     if let Some(gr) = g.grid {
         let (y0, _) = page_band(p, w, sh, top);
-        icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), 4, if p == 0 { &ALL_APPS[..8] } else { &ALL_APPS[8..] }, pressed);
+        slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target);
     }
     l
 }
@@ -187,6 +296,92 @@ fn drawer_list(w: i32, h: i32, bar_h: i32) -> CommandList {
     l
 }
 
+/// The long-press menu: its rectangle on the screen for a finger at (fx, fy).
+fn menu_rect(w: i32, h: i32, bar_h: i32, fx: i32, fy: i32) -> Rect {
+    let (mw, mh) = (w * 56 / 100, MENU_ITEMS.len() as i32 * MENU_ITEM_H + 24);
+    let x = (fx - mw / 2).clamp(20, (w - mw - 20).max(20));
+    let y = if fy - mh - 40 >= bar_h + 10 { fy - mh - 40 } else { (fy + 40).min(h - mh - 20) };
+    Rect::new(x, y, mw, mh)
+}
+
+fn menu_list(r: Rect, enabled: &[bool]) -> CommandList {
+    let mut l = CommandList::new();
+    for (i, t) in MENU_ITEMS.iter().enumerate() {
+        let on = enabled.get(i).copied().unwrap_or(true);
+        let _ = l.label(r.w / 12, 12 + i as i32 * MENU_ITEM_H + MENU_ITEM_H / 2 - 18, FaceId::Title, 0xFFFFFF, if on { 255 } else { 110 }, t);
+    }
+    l
+}
+
+/// The bar at the top that an icon in the finger is dropped on to take it off the home screen.
+fn remove_rect(w: i32, bar_h: i32) -> Rect {
+    Rect::new(w / 4, bar_h + 30, w / 2, 110)
+}
+
+fn remove_list(r: Rect, hot: bool) -> CommandList {
+    let mut l = CommandList::new();
+    if hot {
+        let _ = l.fill_round(Rect::new(0, 0, r.w, r.h), r.h / 2, 0xE63946, 170);
+    }
+    let _ = l.label(r.w / 2 - 6 * 14, r.h / 2 - 18, FaceId::Title, 0xFFFFFF, 255, "Remove");
+    l
+}
+
+/// An open folder: its name, then its apps.
+fn folder_rect(w: i32, h: i32, bar_h: i32, n: usize) -> Rect {
+    let rows = ((n as i32 + 2) / 3).max(1);
+    let (pw, ph) = (w * 88 / 100, 170 + rows * (w * 88 / 100 / 3) + 40);
+    Rect::new((w - pw) / 2, (bar_h + (h - bar_h - ph) / 3).max(bar_h + 10), pw, ph)
+}
+
+fn folder_list(r: Rect, f: &Folder) -> CommandList {
+    let mut l = CommandList::new();
+    let _ = l.label(r.w / 14, 50, FaceId::Display, 0xFFFFFF, 255, &f.name);
+    let apps: Vec<(&str, u32)> = f.apps.iter().map(|a| ALL_APPS[*a as usize % ALL_APPS.len()]).collect();
+    if !apps.is_empty() {
+        let rows = (apps.len() as i32 + 2) / 3;
+        icons(&mut l, Rect::new(r.w / 14, 150, r.w * 12 / 14, rows * (r.w / 3)), 3, &apps, None);
+    }
+    l
+}
+
+/// What the long press is on and what the finger took.
+#[derive(Clone, Copy)]
+struct Hold {
+    x0: i32,
+    y0: i32,
+    t0: u64,
+    page: usize,
+    slot: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hover {
+    None,
+    Remove,
+    Slot(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    page: usize,
+    from: usize,
+    item: Item,
+    fx: i32,
+    fy: i32,
+    size: i32,
+    hover: Hover,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pop {
+    None,
+    /// The menu of a long press on the page, at this rectangle.
+    Menu(usize, Rect),
+    /// An open folder, at this rectangle.
+    Folder(usize, Rect),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Touch {
     None,
@@ -194,6 +389,8 @@ enum Touch {
     Page { x0: i32, y0: i32, scroll0: i32, sideways: Option<bool>, p: usize },
     /// On the dock or the drawer: where it went down (that window's y), how far the drawer was open then, and whether it has moved.
     Drawer { y0: i32, open0: i32, moved: bool },
+    /// An icon is in the finger (`Ui::drag`).
+    Drag,
 }
 
 struct Ui {
@@ -204,6 +401,19 @@ struct Ui {
     cards: Vec<(usize, Window, Rect)>,
     dock: Window,
     drawer: Window,
+    /// The long-press menu, the "remove" bar and an open folder (one at a time), and the icon in the finger: overlays like the drawer, so that they lie over the pages' pictures.
+    menu: Window,
+    dragw: Window,
+    slots: Slots,
+    folders: Vec<Folder>,
+    folder_seq: u32,
+    hold: Option<Hold>,
+    drag: Option<Drag>,
+    pop: Pop,
+    /// The rest of a finger that closed a menu is not a touch of the screen.
+    swallow: bool,
+    /// The finger that is on the screen (its id), if one is.
+    finger: Option<u8>,
     size: (i32, i32),
     bar_h: i32,
     /// How far the pages are slid (pixels from page 0's place; a page is the screen's width), where they are going.
@@ -345,7 +555,262 @@ impl Ui {
     fn draw_page(&mut self, p: usize) {
         let (w, h) = self.size;
         let pressed = self.pressed.filter(|x| x.0 == p).map(|x| x.1);
-        let _ = self.win.draw(self.pages[p], &page_list(p, w, h, self.bar_h, pressed), false);
+        let d = self.drag.filter(|d| d.page == p);
+        let hidden = d.map(|d| d.from);
+        let target = d.and_then(|d| if let Hover::Slot(t) = d.hover { Some(t) } else { None });
+        let _ = self.win.draw(self.pages[p], &page_list(p, w, h, self.bar_h, &self.slots[p], &self.folders, pressed, hidden, target), false);
+    }
+
+    /// The grid of page `p` in the screen's coordinates.
+    fn grid_on_screen(&self, p: usize) -> Option<Rect> {
+        let (w, h) = self.size;
+        page_geometry(p, w, h, self.bar_h).grid.map(|g| Rect::new(g.x, g.y + self.bar_h, g.w, g.h))
+    }
+
+    // ---- long press: the menu, taking icons, folders
+
+    fn close_pop(&mut self) {
+        if self.pop != Pop::None {
+            self.pop = Pop::None;
+            let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
+            let _ = self.win.clear_glass(self.menu, 0);
+        }
+    }
+
+    fn show_panel(&mut self, r: Rect, radius: i32, list: &CommandList) {
+        let _ = self.win.set_rect(self.menu, r.x, r.y, r.w as u32, r.h as u32);
+        let g = GlassSpec { radius: radius.min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 110, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        let _ = self.win.set_glass(self.menu, 0, (0, 0, r.w, r.h), g);
+        let _ = self.win.draw(self.menu, list, false);
+    }
+
+    /// A long press on the page's empty part: the menu.
+    fn open_menu(&mut self, page: usize, fx: i32, fy: i32) {
+        let (w, h) = self.size;
+        let r = menu_rect(w, h, self.bar_h, fx, fy);
+        let enabled = [self.free_place(page).is_some(), true];
+        self.pop = Pop::Menu(page, r);
+        self.show_panel(r, 40, &menu_list(r, &enabled));
+    }
+
+    fn open_folder(&mut self, f: usize) {
+        let (w, h) = self.size;
+        let Some(fo) = self.folders.get(f) else { return };
+        let r = folder_rect(w, h, self.bar_h, fo.apps.len());
+        let list = folder_list(r, fo);
+        self.pop = Pop::Folder(f, r);
+        self.show_panel(r, 48, &list);
+    }
+
+    /// An empty place: on `page` first, then on the other pages that have a grid.
+    fn free_place(&self, page: usize) -> Option<(usize, usize)> {
+        let order = core::iter::once(page).chain((0..PAGES).filter(move |&q| q != page));
+        for q in order {
+            if self.grid_on_screen(q).is_some() {
+                if let Some(i) = self.slots[q].iter().position(|c| c.is_none()) {
+                    return Some((q, i));
+                }
+            }
+        }
+        None
+    }
+
+    fn menu_action(&mut self, page: usize, item: usize) {
+        match item {
+            0 => {
+                if let (Some((q, i)), true) = (self.free_place(page), self.folders.len() < 250) {
+                    self.folder_seq += 1;
+                    let name = if self.folder_seq == 1 { String::from("Folder") } else { format!("Folder {}", self.folder_seq) };
+                    self.folders.push(Folder { name, apps: Vec::new() });
+                    self.slots[q][i] = Some(Item::Folder(self.folders.len() as u8 - 1));
+                    self.draw_page(q);
+                    // (the page that has the new folder comes into view)
+                    self.scroll_to = q as i32 * self.size.0;
+                    self.save();
+                }
+            }
+            1 => {
+                self.slots = default_slots();
+                self.folders.clear();
+                self.folder_seq = 0;
+                for q in 0..PAGES {
+                    self.draw_page(q);
+                }
+                self.save();
+            }
+            _ => {}
+        }
+        self.close_pop();
+    }
+
+    /// The finger has stayed on a place: an icon is taken up, an empty place opens the menu.
+    fn long_press(&mut self, hd: Hold) {
+        println!("[home] long press at {},{} on page {} place {:?}", hd.x0, hd.y0, hd.page, hd.slot);
+        if let Some(item) = hd.slot.and_then(|i| self.slots[hd.page][i]) {
+            let from = hd.slot.unwrap_or(0);
+            if self.pressed.take().is_some() {
+                // (drawn again below with the place left empty)
+            }
+            let Some(g) = self.grid_on_screen(hd.page) else { return };
+            let size = slot_rect(g, from).w * 12 / 10;
+            self.drag = Some(Drag { page: hd.page, from, item, fx: hd.x0, fy: hd.y0, size, hover: Hover::None });
+            self.touch = Touch::Drag;
+            let mut l = CommandList::new();
+            item_icon(&mut l, Rect::new(size / 24, size / 24, size * 11 / 12, size * 11 / 12), item, &self.folders);
+            let _ = self.win.draw(self.dragw, &l, false);
+            let _ = self.win.set_rect(self.dragw, hd.x0 - size / 2, hd.y0 - size / 2, size as u32, size as u32);
+            let rr = remove_rect(self.size.0, self.bar_h);
+            let _ = self.win.set_rect(self.menu, rr.x, rr.y, rr.w as u32, rr.h as u32);
+            let _ = self.win.set_glass(self.menu, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 110, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+            let _ = self.win.draw(self.menu, &remove_list(rr, false), false);
+            self.draw_page(hd.page);
+        } else {
+            self.touch = Touch::None;
+            self.open_menu(hd.page, hd.x0, hd.y0);
+        }
+    }
+
+    fn drag_move(&mut self, fx: i32, fy: i32) {
+        let Some(mut d) = self.drag else { return };
+        d.fx = fx;
+        d.fy = fy;
+        let _ = self.win.set_rect(self.dragw, fx - d.size / 2, fy - d.size / 2, d.size as u32, d.size as u32);
+        let rr = remove_rect(self.size.0, self.bar_h);
+        let hover = if fy < rr.bottom() + 40 {
+            Hover::Remove
+        } else {
+            match self.grid_on_screen(d.page).and_then(|g| slot_at(g, fx, fy)) {
+                Some(t) if t != d.from => Hover::Slot(t),
+                _ => Hover::None,
+            }
+        };
+        if hover != d.hover {
+            let was_remove = d.hover == Hover::Remove;
+            d.hover = hover;
+            self.drag = Some(d);
+            self.draw_page(d.page);
+            if was_remove || hover == Hover::Remove {
+                let _ = self.win.draw(self.menu, &remove_list(rr, hover == Hover::Remove), false);
+            }
+        } else {
+            self.drag = Some(d);
+        }
+    }
+
+    /// The finger lifted with an icon in it: it is dropped where it is (on a free place it moves there, on an icon it makes a folder or goes into one, on the bar it is taken away).
+    fn drag_drop(&mut self, cancel: bool) {
+        let Some(d) = self.drag.take() else { return };
+        let _ = self.win.set_rect(self.dragw, 0, 0, 0, 0);
+        let _ = self.win.clear_glass(self.menu, 0);
+        let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
+        let p = d.page;
+        if !cancel {
+            match d.hover {
+                Hover::Remove => self.slots[p][d.from] = None,
+                Hover::Slot(t) => match (self.slots[p][t], d.item) {
+                    (None, _) => {
+                        self.slots[p][t] = Some(d.item);
+                        self.slots[p][d.from] = None;
+                    }
+                    (Some(Item::App(a)), Item::App(b)) if self.folders.len() < 250 => {
+                        self.folder_seq += 1;
+                        let name = if self.folder_seq == 1 { String::from("Folder") } else { format!("Folder {}", self.folder_seq) };
+                        self.folders.push(Folder { name, apps: Vec::from([a, b]) });
+                        self.slots[p][t] = Some(Item::Folder(self.folders.len() as u8 - 1));
+                        self.slots[p][d.from] = None;
+                    }
+                    (Some(Item::Folder(f)), Item::App(b)) => {
+                        if let Some(fo) = self.folders.get_mut(f as usize) {
+                            if fo.apps.len() < FOLDER_MAX && !fo.apps.contains(&b) {
+                                fo.apps.push(b);
+                                self.slots[p][d.from] = None;
+                            }
+                        }
+                    }
+                    (Some(other), _) => {
+                        self.slots[p][t] = Some(d.item);
+                        self.slots[p][d.from] = Some(other);
+                    }
+                },
+                Hover::None => {}
+            }
+            self.save();
+        }
+        self.draw_page(p);
+    }
+
+    // ---- the layout is kept in /data/home-layout (when the volume is there)
+
+    fn save(&self) {
+        let mut t = String::new();
+        for p in 0..PAGES {
+            for i in 0..SLOTS {
+                match self.slots[p][i] {
+                    Some(Item::App(a)) => t.push_str(&format!("s {p} {i} a{a}\n")),
+                    Some(Item::Folder(f)) => t.push_str(&format!("s {p} {i} f{f}\n")),
+                    None => {}
+                }
+            }
+        }
+        for (i, f) in self.folders.iter().enumerate() {
+            let apps: Vec<String> = f.apps.iter().map(|a| format!("{a}")).collect();
+            t.push_str(&format!("f {i} {}|{}\n", f.name, apps.join(",")));
+        }
+        t.push_str(&format!("n {}\n", self.folder_seq));
+        if fs::write(LAYOUT_PATH, t.as_bytes()).is_err() {
+            println!("[home] layout not saved");
+        }
+    }
+
+    fn load(&mut self) {
+        let Ok(t) = fs::read_to_string(LAYOUT_PATH) else { return };
+        let mut slots: Slots = [[None; SLOTS]; PAGES];
+        let mut folders: Vec<Folder> = Vec::new();
+        let mut seq = 0;
+        for line in t.lines() {
+            let mut it = line.split(' ');
+            match it.next() {
+                Some("s") => {
+                    let (Some(p), Some(i), Some(v)) = (it.next().and_then(|x| x.parse::<usize>().ok()), it.next().and_then(|x| x.parse::<usize>().ok()), it.next()) else { continue };
+                    if p >= PAGES || i >= SLOTS {
+                        continue;
+                    }
+                    let n = v.get(1..).and_then(|x| x.parse::<u8>().ok());
+                    slots[p][i] = match (v.as_bytes().first(), n) {
+                        (Some(b'a'), Some(n)) if (n as usize) < ALL_APPS.len() => Some(Item::App(n)),
+                        (Some(b'f'), Some(n)) => Some(Item::Folder(n)),
+                        _ => None,
+                    };
+                }
+                Some("f") => {
+                    let rest: Vec<&str> = it.collect();
+                    let rest = rest.join(" ");
+                    let Some((idx, tail)) = rest.split_once(' ') else { continue };
+                    let Some((name, apps)) = tail.split_once('|') else { continue };
+                    if idx.parse::<usize>().ok() != Some(folders.len()) {
+                        continue;
+                    }
+                    let apps = apps.split(',').filter_map(|a| a.parse::<u8>().ok()).filter(|a| (*a as usize) < ALL_APPS.len()).take(FOLDER_MAX).collect();
+                    folders.push(Folder { name: String::from(name), apps });
+                }
+                Some("n") => seq = it.next().and_then(|x| x.parse().ok()).unwrap_or(0),
+                _ => {}
+            }
+        }
+        // (a place that names a folder that is not there is empty)
+        for p in 0..PAGES {
+            for i in 0..SLOTS {
+                if let Some(Item::Folder(f)) = slots[p][i] {
+                    if f as usize >= folders.len() {
+                        slots[p][i] = None;
+                    }
+                }
+            }
+        }
+        self.slots = slots;
+        self.folders = folders;
+        self.folder_seq = seq;
+        println!("[home] layout loaded");
     }
 
     fn draw_card(&mut self, k: usize) {
@@ -371,6 +836,13 @@ impl Ui {
     /// One animation step: the pages and the drawer ease towards where they are going.
     fn step(&mut self) -> bool {
         let mut moving = false;
+        if let Some(hd) = self.hold {
+            if matches!(self.touch, Touch::Page { sideways: None, .. }) && ticks().saturating_sub(hd.t0) >= HOLD_TICKS {
+                self.hold = None;
+                self.pending = None;
+                self.long_press(hd);
+            }
+        }
         if let Some((p, i, t)) = self.pending {
             // (shown pressed once the finger has stayed: a swipe starts before that)
             if ticks().saturating_sub(t) >= 6 && matches!(self.touch, Touch::Page { sideways: None, .. }) {
@@ -396,54 +868,110 @@ impl Ui {
         moving || self.touch != Touch::None
     }
 
+    /// One finger at a time: a second finger that comes down while one is on the screen is not heard (it would take the first one's icon out of its hand, or its swipe).
     fn event(&mut self, e: Event) {
+        let mut ends = false;
+        if let Event::Pointer { id, phase, .. } = e {
+            match phase {
+                Phase::Down => {
+                    if self.finger.is_some_and(|f| f != id) {
+                        return;
+                    }
+                    self.finger = Some(id);
+                }
+                Phase::Hover => {}
+                _ => {
+                    if self.finger != Some(id) {
+                        return;
+                    }
+                    ends = matches!(phase, Phase::Up | Phase::Cancel);
+                }
+            }
+        }
+        self.event_one(e);
+        if ends {
+            self.finger = None;
+        }
+    }
+
+    fn event_one(&mut self, e: Event) {
         let (w, h) = self.size;
+        if let Event::Pointer { window, phase, .. } = e {
+            // (a finger that closes the menu or a folder does nothing else; its rest is not a touch of the screen)
+            if self.swallow {
+                if matches!(phase, Phase::Up | Phase::Cancel) {
+                    self.swallow = false;
+                }
+                return;
+            }
+            if phase == Phase::Down && self.pop != Pop::None && window != self.menu.0 {
+                self.close_pop();
+                self.swallow = true;
+                return;
+            }
+        }
         match e {
             Event::Configure { window, w: cw, h: ch, .. } if window == self.wall.0 => {
                 if (cw as i32, ch as i32) != self.size && cw > 0 {
+                    self.drag_drop(true);
+                    self.close_pop();
                     self.size = (cw as i32, ch as i32);
                     self.layout();
                 }
             }
-            Event::Pointer { window, phase, x, y, .. } if self.pages.iter().any(|p| p.0 == window) || self.cards.iter().any(|c| c.1 .0 == window) => {
-                // (the finger's place on the screen: a page's coordinates are where the page is, a card's start at its home place)
+            Event::Pointer { window, phase, x, y, .. } if window == self.wall.0 || self.pages.iter().any(|p| p.0 == window) || self.cards.iter().any(|c| c.1 .0 == window) => {
+                // (the finger's place on the screen: a page's coordinates are where the page is, a card's start at its home place, the wallpaper's are the screen's)
                 let mut y = y;
-                let (p, sx, sy, on_card) = match self.pages.iter().position(|q| q.0 == window) {
-                    Some(p) => {
-                        // (a page's window is a strip at its home place, the screen's left edge: its coordinates are put back to the page area's)
-                        y += page_band(p, w, h, self.bar_h).0;
-                        (p, x, y + self.bar_h, false)
-                    }
-                    None => {
-                        let c = self.cards.iter().find(|c| c.1 .0 == window).copied().unwrap_or((0, self.wall, Rect::default()));
-                        (c.0, x + c.2.x, y + c.2.y, true)
+                let (p, sx, sy, on_card) = if window == self.wall.0 {
+                    (self.page_now(), x, y, true)
+                } else {
+                    match self.pages.iter().position(|q| q.0 == window) {
+                        Some(p) => {
+                            // (a page's window is a strip at its home place, the screen's left edge: its coordinates are put back to the page area's)
+                            y += page_band(p, w, h, self.bar_h).0;
+                            (p, x, y + self.bar_h, false)
+                        }
+                        None => {
+                            let c = self.cards.iter().find(|c| c.1 .0 == window).copied().unwrap_or((0, self.wall, Rect::default()));
+                            (c.0, x + c.2.x, y + c.2.y, true)
+                        }
                     }
                 };
                 match phase {
                     Phase::Down => {
+                        // (an icon still in the hand from a finger whose end was lost goes back)
+                        self.drag_drop(true);
                         self.scroll_to = self.scroll;
                         self.touch = Touch::Page { x0: sx, y0: sy, scroll0: self.scroll, sideways: None, p };
                         let g = page_geometry(p, w, h, self.bar_h);
                         self.pending = None;
+                        self.hold = Some(Hold { x0: sx, y0: sy, t0: ticks(), page: p, slot: None });
                         if let (Some(gr), false) = (g.grid, on_card) {
-                            let (cols, rows) = (4, 2);
-                            if gr.contains(x, y) {
-                                let (col, row) = (((x - gr.x) * cols / gr.w.max(1)).clamp(0, cols - 1), ((y - gr.y) * rows / gr.h.max(1)).clamp(0, rows - 1));
-                                self.pending = Some((p, (row * cols + col) as usize, ticks()));
+                            if let Some(i) = slot_at(gr, x, y) {
+                                if let Some(hd) = self.hold.as_mut() {
+                                    hd.slot = Some(i);
+                                }
+                                if self.slots[p][i].is_some() {
+                                    self.pending = Some((p, i, ticks()));
+                                }
                             }
                         }
                     }
+                    Phase::Move if self.touch == Touch::Drag => self.drag_move(sx, sy),
                     Phase::Move => {
                         if let Touch::Page { x0, y0, scroll0, sideways, p: tp } = self.touch {
                             let (dx, dy) = (sx - x0, sy - y0);
+                            if dx.abs() > SLOP || dy.abs() > SLOP {
+                                self.hold = None;
+                            }
                             let mut side = sideways;
-                            if side.is_none() && dx.abs() > 14 && dx.abs() > dy.abs() {
+                            if side.is_none() && dx.abs() > SLOP && dx.abs() > dy.abs() {
                                 side = Some(true);
                                 self.pending = None;
                                 if let Some((pp, _)) = self.pressed.take() {
                                     self.draw_page(pp);
                                 }
-                            } else if side.is_none() && dy.abs() > 24 {
+                            } else if side.is_none() && dy.abs() > SLOP {
                                 side = Some(false);
                                 self.pending = None;
                             }
@@ -454,7 +982,17 @@ impl Ui {
                             }
                         }
                     }
+                    Phase::Up | Phase::Cancel if self.touch == Touch::Drag => {
+                        self.drag_drop(phase == Phase::Cancel);
+                        self.touch = Touch::None;
+                    }
                     Phase::Up | Phase::Cancel => {
+                        // (a tap, no swipe and not held: a folder opens)
+                        if let (Some(hd), Phase::Up) = (self.hold.take(), phase) {
+                            if let Some(Item::Folder(f)) = hd.slot.and_then(|i| self.slots[hd.page][i]) {
+                                self.open_folder(f as usize);
+                            }
+                        }
                         if let Touch::Page { x0, scroll0, sideways, .. } = self.touch {
                             if sideways == Some(true) {
                                 // it settles on the page the finger was taking it to: a fifth of the width is enough
@@ -474,6 +1012,16 @@ impl Ui {
                         }
                     }
                     Phase::Hover => {}
+                }
+            }
+            Event::Pointer { window, phase, y, .. } if window == self.menu.0 => {
+                if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
+                    let i = (y - 12).div_euclid(MENU_ITEM_H);
+                    if (0..MENU_ITEMS.len() as i32).contains(&i) && (i != 0 || self.free_place(page).is_some()) {
+                        self.menu_action(page, i as usize);
+                    } else if y < 0 || y > r.h {
+                        self.close_pop();
+                    }
                 }
             }
             Event::Pointer { window, phase, x, y, .. } if window == self.dock.0 => {
@@ -556,13 +1104,19 @@ fn setup() -> Option<(Windows, Ui)> {
         }
     }
     let drawer = win.create(Kind::Overlay, (0, 0), None);
-    if !ok || drawer.is_err() {
-        for w in core::iter::once(wall).chain(made.iter().copied()).chain(drawer.ok()) {
+    let menu = win.create(Kind::Overlay, (0, 0), None);
+    let dragw = win.create(Kind::Overlay, (0, 0), None);
+    if !ok || drawer.is_err() || menu.is_err() || dragw.is_err() {
+        for w in core::iter::once(wall).chain(made.iter().copied()).chain(drawer.ok()).chain(menu.ok()).chain(dragw.ok()) {
             win.destroy(w);
         }
         return None;
     }
-    let drawer = drawer.ok()?;
+    let (drawer, menu, dragw) = (drawer.ok()?, menu.ok()?, dragw.ok()?);
+    let _ = win.set_rect(menu, 0, 0, 0, 0);
+    let _ = win.set_rect(dragw, 0, 0, 0, 0);
+    let _ = win.set_title(menu, "Menu");
+    let _ = win.set_title(dragw, "Icon in hand");
     // (nothing of the drawer shows until it is pulled)
     let _ = win.set_rect(drawer, 0, 0, 0, 0);
     let _ = win.set_title(wall, "Wallpaper");
@@ -582,6 +1136,16 @@ fn setup() -> Option<(Windows, Ui)> {
         cards,
         dock: made[3],
         drawer,
+        menu,
+        dragw,
+        slots: default_slots(),
+        folders: Vec::new(),
+        folder_seq: 0,
+        hold: None,
+        drag: None,
+        pop: Pop::None,
+        swallow: false,
+        finger: None,
         size: (sw as i32, sh as i32),
         bar_h: 40,
         scroll: 0,
@@ -600,6 +1164,7 @@ fn setup() -> Option<(Windows, Ui)> {
         shown_page: 0,
         minute: -1,
     };
+    ui.load();
     ui.layout();
     Some((win, ui))
 }
