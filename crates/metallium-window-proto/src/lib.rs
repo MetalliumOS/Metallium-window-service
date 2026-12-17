@@ -150,6 +150,8 @@ impl Kind {
 /// How many pages a pager has (their slots are 0 up to this), and the slot where the machine keeps the overlay layer's picture.
 pub const PAGE_SLOTS: u8 = 5;
 pub const OVERLAY_SLOT: u8 = 5;
+/// The slot of the blurred picture of the whole screen under a layer that slides (see `op::SET_LAYER`): the card's own picture is drawn over the part of it where the card is.
+pub const BLUR_SLOT: u8 = 7;
 
 pub fn word0(op: u8, window: u8, arg: u64) -> u64 {
     op as u64 | (window as u64) << 8 | (arg & 0xFF_FFFF_FFFF) << 24

@@ -263,6 +263,9 @@ pub struct LayerDraw {
     /// The picture has transparency (premultiplied, alpha in the top byte) and is blended over what is under it, instead of replacing it: a page without glass (icons over
     /// the wallpaper), whose picture would otherwise carry the wallpaper of its home place along with it.
     pub blend: bool,
+    /// A picture of the whole screen (a slot) under this one: the part of it at `dst` is drawn first and this picture blended over it (premultiplied alpha), in one go. A card that slides
+    /// shows the blurred screen where it is now this way, its own content over it.
+    pub under: Option<u8>,
 }
 
 /// A machine's help with glass: something that can shade a pane faster than [`metallium_glass::apply`] (the GPU), maybe with a simpler look.
@@ -1363,7 +1366,7 @@ impl<P: Pages> WindowService<P> {
                         continue;
                     }
                 }
-                self.layer_draws.push(LayerDraw { slot, dst: vis, sx: vis.x - place.x, sy: vis.y - place.y, blend: clear });
+                self.layer_draws.push(LayerDraw { slot, dst: vis, sx: vis.x - place.x, sy: vis.y - place.y, blend: clear, under: None });
                 // (the picture is a rectangle with the backdrop of its home place in it: what the panes' shapes leave out is the picture of the screen as it is)
                 let shape: Vec<(Rect, i32)> = self.wins[pi].glass.iter().flatten().map(|(gr, spec)| (Rect::new(gr.x + place.x, gr.y + place.y, gr.w, gr.h), spec.radius as i32)).collect();
                 if !shape.is_empty() {
@@ -1380,7 +1383,81 @@ impl<P: Pages> WindowService<P> {
             let id = self.wins[lw].id;
             let have = self.layer_cache == Some((id, self.layer_gen, l));
             let mut built = have;
-            if !have {
+            if !have && self.wins[lw].layer_slide {
+                // A layer that slides: (1) the whole screen as it is under the window, blurred and tinted with the window's glass, kept in its own slot; (2) the window's content without its
+                // glass, kept with transparency. Shown, the part of (1) where the card is now goes under (2): the blur is of what is behind the card wherever it is, and nothing is blurred again.
+                for y in 0..sh {
+                    let o = y as usize * stride;
+                    buf[o..o + sw as usize].copy_from_slice(&base[o..o + sw as usize]);
+                }
+                self.compose_rect(buf, stride, screen, &high[..pos], &mut helper);
+                let glass = self.wins[lw].glass.iter().flatten().next().map(|(_, s)| *s).unwrap_or_default();
+                let g = Glass {
+                    radius: 0,
+                    blur: glass.blur as i32,
+                    tint: glass.tint,
+                    tint_alpha: glass.tint_alpha as u32,
+                    refract: 0,
+                    edge: 0,
+                    dispersion: 0,
+                    specular: 0,
+                    clarity: 0,
+                };
+                let helped = helper.as_deref_mut().is_some_and(|h| h.pane(buf, stride, (0, 0, sw, sh), &g));
+                if !helped {
+                    metallium_glass::apply(buf, stride, sw as usize, sh as usize, 0, 0, sw, sh, &g, &mut self.scratch);
+                }
+                let mut ok = helper.as_deref_mut().is_some_and(|h| {
+                    let ok = h.layer_capture(buf, stride, (0, 0, sw, sh), metallium_window_proto::BLUR_SLOT);
+                    if h.layers_dropped() {
+                        dropped = true;
+                    }
+                    ok
+                });
+                if ok {
+                    let saved = (self.wins[lw].rect, self.wins[lw].glass);
+                    self.wins[lw].rect = l;
+                    self.wins[lw].glass = [None; MAX_GLASS];
+                    let mut over_black: Vec<u32> = Vec::with_capacity((l.w * l.h) as usize);
+                    for bg in [0x000000u32, 0xFFFFFF] {
+                        {
+                            let mut canvas = Canvas::new(buf, sw, sh, stride as i32);
+                            canvas.set_clip(l);
+                            canvas.fill(l, bg);
+                        }
+                        self.compose_rect(buf, stride, l, &[lw], &mut helper);
+                        for y in l.y..l.bottom() {
+                            let o = y as usize * stride + l.x as usize;
+                            let row = &mut buf[o..o + l.w as usize];
+                            if bg == 0 {
+                                over_black.extend_from_slice(row);
+                            } else {
+                                let from = ((y - l.y) * l.w) as usize;
+                                for (k, px) in row.iter_mut().enumerate() {
+                                    *px = premultiplied(over_black[from + k], *px);
+                                }
+                            }
+                        }
+                    }
+                    (self.wins[lw].rect, self.wins[lw].glass) = saved;
+                    ok = helper.as_deref_mut().is_some_and(|h| {
+                        let ok = h.layer_capture(buf, stride, (l.x, l.y, l.w, l.h), metallium_window_proto::OVERLAY_SLOT);
+                        if h.layers_dropped() {
+                            dropped = true;
+                        }
+                        ok
+                    });
+                }
+                redo.push(screen);
+                built = ok;
+                if ok {
+                    self.layer_cache = Some((id, self.layer_gen, l));
+                    self.layer_fails = 0;
+                } else {
+                    self.layer_cache = None;
+                    self.layer_fails += 1;
+                }
+            } else if !have {
                 // the picture of the whole rectangle, composed over the picture under it as an ordinary pane would be
                 for y in g.y..g.bottom() {
                     let o = y as usize * stride + g.x as usize;
@@ -1416,7 +1493,8 @@ impl<P: Pages> WindowService<P> {
                 let v = if slide { wr.intersect(&screen) } else { wr.intersect(&l) };
                 if !v.is_empty() {
                     let (sx, sy) = if slide { (v.x - wr.x, v.y - wr.y) } else { (v.x - l.x, v.y - l.y) };
-                    self.layer_draws.push(LayerDraw { slot: metallium_window_proto::OVERLAY_SLOT, dst: v, sx, sy, blend: false });
+                    let under = if slide { Some(metallium_window_proto::BLUR_SLOT) } else { None };
+                    self.layer_draws.push(LayerDraw { slot: metallium_window_proto::OVERLAY_SLOT, dst: v, sx, sy, blend: false, under });
                 }
                 self.layer_shown = Some(v);
                 if slide && !v.is_empty() && self.wins[lw].layer_round > 0 {

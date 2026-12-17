@@ -553,7 +553,7 @@ impl Ui {
         // the drawer: a card whose picture (kept by the compositor) is made once at its place when it is all the way up, blurred and tinted; while it is pulled the window is that picture, moved
         let c = drawer_card(w, h, self.bar_h);
         let _ = self.win.set_layer_slide(self.drawer, (c.x, c.y, c.w as u32, c.h as u32), 56);
-        let g = GlassSpec { radius: 56, blur: 36, tint: 0x0B1020, tint_alpha: 120, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        let g = GlassSpec { radius: 56, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
         let _ = self.win.set_glass(self.drawer, 0, (0, 0, c.w, c.h), g);
         self.sent_open = -1;
         self.place_pages();
@@ -649,7 +649,7 @@ impl Ui {
 
     fn show_panel(&mut self, r: Rect, radius: i32, list: &CommandList) {
         let _ = self.win.set_rect(self.menu, r.x, r.y, r.w as u32, r.h as u32);
-        let g = GlassSpec { radius: radius.min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 110, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        let g = GlassSpec { radius: radius.min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
         let _ = self.win.set_glass(self.menu, 0, (0, 0, r.w, r.h), g);
         let _ = self.win.draw(self.menu, list, false);
     }
@@ -787,7 +787,7 @@ impl Ui {
             let _ = self.win.set_rect(self.dragw, hd.x0 - size / 2, hd.y0 - size / 2, size as u32, size as u32);
             let rr = remove_rect(self.size.0, self.bar_h);
             let _ = self.win.set_rect(self.menu, rr.x, rr.y, rr.w as u32, rr.h as u32);
-            let _ = self.win.set_glass(self.menu, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 110, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+            let _ = self.win.set_glass(self.menu, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
             let _ = self.win.draw(self.menu, &remove_list(rr, false), false);
             self.draw_page(hd.page);
         } else {
@@ -814,7 +814,7 @@ impl Ui {
         let _ = self.win.draw(self.dragw, &card_list(&[id], &[own], None), false);
         let rr = remove_rect(self.size.0, self.bar_h);
         let _ = self.win.set_rect(self.menu, rr.x, rr.y, rr.w as u32, rr.h as u32);
-        let _ = self.win.set_glass(self.menu, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 110, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+        let _ = self.win.set_glass(self.menu, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
         let _ = self.win.draw(self.menu, &remove_list(rr, false), false);
         if let Some(k) = self.cards.iter().position(|c| c.0 == page) {
             self.draw_card(k);

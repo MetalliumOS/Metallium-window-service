@@ -898,6 +898,15 @@ impl Os {
             for d in &layers {
                 let w1 = d.dst.x as u64 | (d.dst.y as u64) << 16 | (d.dst.w as u64) << 32 | (d.dst.h as u64) << 48;
                 let w2 = (d.sx as u64 & 0xffff) | (d.sy as u64 & 0xffff) << 16;
+                if let Some(u) = d.under {
+                    // (the blurred screen where the card is now (that picture is the whole screen: its part at the same place), then the card's content blended over it)
+                    let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 1 << 16 | (u as u64) << 24;
+                    let wu = (d.dst.x as u64 & 0xffff) | (d.dst.y as u64 & 0xffff) << 16;
+                    layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, wu]), (0, a) if a[0] == 0);
+                    let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 1 << 16 | (d.slot as u64) << 24 | 1 << 32;
+                    layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, w2]), (0, a) if a[0] == 0);
+                    continue;
+                }
                 if d.blend && under {
                     // (the picture under it from the same place of the screen, then this one blended over it: one call, one cleaning of the caches)
                     let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 2 << 16 | (d.slot as u64) << 24 | (UNDER_SLOT as u64) << 40;

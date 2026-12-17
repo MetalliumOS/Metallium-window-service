@@ -115,7 +115,7 @@ impl Ui {
         // the glass covers the whole screen under the bar (square corners), set once: the window's size says how much of it shows, blurred at rest and while it moves
         let fh = self.full();
         if self.glass_h != fh {
-            let g = GlassSpec { radius: 0, blur: 28, tint: 0x101828, tint_alpha: 90, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+            let g = GlassSpec { radius: 0, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
             let _ = self.win.set_glass(s, 0, (0, 0, w, fh), g);
             self.glass_h = fh;
         }
