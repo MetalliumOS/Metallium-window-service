@@ -873,7 +873,10 @@ fn pages_that_slide_are_drawn_from_kept_pictures_and_match_the_ordinary_way() {
         let (px, (hx, hy, hw, _)) = &k.kept[&l.slot];
         for y in l.dst.y..l.dst.bottom() {
             for x in l.dst.x..l.dst.right() {
-                screen[(y * SW + x) as usize] = px[((l.sy + y - l.dst.y) * hw + l.sx + x - l.dst.x) as usize];
+                let src = px[((l.sy + y - l.dst.y) * hw + l.sx + x - l.dst.x) as usize];
+                let at = (y * SW + x) as usize;
+                // (as the GPU does: a picture with transparency is blended over what is there, premultiplied)
+                screen[at] = if l.blend { blend_premultiplied(src, screen[at]) } else { src };
             }
         }
         let _ = (hx, hy);
@@ -1007,4 +1010,22 @@ fn opening_and_closing_a_kept_overlay_leaves_the_blur_cards_as_they_were() {
         let bad: Vec<(i32, i32)> = (0..SH).flat_map(|y| (0..SW).map(move |x| (x, y))).filter(|&(x, y)| t.buf[(y * SW + x) as usize] != want[(y * SW + x) as usize]).collect();
         assert!(bad.is_empty(), "kept = {kept}: {} pixels differ, first {:?}", bad.len(), bad.first());
     }
+}
+
+#[test]
+fn a_page_without_glass_is_kept_with_its_transparency_from_over_black_and_over_white() {
+    // nothing drawn: all of it shows through
+    assert_eq!(super::premultiplied(0x000000, 0xFFFFFF), 0x0000_0000);
+    // opaque red: the same over both
+    assert_eq!(super::premultiplied(0xFF0000, 0xFF0000), 0xFFFF_0000);
+    // red at half: half of the white shows through, the colour is premultiplied
+    assert_eq!(super::premultiplied(0x800000, 0xFF7F7F), 0x8080_0000);
+}
+
+/// `src + dst * (1 - a)` per colour, as the GPU's premultiplied blend.
+fn blend_premultiplied(src: u32, dst: u32) -> u32 {
+    let a = src >> 24;
+    let ch = |v: u32, s: u32| (v >> s) & 0xFF;
+    let c = |s: u32| ((ch(src, s) + (ch(dst, s) * (255 - a) + 127) / 255).min(255)) << s;
+    c(16) | c(8) | c(0)
 }

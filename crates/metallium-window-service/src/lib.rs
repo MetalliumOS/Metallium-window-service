@@ -256,6 +256,9 @@ pub struct LayerDraw {
     pub dst: Rect,
     pub sx: i32,
     pub sy: i32,
+    /// The picture has transparency (premultiplied, alpha in the top byte) and is blended over what is under it, instead of replacing it: a page without glass (icons over
+    /// the wallpaper), whose picture would otherwise carry the wallpaper of its home place along with it.
+    pub blend: bool,
 }
 
 /// A machine's help with glass: something that can shade a pane faster than [`metallium_glass::apply`] (the GPU), maybe with a simpler look.
@@ -1279,6 +1282,53 @@ impl<P: Pages> WindowService<P> {
                     continue;
                 }
                 let key = (self.wins[pi].id, self.wins[pi].rev, self.base_rev);
+                // (a page without glass is kept with transparency: what it draws over black and over white gives each pixel's alpha)
+                let clear = self.wins[pi].glass.iter().all(|g| g.is_none());
+                if self.page_cache[slot as usize] != Some(key) && clear {
+                    let h = home.intersect(&screen);
+                    let ok = !h.is_empty() && h == home && {
+                        let saved = self.wins[pi].rect;
+                        self.wins[pi].rect = home;
+                        let mut over_black: Vec<u32> = Vec::with_capacity((home.w * home.h) as usize);
+                        for bg in [0x000000u32, 0xFFFFFF] {
+                            {
+                                let mut canvas = Canvas::new(buf, sw, sh, stride as i32);
+                                canvas.set_clip(home);
+                                canvas.fill(home, bg);
+                            }
+                            self.compose_rect(buf, stride, home, &[pi], &mut helper);
+                            for y in home.y..home.bottom() {
+                                let o = y as usize * stride + home.x as usize;
+                                let row = &mut buf[o..o + home.w as usize];
+                                if bg == 0 {
+                                    over_black.extend_from_slice(row);
+                                } else {
+                                    let from = ((y - home.y) * home.w) as usize;
+                                    for (k, px) in row.iter_mut().enumerate() {
+                                        *px = premultiplied(over_black[from + k], *px);
+                                    }
+                                }
+                            }
+                        }
+                        self.wins[pi].rect = saved;
+                        helper.as_deref_mut().is_some_and(|hl| {
+                            let ok = hl.layer_capture(buf, stride, (home.x, home.y, home.w, home.h), slot);
+                            if hl.layers_dropped() {
+                                pages_dropped = true;
+                            }
+                            ok
+                        })
+                    };
+                    redo.push(home);
+                    if ok {
+                        self.page_cache[slot as usize] = Some(key);
+                        self.page_fails = 0;
+                    } else {
+                        self.page_cache[slot as usize] = None;
+                        self.page_fails += 1;
+                        continue;
+                    }
+                }
                 if self.page_cache[slot as usize] != Some(key) {
                     let g = Rect::new(home.x - 96, home.y - 96, home.w + 192, home.h + 192).intersect(&screen);
                     // (the picture's backdrop is the wallpaper alone: the icons of the pages that slide by it are not part of it, or they would be blurred into the card and slide with it)
@@ -1305,7 +1355,7 @@ impl<P: Pages> WindowService<P> {
                         continue;
                     }
                 }
-                self.layer_draws.push(LayerDraw { slot, dst: vis, sx: vis.x - place.x, sy: vis.y - place.y });
+                self.layer_draws.push(LayerDraw { slot, dst: vis, sx: vis.x - place.x, sy: vis.y - place.y, blend: clear });
                 // (the picture is a rectangle with the backdrop of its home place in it: what the panes' shapes leave out is the picture of the screen as it is)
                 let shape: Vec<(Rect, i32)> = self.wins[pi].glass.iter().flatten().map(|(gr, spec)| (Rect::new(gr.x + place.x, gr.y + place.y, gr.w, gr.h), spec.radius as i32)).collect();
                 if !shape.is_empty() {
@@ -1355,7 +1405,7 @@ impl<P: Pages> WindowService<P> {
                 high_draw.retain(|&i| i != lw);
                 let v = self.wins[lw].rect.intersect(&l);
                 if !v.is_empty() {
-                    self.layer_draws.push(LayerDraw { slot: metallium_window_proto::OVERLAY_SLOT, dst: v, sx: v.x - l.x, sy: v.y - l.y });
+                    self.layer_draws.push(LayerDraw { slot: metallium_window_proto::OVERLAY_SLOT, dst: v, sx: v.x - l.x, sy: v.y - l.y, blend: false });
                 }
                 self.layer_shown = Some(v);
             }
@@ -1576,6 +1626,15 @@ impl<P: Pages> WindowService<P> {
             }
         }
     }
+}
+
+/// A pixel with transparency, premultiplied, alpha in the top byte, from what the same drawing gave over black and over white: the difference is what shows through.
+fn premultiplied(black: u32, white: u32) -> u32 {
+    let ch = |v: u32, s: u32| (v >> s) & 0xFF;
+    let through = [0, 8, 16].iter().map(|&s| ch(white, s).saturating_sub(ch(black, s))).max().unwrap_or(0);
+    let a = 255 - through.min(255);
+    let c = |s: u32| ch(black, s).min(a) << s;
+    a << 24 | c(16) | c(8) | c(0)
 }
 
 #[cfg(test)]

@@ -213,7 +213,8 @@ struct Ui {
     open: i32,
     open_to: i32,
     sent_open: i32,
-    sent_x: [i32; PAGES],
+    /// Everything that slides as a kept picture: the cards, then the icon strips of the pages that have icons (page, window, home place).
+    slides: Vec<(usize, Window, Rect)>,
     sent_cx: Vec<i32>,
     slid: bool,
     placed: bool,
@@ -256,6 +257,18 @@ impl Ui {
                 let _ = self.win.set_glass(win, i, (c.x, c.y, c.w, c.h), glass_card(0, *c));
             }
         }
+        // the icon strips: pages of the pager too (kept with transparency: they have no glass), each at its home place, which is the screen's left edge
+        self.slides = self.cards.clone();
+        for p in 0..PAGES {
+            if page_geometry(p, w, h, self.bar_h).grid.is_none() {
+                let _ = self.win.set_rect(self.pages[p], 0, 0, 0, 0);
+                continue;
+            }
+            let (by, bh) = page_band(p, w, h, self.bar_h);
+            let home = Rect::new(0, self.bar_h + by, w, bh);
+            let _ = self.win.set_page(self.pages[p], self.slides.len() as u8, (home.x, home.y, home.w as u32, home.h as u32));
+            self.slides.push((p, self.pages[p], home));
+        }
         self.sent_cx = Vec::new();
         self.placed = false;
         // the drawer: its picture is the whole screen (kept by the compositor), blurred and tinted; the window shows the lower `open` rows of it
@@ -263,35 +276,25 @@ impl Ui {
         let g = GlassSpec { radius: 0, blur: 36, tint: 0x0B1020, tint_alpha: 120, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
         let _ = self.win.set_glass(self.drawer, 0, (0, 0, w, h), g);
         self.sent_open = -1;
-        self.sent_x = [i32::MIN; PAGES];
         self.place_pages();
         self.place_drawer();
         self.draw_all();
     }
 
-    /// The pages are windows that slide: page `p` is `p * width - scroll` from the left (one that is off the screen on both counts is left where it was).
+    /// The pages slide: page `p` is `p * width - scroll` from the left (its cards and icon strip are pager pages, shifted by the compositor).
     fn place_pages(&mut self) {
-        let (w, _) = self.size;
-        let h = self.size.1;
-        for p in 0..PAGES {
-            let (by, bh) = page_band(p, w, h, self.bar_h);
-            let x = p as i32 * w - self.scroll;
-            let off = |x: i32| x >= w || x + w <= 0;
-            if self.sent_x[p] != x && !(off(x) && self.sent_x[p] != i32::MIN && off(self.sent_x[p])) {
-                let _ = self.win.set_rect(self.pages[p], x, self.bar_h + by, w as u32, bh as u32);
-                self.sent_x[p] = x;
-            }
-        }
-        // the cards: while the pages slide each is a shifted picture the machine keeps (nothing of it is drawn again); at rest those of the shown page are ordinary windows and the others have no size
+        let w = self.size.0;
+        // while the pages slide, the cards and the icon strips are shifted pictures the machine keeps (nothing of them is drawn again); at rest those of the shown page are ordinary
+        // windows and the others have no size
         let sideways = matches!(self.touch, Touch::Page { sideways: Some(true), .. });
         if self.scroll % w.max(1) != 0 || sideways {
-            if self.sent_cx.len() != self.cards.len() {
-                self.sent_cx = alloc::vec![i32::MIN; self.cards.len()];
+            if self.sent_cx.len() != self.slides.len() {
+                self.sent_cx = alloc::vec![i32::MIN; self.slides.len()];
             }
-            for k in 0..self.cards.len() {
-                let dx = self.cards[k].0 as i32 * w - self.scroll;
+            for k in 0..self.slides.len() {
+                let dx = self.slides[k].0 as i32 * w - self.scroll;
                 if self.sent_cx[k] != dx {
-                    let _ = self.win.shift_page(self.cards[k].1, Some(dx));
+                    let _ = self.win.shift_page(self.slides[k].1, Some(dx));
                     self.sent_cx[k] = dx;
                 }
             }
@@ -299,16 +302,16 @@ impl Ui {
             self.placed = true;
         } else if self.slid || !self.placed {
             let cur = (self.scroll / w.max(1)).clamp(0, PAGES as i32 - 1) as usize;
-            for k in 0..self.cards.len() {
-                let (p, win, home) = self.cards[k];
+            for k in 0..self.slides.len() {
+                let (p, win, home) = self.slides[k];
                 if p == cur {
                     let _ = self.win.set_rect(win, home.x, home.y, home.w as u32, home.h as u32);
                 } else {
                     let _ = self.win.set_rect(win, 0, 0, 0, 0);
                 }
             }
-            for k in 0..self.cards.len() {
-                let _ = self.win.shift_page(self.cards[k].1, None);
+            for k in 0..self.slides.len() {
+                let _ = self.win.shift_page(self.slides[k].1, None);
             }
             self.sent_cx = Vec::new();
             self.slid = false;
@@ -407,9 +410,9 @@ impl Ui {
                 let mut y = y;
                 let (p, sx, sy, on_card) = match self.pages.iter().position(|q| q.0 == window) {
                     Some(p) => {
-                        // (a page's window is a strip: its coordinates are put back to the page area's)
+                        // (a page's window is a strip at its home place, the screen's left edge: its coordinates are put back to the page area's)
                         y += page_band(p, w, h, self.bar_h).0;
-                        (p, x + p as i32 * w - self.scroll, y + self.bar_h, false)
+                        (p, x, y + self.bar_h, false)
                     }
                     None => {
                         let c = self.cards.iter().find(|c| c.1 .0 == window).copied().unwrap_or((0, self.wall, Rect::default()));
@@ -586,7 +589,7 @@ fn setup() -> Option<(Windows, Ui)> {
         open: 0,
         open_to: 0,
         sent_open: -1,
-        sent_x: [i32::MIN; PAGES],
+        slides: Vec::new(),
         sent_cx: Vec::new(),
         slid: false,
         placed: false,

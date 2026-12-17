@@ -36,6 +36,8 @@ const GPU_LAYER: u64 = 47;
 const GPU_BACK_ID: u64 = 4;
 /// Panes a driver may refuse in a row before the compositor stops asking (an older driver answers 1 to the op).
 const GLASS_REFUSALS: u32 = 3;
+/// The display driver's slot for the picture under the pages that slide (`GPU_LAYER`; the compositor's are 0 to 5).
+const UNDER_SLOT: u8 = 6;
 /// Debugging builds only (METALLIUM_SCREEN_DEBUG set when building): screenshots and recordings of the screen into the log, and a line about every finger. The log can end up in
 /// places that last (the phone's pstore), so a build that is shared must not have them: what is on the screen would be in it.
 const SCREEN_DEBUG: bool = option_env!("METALLIUM_SCREEN_DEBUG").is_some();
@@ -188,6 +190,8 @@ struct GpuGlass<'a> {
     touched: Vec<SwRect>,
     /// The driver dropped the pictures kept in the other slots when it kept the last one.
     dropped: bool,
+    /// The same, for the machine (the compositor takes `dropped`): the picture under the sliding pages went too.
+    lost: bool,
 }
 
 /// Pictures kept and pictures drawn from the kept ones since the last report.
@@ -213,6 +217,7 @@ impl GlassHelper for GpuGlass<'_> {
             (0, r) if r[0] == 0 => true,
             (0, r) if r[0] == 3 => {
                 self.dropped = true;
+                self.lost = true;
                 true
             }
             (st, r) => {
@@ -285,6 +290,9 @@ pub struct Os {
     report_at: u64,
     /// How many panes in a row the display driver would not shade.
     glass_refusals: u32,
+    /// The GPU's slot `UNDER_SLOT` holds the composed picture as it is (without the pages that slide), and how many times it was taken since the last report.
+    under_ok: bool,
+    unders: u32,
     /// Debug: a finger's moves while it is down (when it went down, the last move's time and x, moves, longest gap, largest step, frames at the start, x at the start, gaps over 30 ms).
     finger: (u64, u64, i32, u32, u64, i32, u32, i32, u32),
     frames_total: u32,
@@ -317,6 +325,10 @@ pub struct Os {
 }
 
 /// `r` without `c`: up to four rectangles.
+fn overlaps(a: &SwRect, b: &SwRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h && a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
+}
+
 fn subtract_rect(r: SwRect, c: &SwRect) -> Vec<SwRect> {
     let (x0, y0, x1, y1) = (r.x.max(c.x), r.y.max(c.y), (r.x + r.w).min(c.x + c.w), (r.y + r.h).min(c.y + c.h));
     if x0 >= x1 || y0 >= y1 {
@@ -379,7 +391,7 @@ impl Os {
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let mut service = WindowService::new(w, h, OsPages::default());
         service.set_clock(|| svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, blit_ns: 0, catch_ns: 0, copied_px: 0, blit_prev: [Vec::new(), Vec::new()], front: 0, vol: 0, had_layer: false, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, slide_n: 0, slide_shot: false, shot_at: 0, shots: 0, gpu_times: [0; 4] }
+        Os { service, cfg, fb, fb2, shadow: alloc::vec![0u32; (w * h) as usize], w, presenter, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), present_ns: 0, report_at: 0, glass_refusals: 0, under_ok: false, unders: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, blit_ns: 0, catch_ns: 0, copied_px: 0, blit_prev: [Vec::new(), Vec::new()], front: 0, vol: 0, had_layer: false, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, slide_n: 0, slide_shot: false, shot_at: 0, shots: 0, gpu_times: [0; 4] }
     }
 
     /// `LOCK_VERIFY`: the lock screen's passphrase goes to the session service as the session's own screen task (this one: it logged the session in), which checks it against the user's key slot.
@@ -653,7 +665,7 @@ impl Os {
                     let _ = write!(line, " w{}: {} ms {} kpx;", e.0, ms(e.1), e.2 / 1000);
                 }
                 metallium_driver_rt::println!("[window-service]   drawing by window:{} copying to the screen buffer {} ms (catching up {} ms, kept pictures {} ms, {} kpx copied); GPU panes {}: backdrop out {} ms, driver {} ms, result back {} ms", line, ms(self.copy_ns), ms(self.catch_ns), ms(self.blit_ns), self.copied_px / 1000, self.gpu_times[3], ms(self.gpu_times[0]), ms(self.gpu_times[1]), ms(self.gpu_times[2]));
-                metallium_driver_rt::println!("[window-service]   kept pictures: {} made, {} drawn; failures in a row: layer {}, pages {}", KEPT_MADE.swap(0, core::sync::atomic::Ordering::Relaxed), KEPT_DRAWN.swap(0, core::sync::atomic::Ordering::Relaxed), self.service.keep_failures().0, self.service.keep_failures().1);
+                metallium_driver_rt::println!("[window-service]   kept pictures: {} made, {} drawn, picture under the sliding pages taken {} times; failures in a row: layer {}, pages {}", KEPT_MADE.swap(0, core::sync::atomic::Ordering::Relaxed), KEPT_DRAWN.swap(0, core::sync::atomic::Ordering::Relaxed), core::mem::take(&mut self.unders), self.service.keep_failures().0, self.service.keep_failures().1);
                 self.gpu_times = [0; 4];
             }
             self.present_ns = 0;
@@ -778,30 +790,61 @@ impl Os {
                 _ => &mut *self.fb,
             };
             // with two buffers flipped between frames the GPU may shade panes in the one being drawn (it is not on the screen); with one it would flash on the screen
-            let mut gpu_glass = GpuGlass { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer: if f.draw == 1 { GPU_BACK_ID } else { 0 }, refusals: &mut self.glass_refusals, times: &mut self.gpu_times, screen: (w, h), touched: Vec::new(), dropped: false };
+            let mut gpu_glass = GpuGlass { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer: if f.draw == 1 { GPU_BACK_ID } else { 0 }, refusals: &mut self.glass_refusals, times: &mut self.gpu_times, screen: (w, h), touched: Vec::new(), dropped: false, lost: false };
             let two = self.presenter.flipping();
             let drawn = self.service.compose_with(&mut self.shadow, self.w as usize, if two { Some(&mut gpu_glass) } else { None });
             let touched = core::mem::take(&mut gpu_glass.touched);
+            if gpu_glass.lost {
+                self.under_ok = false;
+            }
+            let buffer = if f.draw == 1 { GPU_BACK_ID } else { 0 };
+            // the kept pictures of layer windows go on top of what is copied below: the GPU draws them from its own memory, so they cost the CPU nothing
+            let layers: Vec<_> = self.service.layers().to_vec();
             let c0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-            for r in &f.catch_up {
-                copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
-                self.copied_px += (r.w * r.h) as u64;
+            // Pictures with transparency (icons that slide) are blended over the composed picture, so that must be in the buffer under them first. The GPU keeps it too (slot 6,
+            // the whole screen, taken again only when something under the pictures changed) and draws it there: copied by the CPU it was about 1 Mpx a picture, twice a frame.
+            let blended: Vec<SwRect> = layers.iter().filter(|d| d.blend).map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
+            let fresh: Vec<SwRect> = drawn.iter().map(|r| SwRect::new(r.x, r.y, r.w, r.h)).chain(touched.iter().copied()).collect();
+            let mut whole = false;
+            // (a change made while nothing was blended is not in the GPU's picture either)
+            if blended.is_empty() && !fresh.is_empty() {
+                self.under_ok = false;
+            }
+            if !blended.is_empty() && two && (!self.under_ok || fresh.iter().any(|r| blended.iter().any(|b| overlaps(r, b)))) {
+                copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(0, 0, w, h));
+                self.copied_px += (w * h) as u64;
+                let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | (UNDER_SLOT as u64) << 24;
+                let w1 = (w as u64) << 32 | (h as u64) << 48;
+                self.under_ok = matches!(call(self.cfg.gpu, [w0, w1, 0]), (0, r) if r[0] == 0 || r[0] == 3);
+                self.unders += 1;
+                whole = true;
+            }
+            let under = !blended.is_empty() && self.under_ok;
+            // (what the pictures cover is not copied: they are drawn over it, or, blended ones, over the picture under them from the GPU)
+            let covered: Vec<SwRect> = layers.iter().filter(|d| under || !d.blend).map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
+            let minus = |r: SwRect| -> Vec<SwRect> {
+                let mut left = alloc::vec![r];
+                for c in &covered {
+                    left = left.into_iter().flat_map(|p| subtract_rect(p, c)).collect();
+                }
+                left
+            };
+            if !whole {
+                for r in &f.catch_up {
+                    for p in minus(*r) {
+                        copy_rect(&self.shadow, to_draw, self.w, w, h, p);
+                        self.copied_px += (p.w * p.h) as u64;
+                    }
+                }
             }
             self.catch_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
-            for r in &drawn {
-                copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(r.x, r.y, r.w, r.h));
+            if !whole {
+                for r in &fresh {
+                    copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
+                }
             }
-            for r in &touched {
-                copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
-            }
-            // the kept pictures of layer windows go on top of what was copied: the GPU draws them from its own memory, so they cost the CPU nothing
-            let layers: Vec<_> = self.service.layers().to_vec();
             let mut layer_failed = false;
             KEPT_DRAWN.fetch_add(layers.len() as u32, core::sync::atomic::Ordering::Relaxed);
-            // (a kept picture that has just gone away: a screenshot a moment later shows what it left behind)
-            if layers.is_empty() && self.had_layer {
-                self.shot_at = now_ms() + 1500;
-            }
             if !layers.is_empty() {
                 self.shot_at = 0;
             }
@@ -812,24 +855,38 @@ impl Os {
             let which = f.draw as usize & 1;
             let mut also: Vec<SwRect> = Vec::new();
             let now_at: Vec<SwRect> = layers.iter().map(|d| SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h)).collect();
+            // (a picture that replaces what is under it covers it whole; one blended over it, with transparency, needs the composed picture under it first)
             for r in core::mem::take(&mut self.blit_prev[which]) {
-                // (only what the pictures leave: the places they are drawn at now are overwritten anyway)
-                let mut left = alloc::vec![r];
-                for c in &now_at {
-                    left = left.into_iter().flat_map(|p| subtract_rect(p, c)).collect();
-                }
-                for p in left {
-                    copy_rect(&self.shadow, to_draw, self.w, w, h, p);
+                // (only what the pictures leave: the places they are drawn at now are covered anyway)
+                for p in minus(r) {
+                    if !whole {
+                        copy_rect(&self.shadow, to_draw, self.w, w, h, p);
+                    }
                     also.push(p);
+                }
+            }
+            if !under {
+                for r in &blended {
+                    copy_rect(&self.shadow, to_draw, self.w, w, h, *r);
                 }
             }
             also.extend(now_at.iter().copied());
             self.blit_prev[which] = now_at;
             let b0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
             for d in &layers {
-                let w0 = GPU_LAYER | (if f.draw == 1 { GPU_BACK_ID } else { 0 }) << BUFFER_SHIFT | 1 << 16 | (d.slot as u64) << 24;
                 let w1 = d.dst.x as u64 | (d.dst.y as u64) << 16 | (d.dst.w as u64) << 32 | (d.dst.h as u64) << 48;
                 let w2 = (d.sx as u64 & 0xffff) | (d.sy as u64 & 0xffff) << 16;
+                if d.blend && under {
+                    // (the picture under it from the same place of the screen, then this one blended over it: one call, one cleaning of the caches)
+                    let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 2 << 16 | (d.slot as u64) << 24 | (UNDER_SLOT as u64) << 40;
+                    if !matches!(call(self.cfg.gpu, [w0, w1, w2]), (0, a) if a[0] == 0) {
+                        copy_rect(&self.shadow, to_draw, self.w, w, h, SwRect::new(d.dst.x, d.dst.y, d.dst.w, d.dst.h));
+                        self.under_ok = false;
+                    } else {
+                        continue;
+                    }
+                }
+                let w0 = GPU_LAYER | buffer << BUFFER_SHIFT | 1 << 16 | (d.slot as u64) << 24 | (d.blend as u64) << 32;
                 layer_failed |= !matches!(call(self.cfg.gpu, [w0, w1, w2]), (0, a) if a[0] == 0);
             }
             self.blit_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(b0);
