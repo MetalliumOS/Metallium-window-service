@@ -114,6 +114,8 @@ const OV_TICKS: u64 = 28;
 const SLOP: i32 = 24;
 const MENU_ITEM_H: i32 = 120;
 const MENU_ITEMS: [&str; 2] = ["New folder", "Reset layout"];
+/// The menu of a long press on an app in the drawer.
+const APP_MENU_ITEMS: [&str; 1] = ["Add to home screen"];
 
 /// The cards of each page, in order from the top (card 0 is the clock, 1 to 3 are the ones of the second page); a removed card is left out. The layout menu's reset brings them back.
 fn default_cards() -> Vec<Vec<u8>> {
@@ -347,13 +349,31 @@ fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
     Rect::new(g, top, w - 2 * g, h - top - g)
 }
 
+/// Where the drawer's apps are (the card's own coordinates), and in how many columns.
+fn drawer_grid(cw: i32, ch: i32) -> (Rect, i32) {
+    let cols = if cw > ch { 8 } else { 4 };
+    let top = 150;
+    (Rect::new(cw / 20, top, cw * 9 / 10, (ch - top - 40).min(((ALL_APPS.len() as i32 + cols - 1) / cols) * (cw / cols * 6 / 10 + 120))), cols)
+}
+
+/// The app of the drawer under (x, y) (the card's own coordinates): its cell, as `icons` lays them out.
+fn drawer_app_at(cw: i32, ch: i32, x: i32, y: i32) -> Option<u8> {
+    let (g, cols) = drawer_grid(cw, ch);
+    if !g.contains(x, y) {
+        return None;
+    }
+    let rows = (ALL_APPS.len() as i32 + cols - 1) / cols;
+    let (cellw, cellh) = (g.w / cols, g.h / rows.max(1));
+    let i = ((y - g.y) / cellh.max(1)) * cols + (x - g.x) / cellw.max(1);
+    (i >= 0 && (i as usize) < ALL_APPS.len()).then_some(i as u8)
+}
+
 /// The drawer's picture (the card's own coordinates): the title and every app.
 fn drawer_list(cw: i32, ch: i32) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.label(cw / 12, 56, FaceId::Display, 0xFFFFFF, 255, "Apps");
-    let cols = if cw > ch { 8 } else { 4 };
-    let top = 150;
-    icons(&mut l, Rect::new(cw / 20, top, cw * 9 / 10, (ch - top - 40).min(((ALL_APPS.len() as i32 + cols - 1) / cols) * (cw / cols * 6 / 10 + 120))), cols, &ALL_APPS, None);
+    let (g, cols) = drawer_grid(cw, ch);
+    icons(&mut l, g, cols, &ALL_APPS, None);
     l
 }
 
@@ -458,6 +478,8 @@ enum Pop {
     Menu(usize, Rect),
     /// An open folder, at this rectangle.
     Folder(usize, Rect),
+    /// The menu of a long press on this app in the drawer, at this rectangle.
+    AppMenu(u8, Rect),
     /// Every page at once (a pinch in), this one chosen: the Delete button takes it away, a touch on it shows it.
     Overview(usize),
 }
@@ -511,6 +533,8 @@ struct Ui {
     ov_down: Option<(i32, i32)>,
     /// The overview opening (`true`) or closing, since this tick.
     ov_anim: Option<(u64, bool)>,
+    /// A finger staying on the open drawer (where, in the card's coordinates, and since when): a long press on an app opens its menu.
+    dhold: Option<(i32, i32, u64)>,
     /// The glass cards, each a window of its own that the machine keeps as a picture while the pages slide: (page, number on the page, window, home place on the screen).
     cards: Vec<(usize, Window, Rect)>,
     /// The cards each page shows (see `default_cards`), and the card in the hand.
@@ -845,6 +869,34 @@ impl Ui {
         let home = self.cards[k].2;
         let Some((_, panes)) = card_group(&self.card_rects(page)) else { return Vec::new() };
         panes.iter().map(|c| Rect::new(home.x + c.x, home.y + c.y, c.w, c.h)).collect()
+    }
+
+    /// A long press on the open drawer at (x, y) (the card's coordinates): on an app, its menu, by the finger. The drawer stays where it was (a finger that stays is never quite still).
+    fn app_long_press(&mut self, x: i32, y: i32) {
+        let (w, h) = self.size;
+        let c = drawer_card(w, h, self.bar_h);
+        let Some(app) = drawer_app_at(c.w, c.h, x, y) else { return };
+        if let Touch::Drawer { open0, .. } = self.touch {
+            self.open_to = open0;
+        }
+        self.touch = Touch::None;
+        let r = menu_rect(w, h, self.bar_h, c.x + x, c.y + y, APP_MENU_ITEMS.len());
+        let enabled = [self.free_place(self.page_now()).is_some()];
+        self.pop = Pop::AppMenu(app, r);
+        self.show_panel(r, 40, &menu_list(r, &APP_MENU_ITEMS, &enabled));
+        println!("[home] long press on {} in the drawer", ALL_APPS[app as usize].0);
+    }
+
+    /// The app goes on the first free place (the page shown first, then the others): the drawer closes and that page comes into view.
+    fn add_to_home(&mut self, app: u8) {
+        self.close_pop();
+        let Some((q, i)) = self.free_place(self.page_now()) else { return };
+        self.slots[q][i] = Some(Item::App(app));
+        self.draw_page(q);
+        self.scroll_to = self.page_for(q) as i32 * self.size.0;
+        self.open_to = 0;
+        self.save();
+        println!("[home] {} put on page {} place {}", ALL_APPS[app as usize].0, q, i);
     }
 
     fn open_folder(&mut self, f: usize) {
@@ -1319,6 +1371,12 @@ impl Ui {
     /// One animation step: the pages and the drawer ease towards where they are going.
     fn step(&mut self) -> bool {
         let mut moving = false;
+        if let Some((x, y, t0)) = self.dhold {
+            if ticks().saturating_sub(t0) >= HOLD_TICKS {
+                self.dhold = None;
+                self.app_long_press(x, y);
+            }
+        }
         // (the overview opening or closing: eased, quick at first)
         if let Some((t0, opening)) = self.ov_anim {
             let k = (ticks().saturating_sub(t0) * 1000 / OV_TICKS).min(1000) as i64;
@@ -1492,7 +1550,7 @@ impl Ui {
                 return;
             }
             // (a touch outside the drawer card, while the drawer is up, closes it)
-            if phase == Phase::Down && self.open > 8 && window != self.drawer.0 {
+            if phase == Phase::Down && self.open > 8 && window != self.drawer.0 && !(window == self.menu.0 && self.pop != Pop::None) {
                 self.open_to = 0;
                 self.swallow = true;
                 return;
@@ -1636,7 +1694,14 @@ impl Ui {
                 }
             }
             Event::Pointer { window, phase, y, .. } if window == self.menu.0 => {
-                if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
+                if let (Phase::Up, Pop::AppMenu(app, r)) = (phase, self.pop) {
+                    let i = (y - 12).div_euclid(MENU_ITEM_H);
+                    if i == 0 && self.free_place(self.page_now()).is_some() {
+                        self.add_to_home(app);
+                    } else if y < 0 || y > r.h {
+                        self.close_pop();
+                    }
+                } else if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
                     let i = (y - 12).div_euclid(MENU_ITEM_H);
                     if (0..MENU_ITEMS.len() as i32).contains(&i) && self.menu_enabled(page)[i as usize] {
                         self.menu_action(page, i as usize);
@@ -1645,13 +1710,18 @@ impl Ui {
                     }
                 }
             }
-            Event::Pointer { window, phase, y, .. } if window == self.drawer.0 => match phase {
+            Event::Pointer { window, phase, x, y, .. } if window == self.drawer.0 => match phase {
                 Phase::Down => {
                     self.touch = Touch::Drawer { y0: y + 0, open0: self.open, moved: false };
                     self.open_to = self.open;
+                    // (the drawer all the way up: its coordinates are the card's own, and a finger that stays is a long press)
+                    self.dhold = (self.open == self.open_max()).then(|| (x, y, ticks()));
                 }
                 Phase::Move => {
-                    // (the drawer's own coordinates are the screen's, and it moves: the finger's place on the screen is what counts)
+                    if self.dhold.is_some_and(|(x0, y0, _)| (x - x0).abs() > SLOP || (y - y0).abs() > SLOP) {
+                        self.dhold = None;
+                    }
+                    // (the drawer's own coordinates are the card's when it is all the way up, and it moves: the finger's place on the screen is what counts)
                     if let Touch::Drawer { y0, open0, .. } = self.touch {
                         let dy = y0 - y;
                         self.open = (open0 + dy).clamp(0, self.open_max());
@@ -1659,7 +1729,10 @@ impl Ui {
                         self.touch = Touch::Drawer { y0, open0, moved: true };
                     }
                 }
-                Phase::Up | Phase::Cancel => self.settle_drawer(),
+                Phase::Up | Phase::Cancel => {
+                    self.dhold = None;
+                    self.settle_drawer();
+                }
                 Phase::Hover => {}
             },
             _ => {}
@@ -2004,6 +2077,7 @@ fn setup() -> Option<(Windows, Ui)> {
         fpos: None,
         ov_down: None,
         ov_anim: None,
+        dhold: None,
         cards,
         dock: made[MAX_PAGES],
         drawer,
