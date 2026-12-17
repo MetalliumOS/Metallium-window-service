@@ -97,10 +97,24 @@ impl<P: Pages> WindowService<P> {
             ok &= self.scene_picture(i, size, gpu);
             let w = &self.wins[i];
             for (gr, spec) in w.glass.iter().flatten() {
-                let r = Rect::new(gr.x + at.0, gr.y + at.1, gr.w, gr.h);
-                if r.overlaps(&shows) && spec.blur >= 3 {
-                    entries.push(Entry::glass(r, spec));
+                // (a pane shows only where its window does: a shade pulled part of the way is glass down to its finger, not over the whole screen)
+                let mut r = Rect::new(gr.x + at.0, gr.y + at.1, gr.w, gr.h).intersect(&shows);
+                if r.is_empty() || spec.blur < 3 {
+                    continue;
                 }
+                let mut spec = *spec;
+                // a rounded layer: a sliding one has all its corners rounded; one that grows from the top of the screen its lower edge, while it ends above the screen's bottom
+                // (the pane then reaches as far above the screen as it is round, so that only the lower corners show)
+                let round = w.layer_round.min(255);
+                if round > 0 && w.layer_rect.is_some() {
+                    if w.layer_slide {
+                        spec.radius = spec.radius.max(round as _);
+                    } else if r.bottom() < self.screen.1 && r.y <= 0 {
+                        spec.radius = round as _;
+                        r = Rect::new(r.x, r.y - round, r.w, r.h + round);
+                    }
+                }
+                entries.push(Entry::glass(r, &spec));
             }
             if let Some((id, pw, ph)) = w.scene.pic {
                 let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
