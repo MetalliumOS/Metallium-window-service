@@ -64,6 +64,8 @@ pub mod op {
     /// (a pull-down shade) costs nothing to draw while it moves. What the window shows is then the top left of that picture, cut at the window's size.
     /// With `w1` = a position word and `w2` = a size word the client names the rectangle of the screen the picture covers instead: the window's own coordinates start at its corner, and the window's
     /// rectangle (`SET_RECT`) is only the part of it that shows, any part (a drawer rising from the bottom shows the picture's lower rows).
+    /// `arg` bits 8..16 = a radius: the bottom corners of the part that shows are rounded with it (what lies under shows in them) while the part ends above the screen's bottom edge, so a shade
+    /// that is pulled down has a rounded lower edge.
     pub const SET_LAYER: u8 = 17;
     /// Make a `Home` window a page of a pager (the launcher's pages that slide sideways): `arg & 0xFF` = the page's slot (0 to `PAGE_SLOTS - 1`), `arg` bit 8 = on, `w1` = a position word and `w2` = a size word
     /// naming its home rectangle on the screen (the window's coordinates start at its corner). While a page is *slid* (`SHIFT_PAGE`) the window is not composed: the machine keeps a finished picture of the

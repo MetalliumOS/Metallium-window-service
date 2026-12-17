@@ -108,6 +108,11 @@ const SLOP: i32 = 24;
 const MENU_ITEM_H: i32 = 120;
 const MENU_ITEMS: [&str; 2] = ["New folder", "Reset layout"];
 
+/// The cards of each page, in order from the top (card 0 is the clock, 1 to 3 are the ones of the second page); a removed card is left out. The layout menu's reset brings them back.
+fn default_cards() -> Vec<Vec<u8>> {
+    Vec::from([Vec::from([0u8]), Vec::from([1u8, 2, 3]), Vec::new()])
+}
+
 type Slots = [[Option<Item>; SLOTS]; PAGES];
 
 fn default_slots() -> Slots {
@@ -204,17 +209,36 @@ struct PageGeometry {
 }
 
 fn page_geometry(p: usize, w: i32, sh: i32, top: i32) -> PageGeometry {
-    let (cw, gap) = (w * 9 / 10, sh / 50);
-    let x = w / 20;
+    let _ = top;
     match p {
-        0 => PageGeometry { cards: Vec::from([Rect::new(x, sh / 40, cw, sh / 7)]), grid: Some(Rect::new(x, sh * 3 / 10 - top, cw, sh * 2 / 5)) },
-        1 => {
-            let a = Rect::new(x, sh / 40, cw, (sh / 6).max(170));
-            let b = Rect::new(x, a.bottom() + gap, cw, (sh / 8).max(160));
-            let c = Rect::new(x, b.bottom() + gap, cw, (sh / 8).max(160));
-            PageGeometry { cards: Vec::from([a, b, c]), grid: None }
-        }
-        _ => PageGeometry { cards: Vec::new(), grid: Some(Rect::new(x, sh / 12, cw, sh * 2 / 5)) },
+        0 => PageGeometry { cards: Vec::from([card_base(0, w, sh)]), grid: Some(grid_rect(w, sh)) },
+        1 => PageGeometry { cards: (1..4).map(|id| card_base(id, w, sh)).collect(), grid: None },
+        _ => PageGeometry { cards: Vec::new(), grid: Some(grid_rect(w, sh)) },
+    }
+}
+
+/// The icon grid of a page (in the page's coordinates): the same place on every page that has one, under the clock's first place. Its rows are close together; cards snap to them.
+fn grid_rect(w: i32, sh: i32) -> Rect {
+    let cw = w * 9 / 10;
+    Rect::new(w / 20, sh / 40 + sh / 7 + sh / 50, cw, row_pitch(w) * ROWS)
+}
+
+/// The height of one row of the icon grid.
+fn row_pitch(w: i32) -> i32 {
+    w * 9 / 10 / COLS * 13 / 10
+}
+
+/// Where card `id` is at first (page coordinates): the clock on the first page, then the three of the second page one under the other.
+fn card_base(id: u8, w: i32, sh: i32) -> Rect {
+    let (cw, gap, x) = (w * 9 / 10, sh / 50, w / 20);
+    let a = Rect::new(x, sh / 40, cw, (sh / 6).max(170));
+    let b = Rect::new(x, a.bottom() + gap, cw, (sh / 8).max(160));
+    let c = Rect::new(x, b.bottom() + gap, cw, (sh / 8).max(160));
+    match id {
+        0 => Rect::new(x, sh / 40, cw, sh / 7),
+        1 => a,
+        2 => b,
+        _ => c,
     }
 }
 
@@ -239,16 +263,18 @@ fn page_list(p: usize, w: i32, sh: i32, top: i32, cells: &[Option<Item>; SLOTS],
 }
 
 /// What the card window of page `p` shows, in its own coordinates: the cards of the page are `panes` (also in its coordinates).
-fn card_list(p: usize, panes: &[Rect]) -> CommandList {
+fn card_list(ids: &[u8], panes: &[Rect], hidden: Option<u8>) -> CommandList {
     let mut l = CommandList::new();
-    if p == 0 {
-        let r = panes[0];
-        let (hh, mm) = clock();
-        let _ = l.text(r.x + r.w / 12, r.y + r.h / 7, 7, 0xFFFFFF, 255, &format!("{hh:02}:{mm:02}"));
-        let _ = l.label(r.x + r.w / 12, r.y + r.h * 6 / 10, FaceId::Large, 0xFFFFFF, 220, "Metallium-OS");
-    } else {
-        let texts = [("Weather", "21 C  Clear", "Light wind from the north"), ("Calendar", "Nothing today", "Next: Saturday"), ("Now playing", "Nothing playing", "Open Music to start")];
-        for (r, (title, big, small)) in panes.iter().zip(texts) {
+    let texts = [("Weather", "21 C  Clear", "Light wind from the north"), ("Calendar", "Nothing today", "Next: Saturday"), ("Now playing", "Nothing playing", "Open Music to start")];
+    for (r, id) in panes.iter().zip(ids) {
+        if Some(*id) == hidden {
+            continue;
+        }
+        if *id == 0 {
+            let (hh, mm) = clock();
+            let _ = l.text(r.x + r.w / 12, r.y + r.h / 7, 7, 0xFFFFFF, 255, &format!("{hh:02}:{mm:02}"));
+            let _ = l.label(r.x + r.w / 12, r.y + r.h * 6 / 10, FaceId::Large, 0xFFFFFF, 220, "Metallium-OS");
+        } else if let Some((title, big, small)) = texts.get(*id as usize - 1) {
             let _ = l.label(r.x + r.w / 14, r.y + r.h / 9, FaceId::Title, 0xFFFFFF, 190, title);
             let _ = l.label(r.x + r.w / 14, r.y + r.h * 3 / 10, FaceId::Display, 0xFFFFFF, 255, big);
             let _ = l.label(r.x + r.w / 14, r.y + r.h * 7 / 10, FaceId::Title, 0xFFFFFF, 190, small);
@@ -257,9 +283,8 @@ fn card_list(p: usize, panes: &[Rect]) -> CommandList {
     l
 }
 
-/// The box round the cards of page `p` (in the page's coordinates), and the cards in the box's own; `None` for a page with no cards.
-fn card_group(p: usize, w: i32, sh: i32, top: i32) -> Option<(Rect, Vec<Rect>)> {
-    let cards = page_geometry(p, w, sh, top).cards;
+/// The box round some cards (in the page's coordinates), and the cards in the box's own; `None` for no cards.
+fn card_group(cards: &[Rect]) -> Option<(Rect, Vec<Rect>)> {
     let first = *cards.first()?;
     let bbox = cards.iter().fold(first, |a, c| a.union(c));
     Some((bbox, cards.iter().map(|c| Rect::new(c.x - bbox.x, c.y - bbox.y, c.w, c.h)).collect()))
@@ -297,16 +322,16 @@ fn drawer_list(w: i32, h: i32, bar_h: i32) -> CommandList {
 }
 
 /// The long-press menu: its rectangle on the screen for a finger at (fx, fy).
-fn menu_rect(w: i32, h: i32, bar_h: i32, fx: i32, fy: i32) -> Rect {
-    let (mw, mh) = (w * 56 / 100, MENU_ITEMS.len() as i32 * MENU_ITEM_H + 24);
+fn menu_rect(w: i32, h: i32, bar_h: i32, fx: i32, fy: i32, items: usize) -> Rect {
+    let (mw, mh) = (w * 56 / 100, items as i32 * MENU_ITEM_H + 24);
     let x = (fx - mw / 2).clamp(20, (w - mw - 20).max(20));
     let y = if fy - mh - 40 >= bar_h + 10 { fy - mh - 40 } else { (fy + 40).min(h - mh - 20) };
     Rect::new(x, y, mw, mh)
 }
 
-fn menu_list(r: Rect, enabled: &[bool]) -> CommandList {
+fn menu_list(r: Rect, labels: &[&str], enabled: &[bool]) -> CommandList {
     let mut l = CommandList::new();
-    for (i, t) in MENU_ITEMS.iter().enumerate() {
+    for (i, t) in labels.iter().enumerate() {
         let on = enabled.get(i).copied().unwrap_or(true);
         let _ = l.label(r.w / 12, 12 + i as i32 * MENU_ITEM_H + MENU_ITEM_H / 2 - 18, FaceId::Title, 0xFFFFFF, if on { 255 } else { 110 }, t);
     }
@@ -365,12 +390,27 @@ enum Hover {
 #[derive(Clone, Copy)]
 struct Drag {
     page: usize,
+    /// The page shown under the finger now (the icon can be carried to another page).
+    cur: usize,
     from: usize,
     item: Item,
     fx: i32,
     fy: i32,
     size: i32,
     hover: Hover,
+}
+
+/// A card in the hand: its page, which card, where the finger took it (from the card's top), its size and place across, and whether it is over the Remove bar.
+#[derive(Clone, Copy)]
+struct CardDrag {
+    page: usize,
+    id: u8,
+    oy: i32,
+    ox: i32,
+    x: i32,
+    w: i32,
+    h: i32,
+    remove: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -399,11 +439,23 @@ struct Ui {
     pages: [Window; PAGES],
     /// The glass cards, each a window of its own that the machine keeps as a picture while the pages slide: (page, number on the page, window, home place on the screen).
     cards: Vec<(usize, Window, Rect)>,
+    /// The cards each page shows (see `default_cards`), and the card in the hand.
+    card_ids: Vec<Vec<u8>>,
+    /// Where a card was put (its top, in thousandths of the screen height, in the page's coordinates); `None` is its first place.
+    card_y: [Option<i32>; 4],
+    cdrag: Option<CardDrag>,
+    /// The finger's last place down the screen, while a card is in the hand.
+    dragy: i32,
+    /// A card in the hand is held at the left (-1) or right (1) edge since this tick.
+    edge: Option<(i32, u64)>,
     dock: Window,
     drawer: Window,
     /// The long-press menu, the "remove" bar and an open folder (one at a time), and the icon in the finger: overlays like the drawer, so that they lie over the pages' pictures.
     menu: Window,
     dragw: Window,
+    /// The faint pane that shows where a card in the hand would land, and where (page coordinates).
+    ghost: Window,
+    ghost_y: Option<i32>,
     slots: Slots,
     folders: Vec<Folder>,
     folder_seq: u32,
@@ -459,12 +511,27 @@ impl Ui {
         let _ = self.win.set_glass(self.dock, 0, (pill.x, pill.y, pill.w, pill.h), GlassSpec { radius: (pill.h / 3).min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
         for k in 0..self.cards.len() {
             let (p, win, _) = self.cards[k];
-            let Some((bbox, panes)) = card_group(p, w, h, self.bar_h) else { continue };
+            let Some((bbox, panes)) = card_group(&self.card_rects(p)) else {
+                // (every card of the page is removed: the window has no size)
+                for i in 0..4 {
+                    let _ = self.win.clear_glass(win, i);
+                }
+                let _ = self.win.set_rect(win, 0, 0, 0, 0);
+                self.cards[k].2 = Rect::default();
+                continue;
+            };
             let home = Rect::new(bbox.x, bbox.y + self.bar_h, bbox.w, bbox.h);
             self.cards[k].2 = home;
             let _ = self.win.set_page(win, k as u8, (home.x, home.y, home.w as u32, home.h as u32));
-            for (i, c) in panes.iter().enumerate() {
-                let _ = self.win.set_glass(win, i, (c.x, c.y, c.w, c.h), glass_card(0, *c));
+            for i in 0..4 {
+                match panes.get(i) {
+                    Some(c) => {
+                        let _ = self.win.set_glass(win, i, (c.x, c.y, c.w, c.h), glass_card(0, *c));
+                    }
+                    None => {
+                        let _ = self.win.clear_glass(win, i);
+                    }
+                }
             }
         }
         // the icon strips: pages of the pager too (kept with transparency: they have no glass), each at its home place, which is the screen's left edge
@@ -555,9 +622,8 @@ impl Ui {
     fn draw_page(&mut self, p: usize) {
         let (w, h) = self.size;
         let pressed = self.pressed.filter(|x| x.0 == p).map(|x| x.1);
-        let d = self.drag.filter(|d| d.page == p);
-        let hidden = d.map(|d| d.from);
-        let target = d.and_then(|d| if let Hover::Slot(t) = d.hover { Some(t) } else { None });
+        let hidden = self.drag.filter(|d| d.page == p).map(|d| d.from);
+        let target = self.drag.filter(|d| d.cur == p).and_then(|d| if let Hover::Slot(t) = d.hover { Some(t) } else { None });
         let _ = self.win.draw(self.pages[p], &page_list(p, w, h, self.bar_h, &self.slots[p], &self.folders, pressed, hidden, target), false);
     }
 
@@ -587,10 +653,64 @@ impl Ui {
     /// A long press on the page's empty part: the menu.
     fn open_menu(&mut self, page: usize, fx: i32, fy: i32) {
         let (w, h) = self.size;
-        let r = menu_rect(w, h, self.bar_h, fx, fy);
-        let enabled = [self.free_place(page).is_some(), true];
+        let r = menu_rect(w, h, self.bar_h, fx, fy, MENU_ITEMS.len());
+        let enabled = self.menu_enabled(page);
         self.pop = Pop::Menu(page, r);
-        self.show_panel(r, 40, &menu_list(r, &enabled));
+        self.show_panel(r, 40, &menu_list(r, &MENU_ITEMS, &enabled));
+    }
+
+    /// Which entries of the open menu can be chosen.
+    fn menu_enabled(&self, page: usize) -> Vec<bool> {
+        Vec::from([self.free_place(page).is_some(), true])
+    }
+
+    /// Where the cards of page `p` are, in the page's coordinates, in the order of `card_ids`.
+    fn card_rects(&self, p: usize) -> Vec<Rect> {
+        let (w, h) = self.size;
+        self.card_ids[p]
+            .iter()
+            .filter_map(|&id| {
+                let mut r = card_base(id, w, h);
+                if let Some(y) = self.card_y[id as usize % 4] {
+                    r.y = y * h / 1000;
+                }
+                Some(r)
+            })
+            .collect()
+    }
+
+    /// Where a card (page `p`, card `id`, which may be on another page now) dropped with its top at `want` (page coordinates) lands: the nearest row of the icon grid that is on the page and clear of
+    /// the other cards and of the icons.
+    fn settle_card(&self, p: usize, id: u8, want: i32) -> Option<i32> {
+        let (w, h) = self.size;
+        let ch = card_base(id, w, h).h;
+        let gap = h / 50;
+        let mut obstacles: Vec<Rect> = Vec::new();
+        for (k, r) in self.card_rects(p).into_iter().enumerate() {
+            if self.card_ids[p][k] != id {
+                obstacles.push(r);
+            }
+        }
+        let g = grid_rect(w, h);
+        if page_geometry(p, w, h, self.bar_h).grid.is_some() {
+            obstacles.push(g);
+        }
+        let d = self.dock_rect();
+        let max_y = (d.1 - self.bar_h - gap - ch).max(0);
+        let pitch = row_pitch(w).max(1);
+        let first = -((g.y).div_euclid(pitch));
+        (first..first + max_y / pitch + 3)
+            .map(|k| g.y + k * pitch)
+            .filter(|&y| y >= 0 && y <= max_y && obstacles.iter().all(|o| y + ch + gap / 2 <= o.y || y >= o.bottom() + gap / 2))
+            .min_by_key(|&y| (y - want).abs())
+    }
+
+    /// Where the cards of `page` are on the screen.
+    fn card_screen_rects(&self, page: usize) -> Vec<Rect> {
+        let Some(k) = self.cards.iter().position(|c| c.0 == page) else { return Vec::new() };
+        let home = self.cards[k].2;
+        let Some((_, panes)) = card_group(&self.card_rects(page)) else { return Vec::new() };
+        panes.iter().map(|c| Rect::new(home.x + c.x, home.y + c.y, c.w, c.h)).collect()
     }
 
     fn open_folder(&mut self, f: usize) {
@@ -631,12 +751,14 @@ impl Ui {
             }
             1 => {
                 self.slots = default_slots();
+                self.card_ids = default_cards();
+                self.card_y = [None; 4];
                 self.folders.clear();
                 self.folder_seq = 0;
-                for q in 0..PAGES {
-                    self.draw_page(q);
-                }
+                self.close_pop();
+                self.layout();
                 self.save();
+                return;
             }
             _ => {}
         }
@@ -653,7 +775,7 @@ impl Ui {
             }
             let Some(g) = self.grid_on_screen(hd.page) else { return };
             let size = slot_rect(g, from).w * 12 / 10;
-            self.drag = Some(Drag { page: hd.page, from, item, fx: hd.x0, fy: hd.y0, size, hover: Hover::None });
+            self.drag = Some(Drag { page: hd.page, cur: hd.page, from, item, fx: hd.x0, fy: hd.y0, size, hover: Hover::None });
             self.touch = Touch::Drag;
             let mut l = CommandList::new();
             item_icon(&mut l, Rect::new(size / 24, size / 24, size * 11 / 12, size * 11 / 12), item, &self.folders);
@@ -666,29 +788,159 @@ impl Ui {
             self.draw_page(hd.page);
         } else {
             self.touch = Touch::None;
-            self.open_menu(hd.page, hd.x0, hd.y0);
+            let hit = self.card_screen_rects(hd.page).iter().position(|r| hd.x0 >= r.x && hd.x0 < r.right() && hd.y0 >= r.y && hd.y0 < r.bottom());
+            match hit {
+                Some(i) => self.lift_card(hd.page, i, hd.x0, hd.y0),
+                None => self.open_menu(hd.page, hd.x0, hd.y0),
+            }
+        }
+    }
+
+    /// A card is taken up: a copy follows the finger, its place stays as an empty glass pane, and the Remove bar shows.
+    fn lift_card(&mut self, page: usize, idx: usize, fx: i32, fy: i32) {
+        let rects = self.card_screen_rects(page);
+        let (Some(r), Some(&id)) = (rects.get(idx).copied(), self.card_ids[page].get(idx)) else { return };
+        let cd = CardDrag { page, id, oy: fy - r.y, ox: fx - r.x, x: r.x, w: r.w, h: r.h, remove: false };
+        self.cdrag = Some(cd);
+        self.dragy = fy;
+        self.touch = Touch::Drag;
+        let own = Rect::new(0, 0, r.w, r.h);
+        let _ = self.win.set_rect(self.dragw, r.x, r.y, r.w as u32, r.h as u32);
+        let _ = self.win.set_glass(self.dragw, 0, (0, 0, r.w, r.h), glass_card(0, own));
+        let _ = self.win.draw(self.dragw, &card_list(&[id], &[own], None), false);
+        let rr = remove_rect(self.size.0, self.bar_h);
+        let _ = self.win.set_rect(self.menu, rr.x, rr.y, rr.w as u32, rr.h as u32);
+        let _ = self.win.set_glass(self.menu, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 110, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+        let _ = self.win.draw(self.menu, &remove_list(rr, false), false);
+        if let Some(k) = self.cards.iter().position(|c| c.0 == page) {
+            self.draw_card(k);
+        }
+    }
+
+    /// Held at the left or right edge with something in the hand: the next page comes after a moment (see `step`).
+    fn edge_update(&mut self, fx: i32) {
+        let w = self.size.0;
+        let dir = if fx < 80 { -1 } else if fx > w - 80 { 1 } else { 0 };
+        match (dir, self.edge) {
+            (0, _) => self.edge = None,
+            (d, Some((e, _))) if e == d => {}
+            (d, _) => self.edge = Some((d, ticks())),
+        }
+    }
+
+    fn card_move(&mut self, fx: i32, fy: i32) {
+        let Some(mut c) = self.cdrag else { return };
+        // (held at the left or right edge for a moment, the next page comes)
+        self.edge_update(fx);
+        self.dragy = fy;
+        let _ = self.win.set_rect(self.dragw, fx - c.ox, fy - c.oy, c.w as u32, c.h as u32);
+        let rr = remove_rect(self.size.0, self.bar_h);
+        let remove = fy < rr.bottom() + 40;
+        if remove != c.remove {
+            c.remove = remove;
+            self.cdrag = Some(c);
+            let _ = self.win.draw(self.menu, &remove_list(rr, remove), false);
+        }
+        // (where it would land if let go now: a faint pane on that row of the grid)
+        let at_rest = self.scroll % self.size.0.max(1) == 0;
+        let target = if remove || !at_rest {
+            None
+        } else {
+            self.settle_card(self.page_now(), c.id, fy - c.oy - self.bar_h)
+        };
+        if target != self.ghost_y {
+            self.ghost_y = target;
+            match target {
+                Some(y) => {
+                    let _ = self.win.set_rect(self.ghost, c.x, y + self.bar_h, c.w as u32, c.h as u32);
+                    let mut l = CommandList::new();
+                    let _ = l.fill_round(Rect::new(0, 0, c.w, c.h), (c.h / 6).min(255), 0xFFFFFF, 34);
+                    let _ = self.win.draw(self.ghost, &l, false);
+                }
+                None => {
+                    let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+
+    fn card_drop(&mut self, cancel: bool) {
+        let Some(c) = self.cdrag.take() else { return };
+        self.ghost_y = None;
+        let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
+        let _ = self.win.clear_glass(self.dragw, 0);
+        let _ = self.win.set_rect(self.dragw, 0, 0, 0, 0);
+        let _ = self.win.clear_glass(self.menu, 0);
+        let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
+        self.edge = None;
+        let w = self.size.0.max(1);
+        let dest = self.page_now();
+        if c.remove && !cancel {
+            self.card_ids[c.page].retain(|x| *x != c.id);
+            self.scroll_to = dest as i32 * w;
+            self.layout();
+        } else {
+            // (the card stays where it is dropped, on the nearest row of the grid that is free, on the page that is shown)
+            let mut back = c.page;
+            if !cancel {
+                let want = self.dragy - c.oy - self.bar_h;
+                let src = self.card_ids.iter().position(|v| v.contains(&c.id)).unwrap_or(c.page);
+                if let Some(y) = self.settle_card(dest, c.id, want) {
+                    self.card_y[c.id as usize % 4] = Some(y * 1000 / self.size.1.max(1));
+                    if src != dest {
+                        self.card_ids[src].retain(|x| *x != c.id);
+                        self.card_ids[dest].push(c.id);
+                    }
+                    back = dest;
+                } else {
+                    back = src;
+                }
+            }
+            self.scroll_to = back as i32 * w;
+            self.layout();
+        }
+        if !cancel {
+            self.save();
         }
     }
 
     fn drag_move(&mut self, fx: i32, fy: i32) {
+        if self.cdrag.is_some() {
+            self.card_move(fx, fy);
+            return;
+        }
         let Some(mut d) = self.drag else { return };
         d.fx = fx;
         d.fy = fy;
+        self.edge_update(fx);
         let _ = self.win.set_rect(self.dragw, fx - d.size / 2, fy - d.size / 2, d.size as u32, d.size as u32);
         let rr = remove_rect(self.size.0, self.bar_h);
+        let w = self.size.0.max(1);
+        let old_cur = d.cur;
+        if self.scroll % w == 0 {
+            d.cur = self.page_now();
+        }
         let hover = if fy < rr.bottom() + 40 {
             Hover::Remove
+        } else if self.scroll % w != 0 {
+            Hover::None
         } else {
-            match self.grid_on_screen(d.page).and_then(|g| slot_at(g, fx, fy)) {
-                Some(t) if t != d.from => Hover::Slot(t),
+            match self.grid_on_screen(d.cur).and_then(|g| slot_at(g, fx, fy)) {
+                Some(t) if !(d.cur == d.page && t == d.from) => Hover::Slot(t),
                 _ => Hover::None,
             }
         };
-        if hover != d.hover {
+        if hover != d.hover || d.cur != old_cur {
             let was_remove = d.hover == Hover::Remove;
             d.hover = hover;
             self.drag = Some(d);
             self.draw_page(d.page);
+            if d.cur != d.page {
+                self.draw_page(d.cur);
+            }
+            if old_cur != d.cur && old_cur != d.page {
+                self.draw_page(old_cur);
+            }
             if was_remove || hover == Hover::Remove {
                 let _ = self.win.draw(self.menu, &remove_list(rr, hover == Hover::Remove), false);
             }
@@ -699,44 +951,59 @@ impl Ui {
 
     /// The finger lifted with an icon in it: it is dropped where it is (on a free place it moves there, on an icon it makes a folder or goes into one, on the bar it is taken away).
     fn drag_drop(&mut self, cancel: bool) {
+        if self.cdrag.is_some() {
+            self.card_drop(cancel);
+            return;
+        }
         let Some(d) = self.drag.take() else { return };
         let _ = self.win.set_rect(self.dragw, 0, 0, 0, 0);
         let _ = self.win.clear_glass(self.menu, 0);
         let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
-        let p = d.page;
+        self.edge = None;
+        let (src, dest) = (d.page, d.cur);
+        let mut stay = src;
         if !cancel {
             match d.hover {
-                Hover::Remove => self.slots[p][d.from] = None,
-                Hover::Slot(t) => match (self.slots[p][t], d.item) {
-                    (None, _) => {
-                        self.slots[p][t] = Some(d.item);
-                        self.slots[p][d.from] = None;
-                    }
-                    (Some(Item::App(a)), Item::App(b)) if self.folders.len() < 250 => {
-                        self.folder_seq += 1;
-                        let name = if self.folder_seq == 1 { String::from("Folder") } else { format!("Folder {}", self.folder_seq) };
-                        self.folders.push(Folder { name, apps: Vec::from([a, b]) });
-                        self.slots[p][t] = Some(Item::Folder(self.folders.len() as u8 - 1));
-                        self.slots[p][d.from] = None;
-                    }
-                    (Some(Item::Folder(f)), Item::App(b)) => {
-                        if let Some(fo) = self.folders.get_mut(f as usize) {
-                            if fo.apps.len() < FOLDER_MAX && !fo.apps.contains(&b) {
-                                fo.apps.push(b);
-                                self.slots[p][d.from] = None;
+                Hover::Remove => self.slots[src][d.from] = None,
+                Hover::Slot(t) => {
+                    stay = dest;
+                    match (self.slots[dest][t], d.item) {
+                        (None, _) => {
+                            self.slots[dest][t] = Some(d.item);
+                            self.slots[src][d.from] = None;
+                        }
+                        (Some(Item::App(a)), Item::App(b)) if self.folders.len() < 250 => {
+                            self.folder_seq += 1;
+                            let name = if self.folder_seq == 1 { String::from("Folder") } else { format!("Folder {}", self.folder_seq) };
+                            self.folders.push(Folder { name, apps: Vec::from([a, b]) });
+                            self.slots[dest][t] = Some(Item::Folder(self.folders.len() as u8 - 1));
+                            self.slots[src][d.from] = None;
+                        }
+                        (Some(Item::Folder(f)), Item::App(b)) => {
+                            if let Some(fo) = self.folders.get_mut(f as usize) {
+                                if fo.apps.len() < FOLDER_MAX && !fo.apps.contains(&b) {
+                                    fo.apps.push(b);
+                                    self.slots[src][d.from] = None;
+                                }
                             }
                         }
+                        (Some(other), _) => {
+                            self.slots[dest][t] = Some(d.item);
+                            self.slots[src][d.from] = Some(other);
+                        }
                     }
-                    (Some(other), _) => {
-                        self.slots[p][t] = Some(d.item);
-                        self.slots[p][d.from] = Some(other);
-                    }
-                },
+                }
                 Hover::None => {}
             }
             self.save();
         }
-        self.draw_page(p);
+        // (the page it was dropped on stays in view; with no place it was dropped on, the page it came from)
+        let w = self.size.0;
+        self.scroll_to = if cancel || d.hover == Hover::None || d.hover == Hover::Remove { src as i32 * w } else { stay as i32 * w };
+        self.draw_page(src);
+        if dest != src {
+            self.draw_page(dest);
+        }
     }
 
     // ---- the layout is kept in /data/home-layout (when the volume is there)
@@ -756,6 +1023,13 @@ impl Ui {
             let apps: Vec<String> = f.apps.iter().map(|a| format!("{a}")).collect();
             t.push_str(&format!("f {i} {}|{}\n", f.name, apps.join(",")));
         }
+        for (p, ids) in self.card_ids.iter().enumerate() {
+            let ids: Vec<String> = ids.iter().map(|&c| match self.card_y[c as usize % 4] {
+                Some(y) => format!("{c}:{y}"),
+                None => format!("{c}"),
+            }).collect();
+            t.push_str(&format!("c {p} {}\n", ids.join(",")));
+        }
         t.push_str(&format!("n {}\n", self.folder_seq));
         if fs::write(LAYOUT_PATH, t.as_bytes()).is_err() {
             println!("[home] layout not saved");
@@ -767,6 +1041,9 @@ impl Ui {
         let mut slots: Slots = [[None; SLOTS]; PAGES];
         let mut folders: Vec<Folder> = Vec::new();
         let mut seq = 0;
+        let mut cards = default_cards();
+        let mut ys: [Option<i32>; 4] = [None; 4];
+        let mut ys_seen = [false; 4];
         for line in t.lines() {
             let mut it = line.split(' ');
             match it.next() {
@@ -793,6 +1070,23 @@ impl Ui {
                     let apps = apps.split(',').filter_map(|a| a.parse::<u8>().ok()).filter(|a| (*a as usize) < ALL_APPS.len()).take(FOLDER_MAX).collect();
                     folders.push(Folder { name: String::from(name), apps });
                 }
+                Some("c") => {
+                    let Some(p) = it.next().and_then(|x| x.parse::<usize>().ok()).filter(|p| *p < PAGES) else { continue };
+                    let mut ids: Vec<u8> = Vec::new();
+                    for e in it.next().unwrap_or("").split(',') {
+                        let (c, y) = match e.split_once(':') {
+                            Some((c, y)) => (c.parse::<u8>().ok(), y.parse::<i32>().ok().filter(|y| (0..1000).contains(y))),
+                            None => (e.parse::<u8>().ok(), None),
+                        };
+                        let Some(c) = c else { continue };
+                        if c <= 3 && !ys_seen[c as usize] {
+                            ys_seen[c as usize] = true;
+                            ids.push(c);
+                            ys[c as usize] = y;
+                        }
+                    }
+                    cards[p] = ids;
+                }
                 Some("n") => seq = it.next().and_then(|x| x.parse().ok()).unwrap_or(0),
                 _ => {}
             }
@@ -809,15 +1103,16 @@ impl Ui {
         }
         self.slots = slots;
         self.folders = folders;
+        self.card_ids = cards;
+        self.card_y = ys;
         self.folder_seq = seq;
         println!("[home] layout loaded");
     }
 
     fn draw_card(&mut self, k: usize) {
-        let (w, h) = self.size;
         let (p, win, _) = self.cards[k];
-        let Some((_, panes)) = card_group(p, w, h, self.bar_h) else { return };
-        let _ = self.win.draw(win, &card_list(p, &panes), false);
+        let Some((_, panes)) = card_group(&self.card_rects(p)) else { return };
+        let _ = self.win.draw(win, &card_list(&self.card_ids[p], &panes, self.cdrag.map(|c| c.id)), false);
     }
 
     fn draw_all(&mut self) {
@@ -849,6 +1144,29 @@ impl Ui {
                 self.pending = None;
                 self.pressed = Some((p, i));
                 self.draw_page(p);
+            }
+        }
+        if let (Some(a), Some((d, t0)), None) = (self.drag, self.edge, self.cdrag) {
+            let w = self.size.0.max(1);
+            if self.scroll == self.scroll_to && ticks().saturating_sub(t0) >= 40 {
+                let np = (self.page_now() as i32 + d).clamp(0, PAGES as i32 - 1);
+                self.scroll_to = np * w;
+                self.edge = Some((d, ticks()));
+            }
+            if self.scroll % w == 0 && self.page_now() != a.cur {
+                self.drag_move(a.fx, a.fy);
+            }
+        }
+        if let (Some(c), Some((d, t0))) = (self.cdrag, self.edge) {
+            let w = self.size.0.max(1);
+            if self.scroll == self.scroll_to && ticks().saturating_sub(t0) >= 40 {
+                let np = (self.page_now() as i32 + d).clamp(0, PAGES as i32 - 1);
+                self.scroll_to = np * w;
+                self.edge = Some((d, ticks()));
+            }
+            if self.scroll % w == 0 && self.page_now() != c.page {
+                // (the card is over another page now)
+                self.cdrag = Some(CardDrag { page: self.page_now(), ..c });
             }
         }
         if self.touch == Touch::None || !matches!(self.touch, Touch::Page { sideways: Some(true), .. }) {
@@ -983,6 +1301,10 @@ impl Ui {
                         }
                     }
                     Phase::Up | Phase::Cancel if self.touch == Touch::Drag => {
+                        if phase == Phase::Up {
+                            // (dropped where the finger lifted, even if the last move was lost)
+                            self.drag_move(sx, sy);
+                        }
                         self.drag_drop(phase == Phase::Cancel);
                         self.touch = Touch::None;
                     }
@@ -1017,7 +1339,7 @@ impl Ui {
             Event::Pointer { window, phase, y, .. } if window == self.menu.0 => {
                 if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
                     let i = (y - 12).div_euclid(MENU_ITEM_H);
-                    if (0..MENU_ITEMS.len() as i32).contains(&i) && (i != 0 || self.free_place(page).is_some()) {
+                    if (0..MENU_ITEMS.len() as i32).contains(&i) && self.menu_enabled(page)[i as usize] {
                         self.menu_action(page, i as usize);
                     } else if y < 0 || y > r.h {
                         self.close_pop();
@@ -1096,7 +1418,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let wall = win.create(Kind::Wallpaper, (0, 0), None).ok()?;
     let mut made: Vec<Window> = Vec::new();
     let mut ok = true;
-    let ncards: usize = (0..PAGES).filter(|&p| card_group(p, sw as i32, sh as i32, 40).is_some()).count();
+    let ncards: usize = PAGES;
     for _ in 0..PAGES + 1 + ncards {
         match win.create(Kind::Home, (sw / 2, sh / 3), None) {
             Ok(w) => made.push(w),
@@ -1105,14 +1427,17 @@ fn setup() -> Option<(Windows, Ui)> {
     }
     let drawer = win.create(Kind::Overlay, (0, 0), None);
     let menu = win.create(Kind::Overlay, (0, 0), None);
+    let ghost = win.create(Kind::Overlay, (0, 0), None);
     let dragw = win.create(Kind::Overlay, (0, 0), None);
-    if !ok || drawer.is_err() || menu.is_err() || dragw.is_err() {
-        for w in core::iter::once(wall).chain(made.iter().copied()).chain(drawer.ok()).chain(menu.ok()).chain(dragw.ok()) {
+    if !ok || drawer.is_err() || menu.is_err() || dragw.is_err() || ghost.is_err() {
+        for w in core::iter::once(wall).chain(made.iter().copied()).chain(drawer.ok()).chain(menu.ok()).chain(dragw.ok()).chain(ghost.ok()) {
             win.destroy(w);
         }
         return None;
     }
-    let (drawer, menu, dragw) = (drawer.ok()?, menu.ok()?, dragw.ok()?);
+    let (drawer, menu, dragw, ghost) = (drawer.ok()?, menu.ok()?, dragw.ok()?, ghost.ok()?);
+    let _ = win.set_rect(ghost, 0, 0, 0, 0);
+    let _ = win.set_title(ghost, "Landing place");
     let _ = win.set_rect(menu, 0, 0, 0, 0);
     let _ = win.set_rect(dragw, 0, 0, 0, 0);
     let _ = win.set_title(menu, "Menu");
@@ -1124,7 +1449,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let pages = [made[0], made[1], made[2]];
     let mut cards = Vec::new();
     for p in 0..PAGES {
-        if card_group(p, sw as i32, sh as i32, 40).is_some() {
+        {
             let win = made[PAGES + 1 + cards.len()];
             cards.push((p, win, Rect::default()));
         }
@@ -1138,9 +1463,16 @@ fn setup() -> Option<(Windows, Ui)> {
         drawer,
         menu,
         dragw,
+        ghost,
+        ghost_y: None,
         slots: default_slots(),
         folders: Vec::new(),
         folder_seq: 0,
+        card_ids: default_cards(),
+        card_y: [None; 4],
+        cdrag: None,
+        dragy: 0,
+        edge: None,
         hold: None,
         drag: None,
         pop: Pop::None,

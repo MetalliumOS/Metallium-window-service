@@ -171,7 +171,12 @@ impl Connection {
 
     /// [`set_layer`](Self::set_layer) with the rectangle of the screen the kept picture covers named (the window's rectangle is then the part of it that shows).
     pub fn set_layer_rect(&mut self, t: &mut dyn Transport, w: Window, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
-        check(t.call([word0(op::SET_LAYER, w.0, 1), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
+        self.set_layer_rect_round(t, w, rect, 0)
+    }
+
+    /// [`set_layer_rect`](Self::set_layer_rect) with the bottom corners of the part that shows rounded by `radius` (pixels, up to 255) while it ends above the screen's bottom.
+    pub fn set_layer_rect_round(&mut self, t: &mut dyn Transport, w: Window, rect: (i32, i32, u32, u32), radius: u8) -> Result<(), Error> {
+        check(t.call([word0(op::SET_LAYER, w.0, 1 | (radius as u64) << 8), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
     }
 
     /// Make the `Home` window `w` page `slot` of the launcher's pager, its home rectangle `rect` (see `op::SET_PAGE`).

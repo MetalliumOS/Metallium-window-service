@@ -121,6 +121,8 @@ struct Win {
     layer: bool,
     /// The rectangle of the screen the kept picture covers, when the client named one (then the window's own rectangle is only the part of it that shows, and the window's coordinates start at this one's corner).
     layer_rect: Option<Rect>,
+    /// The radius of the bottom corners of what a layer shows (0: square).
+    layer_round: i32,
     /// A page of the launcher's pager (see `op::SET_PAGE`): its slot and home rectangle; how far right of home it is slid (`None`: it is an ordinary window); and how often what it shows changed.
     page: Option<(u8, Rect)>,
     page_shift: Option<i32>,
@@ -749,6 +751,7 @@ impl<P: Pages> WindowService<P> {
                     return [E_INVAL, 0, 0];
                 }
                 self.wins[wi].layer = arg & 1 != 0;
+                self.wins[wi].layer_round = ((arg >> 8) & 0xFF) as i32;
                 let (x, y) = split_pos(w[1]);
                 let (lw, lh) = split_size(w[2]);
                 self.wins[wi].layer_rect = if lw > 0 && lh > 0 { Some(rect_of(x, y, lw as i32, lh as i32)) } else { None };
@@ -849,6 +852,7 @@ impl<P: Pages> WindowService<P> {
             frame_wanted: false,
             layer: false,
             layer_rect: None,
+            layer_round: 0,
             page: None,
             page_shift: None,
             rev: 0,
@@ -1408,6 +1412,13 @@ impl<P: Pages> WindowService<P> {
                     self.layer_draws.push(LayerDraw { slot: metallium_window_proto::OVERLAY_SLOT, dst: v, sx: v.x - l.x, sy: v.y - l.y, blend: false });
                 }
                 self.layer_shown = Some(v);
+                // (a rounded lower edge while the window ends above the screen's bottom: the corners are put back as they are under it)
+                let r = self.wins[lw].layer_round.min(v.h);
+                if r > 0 && v.bottom() < screen.bottom() {
+                    let area = Rect::new(v.x, v.bottom() - r, v.w, r);
+                    let spans = outside_shapes(area, &[(v, r)]);
+                    self.restores.extend(spans);
+                }
             }
         }
         if pages_dropped || dropped {

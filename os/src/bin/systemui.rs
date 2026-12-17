@@ -88,6 +88,8 @@ impl Ui {
                     let _ = self.win.set_title(s, "Shade");
                     // the compositor keeps the finished picture: from here on only the window's size changes while the shade moves
                     let _ = self.win.set_layer(s, true);
+                    // (the picture is the whole screen's worth, made once; while the shade moves only how much of it shows changes)
+                    let _ = self.win.set_layer_rect_round(s, (0, 0, w as u32, self.full() as u32), 56);
                     self.shade = Some(s);
                     self.glass_h = 0;
                     self.dirty = true;
@@ -163,13 +165,13 @@ impl Ui {
         }
     }
 
-    /// One animation step (or none): the shade moves a third of the way to where it is going.
+    /// One animation step (or none): the shade moves half of the way to where it is going.
     fn step(&mut self) -> bool {
         if self.pull.is_some() || self.shade_h == self.target {
             return false;
         }
         let d = self.target - self.shade_h;
-        self.shade_h += if d.abs() <= 6 { d } else { d / 3 };
+        self.shade_h += if d.abs() <= 24 { d } else { d / 2 };
         if self.shade_h == self.target && self.target <= self.bar_h {
             self.shade_h = 0;
             self.target = 0;
