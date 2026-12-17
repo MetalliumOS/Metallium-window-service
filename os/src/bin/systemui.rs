@@ -285,7 +285,8 @@ impl UIAbility for SystemUi {
                 if n % 5 == 0 {
                     ui.refresh_notes();
                 }
-                if n % 50 == 0 {
+                // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
+                if n % 50 == 0 && ui.shade.is_none() {
                     let (w, _) = ui.size;
                     let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h), false);
                 }
