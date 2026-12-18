@@ -101,7 +101,7 @@ fn permissions_and_errors_reach_the_program() {
     let long = "x".repeat(MAX_TITLE + 1);
     let w = c.create(&mut t, Kind::App, (0, 0), None).unwrap();
     assert!(c.set_title(&mut t, w, &long).is_err());
-    assert!(c.set_glass(&mut t, w, 9, (0, 0, 10, 10), GlassSpec::default()).is_err());
+    assert!(c.set_glass(&mut t, w, MAX_GLASS, (0, 0, 10, 10), GlassSpec::default()).is_err());
     assert!(c.set_glass(&mut t, w, 0, (0, 0, 0, 10), GlassSpec::default()).is_err());
     // eight windows at most; a free number is used again
     let mut open = std::vec![w];

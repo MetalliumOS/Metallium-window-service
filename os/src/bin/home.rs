@@ -11,7 +11,7 @@ use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::*;
 use metallium_window::os::Windows;
-use metallium_window::proto::{Event, GlassSpec, Kind, Phase, ShadowSpec};
+use metallium_window::proto::{Event, GlassSpec, Kind, Phase, ShadowSpec, MAX_GLASS};
 use metallium_window::Window;
 
 #[derive(Default)]
@@ -317,7 +317,7 @@ fn page_list(w: i32, sh: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder],
     let mut l = CommandList::new();
     let gr = grid_rect(w, sh);
     let (y0, _) = page_band(w, sh);
-    slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target, names, 3);
+    slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target, names, MAX_GLASS - 1);
     l
 }
 
@@ -646,6 +646,8 @@ struct Ui {
     /// The overview's pages dragged sideways by a finger (pixels right of their places), whether this touch drags them, and the settling after it lets go: since when, from where.
     ov_off: i32,
     ov_drag: bool,
+    /// How many glass panes each page's window has in use (its folders' and pane 0), so that only those are cleared.
+    fpanes: [usize; MAX_PAGES],
     ov_snap: Option<(u64, i32)>,
     /// The overview opening (`true`) or closing, since this tick.
     ov_anim: Option<(u64, bool)>,
@@ -899,11 +901,13 @@ impl Ui {
         if p < self.npages && self.page_grid[p] {
             // (the overview shows the pages small: their icons without names)
             let names = !matches!(self.pop, Pop::Overview(_));
-            // the folders' glass: panes 1 to 3 of the page's window (pane 0 is the page's own in the overview); a fourth folder and more have the faint light alone
+            // the folders' glass: panes 1 and on of the page's window (pane 0 is the page's own in the overview); the panes a page used before and no longer needs go
             let gr = grid_rect(w, h);
             let (y0, _) = page_band(w, h);
             let panes = folder_panes(Rect::new(gr.x, gr.y - y0, gr.w, gr.h), &self.slots[p], hidden);
-            for i in 1..4 {
+            let used = (panes.len() + 1).min(MAX_GLASS);
+            let before = core::mem::replace(&mut self.fpanes[p], used);
+            for i in 1..used.max(before) {
                 match panes.get(i - 1) {
                     Some(&f) => {
                         let _ = self.win.set_glass(self.pages[p], i, (f.x, f.y, f.w, f.h), folder_glass(f));
@@ -2535,6 +2539,7 @@ fn setup() -> Option<(Windows, Ui)> {
         ov_down: None,
         ov_off: 0,
         ov_drag: false,
+        fpanes: [MAX_GLASS; MAX_PAGES],
         ov_snap: None,
         ov_anim: None,
         pan: None,

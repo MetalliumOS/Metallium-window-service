@@ -19,7 +19,8 @@
 
 pub const VERSION: u32 = 1;
 pub const MAX_WINDOWS: usize = 24;
-pub const MAX_GLASS: usize = 4;
+/// (enough for a launcher's page of folders, each with its own pane: 4 rows of 5)
+pub const MAX_GLASS: usize = 24;
 /// The longest command list message, in bytes.
 pub const MAX_LIST_BYTES: usize = 256 * 1024;
 pub const MAX_TITLE: usize = 64;
