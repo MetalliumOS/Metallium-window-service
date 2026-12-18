@@ -9,10 +9,10 @@ edition = "2021"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
-metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "c4d9e5e" }
-metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "c4d9e5e" }
-metallium-glass = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "c4d9e5e" }
-metallium-gfx = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "d6a78df" }
+metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
+metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
+metallium-glass = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
+metallium-gfx = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "a1fab94" }
 
 [profile.release]
 panic = "abort"

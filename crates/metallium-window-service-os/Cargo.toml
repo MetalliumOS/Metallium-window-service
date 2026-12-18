@@ -9,7 +9,7 @@ description = "The window service on MetalliumOS: session pages in shared memory
 metallium-window-service = { path = "../metallium-window-service" }
 metallium-window-proto = { path = "../metallium-window-proto" }
 metallium-gfx.workspace = true
-metallium-surface = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "c4d9e5e" }
+metallium-surface = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
 metallium-driver-rt = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "145692e" }
 
 [lints.rust]

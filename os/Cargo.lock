@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "metallium-draw"
 version = "0.1.0"
-source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=c4d9e5e#c4d9e5e2a0d36db620aed8feec95549417870db4"
+source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=a9ef9fd#a9ef9fd6117423343d273a76e4980fcc8f388a8a"
 
 [[package]]
 name = "metallium-ed25519"
