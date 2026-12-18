@@ -11,7 +11,7 @@ use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::*;
 use metallium_window::os::Windows;
-use metallium_window::proto::{Event, GlassSpec, Kind, Phase};
+use metallium_window::proto::{Event, GlassSpec, Kind, Phase, ShadowSpec};
 use metallium_window::Window;
 
 #[derive(Default)]
@@ -69,6 +69,11 @@ const ALL_APPS: [(&str, u32); 16] = [
     ("Contacts", 0xF77F00),
 ];
 
+/// An icon's name, centred on `cx` (Creato Display Bold 29.5: about 16 px a letter, so half a name is 8 px a letter).
+fn icon_name(l: &mut CommandList, cx: i32, y: i32, name: &str) {
+    let _ = l.label(cx - name.chars().count() as i32 * 8, y, FaceId::Large, 0xFFFFFF, 245, name);
+}
+
 /// Icons in a grid inside `r` (a rectangle of the list's own coordinates): a rounded square and its name under it. `pressed` is drawn smaller.
 fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[(&str, u32)], pressed: Option<usize>) {
     let rows = (apps.len() as i32 + cols - 1) / cols;
@@ -80,7 +85,7 @@ fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[(&str, u32)], pressed:
         let size = if pressed == Some(i) { s - 10 } else { s };
         let (x, y) = (r.x + col * cw + (cw - size) / 2, r.y + row * ch + (ch - s) / 4 + (s - size) / 2);
         let _ = l.fill_round(Rect::new(x, y, size, size), size / 4, *c, 255);
-        let _ = l.label(r.x + col * cw + cw / 2 - (name.len() as i32) * 7, y + s + 18 + (s - size) / 2, FaceId::Title, 0xFFFFFF, 240, name);
+        icon_name(l, r.x + col * cw + cw / 2, y + s + 14 + (s - size) / 2, name);
     }
 }
 
@@ -249,7 +254,7 @@ fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folde
         let ir = Rect::new(full.x + (s - size) / 2, full.y + (s - size) / 2, size, size);
         item_icon(l, ir, item, folders);
         let name = item_name(item, folders);
-        let _ = l.label(full.x + s / 2 - (name.len() as i32) * 7, full.y + s + 18 + (s - size) / 2, FaceId::Title, 0xFFFFFF, 240, name);
+        icon_name(l, full.x + s / 2, full.y + s + 14 + (s - size) / 2, name);
         let _ = cw;
     }
 }
@@ -325,6 +330,13 @@ fn overview_rects(n: usize, w: i32, h: i32, bar_h: i32) -> (Vec<Rect>, Rect, Rec
         v.push(Rect::new(x0 + c * (tw + gap), y0 + r * (th + gap), tw, th));
     }
     (v, add, del)
+}
+
+/// The soft shadow under the panels that lie over the home screen (cards, folders, menus, the drawer, the overview's pages and buttons), `k` thousandths of its full strength
+/// (in a few steps: the compositor keeps a picture for each).
+fn panel_shadow(k: i32) -> Option<ShadowSpec> {
+    let step = (k.clamp(0, 1000) * 6 + 999) / 1000;
+    (step > 0).then(|| ShadowSpec { spread: 44, alpha: (120 * step / 6) as u8, dy: 14 })
 }
 
 fn button_glass(r: Rect) -> GlassSpec {
@@ -1126,6 +1138,7 @@ impl Ui {
             let own = Rect::new(0, 0, s0.w, s0.h);
             let g = GlassSpec { radius: (a.radius * s0.w / r.w.max(1)).clamp(1, 255) as u8, blur: (28 * fade / 1000) as u8, tint: 0x0B1020, tint_alpha: (70 * fade / 1000) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
             let _ = self.win.set_glass(self.fadew, 0, (0, 0, s0.w, s0.h), g);
+            let _ = self.win.set_shadow(self.fadew, 0, panel_shadow(fade));
             let list = match a.folder {
                 Some(f) => {
                     let apps = self.folders.get(f).map(|fo| fo.apps.clone()).unwrap_or_default();
@@ -1151,6 +1164,7 @@ impl Ui {
         }
         let g = GlassSpec { radius: a.radius.min(255) as u8, blur: lerp(0, 28) as u8, tint: 0x0B1020, tint_alpha: lerp(20, 70) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
         let _ = self.win.set_glass(self.menu, 0, (0, 0, r.w, r.h), g);
+        let _ = self.win.set_shadow(self.menu, 0, panel_shadow(t));
     }
 
     /// An empty place: on `page` first, then on the pages after it, then on those before it (of those that have a grid).
@@ -2178,6 +2192,7 @@ impl Ui {
         }
         let _ = self.win.set_glass(self.menu, 0, (add.x, 0, add.w, add.h), button_glass(add));
         let _ = self.win.set_glass(self.menu, 1, (del.x, 0, del.w, del.h), button_glass(del));
+        let _ = self.win.set_shadow(self.menu, 0, panel_shadow(1000));
         let _ = self.win.draw(self.menu, &l, false);
         // the bar under the chosen page: the landing place's window (no card is in the hand now)
         let tw = thumbs.first().map_or(w / 4, |t| t.w);
@@ -2205,6 +2220,7 @@ impl Ui {
             // (the page's pane: the screen's size in the strip's coordinates, a frosted glass that comes in as the page shrinks; the chosen one lighter)
             let pane = GlassSpec { radius: (w / 10).min(255) as u8, blur: lerp(0, 24) as u8, tint: 0xFFFFFF, tint_alpha: lerp(0, if p == sel { 64 } else { 30 }) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
             let _ = self.win.set_glass(win, 0, (0, -strip.y, w, h), pane);
+            let _ = self.win.set_shadow(win, 0, panel_shadow(t));
             for k in 0..self.cards.len() {
                 let (cp, cw, home) = self.cards[k];
                 if cp == p && !home.is_empty() {
@@ -2394,6 +2410,17 @@ fn setup() -> Option<(Windows, Ui)> {
     let _ = win.set_title(wall, "Wallpaper");
     let _ = win.set_title(drawer, "App drawer");
     let pages: [Window; MAX_PAGES] = core::array::from_fn(|p| made[p]);
+    // the panels' shadows (each stays with its pane's number, drawn while the pane is there)
+    for p in 0..MAX_PAGES {
+        for i in 0..4 {
+            let _ = win.set_shadow(made[MAX_PAGES + 1 + p], i, panel_shadow(1000));
+        }
+    }
+    for (w, n) in [(drawer, 1), (menu, 2), (fadew, 1), (dragw, 1)] {
+        for i in 0..n {
+            let _ = win.set_shadow(w, i, panel_shadow(1000));
+        }
+    }
     let cards = (0..MAX_PAGES).map(|p| (p, made[MAX_PAGES + 1 + p], Rect::default())).collect();
     let mut ui = Ui {
         win,

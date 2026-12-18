@@ -8,7 +8,7 @@ use metallium_draw::CommandList;
 use metallium_programs::app::AppContext;
 use metallium_programs::async_rt::wait_until;
 use metallium_programs::sync::Mutex;
-use metallium_window_proto::{session, Event, GlassSpec, Kind};
+use metallium_window_proto::{session, Event, GlassSpec, Kind, ShadowSpec};
 
 /// The service's endpoint in a program with `permission = display`.
 pub const SERVICE_SLOT: u64 = 2;
@@ -131,6 +131,9 @@ impl Windows {
     }
     pub fn clear_glass(&self, w: Window, index: usize) -> Result<(), Error> {
         self.with(|c, t| c.clear_glass(t, w, index))
+    }
+    pub fn set_shadow(&self, w: Window, index: usize, shadow: Option<ShadowSpec>) -> Result<(), Error> {
+        self.with(|c, t| c.set_shadow(t, w, index, shadow))
     }
     pub fn set_layer(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.set_layer(t, w, on))

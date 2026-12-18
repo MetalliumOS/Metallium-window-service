@@ -644,3 +644,39 @@ fn a_window_far_off_the_screen_makes_no_picture_and_the_service_goes_on() {
     assert!(t.compose().is_some());
     assert_eq!(t.px(20, 20), 0xFF0000);
 }
+
+#[test]
+fn a_pane_with_a_shadow_darkens_only_round_it_and_the_shadow_scales_with_its_window() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xFFFFFF));
+    t.create(2, 0, Kind::Overlay, 120, 100);
+    t.req(2, op::SET_RECT, 0, 0, pos_word(40, 100), size_word(120, 100));
+    t.draw(2, 0, &CommandList::new());
+    let g = GlassSpec { radius: 12, blur: 4, tint_alpha: 0, specular: 0, refract: 0, dispersion: 0, edge: 0, ..GlassSpec::default() };
+    assert_eq!(t.glass(2, 0, 0, (0, 0, 120, 100), g), 0);
+    let sh = ShadowSpec { spread: 20, alpha: 200, dy: 4 };
+    assert_eq!(t.req(2, op::SET_SHADOW, 0, 1 << 8 | sh.pack() << 16, 0, 0)[0], 0);
+    assert_eq!(t.req(2, op::SET_SHADOW, 0, MAX_GLASS as u64 | 1 << 8, 0, 0)[0], E_INVAL);
+    t.compose();
+    let dark = |p: u32| 255 - (p & 0xFF);
+    // next to the pane it is dark, less so further out, and under it more than over it (moved down); far away and inside, nothing
+    assert!(dark(t.px(37, 150)) > 60, "{:x}", t.px(37, 150));
+    assert!(dark(t.px(30, 150)) < dark(t.px(37, 150)));
+    assert!(dark(t.px(100, 203)) > dark(t.px(100, 96)));
+    assert_eq!(t.px(5, 5), 0xFFFFFF);
+    assert_eq!(t.px(100, 260), 0xFFFFFF);
+    assert_eq!(t.px(100, 150), 0xFFFFFF, "nothing under the pane itself");
+    // scaled to half: the shadow goes with it, and is smaller
+    assert_eq!(t.req(2, op::SET_SCALE, 0, 1, pos_word(100, 20), size_word(60, 50))[0], 0);
+    t.compose();
+    assert!(dark(t.px(98, 45)) > 40, "{:x}", t.px(98, 45));
+    assert_eq!(t.px(37, 150), 0xFFFFFF, "nothing at the window's own place");
+    assert_eq!(t.px(130, 45), 0xFFFFFF);
+    // taken away
+    assert_eq!(t.req(2, op::SET_SHADOW, 0, 0, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!(t.px(98, 45), 0xFFFFFF);
+}

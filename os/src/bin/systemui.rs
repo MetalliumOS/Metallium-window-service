@@ -64,8 +64,8 @@ impl Ui {
         let (w, h) = self.size;
         self.bar_h = (h / 28).max(40);
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
-        let glass = GlassSpec { radius: 0, blur: 24, tint_alpha: 36, refract: 6, edge: 10, specular: 90, ..GlassSpec::default() };
-        let _ = self.win.set_glass(self.bar, 0, (0, 0, w, self.bar_h), glass);
+        // the bar is see-through: only its text is drawn, over whatever is under it
+        let _ = self.win.clear_glass(self.bar, 0);
         let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h), false);
     }
 

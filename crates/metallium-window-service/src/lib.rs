@@ -113,6 +113,8 @@ struct Win {
     frame: Option<Frame>,
     upload: Option<(usize, Vec<u8>)>,
     glass: [Option<(Rect, GlassSpec)>; MAX_GLASS],
+    /// A soft shadow under each glass pane (`op::SET_SHADOW`), by the pane's index.
+    shadow: [Option<ShadowSpec>; MAX_GLASS],
     frame_wanted: bool,
     stamp: u64,
     /// What the client was last told, to send a CONFIGURE only when it changes.
@@ -170,6 +172,8 @@ pub struct WindowService<P: Pages> {
     /// The scene path's picture ids in use, and pictures to free before the next scene.
     scene_ids: [bool; SCENE_PICS],
     scene_frees: Vec<u8>,
+    /// The shadows' pictures on the GPU (see `scene`).
+    shadow_pics: Vec<scene::ShadowPic>,
     /// Something changed since the last frame (the first frame, a window, its place, its glass).
     dirty: bool,
 }
@@ -193,6 +197,7 @@ impl<P: Pages> WindowService<P> {
             hover: None,
             scene_ids: [false; SCENE_PICS],
             scene_frees: Vec::new(),
+            shadow_pics: Vec::new(),
             dirty: true,
         }
     }
@@ -226,6 +231,7 @@ impl<P: Pages> WindowService<P> {
         }
         self.scene_ids = [false; SCENE_PICS];
         self.scene_frees.clear();
+        self.shadow_pics.clear();
         self.dirty = true;
     }
 
@@ -485,6 +491,15 @@ impl<P: Pages> WindowService<P> {
                 self.dirty = true;
                 [0, 0, 0]
             }
+            op::SET_SHADOW => {
+                let idx = (arg & 0xFF) as usize;
+                if idx >= MAX_GLASS {
+                    return [E_INVAL, 0, 0];
+                }
+                self.wins[wi].shadow[idx] = if arg >> 8 & 1 != 0 { Some(ShadowSpec::unpack(arg >> 16)) } else { None };
+                self.dirty = true;
+                [0, 0, 0]
+            }
             op::LOCK => {
                 if !shell {
                     return [E_PERM, 0, 0];
@@ -593,6 +608,7 @@ impl<P: Pages> WindowService<P> {
             upload: None,
             pics: Pics::default(),
             glass: [None; MAX_GLASS],
+            shadow: [None; MAX_GLASS],
             frame_wanted: false,
             scene: scene::ScenePic::default(),
             layer_rect: None,

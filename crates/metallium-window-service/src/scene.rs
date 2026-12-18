@@ -119,6 +119,8 @@ impl<P: Pages> WindowService<P> {
         let mut entries: Vec<[u32; 8]> = alloc::vec![Entry::clear(0)];
         let mut rects: Vec<[u32; 2]> = Vec::new();
         let mut ok = true;
+        // (the shadows found on the way: where in `entries` each goes (under its pane), the pane, its radius, the shadow, and the window's scale in thousandths)
+        let mut shadows: Vec<(usize, Rect, u8, ShadowSpec, i32)> = Vec::new();
         for &i in &order {
             let (at, shows, size) = self.scene_place(i);
             if size.0 <= 0 || size.1 <= 0 || self.wins[i].frame.is_none() {
@@ -130,12 +132,15 @@ impl<P: Pages> WindowService<P> {
                 // fitted into `d`: the glass panes and the whole picture, scaled
                 let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
                 let (kx, ky) = (|v: i32| v * d.w / size.0, |v: i32| v * d.h / size.1);
-                for (gr, spec) in w.glass.iter().flatten() {
+                for (pane, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.map(|g| (k, g))) {
                     let r = Rect::new(d.x + kx(gr.x), d.y + ky(gr.y), kx(gr.w), ky(gr.h));
                     if r.intersect(&screen).is_empty() || r.w < 8 || r.h < 8 || spec.blur < 3 {
                         continue;
                     }
-                    let mut spec = *spec;
+                    if let Some(sh) = w.shadow[pane] {
+                        shadows.push((entries.len(), r, spec.radius, sh, (d.w * 1000 / size.0.max(1)).clamp(1, 4000)));
+                    }
+                    let mut spec = spec;
                     spec.radius = kx(spec.radius as i32).clamp(0, 255) as _;
                     entries.push(Entry::glass(r, &spec));
                 }
@@ -144,7 +149,7 @@ impl<P: Pages> WindowService<P> {
                 }
                 continue;
             }
-            for (gr, spec) in w.glass.iter().flatten() {
+            for (pane, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.as_ref().map(|g| (k, g))) {
                 // (a pane shows only where its window does: a shade pulled part of the way is glass down to its finger, not over the whole screen)
                 let mut r = Rect::new(gr.x + at.0, gr.y + at.1, gr.w, gr.h).intersect(&shows);
                 if r.is_empty() || spec.blur < 3 {
@@ -161,6 +166,9 @@ impl<P: Pages> WindowService<P> {
                         spec.radius = round as _;
                         r = Rect::new(r.x, r.y - round, r.w, r.h + round);
                     }
+                }
+                if let Some(sh) = w.shadow[pane] {
+                    shadows.push((entries.len(), r, spec.radius, sh, 1000));
                 }
                 entries.push(Entry::glass(r, &spec));
             }
@@ -180,6 +188,12 @@ impl<P: Pages> WindowService<P> {
                     entries.push(Entry::picture(id, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), blend));
                 }
             }
+        }
+        // the shadows put in under their panes, the last first so that the places found stay right
+        for &(at, r, radius, sh, k) in shadows.iter().rev() {
+            let mut pieces = Vec::new();
+            ok &= self.shadow_pieces(gpu, r, radius, sh, k, &mut pieces);
+            entries.splice(at..at, pieces);
         }
         ok &= gpu.scene(&entries, &rects);
         self.stats.frames += 1;
@@ -265,6 +279,65 @@ impl<P: Pages> WindowService<P> {
         ok
     }
 
+    /// The entries that draw a soft shadow `sh` round pane `r` (corner radius `radius` at the window's own size, the window scaled by `k` thousandths): one picture of the shadow
+    /// of a small pane cut in nine, its corners drawn as they are (scaled with the window) and its edges stretched. `false` when the GPU refused the picture.
+    fn shadow_pieces(&mut self, gpu: &mut dyn SceneGpu, r: Rect, radius: u8, sh: ShadowSpec, k: i32, out: &mut Vec<[u32; 8]>) -> bool {
+        if sh.alpha == 0 || r.w < 4 || r.h < 4 {
+            return true;
+        }
+        let key = (radius, sh);
+        // (kept in the order they were last drawn in, the latest last)
+        let pic = match self.shadow_pics.iter().position(|p| p.key == key) {
+            Some(j) => {
+                let p = self.shadow_pics.remove(j);
+                self.shadow_pics.push(p);
+                p
+            }
+            None => {
+                // (a few kept: the least lately used one goes for a new one)
+                if self.shadow_pics.len() >= SHADOW_PICS {
+                    let id = self.shadow_pics.remove(0).id;
+                    gpu.free(id);
+                    self.scene_ids[id as usize] = false;
+                }
+                let Some(id) = self.scene_ids.iter().position(|u| !u) else { return false };
+                let (t, c, b, px) = shadow_picture(radius as i32, sh);
+                if !gpu.make(id as u8, t, t) || !gpu.upload(id as u8, (0, 0), t, t, &px) {
+                    return false;
+                }
+                self.scene_ids[id] = true;
+                let p = ShadowPic { key, id: id as u8, t, c, b };
+                self.shadow_pics.push(p);
+                p
+            }
+        };
+        let ShadowPic { id, t, c, b, .. } = pic;
+        // (smaller when the pane is too small for the corners as they are)
+        let k = k.min(r.w * 1000 / (2 * (c - b))).min(r.h * 1000 / (2 * (c - b)));
+        if k < 50 {
+            return true;
+        }
+        let (bk, ck) = (b * k / 1000, c * k / 1000);
+        let o = Rect::new(r.x - bk, r.y - bk, r.w + 2 * bk, r.h + 2 * bk);
+        let (mw, mh) = (o.w - 2 * ck, o.h - 2 * ck);
+        let mut piece = |src: Rect, dest: Rect| {
+            if dest.w <= 0 || dest.h <= 0 {
+                return;
+            }
+            out.push(if (dest.w, dest.h) == (src.w, src.h) { Entry::picture(id, (src.x, src.y), (dest.x, dest.y), (src.w, src.h), true) } else { Entry::scaled(id, src, dest, true) });
+        };
+        let (l, rt, tp, bt) = (o.x, o.right() - ck, o.y, o.bottom() - ck);
+        piece(Rect::new(0, 0, c, c), Rect::new(l, tp, ck, ck));
+        piece(Rect::new(t - c, 0, c, c), Rect::new(rt, tp, ck, ck));
+        piece(Rect::new(0, t - c, c, c), Rect::new(l, bt, ck, ck));
+        piece(Rect::new(t - c, t - c, c, c), Rect::new(rt, bt, ck, ck));
+        piece(Rect::new(c, 0, 2, c), Rect::new(l + ck, tp, mw, ck));
+        piece(Rect::new(c, t - c, 2, c), Rect::new(l + ck, bt, mw, ck));
+        piece(Rect::new(0, c, c, 2), Rect::new(l, tp + ck, ck, mh));
+        piece(Rect::new(t - c, c, c, 2), Rect::new(rt, tp + ck, ck, mh));
+        true
+    }
+
     /// What of window `wi`'s picture is old now (its own coordinates; the scene path draws it again before the next frame).
     pub(crate) fn scene_old(&mut self, wi: usize, r: Option<Rect>) {
         let s = &mut self.wins[wi].scene;
@@ -273,6 +346,56 @@ impl<P: Pages> WindowService<P> {
             _ => s.old = None,
         }
     }
+}
+
+/// How many shadow pictures are kept (one for each corner radius and look in use).
+const SHADOW_PICS: usize = 16;
+
+/// A shadow's picture on the GPU: the radius and look it was made for, its id, its side `t`, the side `c` of its corner pieces and how far `b` the shadow reaches past the
+/// pane's edge in it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShadowPic {
+    key: (u8, ShadowSpec),
+    id: u8,
+    t: i32,
+    c: i32,
+    b: i32,
+}
+
+/// The picture of the shadow of a small pane with corners of `radius` (`t` x `t`, premultiplied black): the pane at `(b, b)`, see-through itself, and the shadow round it
+/// (the pane's shape moved down by `dy`, fading out over `spread`); its middle rows and columns are alike, so its edges can be stretched. Returns `(t, c, b, pixels)`.
+pub(crate) fn shadow_picture(radius: i32, sh: ShadowSpec) -> (i32, i32, i32, Vec<u32>) {
+    let s = (sh.spread as i32).max(1);
+    let dy = sh.dy as i32;
+    let b = s + dy.abs() + 1;
+    let c = b + radius + dy.abs() + 2;
+    let t = 2 * c + 2;
+    let p = t - 2 * b;
+    // (1/16 pixel: the distance from a pixel's middle to a rounded rectangle `(x0, y0)`, `p` square, corner radius `radius`; negative inside)
+    let dist = |x: i64, y: i64, x0: i64, y0: i64| -> i64 {
+        let (half, rr) = ((p as i64) * 8, radius as i64 * 16);
+        let (cx, cy) = (x0 * 16 + half, y0 * 16 + half);
+        let (qx, qy) = ((x - cx).abs() - (half - rr), (y - cy).abs() - (half - rr));
+        let (ox, oy) = (qx.max(0), qy.max(0));
+        ((ox * ox + oy * oy) as u64).isqrt() as i64 + qx.max(qy).min(0) - rr
+    };
+    let (sx, h) = (s as i64 * 16, s as i64 * 16 / 3);
+    let mut px = alloc::vec![0u32; (t * t) as usize];
+    for y in 0..t {
+        for x in 0..t {
+            let (mx, my) = (x as i64 * 16 + 8, y as i64 * 16 + 8);
+            if dist(mx, my, b as i64, b as i64) <= 0 {
+                continue;
+            }
+            let d = dist(mx, my, b as i64, (b + dy) as i64);
+            // 1 - smoothstep over (-spread/3, spread): soft like a blurred edge (in thousandths)
+            let u = ((d + h) * 1000 / (sx + h)).clamp(0, 1000);
+            let f = 1000 - u * u * (3000 - 2 * u) / 1_000_000;
+            let a = (sh.alpha as i64 * f / 1000) as u32;
+            px[(y * t + x) as usize] = a << 24;
+        }
+    }
+    (t, c, b, px)
 }
 
 /// The tiles of kind `kind` of a `pw` x `ph` picture's map that `src` (picture coordinates) reaches, as rectangles of the picture (clipped to `src`) added to `out`: the tiles of a row
