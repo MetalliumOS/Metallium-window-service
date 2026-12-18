@@ -70,8 +70,14 @@ const ALL_APPS: [(&str, u32); 16] = [
 ];
 
 /// An icon's name, centred on `cx` (Creato Display Bold 29.5: about 16 px a letter, so half a name is 8 px a letter).
-fn icon_name(l: &mut CommandList, cx: i32, y: i32, name: &str) {
-    let _ = l.label(cx - name.chars().count() as i32 * 8, y, FaceId::Large, 0xFFFFFF, 245, name);
+/// The names' alpha at rest.
+const NAME_ALPHA: u32 = 245;
+
+fn icon_name(l: &mut CommandList, cx: i32, y: i32, name: &str, alpha: u32) {
+    if alpha == 0 {
+        return;
+    }
+    let _ = l.label(cx - name.chars().count() as i32 * 8, y, FaceId::Large, 0xFFFFFF, alpha, name);
 }
 
 /// Icons in a grid inside `r` (a rectangle of the list's own coordinates): a rounded square and its name under it. `pressed` is drawn smaller.
@@ -85,7 +91,7 @@ fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[(&str, u32)], pressed:
         let size = if pressed == Some(i) { s - 10 } else { s };
         let (x, y) = (r.x + col * cw + (cw - size) / 2, r.y + row * ch + (ch - s) / 4 + (s - size) / 2);
         let _ = l.fill_round(Rect::new(x, y, size, size), size / 4, *c, 255);
-        icon_name(l, r.x + col * cw + cw / 2, y + s + 14 + (s - size) / 2, name);
+        icon_name(l, r.x + col * cw + cw / 2, y + s + 14 + (s - size) / 2, name, NAME_ALPHA);
     }
 }
 
@@ -244,7 +250,7 @@ fn item_name<'a>(item: Item, folders: &'a [Folder]) -> &'a str {
 /// names under them (none in the overview of the pages).
 #[allow(clippy::too_many_arguments)]
 /// `glassed`: how many of its folders (the first ones) have a glass pane under them, and so nothing drawn of their own.
-fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: bool, glassed: usize) {
+fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: u32, glassed: usize) {
     let mut nfolder = 0;
     let (cw, _, s) = cell_geometry(r);
     for i in 0..SLOTS {
@@ -267,9 +273,7 @@ fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folde
         if !glass {
             item_icon(l, ir, item, folders);
         }
-        if names {
-            icon_name(l, full.x + s / 2, full.y + s + 14 + (s - size) / 2, item_name(item, folders));
-        }
+        icon_name(l, full.x + s / 2, full.y + s + 14 + (s - size) / 2, item_name(item, folders), names);
         let _ = cw;
     }
 }
@@ -313,7 +317,7 @@ fn page_band(w: i32, sh: i32) -> (i32, i32) {
 
 /// What a page's own window draws: its icons (the cards are windows of their own).
 #[allow(clippy::too_many_arguments)]
-fn page_list(w: i32, sh: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: bool) -> CommandList {
+fn page_list(w: i32, sh: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: u32) -> CommandList {
     let mut l = CommandList::new();
     let gr = grid_rect(w, sh);
     let (y0, _) = page_band(w, sh);
@@ -651,6 +655,8 @@ struct Ui {
     ov_snap: Option<(u64, i32)>,
     /// The overview opening (`true`) or closing, since this tick.
     ov_anim: Option<(u64, bool)>,
+    /// The alpha of the names under the pages' icons: `NAME_ALPHA` at rest, none in the overview, in between while it opens or closes (`place_overview`).
+    name_alpha: u32,
     /// A folder opening out of its icon (true) or going back into it (false), since then; and where that icon is on the screen.
     pan: Option<PopAnim>,
     /// Where the menu's window is (its touches come in its own coordinates; an app taken out of a folder is held by a finger that stays with it).
@@ -864,7 +870,7 @@ impl Ui {
         let g = dock_grid(w, h);
         let mut l = CommandList::new();
         let gr = Rect::new(g.x, 0, g.w, g.h);
-        slot_icons(&mut l, gr, &self.slots[DOCK], &self.folders, pressed, hidden, target, true, 4);
+        slot_icons(&mut l, gr, &self.slots[DOCK], &self.folders, pressed, hidden, target, NAME_ALPHA, 4);
         // (the dock has no glass of its own: all its panes are its folders')
         let panes = folder_panes(gr, &self.slots[DOCK], hidden);
         for i in 0..4 {
@@ -899,8 +905,8 @@ impl Ui {
         let (w, h) = self.size;
         let (pressed, hidden, target) = self.marks(p);
         if p < self.npages && self.page_grid[p] {
-            // (the overview shows the pages small: their icons without names)
-            let names = !matches!(self.pop, Pop::Overview(_));
+            // (the overview shows the pages small: their icons without names, which fade as it opens and closes)
+            let names = self.name_alpha;
             // the folders' glass: panes 1 and on of the page's window (pane 0 is the page's own in the overview); the panes a page used before and no longer needs go
             let gr = grid_rect(w, h);
             let (y0, _) = page_band(w, h);
@@ -2304,6 +2310,16 @@ impl Ui {
             let _ = self.win.set_rect(self.dock, d.0, d.1 + (h - d.1) * early / 1000, d.2 as u32, d.3 as u32);
         }
         let _ = self.win.set_rect(self.menu, 0, h + (add.y - h) * late / 1000, w as u32, add.h as u32);
+        // the names under the icons fade out in the first half of the way to the overview (and in again in the last half of the way back), in 16 steps: each is the pages drawn
+        // again, the names' alpha the only thing that changed
+        let level = ((500 - t).max(0) * 16 / 500) as u32;
+        let alpha = NAME_ALPHA * level / 16;
+        if alpha != self.name_alpha {
+            self.name_alpha = alpha;
+            for p in 0..self.npages {
+                self.draw_page(p);
+            }
+        }
     }
 
     fn draw_overview(&mut self) {
@@ -2354,7 +2370,8 @@ impl Ui {
         }
         let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
         self.close_pop();
-        // (the names under the icons are back)
+        // (the names under the icons are back: they faded in as the page grew, so this changes nothing but for a page added or deleted)
+        self.name_alpha = NAME_ALPHA;
         for p in 0..self.npages {
             self.draw_page(p);
         }
@@ -2542,6 +2559,7 @@ fn setup() -> Option<(Windows, Ui)> {
         fpanes: [MAX_GLASS; MAX_PAGES],
         ov_snap: None,
         ov_anim: None,
+        name_alpha: NAME_ALPHA,
         pan: None,
         menu_at: (0, 0),
         barw,

@@ -5,3 +5,4 @@ heap_pages = 512
 class = interactive
 role = desktop
 ability = main ui bin/systemui
+permission = files

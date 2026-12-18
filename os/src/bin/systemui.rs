@@ -33,6 +33,9 @@ fn status_bar(w: i32, h: i32) -> CommandList {
 
 const TILES: [&str; 4] = ["Wi-Fi", "Bluetooth", "Airplane", "Lock"];
 
+/// Where the screen's brightness is kept between boots: the percentage as text (when the data volume is there).
+const BRIGHTNESS_PATH: &str = "/data/systemui-brightness";
+
 struct Ui {
     win: Windows,
     bar: Window,
@@ -275,7 +278,8 @@ impl Ui {
                     Phase::Move if self.sliding => self.slide_to(x),
                     Phase::Up | Phase::Cancel if self.sliding => {
                         self.sliding = false;
-                        println!("[systemui] brightness {} %", self.bright);
+                        let saved = fs::write(BRIGHTNESS_PATH, format!("{}\n", self.bright).as_bytes()).is_ok();
+                        println!("[systemui] brightness {} %{}", self.bright, if saved { ", saved" } else { " (not saved)" });
                     }
                     Phase::Move => {
                         if let Some((y0, h0)) = self.pull {
@@ -314,7 +318,15 @@ fn setup() -> Option<(Windows, Ui)> {
     let bar = win.create(Kind::Overlay, (sw, 40), None).ok()?;
     let _ = win.set_title(bar, "Status bar");
     let mut ui = Ui { win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, sliding: false };
-    ui.bright = ui.win.brightness(None).unwrap_or(100);
+    // the brightness kept from before (set again: the compositor starts at full), or the compositor's
+    let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
+    ui.bright = match kept {
+        Some(p) => {
+            println!("[systemui] brightness {p} % kept from before");
+            ui.win.brightness(Some(p)).unwrap_or(p)
+        }
+        None => ui.win.brightness(None).unwrap_or(100),
+    };
     ui.layout();
     Some((win, ui))
 }
