@@ -92,11 +92,16 @@ impl<P: Pages> WindowService<P> {
         }
         let size = match w.layer_rect {
             Some(l) => (l.w, l.h),
+            // (a window wholly off the screen has nothing to draw: its rectangle is clipped to nothing while its origin is far away, and the difference was a picture of
+            // 20000 x 20000 that took the service down)
+            None if w.rect.is_empty() => (0, 0),
             None => {
                 let o = w.origin();
                 (w.rect.right() - o.0, w.rect.bottom() - o.1)
             }
         };
+        // (no picture larger than twice the screen either way, whatever a client asks)
+        let size = (size.0.min(2 * sw), size.1.min(2 * sh));
         // (a sliding layer is drawn at its rectangle, from its picture's top left; anything else from where its coordinates start)
         let at = if w.layer_slide && w.layer_rect.is_some() { (w.rect.x, w.rect.y) } else { w.origin() };
         let shows = if w.layer_slide { Rect::new(at.0, at.1, size.0, size.1).intersect(&w.rect) } else { w.rect };

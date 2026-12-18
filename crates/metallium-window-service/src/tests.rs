@@ -626,3 +626,21 @@ fn a_scaled_window_is_its_picture_fitted_into_the_rectangle_and_gets_no_touches(
     assert_eq!(t.px(110, 60), 0x0000FF);
     assert_eq!(t.req(2, op::SET_SCALE, 0, 1, pos_word(0, 0), size_word(0, 10))[0], E_INVAL, "an empty rectangle is refused");
 }
+
+#[test]
+fn a_window_far_off_the_screen_makes_no_picture_and_the_service_goes_on() {
+    let mut t = T::new();
+    t.client(2, true);
+    t.create(2, 0, Kind::Overlay, 100, 80);
+    // (wholly off the screen to its top left: its clipped rectangle is empty, its origin far away; this once asked for a picture of 20000 x 20000)
+    t.req(2, op::SET_RECT, 0, 0, pos_word(-20000, -20000), size_word(100, 80));
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, 0, 100, 80), 0xFF0000).unwrap();
+    t.draw(2, 0, &l);
+    assert!(t.compose().is_some());
+    assert_eq!(t.px(10, 10), 0);
+    // brought onto the screen, it shows
+    t.req(2, op::SET_RECT, 0, 0, pos_word(10, 10), size_word(100, 80));
+    assert!(t.compose().is_some());
+    assert_eq!(t.px(20, 20), 0xFF0000);
+}

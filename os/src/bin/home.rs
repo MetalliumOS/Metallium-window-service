@@ -476,6 +476,27 @@ fn folder_list(r: Rect, f: &Folder) -> CommandList {
     l
 }
 
+/// A panel (a folder or a menu) growing out of where it came from (`at`, on the screen: the folder's icon, or round the finger) to its rectangle `r`, open, or going back.
+#[derive(Clone, Copy, PartialEq)]
+enum PanPhase {
+    Opening,
+    Open,
+    Closing,
+}
+
+#[derive(Clone, Copy)]
+struct PopAnim {
+    t0: u64,
+    phase: PanPhase,
+    at: Rect,
+    r: Rect,
+    radius: i32,
+    /// The folder shown (its apps are drawn in the fade), or a menu.
+    folder: Option<usize>,
+    /// Closing, once it fades: the size its fading picture is drawn at (in its own window, scaled from there).
+    fade: Option<Rect>,
+}
+
 /// What the long press is on and what the finger took.
 #[derive(Clone, Copy)]
 struct Hold {
@@ -586,8 +607,13 @@ struct Ui {
     /// The overview opening (`true`) or closing, since this tick.
     ov_anim: Option<(u64, bool)>,
     /// A folder opening out of its icon (true) or going back into it (false), since then; and where that icon is on the screen.
-    fanim: Option<(u64, bool)>,
-    fat: Rect,
+    pan: Option<PopAnim>,
+    /// Where the menu's window is (its touches come in its own coordinates; an app taken out of a folder is held by a finger that stays with it).
+    menu_at: (i32, i32),
+    /// The Remove bar at the top while something is in the hand (its own window: the menu's may still be closing then).
+    barw: Window,
+    /// A closing panel's fade: drawn small once it starts, then only scaled and drawn again fainter.
+    fadew: Window,
     /// A finger staying on the open drawer (where, in the card's coordinates, and since when): a long press on an app opens its menu.
     dhold: Option<(i32, i32, u64)>,
     /// The same on an open folder (the panel's coordinates): a long press on an app takes it out.
@@ -848,25 +874,58 @@ impl Ui {
 
     // ---- long press: the menu, taking icons, folders
 
+    /// The open menu or folder closes: it goes back where it came from (see `step`); anything else (the overview) at once.
     fn close_pop(&mut self) {
         if self.pop != Pop::None {
+            let back = matches!(self.pop, Pop::Menu(..) | Pop::AppMenu(..) | Pop::Folder(..));
             self.pop = Pop::None;
-            let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
-            if self.fanim.take().is_some() {
-                let _ = self.win.set_scale(self.menu, None);
+            match self.pan {
+                Some(mut a) if back && a.phase != PanPhase::Closing => {
+                    // (closed while still opening: it goes back from where it got to)
+                    let done = if a.phase == PanPhase::Opening { (ticks().saturating_sub(a.t0) * 1000 / FOLDER_TICKS).min(1000) } else { 1000 };
+                    a.t0 = ticks().saturating_sub((1000 - done) * FOLDER_TICKS / 1000);
+                    a.phase = PanPhase::Closing;
+                    self.pan = Some(a);
+                }
+                Some(_) => {}
+                None => self.hide_menu(),
             }
-            let _ = self.win.clear_glass(self.menu, 0);
-            let _ = self.win.clear_glass(self.menu, 1);
         }
         self.ov_anim = None;
         self.fhold = None;
     }
 
-    fn show_panel(&mut self, r: Rect, radius: i32, list: &CommandList) {
+    /// The menu's window put away at once (a panel still closing is gone).
+    fn hide_menu(&mut self) {
+        self.pan = None;
+        // (each window's size goes first, then its scale: no frame shows it unscaled)
+        let _ = self.win.set_rect(self.fadew, 0, 0, 0, 0);
+        let _ = self.win.set_scale(self.fadew, None);
+        let _ = self.win.clear_glass(self.fadew, 0);
+        self.set_menu_rect(Rect::new(0, 0, 0, 0));
+        let _ = self.win.set_scale(self.menu, None);
+        let _ = self.win.clear_glass(self.menu, 0);
+        let _ = self.win.clear_glass(self.menu, 1);
+    }
+
+    fn set_menu_rect(&mut self, r: Rect) {
+        self.menu_at = (r.x, r.y);
         let _ = self.win.set_rect(self.menu, r.x, r.y, r.w as u32, r.h as u32);
-        let g = GlassSpec { radius: radius.min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
-        let _ = self.win.set_glass(self.menu, 0, (0, 0, r.w, r.h), g);
+    }
+
+    /// Whether a panel is growing or going back (touches wait for it).
+    fn pan_moving(&self) -> bool {
+        self.pan.is_some_and(|a| a.phase != PanPhase::Open)
+    }
+
+    /// A panel at `r` with the picture `list`, growing out of `at` (on the screen).
+    fn show_panel(&mut self, r: Rect, radius: i32, list: &CommandList, at: Rect, folder: Option<usize>) {
+        self.hide_menu();
+        self.set_menu_rect(r);
         let _ = self.win.draw(self.menu, list, false);
+        // (it grows out of `at`: the panel's picture, drawn once, made smaller by the compositor, as the overview's pages are; see `step`)
+        self.pan = Some(PopAnim { t0: ticks(), phase: PanPhase::Opening, at, r, radius, folder, fade: None });
+        self.place_pan(0);
     }
 
     /// A long press on the page's empty part: the menu.
@@ -875,7 +934,7 @@ impl Ui {
         let r = menu_rect(w, h, self.bar_h, fx, fy, MENU_ITEMS.len());
         let enabled = self.menu_enabled(page);
         self.pop = Pop::Menu(page, r);
-        self.show_panel(r, 40, &menu_list(r, &MENU_ITEMS, &enabled));
+        self.show_panel(r, 40, &menu_list(r, &MENU_ITEMS, &enabled), Rect::new(fx - r.w / 10, fy - r.h / 10, r.w / 5, r.h / 5), None);
     }
 
     /// Which entries of the open menu can be chosen.
@@ -932,12 +991,12 @@ impl Ui {
         panes.iter().map(|c| Rect::new(home.x + c.x, home.y + c.y, c.w, c.h)).collect()
     }
 
-    /// The Remove bar at the top, while something is in the hand: the menu's window (its touches, the finger's that holds the thing, come to it from then on).
+    /// The Remove bar at the top, while something is in the hand (its own window).
     fn show_remove_bar(&mut self) {
         let rr = remove_rect(self.size.0, self.bar_h);
-        let _ = self.win.set_rect(self.menu, rr.x, rr.y, rr.w as u32, rr.h as u32);
-        let _ = self.win.set_glass(self.menu, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
-        let _ = self.win.draw(self.menu, &remove_list(rr, false), false);
+        let _ = self.win.set_rect(self.barw, rr.x, rr.y, rr.w as u32, rr.h as u32);
+        let _ = self.win.set_glass(self.barw, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+        let _ = self.win.draw(self.barw, &remove_list(rr, false), false);
     }
 
     /// A long press on an app of the open folder `f` (at `r`), at (x, y) in the panel's coordinates: the app is taken out, and is in the hand as an icon taken from a page is.
@@ -982,7 +1041,8 @@ impl Ui {
         let r = menu_rect(w, h, self.bar_h, c.x + x, c.y + y, APP_MENU_ITEMS.len());
         let enabled = [self.free_place(self.page_now()).is_some()];
         self.pop = Pop::AppMenu(app, r);
-        self.show_panel(r, 40, &menu_list(r, &APP_MENU_ITEMS, &enabled));
+        let (fx, fy) = (c.x + x, c.y + y);
+        self.show_panel(r, 40, &menu_list(r, &APP_MENU_ITEMS, &enabled), Rect::new(fx - r.w / 10, fy - r.h / 10, r.w / 5, r.h / 5), None);
         println!("[home] long press on {} in the drawer", ALL_APPS[app as usize].0);
     }
 
@@ -1006,29 +1066,45 @@ impl Ui {
         let r = folder_rect(w, h, self.bar_h, fo.apps.len(), at);
         let list = folder_list(r, fo);
         self.pop = Pop::Folder(f, r);
-        self.show_panel(r, 48, &list);
-        // (it grows out of its icon: the panel's picture, drawn once, made smaller by the compositor, as the overview's pages are; see `step`)
-        self.fat = at;
-        self.fanim = Some((ticks(), true));
-        self.place_folder(0, false);
+        self.show_panel(r, 48, &list, at, Some(f));
     }
 
-    /// The open folder `t` thousandths of the way from its icon (0: the panel the size of the icon, over it, its glass clear) to its place (1000). Closing, the last part of the
-    /// way (below `FOLDER_FADE`) is drawn again small for each frame, fading out over the icon.
-    fn place_folder(&mut self, t: i32, closing: bool) {
-        let Pop::Folder(f, r) = self.pop else { return };
-        let a = self.fat;
+    /// The panel `t` thousandths of the way from where it came from (0: the size of `at`, over it, its glass clear) to its place (1000). Closing, the last part of the way
+    /// (below `FOLDER_FADE`) is drawn again small for each frame, fading out (a folder's apps as squares, a menu as its glass only).
+    fn place_pan(&mut self, t: i32) {
+        let Some(a) = self.pan else { return };
+        let (at, r) = (a.at, a.r);
         let lerp = |x: i32, y: i32| x + (y - x) * t / 1000;
-        let s = Rect::new(lerp(a.x, r.x), lerp(a.y, r.y), lerp(a.w, r.w).max(1), lerp(a.h, r.h).max(1));
-        if closing && t < FOLDER_FADE {
-            // (the fade: 255 where it starts, nothing at the icon)
+        let s = Rect::new(lerp(at.x, r.x), lerp(at.y, r.y), lerp(at.w, r.w).max(1), lerp(at.h, r.h).max(1));
+        if a.phase == PanPhase::Closing && t < FOLDER_FADE {
+            // (the fade: all there where it starts, nothing at the end; in its own window, so that no frame shows the panel's window half changed (its size and its picture
+            // come in separate requests): the fading picture is drawn at the size where the fade starts, and scaled into place from then on. While it has no size it
+            // shows nothing: its picture, scale and glass are given first and its size last, so it comes whole)
             let fade = t.max(0) * 1000 / FOLDER_FADE;
-            let _ = self.win.set_scale(self.menu, None);
-            let _ = self.win.set_rect(self.menu, s.x, s.y, s.w as u32, s.h as u32);
-            let g = GlassSpec { radius: (48 * s.w / r.w.max(1)).clamp(1, 255) as u8, blur: (lerp(0, 28) * fade / 1000) as u8, tint: 0x0B1020, tint_alpha: (lerp(20, 70) * fade / 1000) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
-            let _ = self.win.set_glass(self.menu, 0, (0, 0, s.w, s.h), g);
-            let apps = self.folders.get(f).map(|fo| fo.apps.clone()).unwrap_or_default();
-            let _ = self.win.draw(self.menu, &folder_fade_list(r, s, &apps, (255 * fade / 1000) as u8), false);
+            let first = a.fade.is_none();
+            let s0 = a.fade.unwrap_or(s);
+            if first {
+                self.pan = Some(PopAnim { fade: Some(s0), ..a });
+            }
+            let own = Rect::new(0, 0, s0.w, s0.h);
+            let g = GlassSpec { radius: (a.radius * s0.w / r.w.max(1)).clamp(1, 255) as u8, blur: (28 * fade / 1000) as u8, tint: 0x0B1020, tint_alpha: (70 * fade / 1000) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+            let _ = self.win.set_glass(self.fadew, 0, (0, 0, s0.w, s0.h), g);
+            let list = match a.folder {
+                Some(f) => {
+                    let apps = self.folders.get(f).map(|fo| fo.apps.clone()).unwrap_or_default();
+                    folder_fade_list(r, own, &apps, (255 * fade / 1000) as u8)
+                }
+                None => CommandList::new(),
+            };
+            let _ = self.win.draw(self.fadew, &list, false);
+            let _ = self.win.set_scale(self.fadew, Some((s.x, s.y, s.w as u32, s.h as u32)));
+            if first {
+                let _ = self.win.set_rect(self.fadew, s.x, s.y, s0.w as u32, s0.h as u32);
+                // (the panel's own window goes only now, over it its fading copy)
+                self.set_menu_rect(Rect::new(0, 0, 0, 0));
+                let _ = self.win.set_scale(self.menu, None);
+                let _ = self.win.clear_glass(self.menu, 0);
+            }
             return;
         }
         if t >= 1000 {
@@ -1036,18 +1112,8 @@ impl Ui {
         } else {
             let _ = self.win.set_scale(self.menu, Some((s.x, s.y, s.w as u32, s.h as u32)));
         }
-        let g = GlassSpec { radius: 48, blur: lerp(0, 28) as u8, tint: 0x0B1020, tint_alpha: lerp(20, 70) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        let g = GlassSpec { radius: a.radius.min(255) as u8, blur: lerp(0, 28) as u8, tint: 0x0B1020, tint_alpha: lerp(20, 70) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
         let _ = self.win.set_glass(self.menu, 0, (0, 0, r.w, r.h), g);
-    }
-
-    /// The open folder goes back into its icon (see `step`), then closes.
-    fn close_folder(&mut self) {
-        if matches!(self.pop, Pop::Folder(..)) && !matches!(self.fanim, Some((_, false))) {
-            // (closed while still opening: it goes back from where it got to)
-            let done = self.fanim.map_or(1000, |(t0, _)| (ticks().saturating_sub(t0) * 1000 / FOLDER_TICKS).min(1000));
-            self.fanim = Some((ticks().saturating_sub((1000 - done) * FOLDER_TICKS / 1000), false));
-            self.fhold = None;
-        }
     }
 
     /// An empty place: on `page` first, then on the pages after it, then on those before it (of those that have a grid).
@@ -1138,9 +1204,9 @@ impl Ui {
         let _ = self.win.set_glass(self.dragw, 0, (0, 0, r.w, r.h), glass_card(0, own));
         let _ = self.win.draw(self.dragw, &card_list(&[id], &[own], None), false);
         let rr = remove_rect(self.size.0, self.bar_h);
-        let _ = self.win.set_rect(self.menu, rr.x, rr.y, rr.w as u32, rr.h as u32);
-        let _ = self.win.set_glass(self.menu, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
-        let _ = self.win.draw(self.menu, &remove_list(rr, false), false);
+        let _ = self.win.set_rect(self.barw, rr.x, rr.y, rr.w as u32, rr.h as u32);
+        let _ = self.win.set_glass(self.barw, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+        let _ = self.win.draw(self.barw, &remove_list(rr, false), false);
         if let Some(k) = self.cards.iter().position(|c| c.0 == page) {
             self.draw_card(k);
         }
@@ -1168,7 +1234,7 @@ impl Ui {
         if remove != c.remove {
             c.remove = remove;
             self.cdrag = Some(c);
-            let _ = self.win.draw(self.menu, &remove_list(rr, remove), false);
+            let _ = self.win.draw(self.barw, &remove_list(rr, remove), false);
         }
         // (where it would land if let go now: a faint pane on that row of the grid)
         let at_rest = self.scroll % self.size.0.max(1) == 0;
@@ -1199,8 +1265,8 @@ impl Ui {
         let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
         let _ = self.win.clear_glass(self.dragw, 0);
         let _ = self.win.set_rect(self.dragw, 0, 0, 0, 0);
-        let _ = self.win.clear_glass(self.menu, 0);
-        let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
+        let _ = self.win.clear_glass(self.barw, 0);
+        let _ = self.win.set_rect(self.barw, 0, 0, 0, 0);
         self.edge = None;
         let w = self.size.0.max(1);
         let dest = self.page_now();
@@ -1276,7 +1342,7 @@ impl Ui {
                 self.draw_page(q);
             }
             if was_remove || hover == Hover::Remove {
-                let _ = self.win.draw(self.menu, &remove_list(rr, hover == Hover::Remove), false);
+                let _ = self.win.draw(self.barw, &remove_list(rr, hover == Hover::Remove), false);
             }
         } else {
             self.drag = Some(d);
@@ -1291,8 +1357,8 @@ impl Ui {
         }
         let Some(d) = self.drag.take() else { return };
         let _ = self.win.set_rect(self.dragw, 0, 0, 0, 0);
-        let _ = self.win.clear_glass(self.menu, 0);
-        let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
+        let _ = self.win.clear_glass(self.barw, 0);
+        let _ = self.win.set_rect(self.barw, 0, 0, 0, 0);
         self.edge = None;
         let src = d.page;
         let dest = if let Hover::Slot(q, _) = d.hover { q } else { d.cur };
@@ -1548,19 +1614,20 @@ impl Ui {
             }
         }
         // (the overview opening or closing: eased, quick at first)
-        if let Some((t0, opening)) = self.fanim {
-            let k = (ticks().saturating_sub(t0) * 1000 / FOLDER_TICKS).min(1000) as i64;
+        if let Some(a) = self.pan.filter(|a| a.phase != PanPhase::Open) {
+            let k = (ticks().saturating_sub(a.t0) * 1000 / FOLDER_TICKS).min(1000) as i64;
             let u = 1000 - k;
             let e = (1000 - u * u * u / 1_000_000) as i32;
+            let opening = a.phase == PanPhase::Opening;
             if k >= 1000 {
                 if opening {
-                    self.fanim = None;
-                    self.place_folder(1000, false);
+                    self.place_pan(1000);
+                    self.pan = Some(PopAnim { phase: PanPhase::Open, ..a });
                 } else {
-                    self.close_pop();
+                    self.hide_menu();
                 }
             } else {
-                self.place_folder(if opening { e } else { 1000 - e }, !opening);
+                self.place_pan(if opening { e } else { 1000 - e });
             }
             moving = true;
         }
@@ -1742,16 +1809,12 @@ impl Ui {
                 return;
             }
             // (a folder that is opening or closing takes no touch: the finger's rest is not heard)
-            if phase == Phase::Down && self.fanim.is_some() {
+            if phase == Phase::Down && self.pan_moving() {
                 self.swallow = true;
                 return;
             }
             if phase == Phase::Down && self.pop != Pop::None && window != self.menu.0 {
-                if matches!(self.pop, Pop::Folder(..)) {
-                    self.close_folder();
-                } else {
-                    self.close_pop();
-                }
+                self.close_pop();
                 self.swallow = true;
                 return;
             }
@@ -1891,9 +1954,8 @@ impl Ui {
                 }
             }
             Event::Pointer { window, phase, x, y, .. } if window == self.menu.0 && self.touch == Touch::Drag => {
-                // (an app taken out of a folder: the finger stays with the menu's window, which is the Remove bar now)
-                let rr = remove_rect(w, self.bar_h);
-                let (sx, sy) = (x + rr.x, y + rr.y);
+                // (an app taken out of a folder: the finger stays with the menu's window, which is going back into the folder's icon or gone by now)
+                let (sx, sy) = (x + self.menu_at.0, y + self.menu_at.1);
                 match phase {
                     Phase::Move => self.drag_move(sx, sy),
                     Phase::Up | Phase::Cancel => {
@@ -2023,6 +2085,8 @@ impl Ui {
         let w = self.size.0;
         let sel = self.page_now();
         self.close_pop();
+        // (the overview's buttons are the menu's window: a menu still going back is put away)
+        self.hide_menu();
         self.scroll = sel as i32 * w;
         self.scroll_to = self.scroll;
         self.pop = Pop::Overview(sel);
@@ -2267,15 +2331,21 @@ fn setup() -> Option<(Windows, Ui)> {
     }
     let drawer = win.create(Kind::Overlay, (0, 0), None);
     let menu = win.create(Kind::Overlay, (0, 0), None);
+    let barw = win.create(Kind::Overlay, (0, 0), None);
+    let fadew = win.create(Kind::Overlay, (0, 0), None);
     let ghost = win.create(Kind::Overlay, (0, 0), None);
     let dragw = win.create(Kind::Overlay, (0, 0), None);
-    if !ok || drawer.is_err() || menu.is_err() || dragw.is_err() || ghost.is_err() {
-        for w in core::iter::once(wall).chain(made.iter().copied()).chain(drawer.ok()).chain(menu.ok()).chain(dragw.ok()).chain(ghost.ok()) {
+    if !ok || drawer.is_err() || menu.is_err() || dragw.is_err() || ghost.is_err() || barw.is_err() || fadew.is_err() {
+        for w in core::iter::once(wall).chain(made.iter().copied()).chain(drawer.ok()).chain(menu.ok()).chain(dragw.ok()).chain(ghost.ok()).chain(barw.ok()).chain(fadew.ok()) {
             win.destroy(w);
         }
         return None;
     }
-    let (drawer, menu, dragw, ghost) = (drawer.ok()?, menu.ok()?, dragw.ok()?, ghost.ok()?);
+    let (drawer, menu, dragw, ghost, barw, fadew) = (drawer.ok()?, menu.ok()?, dragw.ok()?, ghost.ok()?, barw.ok()?, fadew.ok()?);
+    let _ = win.set_rect(fadew, 0, 0, 0, 0);
+    let _ = win.set_title(fadew, "Closing panel");
+    let _ = win.set_rect(barw, 0, 0, 0, 0);
+    let _ = win.set_title(barw, "Remove bar");
     let _ = win.set_rect(ghost, 0, 0, 0, 0);
     let _ = win.set_title(ghost, "Landing place");
     let _ = win.set_rect(menu, 0, 0, 0, 0);
@@ -2299,8 +2369,10 @@ fn setup() -> Option<(Windows, Ui)> {
         fpos: None,
         ov_down: None,
         ov_anim: None,
-        fanim: None,
-        fat: Rect::default(),
+        pan: None,
+        menu_at: (0, 0),
+        barw,
+        fadew,
         dhold: None,
         fhold: None,
         cards,
@@ -2365,9 +2437,9 @@ impl UIAbility for Home {
             ui.draw_all();
             println!("[home] up on the window service");
             loop {
-                let busy = ui.touch != Touch::None || ui.scroll != ui.scroll_to || ui.open != ui.open_to || ui.ov_anim.is_some() || ui.fanim.is_some();
+                let busy = ui.touch != Touch::None || ui.scroll != ui.scroll_to || ui.open != ui.open_to || ui.ov_anim.is_some() || ui.pan_moving();
                 // (the overview opening or closing: a step every tick, the finest the clock has)
-                if let Ok(e) = timeout(if ui.ov_anim.is_some() || ui.fanim.is_some() { 1 } else if busy { 2 } else { 10 }, win.next_event()).await {
+                if let Ok(e) = timeout(if ui.ov_anim.is_some() || ui.pan_moving() { 1 } else if busy { 2 } else { 10 }, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
                         ui.event(e);
