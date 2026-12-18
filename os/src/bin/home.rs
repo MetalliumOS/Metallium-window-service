@@ -426,27 +426,41 @@ fn remove_list(r: Rect, hot: bool) -> CommandList {
 }
 
 /// An open folder: its name, then its apps; over its icon (`at`, in the screen's coordinates), as far as the screen lets it.
-fn folder_rect(w: i32, h: i32, bar_h: i32, n: usize, at: Rect) -> Rect {
-    let rows = ((n as i32 + 2) / 3).max(1);
-    let pw = (w * 88 / 100).min(h * 50 / 100);
-    let ph = 170 + rows * (pw / 3) + 40;
+fn folder_rect(w: i32, h: i32, bar_h: i32, n: usize, name: &str, at: Rect) -> Rect {
+    let cell = folder_cell(w, h);
+    let (cols, rows) = folder_shape(n);
+    // (as wide as its columns of apps, and its name: a folder of one app is narrow; the name's width is reckoned generously, the display face's letters are about
+    // 25 pixels wide)
+    let pw = (cols * cell + cell / 2).max(name.chars().count() as i32 * 25 + cell / 2).min(w - w / 10);
+    let ph = 170 + rows * (cell * 7 / 6) + 40;
     let (cx, cy) = (at.x + at.w / 2, at.y + at.h / 2);
     let x = (cx - pw / 2).clamp(w / 20, (w - w / 20 - pw).max(w / 20));
     let y = (cy - ph / 2).clamp(bar_h + 10, (h - 20 - ph).max(bar_h + 10));
     Rect::new(x, y, pw, ph)
 }
 
+/// The width of a column of an open folder (its apps' cells are a little taller than wide).
+fn folder_cell(w: i32, h: i32) -> i32 {
+    (w * 88 / 100).min(h * 50 / 100) * 12 / 14 / 3
+}
+
+/// An open folder of `n` apps: its columns (up to three, as many as it has apps) and rows.
+fn folder_shape(n: usize) -> (i32, i32) {
+    let n = n as i32;
+    (n.clamp(1, 3), ((n + 2) / 3).max(1))
+}
+
 /// The open folder `r` drawn as it is when it is `s.w` wide, faded to `alpha` (0..255): its apps' squares only (its words are too small to read by then). Drawn for each
 /// frame of the end of its closing: a picture that small costs little to draw again, and the compositor cannot fade a window.
-fn folder_fade_list(r: Rect, s: Rect, apps: &[u8], alpha: u8) -> CommandList {
+fn folder_fade_list(r: Rect, s: Rect, apps: &[u8], cell: i32, alpha: u8) -> CommandList {
     let mut l = CommandList::new();
-    let (g, rows) = folder_grid(r, apps.len());
-    let (cw, ch) = (g.w / 3, g.h / rows.max(1));
+    let (g, cols, rows) = folder_grid(r, apps.len(), cell);
+    let (cw, ch) = (g.w / cols, g.h / rows.max(1));
     let size = cw.min(ch) * 6 / 10;
     let k = |v: i32| v * s.w / r.w.max(1);
     let kh = |v: i32| v * s.h / r.h.max(1);
     for (i, a) in apps.iter().enumerate() {
-        let (col, row) = (i as i32 % 3, i as i32 / 3);
+        let (col, row) = (i as i32 % cols, i as i32 / cols);
         let (x, y) = (g.x + col * cw + (cw - size) / 2, g.y + row * ch + (ch - size) / 4);
         let q = Rect::new(k(x), kh(y), k(size).max(1), kh(size).max(1));
         let _ = l.fill_round(q, q.w / 4, ALL_APPS[*a as usize % ALL_APPS.len()].1, alpha as u32);
@@ -454,28 +468,29 @@ fn folder_fade_list(r: Rect, s: Rect, apps: &[u8], alpha: u8) -> CommandList {
     l
 }
 
-/// Where the apps of an open folder are (the panel's own coordinates): (the grid, its rows).
-fn folder_grid(r: Rect, n: usize) -> (Rect, i32) {
-    let rows = ((n as i32 + 2) / 3).max(1);
-    (Rect::new(r.w / 14, 150, r.w * 12 / 14, rows * (r.w / 3)), rows)
+/// Where the apps of an open folder are (the panel's own coordinates, `cell` from [`folder_cell`]): the grid, centred across the panel, its columns and rows.
+fn folder_grid(r: Rect, n: usize, cell: i32) -> (Rect, i32, i32) {
+    let (cols, rows) = folder_shape(n);
+    (Rect::new((r.w - cols * cell) / 2, 150, cols * cell, rows * (cell * 7 / 6)), cols, rows)
 }
 
 /// The app of an open folder of `n` apps under (x, y) (the panel's own coordinates): its index.
-fn folder_app_at(r: Rect, n: usize, x: i32, y: i32) -> Option<usize> {
-    let (g, rows) = folder_grid(r, n);
+fn folder_app_at(r: Rect, n: usize, cell: i32, x: i32, y: i32) -> Option<usize> {
+    let (g, cols, rows) = folder_grid(r, n, cell);
     if !g.contains(x, y) {
         return None;
     }
-    let i = ((y - g.y) / (g.h / rows).max(1)) * 3 + (x - g.x) / (g.w / 3).max(1);
+    let i = ((y - g.y) / (g.h / rows).max(1)) * cols + (x - g.x) / (g.w / cols).max(1);
     (i >= 0 && (i as usize) < n).then_some(i as usize)
 }
 
-fn folder_list(r: Rect, f: &Folder) -> CommandList {
+fn folder_list(r: Rect, f: &Folder, cell: i32) -> CommandList {
     let mut l = CommandList::new();
-    let _ = l.label(r.w / 14, 50, FaceId::Display, 0xFFFFFF, 255, &f.name);
+    let _ = l.label(cell / 4, 50, FaceId::Display, 0xFFFFFF, 255, &f.name);
     let apps: Vec<(&str, u32)> = f.apps.iter().map(|a| ALL_APPS[*a as usize % ALL_APPS.len()]).collect();
     if !apps.is_empty() {
-        icons(&mut l, folder_grid(r, apps.len()).0, 3, &apps, None);
+        let (g, cols, _) = folder_grid(r, apps.len(), cell);
+        icons(&mut l, g, cols, &apps, None);
     }
     l
 }
@@ -1024,7 +1039,7 @@ impl Ui {
     /// A long press on an app of the open folder `f` (at `r`), at (x, y) in the panel's coordinates: the app is taken out, and is in the hand as an icon taken from a page is.
     fn folder_lift(&mut self, f: usize, r: Rect, x: i32, y: i32) {
         let n = self.folders.get(f).map_or(0, |fo| fo.apps.len());
-        let Some(i) = folder_app_at(r, n, x, y) else { return };
+        let Some(i) = folder_app_at(r, n, folder_cell(self.size.0, self.size.1), x, y) else { return };
         let app = self.folders[f].apps.remove(i);
         self.close_pop();
         let (w, h) = self.size;
@@ -1085,8 +1100,8 @@ impl Ui {
         let (w, h) = self.size;
         let at = self.grid_on_screen(p).map_or(Rect::new(w / 2, h / 2, 0, 0), |g| slot_rect(g, i));
         let Some(fo) = self.folders.get(f) else { return };
-        let r = folder_rect(w, h, self.bar_h, fo.apps.len(), at);
-        let list = folder_list(r, fo);
+        let r = folder_rect(w, h, self.bar_h, fo.apps.len(), &fo.name, at);
+        let list = folder_list(r, fo, folder_cell(w, h));
         self.pop = Pop::Folder(f, r);
         self.show_panel(r, 48, &list, at, Some(f));
     }
@@ -1114,7 +1129,7 @@ impl Ui {
             let list = match a.folder {
                 Some(f) => {
                     let apps = self.folders.get(f).map(|fo| fo.apps.clone()).unwrap_or_default();
-                    folder_fade_list(r, own, &apps, (255 * fade / 1000) as u8)
+                    folder_fade_list(r, own, &apps, folder_cell(self.size.0, self.size.1), (255 * fade / 1000) as u8)
                 }
                 None => CommandList::new(),
             };
