@@ -26,7 +26,7 @@ fn clock() -> (i64, i64) {
 fn status_bar(w: i32, h: i32) -> CommandList {
     let mut l = CommandList::new();
     let (hh, mm) = clock();
-    let _ = l.label(h / 4, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, &format!("Metallium  {hh:02}:{mm:02}"));
+    let _ = l.label(w / 12, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, &format!("{hh:02}:{mm:02}"));
     let _ = l.label(w - w / 4, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, "5G  100%");
     l
 }
@@ -62,7 +62,8 @@ impl Ui {
 
     fn layout(&mut self) {
         let (w, h) = self.size;
-        self.bar_h = (h / 28).max(40);
+        // (taller than the space home leaves at the top: the bar is see-through, so its text sits a little lower without moving anything of home's)
+        self.bar_h = (h / 22).max(40);
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
         // the bar is see-through: only its text is drawn, over whatever is under it
         let _ = self.win.clear_glass(self.bar, 0);
