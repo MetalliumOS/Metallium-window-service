@@ -236,8 +236,10 @@ fn item_name<'a>(item: Item, folders: &'a [Folder]) -> &'a str {
     }
 }
 
-/// A page's icons: `pressed` is drawn smaller, `hidden` is the place whose icon is in the finger (an empty outline stays), `target` is the place the finger is over (lit).
-fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>) {
+/// A page's icons: `pressed` is drawn smaller, `hidden` is the place whose icon is in the finger (an empty outline stays), `target` is the place the finger is over (lit). `names`: the
+/// names under them (none in the overview of the pages).
+#[allow(clippy::too_many_arguments)]
+fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: bool) {
     let (cw, _, s) = cell_geometry(r);
     for i in 0..SLOTS {
         let full = slot_rect(r, i);
@@ -253,8 +255,9 @@ fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folde
         let size = if pressed == Some(i) { s - 10 } else { s };
         let ir = Rect::new(full.x + (s - size) / 2, full.y + (s - size) / 2, size, size);
         item_icon(l, ir, item, folders);
-        let name = item_name(item, folders);
-        icon_name(l, full.x + s / 2, full.y + s + 14 + (s - size) / 2, name);
+        if names {
+            icon_name(l, full.x + s / 2, full.y + s + 14 + (s - size) / 2, item_name(item, folders));
+        }
         let _ = cw;
     }
 }
@@ -297,11 +300,12 @@ fn page_band(w: i32, sh: i32) -> (i32, i32) {
 }
 
 /// What a page's own window draws: its icons (the cards are windows of their own).
-fn page_list(w: i32, sh: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>) -> CommandList {
+#[allow(clippy::too_many_arguments)]
+fn page_list(w: i32, sh: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: bool) -> CommandList {
     let mut l = CommandList::new();
     let gr = grid_rect(w, sh);
     let (y0, _) = page_band(w, sh);
-    slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target);
+    slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target, names);
     l
 }
 
@@ -850,7 +854,7 @@ impl Ui {
         let (pressed, hidden, target) = self.marks(DOCK);
         let g = dock_grid(w, h);
         let mut l = CommandList::new();
-        slot_icons(&mut l, Rect::new(g.x, 0, g.w, g.h), &self.slots[DOCK], &self.folders, pressed, hidden, target);
+        slot_icons(&mut l, Rect::new(g.x, 0, g.w, g.h), &self.slots[DOCK], &self.folders, pressed, hidden, target, true);
         let _ = self.win.draw(self.dock, &l, false);
     }
 
@@ -873,7 +877,9 @@ impl Ui {
         let (w, h) = self.size;
         let (pressed, hidden, target) = self.marks(p);
         if p < self.npages && self.page_grid[p] {
-            let _ = self.win.draw(self.pages[p], &page_list(w, h, &self.slots[p], &self.folders, pressed, hidden, target), false);
+            // (the overview shows the pages small: their icons without names)
+            let names = !matches!(self.pop, Pop::Overview(_));
+            let _ = self.win.draw(self.pages[p], &page_list(w, h, &self.slots[p], &self.folders, pressed, hidden, target, names), false);
         }
     }
 
@@ -2153,6 +2159,9 @@ impl Ui {
     fn prep_overview(&mut self) {
         let (w, h) = self.size;
         let (by, bh) = page_band(w, h);
+        for p in 0..self.npages {
+            self.draw_page(p);
+        }
         for k in 0..self.slides.len() {
             let _ = self.win.shift_page(self.slides[k].1, None);
         }
@@ -2294,6 +2303,10 @@ impl Ui {
         }
         let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
         self.close_pop();
+        // (the names under the icons are back)
+        for p in 0..self.npages {
+            self.draw_page(p);
+        }
     }
 
     /// A tap in the overview: a button, a page (chosen, or shown if it is chosen already), or the space round them (the chosen page is shown).
