@@ -11,7 +11,7 @@ use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::notifications::{Entry, Shade};
 use metallium_programs::*;
 use metallium_window::os::Windows;
-use metallium_window::proto::{Event, GlassSpec, Kind, Phase};
+use metallium_window::proto::{Event, GlassSpec, Kind, Phase, ShadowSpec};
 use metallium_window::Window;
 
 #[derive(Default)]
@@ -90,6 +90,8 @@ impl Ui {
                     let _ = self.win.set_layer(s, true);
                     // (the picture is the whole screen's worth, made once; while the shade moves only how much of it shows changes)
                     let _ = self.win.set_layer_rect_round(s, (0, 0, w as u32, self.full() as u32), 56);
+                    // a soft shadow under its lower edge (as under home's panels, but straight down: its sides are the screen's)
+                    let _ = self.win.set_shadow(s, 0, Some(ShadowSpec { spread: 34, alpha: 56, dx: 0, dy: 28 }));
                     self.shade = Some(s);
                     self.glass_h = 0;
                     self.dirty = true;

@@ -77,7 +77,7 @@ pub mod op {
     /// Show a window scaled (an animation that makes a window smaller or larger without drawing it again): `arg` bit 0 = on, `w1` = a position word and `w2` = a size word naming the
     /// rectangle of the screen its picture (what it shows when not scaled) is fitted into; its glass panes are scaled with it. A scaled window gets no touches. Bit 0 clear: as before.
     pub const SET_SCALE: u8 = 22;
-    /// Give glass pane `arg & 0xFF` of the window a soft shadow (or take it away): `arg` bit 8 = on, bits 16..40 = [`ShadowSpec::pack`]. The shadow is drawn under the pane, outside it only,
+    /// Give glass pane `arg & 0xFF` of the window a soft shadow (or take it away): `arg` bit 8 = on, `w1` = [`ShadowSpec::pack`]. The shadow is drawn under the pane, outside it only,
     /// with the pane's corners, wherever the pane shows (scaled with a scaled window); it stays with the index while the pane is cleared and set again.
     pub const SET_SHADOW: u8 = 23;
     /// From a shell client: ask the lock screen to lock now (it gets the power key's press, as if that had been pressed).
@@ -207,21 +207,23 @@ pub struct GlassSpec {
     pub clarity: u8,
 }
 
-/// A soft shadow under a glass pane ([`op::SET_SHADOW`]): how far it reaches past the pane's edge, how dark it is next to the pane (0 to 255), and how far down it is moved.
+/// A soft shadow under a glass pane ([`op::SET_SHADOW`]): the pane's shape moved `dx` right and `dy` down, fading out over `spread` pixels past its edge, `alpha` dark (0 to
+/// 255) where it is whole. A spread no larger than the move leaves the sides the shadow moved away from without any (light from the top left: a shadow under and to the right).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct ShadowSpec {
     pub spread: u8,
     pub alpha: u8,
+    pub dx: i8,
     pub dy: i8,
 }
 
 impl ShadowSpec {
-    /// The 24 bits that go to bit 16 of the request's `arg`.
+    /// The request's `w1`.
     pub fn pack(&self) -> u64 {
-        self.spread as u64 | (self.alpha as u64) << 8 | (self.dy as u8 as u64) << 16
+        self.spread as u64 | (self.alpha as u64) << 8 | (self.dx as u8 as u64) << 16 | (self.dy as u8 as u64) << 24
     }
     pub fn unpack(bits: u64) -> ShadowSpec {
-        ShadowSpec { spread: bits as u8, alpha: (bits >> 8) as u8, dy: (bits >> 16) as u8 as i8 }
+        ShadowSpec { spread: bits as u8, alpha: (bits >> 8) as u8, dx: (bits >> 16) as u8 as i8, dy: (bits >> 24) as u8 as i8 }
     }
 }
 

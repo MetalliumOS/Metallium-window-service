@@ -166,8 +166,8 @@ impl Connection {
 
     /// Give glass pane `index` a soft shadow (`None`: none); see `op::SET_SHADOW`.
     pub fn set_shadow(&mut self, t: &mut dyn Transport, w: Window, index: usize, shadow: Option<ShadowSpec>) -> Result<(), Error> {
-        let bits = shadow.map_or(0, |s| 1 << 8 | s.pack() << 16);
-        check(t.call([word0(op::SET_SHADOW, w.0, index as u64 & 0xFF | bits), 0, 0])).map(|_| ())
+        let on = shadow.is_some() as u64;
+        check(t.call([word0(op::SET_SHADOW, w.0, index as u64 & 0xFF | on << 8), shadow.map_or(0, |s| s.pack()), 0])).map(|_| ())
     }
 
     /// Have the compositor keep this window's finished picture (see `op::SET_LAYER`): glass is set over the rectangle it will fill, the window is drawn once, and then its size alone says how much of it shows.

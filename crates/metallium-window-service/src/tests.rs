@@ -657,26 +657,28 @@ fn a_pane_with_a_shadow_darkens_only_round_it_and_the_shadow_scales_with_its_win
     t.draw(2, 0, &CommandList::new());
     let g = GlassSpec { radius: 12, blur: 4, tint_alpha: 0, specular: 0, refract: 0, dispersion: 0, edge: 0, ..GlassSpec::default() };
     assert_eq!(t.glass(2, 0, 0, (0, 0, 120, 100), g), 0);
-    let sh = ShadowSpec { spread: 20, alpha: 200, dy: 4 };
-    assert_eq!(t.req(2, op::SET_SHADOW, 0, 1 << 8 | sh.pack() << 16, 0, 0)[0], 0);
-    assert_eq!(t.req(2, op::SET_SHADOW, 0, MAX_GLASS as u64 | 1 << 8, 0, 0)[0], E_INVAL);
+    // (moved right and down by as much as it spreads: none left of the pane or over it)
+    let sh = ShadowSpec { spread: 16, alpha: 200, dx: 16, dy: 16 };
+    assert_eq!(t.req(2, op::SET_SHADOW, 0, 1 << 8, sh.pack(), 0)[0], 0);
+    assert_eq!(t.req(2, op::SET_SHADOW, 0, MAX_GLASS as u64 | 1 << 8, sh.pack(), 0)[0], E_INVAL);
     t.compose();
     let dark = |p: u32| 255 - (p & 0xFF);
-    // next to the pane it is dark, less so further out, and under it more than over it (moved down); far away and inside, nothing
-    assert!(dark(t.px(37, 150)) > 60, "{:x}", t.px(37, 150));
-    assert!(dark(t.px(30, 150)) < dark(t.px(37, 150)));
-    assert!(dark(t.px(100, 203)) > dark(t.px(100, 96)));
-    assert_eq!(t.px(5, 5), 0xFFFFFF);
-    assert_eq!(t.px(100, 260), 0xFFFFFF);
+    // right of the pane and under it, dark, less so further out; left of it and over it nothing; far away and inside, nothing
+    assert!(dark(t.px(163, 150)) > 60, "{:x}", t.px(163, 150));
+    assert!(dark(t.px(100, 203)) > 60, "{:x}", t.px(100, 203));
+    assert!(dark(t.px(180, 150)) < dark(t.px(163, 150)));
+    for (x, y) in [(37, 150), (30, 150), (100, 97), (100, 90), (37, 97), (5, 5), (100, 260)] {
+        assert_eq!(t.px(x, y), 0xFFFFFF, "({x},{y})");
+    }
     assert_eq!(t.px(100, 150), 0xFFFFFF, "nothing under the pane itself");
     // scaled to half: the shadow goes with it, and is smaller
     assert_eq!(t.req(2, op::SET_SCALE, 0, 1, pos_word(100, 20), size_word(60, 50))[0], 0);
     t.compose();
-    assert!(dark(t.px(98, 45)) > 40, "{:x}", t.px(98, 45));
-    assert_eq!(t.px(37, 150), 0xFFFFFF, "nothing at the window's own place");
-    assert_eq!(t.px(130, 45), 0xFFFFFF);
+    assert!(dark(t.px(162, 45)) > 40, "{:x}", t.px(162, 45));
+    assert_eq!(t.px(98, 45), 0xFFFFFF, "none left of it");
+    assert_eq!(t.px(163, 150), 0xFFFFFF, "nothing at the window's own place");
     // taken away
     assert_eq!(t.req(2, op::SET_SHADOW, 0, 0, 0, 0)[0], 0);
     t.compose();
-    assert_eq!(t.px(98, 45), 0xFFFFFF);
+    assert_eq!(t.px(162, 45), 0xFFFFFF);
 }

@@ -496,7 +496,7 @@ impl<P: Pages> WindowService<P> {
                 if idx >= MAX_GLASS {
                     return [E_INVAL, 0, 0];
                 }
-                self.wins[wi].shadow[idx] = if arg >> 8 & 1 != 0 { Some(ShadowSpec::unpack(arg >> 16)) } else { None };
+                self.wins[wi].shadow[idx] = if arg >> 8 & 1 != 0 { Some(ShadowSpec::unpack(w[1])) } else { None };
                 self.dirty = true;
                 [0, 0, 0]
             }

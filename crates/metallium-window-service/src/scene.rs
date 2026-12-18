@@ -363,12 +363,13 @@ pub(crate) struct ShadowPic {
 }
 
 /// The picture of the shadow of a small pane with corners of `radius` (`t` x `t`, premultiplied black): the pane at `(b, b)`, see-through itself, and the shadow round it
-/// (the pane's shape moved down by `dy`, fading out over `spread`); its middle rows and columns are alike, so its edges can be stretched. Returns `(t, c, b, pixels)`.
+/// (the pane's shape moved by `(dx, dy)`, fading out over `spread`); its middle rows and columns are alike, so its edges can be stretched. Returns `(t, c, b, pixels)`.
 pub(crate) fn shadow_picture(radius: i32, sh: ShadowSpec) -> (i32, i32, i32, Vec<u32>) {
     let s = (sh.spread as i32).max(1);
-    let dy = sh.dy as i32;
-    let b = s + dy.abs() + 1;
-    let c = b + radius + dy.abs() + 2;
+    let (dx, dy) = (sh.dx as i32, sh.dy as i32);
+    let m = dx.abs().max(dy.abs());
+    let b = s + m + 1;
+    let c = b + radius + m + 2;
     let t = 2 * c + 2;
     let p = t - 2 * b;
     // (1/16 pixel: the distance from a pixel's middle to a rounded rectangle `(x0, y0)`, `p` square, corner radius `radius`; negative inside)
@@ -379,7 +380,7 @@ pub(crate) fn shadow_picture(radius: i32, sh: ShadowSpec) -> (i32, i32, i32, Vec
         let (ox, oy) = (qx.max(0), qy.max(0));
         ((ox * ox + oy * oy) as u64).isqrt() as i64 + qx.max(qy).min(0) - rr
     };
-    let (sx, h) = (s as i64 * 16, s as i64 * 16 / 3);
+    let (sx, h) = (s as i64 * 16, s as i64 * 16 / 2);
     let mut px = alloc::vec![0u32; (t * t) as usize];
     for y in 0..t {
         for x in 0..t {
@@ -387,10 +388,10 @@ pub(crate) fn shadow_picture(radius: i32, sh: ShadowSpec) -> (i32, i32, i32, Vec
             if dist(mx, my, b as i64, b as i64) <= 0 {
                 continue;
             }
-            let d = dist(mx, my, b as i64, (b + dy) as i64);
-            // 1 - smoothstep over (-spread/3, spread): soft like a blurred edge (in thousandths)
+            let d = dist(mx, my, (b + dx) as i64, (b + dy) as i64);
+            // (1 - u)^3 over (-spread/2, spread): whole well inside the moved shape, then a long tail that fades out with no edge (in thousandths)
             let u = ((d + h) * 1000 / (sx + h)).clamp(0, 1000);
-            let f = 1000 - u * u * (3000 - 2 * u) / 1_000_000;
+            let f = (1000 - u).pow(3) / 1_000_000;
             let a = (sh.alpha as i64 * f / 1000) as u32;
             px[(y * t + x) as usize] = a << 24;
         }

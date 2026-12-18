@@ -336,7 +336,8 @@ fn overview_rects(n: usize, w: i32, h: i32, bar_h: i32) -> (Vec<Rect>, Rect, Rec
 /// (in a few steps: the compositor keeps a picture for each).
 fn panel_shadow(k: i32) -> Option<ShadowSpec> {
     let step = (k.clamp(0, 1000) * 6 + 999) / 1000;
-    (step > 0).then(|| ShadowSpec { spread: 44, alpha: (120 * step / 6) as u8, dy: 14 })
+    // (light from the top left: under and right of the panel only; the fade's tail is all but gone where it would reach past the left and top edges)
+    (step > 0).then(|| ShadowSpec { spread: 34, alpha: (56 * step / 6) as u8, dx: 22, dy: 28 })
 }
 
 fn button_glass(r: Rect) -> GlassSpec {
