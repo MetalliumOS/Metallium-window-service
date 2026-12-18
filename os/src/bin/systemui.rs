@@ -58,6 +58,8 @@ struct Ui {
     /// The screen's brightness (percent), and whether a finger is on the slider (it does not pull the shade then).
     bright: u8,
     sliding: bool,
+    /// Whether the panel has been told `bright` (moves are gathered and sent once per turn of the loop).
+    bright_sent: bool,
 }
 
 impl Ui {
@@ -81,9 +83,18 @@ impl Ui {
             return;
         }
         self.bright = p;
-        let _ = self.win.brightness(Some(p));
+        // (the panel and the picture follow once per turn of the loop, in `flush`, not with every move the finger made meanwhile)
+        self.bright_sent = false;
         self.dirty = true;
-        if let Some(s) = self.shade {
+    }
+
+    /// What the moves since the last turn changed: the brightness sent once, the shade drawn once.
+    fn flush(&mut self) {
+        if !self.bright_sent {
+            self.bright_sent = true;
+            let _ = self.win.brightness(Some(self.bright));
+        }
+        if let (true, Some(s)) = (self.dirty, self.shade) {
             let h = self.shade_h;
             self.draw_shade(s, h);
         }
@@ -164,16 +175,14 @@ impl Ui {
         let mut l = CommandList::new();
         let side = w / 5;
         let gap = (w - 4 * side) / 5;
-        // the brightness slider: the bar in grey, its part up to the brightness in white, the two meeting in a straight line
+        // the brightness slider, in the tiles' colours: the bar as an inactive tile, its part up to the brightness as an active one over it (rounded at both ends, at
+        // least its two corners wide); rounded as the tiles are (a third of the side). No clips: a clip that moves makes the window service draw again everything after
+        // it (the tiles and the notifications), with every step of the finger
         let r = self.slider();
-        let fw = r.w * self.bright as i32 / 100;
-        let radius = r.h * 2 / 5;
-        let _ = l.push_clip(Rect::new(r.x, r.y, fw, r.h));
-        let _ = l.fill_round(r, radius, 0xF4F5F8, 255);
-        let _ = l.pop_clip();
-        let _ = l.push_clip(Rect::new(r.x + fw, r.y, r.w - fw, r.h));
-        let _ = l.fill_round(r, radius, 0x8E8E93, 255);
-        let _ = l.pop_clip();
+        let radius = r.h / 3;
+        let fw = (r.w * self.bright as i32 / 100).max(2 * radius);
+        let _ = l.fill_round(r, radius, 0x3B4660, 255);
+        let _ = l.fill_round(Rect::new(r.x, r.y, fw, r.h), radius, 0x2EC4B6, 255);
         let ty = self.tiles_y();
         for (i, name) in TILES.iter().enumerate() {
             let x = gap + i as i32 * (side + gap);
@@ -317,7 +326,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let (sw, sh) = win.screen();
     let bar = win.create(Kind::Overlay, (sw, 40), None).ok()?;
     let _ = win.set_title(bar, "Status bar");
-    let mut ui = Ui { win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, sliding: false };
+    let mut ui = Ui { win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -351,6 +360,7 @@ impl UIAbility for SystemUi {
                         ui.event(e);
                     }
                 }
+                ui.flush();
                 ui.step();
                 n += 1;
                 if n % 5 == 0 {
