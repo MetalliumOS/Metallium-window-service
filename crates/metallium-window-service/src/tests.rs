@@ -682,3 +682,19 @@ fn a_pane_with_a_shadow_darkens_only_round_it_and_the_shadow_scales_with_its_win
     t.compose();
     assert_eq!(t.px(162, 45), 0xFFFFFF);
 }
+
+#[test]
+fn a_shell_client_sets_the_brightness_and_the_machine_is_told_the_latest_once() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, true);
+    assert_eq!(t.req(1, op::BRIGHTNESS, 0, 1 << 8 | 40, 0, 0)[0], E_PERM, "an app may not");
+    assert_eq!(t.req(2, op::BRIGHTNESS, 0, 0, 0, 0), [0, 100, 0], "100 until set");
+    assert_eq!(t.s.take_brightness(), None);
+    t.req(2, op::BRIGHTNESS, 0, 1 << 8 | 30, 0, 0);
+    assert_eq!(t.req(2, op::BRIGHTNESS, 0, 1 << 8 | 250, 0, 0)[1], 100, "more than 100 is 100");
+    t.req(2, op::BRIGHTNESS, 0, 1 << 8 | 55, 0, 0);
+    assert_eq!(t.s.take_brightness(), Some(55));
+    assert_eq!(t.s.take_brightness(), None);
+    assert_eq!(t.req(2, op::BRIGHTNESS, 0, 0, 0, 0)[1], 55);
+}

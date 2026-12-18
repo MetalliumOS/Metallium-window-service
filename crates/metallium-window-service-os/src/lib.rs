@@ -172,6 +172,8 @@ fn driver_speaks(ep: u64, op: u64, ours: u64) -> Result<(), u64> {
 }
 
 /// `GPU_PICTURE` and `GPU_SCENE` (the display driver's window pictures and frames: see `docs/gpu-compositor.md`).
+/// The panel's brightness, `w1` percent (the display driver's `GPU_BACKLIGHT`, Metallium-fajita's `user/src/gpu.rs`; it obeys the screen task only).
+const GPU_BACKLIGHT: u64 = 42;
 const GPU_PICTURE: u64 = 48;
 const GPU_SCENE: u64 = 49;
 /// The picture id tried at the start, to see whether the display driver keeps pictures (the last one the scenes use).
@@ -607,6 +609,10 @@ impl Os {
                     busy = true;
                 }
             }
+        }
+        // the brightness a shell client set (the display driver's `GPU_BACKLIGHT`: it obeys the screen task, which this is), the latest of a step's only
+        if let Some(p) = self.service.take_brightness() {
+            let _ = call(self.cfg.gpu, [GPU_BACKLIGHT, p as u64, 0]);
         }
         if self.service.needs_frame() {
             self.render_frame();

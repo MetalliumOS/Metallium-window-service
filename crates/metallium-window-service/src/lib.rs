@@ -174,6 +174,9 @@ pub struct WindowService<P: Pages> {
     scene_frees: Vec<u8>,
     /// The shadows' pictures on the GPU (see `scene`).
     shadow_pics: Vec<scene::ShadowPic>,
+    /// The screen's brightness (percent) as a shell client last asked for it, and whether the machine has yet to be told (`take_brightness`).
+    brightness: u8,
+    brightness_new: bool,
     /// Something changed since the last frame (the first frame, a window, its place, its glass).
     dirty: bool,
 }
@@ -198,6 +201,8 @@ impl<P: Pages> WindowService<P> {
             scene_ids: [false; SCENE_PICS],
             scene_frees: Vec::new(),
             shadow_pics: Vec::new(),
+            brightness: 100,
+            brightness_new: false,
             dirty: true,
         }
     }
@@ -233,6 +238,11 @@ impl<P: Pages> WindowService<P> {
         self.scene_frees.clear();
         self.shadow_pics.clear();
         self.dirty = true;
+    }
+
+    /// A brightness a shell client set since the last call (percent): the machine passes it to the display (the latest only: a slider's drag sends many).
+    pub fn take_brightness(&mut self) -> Option<u8> {
+        core::mem::take(&mut self.brightness_new).then_some(self.brightness)
     }
 
     pub fn pages(&mut self) -> &mut P {
@@ -358,6 +368,20 @@ impl<P: Pages> WindowService<P> {
             _ => (),
         };
         let _ = r;
+        if op == op::BRIGHTNESS {
+            // (no window: the screen's)
+            if !shell {
+                return [E_PERM, 0, 0];
+            }
+            if arg >> 8 & 1 != 0 {
+                let p = (arg & 0xFF).min(100) as u8;
+                if p != self.brightness {
+                    self.brightness = p;
+                    self.brightness_new = true;
+                }
+            }
+            return [0, self.brightness as u64, 0];
+        }
         let Some(wi) = self.wins.iter().position(|x| x.client == client && x.num == num) else { return [E_NOENT, 0, 0] };
         match op {
             op::DESTROY => {

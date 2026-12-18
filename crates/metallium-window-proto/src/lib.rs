@@ -81,6 +81,9 @@ pub mod op {
     /// Give glass pane `arg & 0xFF` of the window a soft shadow (or take it away): `arg` bit 8 = on, `w1` = [`ShadowSpec::pack`]. The shadow is drawn under the pane, outside it only,
     /// with the pane's corners, wherever the pane shows (scaled with a scaled window); it stays with the index while the pane is cleared and set again.
     pub const SET_SHADOW: u8 = 23;
+    /// From a shell client: the screen's brightness. `arg` bit 8 set: make it `arg & 0xFF` percent (0 to 100; 0 is the dimmest that still shows the screen); the reply's `w1` is the
+    /// brightness as the compositor last set it (100 until somebody sets it). The window argument is ignored.
+    pub const BRIGHTNESS: u8 = 24;
     /// From a shell client: ask the lock screen to lock now (it gets the power key's press, as if that had been pressed).
     pub const LOCK: u8 = 18;
     /// From the lock screen client only: is the passphrase (`arg` bytes in the scratch area, at most 128) the logged-in user's? `[0, 0, 0]` yes, `E_LOGIN` no (wrong passphrase, or too many tries in a row: `w1` then = the ticks to wait),

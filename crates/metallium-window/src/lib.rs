@@ -213,6 +213,12 @@ impl Connection {
     }
 
     /// Ask the lock screen to lock now (shell clients only; `w` is any window of the caller).
+    /// The screen's brightness in percent: set it (`Some`) and/or read it (see `op::BRIGHTNESS`; shell clients only).
+    pub fn brightness(&mut self, t: &mut dyn Transport, set: Option<u8>) -> Result<u8, Error> {
+        let arg = set.map_or(0, |p| p.min(100) as u64 | 1 << 8);
+        check(t.call([word0(op::BRIGHTNESS, 0, arg), 0, 0])).map(|r| r[1] as u8)
+    }
+
     pub fn lock(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::LOCK, w.0, 0), 0, 0])).map(|_| ())
     }

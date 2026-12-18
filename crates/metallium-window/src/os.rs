@@ -159,6 +159,9 @@ impl Windows {
     pub fn shift_page(&self, w: Window, dx: Option<i32>) -> Result<(), Error> {
         self.with(|c, t| c.shift_page(t, w, dx))
     }
+    pub fn brightness(&self, set: Option<u8>) -> Result<u8, Error> {
+        self.with(|c, t| c.brightness(t, set))
+    }
     pub fn lock(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.lock(t, w))
     }
