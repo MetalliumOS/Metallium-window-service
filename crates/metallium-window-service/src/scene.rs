@@ -150,9 +150,15 @@ impl<P: Pages> WindowService<P> {
                 continue;
             }
             for (pane, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.as_ref().map(|g| (k, g))) {
-                // (a pane shows only where its window does: a shade pulled part of the way is glass down to its finger, not over the whole screen)
-                let mut r = Rect::new(gr.x + at.0, gr.y + at.1, gr.w, gr.h).intersect(&shows);
-                if r.is_empty() || spec.blur < 3 {
+                // (a pane shows only where its window does: a shade pulled part of the way is glass down to its finger, not over the whole screen; but not cut at the screen's
+                // edges, which the GPU keeps it inside while shaping it by its whole rectangle: a folder sliding off the screen with its page keeps its corners where they are,
+                // it does not get new ones at the screen's edge)
+                let (sw, sh) = self.screen;
+                let far = 1 << 14;
+                let (l, t) = (if shows.x <= 0 { -far } else { shows.x }, if shows.y <= 0 { -far } else { shows.y });
+                let (rt, b) = (if shows.right() >= sw { far } else { shows.right() }, if shows.bottom() >= sh { far } else { shows.bottom() });
+                let mut r = Rect::new(gr.x + at.0, gr.y + at.1, gr.w, gr.h).intersect(&Rect::new(l, t, rt - l, b - t));
+                if r.intersect(&Rect::new(0, 0, sw, sh)).is_empty() || spec.blur < 3 {
                     continue;
                 }
                 let mut spec = *spec;
