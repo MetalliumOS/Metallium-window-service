@@ -109,6 +109,10 @@ const DOCK_APPS: [u8; DOCK_SLOTS] = [0, 1, 11, 2];
 /// How long a finger stays still before it is a long press (ticks of 10 ms).
 const HOLD_TICKS: u64 = 45;
 /// How long the overview takes to open or close (ticks of 10 ms).
+/// How long a folder takes to open out of its icon or go back into it (ticks of 10 ms).
+const FOLDER_TICKS: u64 = 24;
+/// Closing, below this (thousandths of the way from the icon) the folder fades out instead of only shrinking.
+const FOLDER_FADE: i32 = 500;
 const OV_TICKS: u64 = 28;
 /// How far a finger may wander before the touch is a swipe and not a press (pixels: a finger that stays is never quite still).
 const SLOP: i32 = 24;
@@ -428,6 +432,24 @@ fn folder_rect(w: i32, h: i32, bar_h: i32, n: usize, at: Rect) -> Rect {
     Rect::new(x, y, pw, ph)
 }
 
+/// The open folder `r` drawn as it is when it is `s.w` wide, faded to `alpha` (0..255): its apps' squares only (its words are too small to read by then). Drawn for each
+/// frame of the end of its closing: a picture that small costs little to draw again, and the compositor cannot fade a window.
+fn folder_fade_list(r: Rect, s: Rect, apps: &[u8], alpha: u8) -> CommandList {
+    let mut l = CommandList::new();
+    let (g, rows) = folder_grid(r, apps.len());
+    let (cw, ch) = (g.w / 3, g.h / rows.max(1));
+    let size = cw.min(ch) * 6 / 10;
+    let k = |v: i32| v * s.w / r.w.max(1);
+    let kh = |v: i32| v * s.h / r.h.max(1);
+    for (i, a) in apps.iter().enumerate() {
+        let (col, row) = (i as i32 % 3, i as i32 / 3);
+        let (x, y) = (g.x + col * cw + (cw - size) / 2, g.y + row * ch + (ch - size) / 4);
+        let q = Rect::new(k(x), kh(y), k(size).max(1), kh(size).max(1));
+        let _ = l.fill_round(q, q.w / 4, ALL_APPS[*a as usize % ALL_APPS.len()].1, alpha as u32);
+    }
+    l
+}
+
 /// Where the apps of an open folder are (the panel's own coordinates): (the grid, its rows).
 fn folder_grid(r: Rect, n: usize) -> (Rect, i32) {
     let rows = ((n as i32 + 2) / 3).max(1);
@@ -563,6 +585,9 @@ struct Ui {
     ov_down: Option<(i32, i32)>,
     /// The overview opening (`true`) or closing, since this tick.
     ov_anim: Option<(u64, bool)>,
+    /// A folder opening out of its icon (true) or going back into it (false), since then; and where that icon is on the screen.
+    fanim: Option<(u64, bool)>,
+    fat: Rect,
     /// A finger staying on the open drawer (where, in the card's coordinates, and since when): a long press on an app opens its menu.
     dhold: Option<(i32, i32, u64)>,
     /// The same on an open folder (the panel's coordinates): a long press on an app takes it out.
@@ -827,6 +852,9 @@ impl Ui {
         if self.pop != Pop::None {
             self.pop = Pop::None;
             let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
+            if self.fanim.take().is_some() {
+                let _ = self.win.set_scale(self.menu, None);
+            }
             let _ = self.win.clear_glass(self.menu, 0);
             let _ = self.win.clear_glass(self.menu, 1);
         }
@@ -979,6 +1007,47 @@ impl Ui {
         let list = folder_list(r, fo);
         self.pop = Pop::Folder(f, r);
         self.show_panel(r, 48, &list);
+        // (it grows out of its icon: the panel's picture, drawn once, made smaller by the compositor, as the overview's pages are; see `step`)
+        self.fat = at;
+        self.fanim = Some((ticks(), true));
+        self.place_folder(0, false);
+    }
+
+    /// The open folder `t` thousandths of the way from its icon (0: the panel the size of the icon, over it, its glass clear) to its place (1000). Closing, the last part of the
+    /// way (below `FOLDER_FADE`) is drawn again small for each frame, fading out over the icon.
+    fn place_folder(&mut self, t: i32, closing: bool) {
+        let Pop::Folder(f, r) = self.pop else { return };
+        let a = self.fat;
+        let lerp = |x: i32, y: i32| x + (y - x) * t / 1000;
+        let s = Rect::new(lerp(a.x, r.x), lerp(a.y, r.y), lerp(a.w, r.w).max(1), lerp(a.h, r.h).max(1));
+        if closing && t < FOLDER_FADE {
+            // (the fade: 255 where it starts, nothing at the icon)
+            let fade = t.max(0) * 1000 / FOLDER_FADE;
+            let _ = self.win.set_scale(self.menu, None);
+            let _ = self.win.set_rect(self.menu, s.x, s.y, s.w as u32, s.h as u32);
+            let g = GlassSpec { radius: (48 * s.w / r.w.max(1)).clamp(1, 255) as u8, blur: (lerp(0, 28) * fade / 1000) as u8, tint: 0x0B1020, tint_alpha: (lerp(20, 70) * fade / 1000) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+            let _ = self.win.set_glass(self.menu, 0, (0, 0, s.w, s.h), g);
+            let apps = self.folders.get(f).map(|fo| fo.apps.clone()).unwrap_or_default();
+            let _ = self.win.draw(self.menu, &folder_fade_list(r, s, &apps, (255 * fade / 1000) as u8), false);
+            return;
+        }
+        if t >= 1000 {
+            let _ = self.win.set_scale(self.menu, None);
+        } else {
+            let _ = self.win.set_scale(self.menu, Some((s.x, s.y, s.w as u32, s.h as u32)));
+        }
+        let g = GlassSpec { radius: 48, blur: lerp(0, 28) as u8, tint: 0x0B1020, tint_alpha: lerp(20, 70) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        let _ = self.win.set_glass(self.menu, 0, (0, 0, r.w, r.h), g);
+    }
+
+    /// The open folder goes back into its icon (see `step`), then closes.
+    fn close_folder(&mut self) {
+        if matches!(self.pop, Pop::Folder(..)) && !matches!(self.fanim, Some((_, false))) {
+            // (closed while still opening: it goes back from where it got to)
+            let done = self.fanim.map_or(1000, |(t0, _)| (ticks().saturating_sub(t0) * 1000 / FOLDER_TICKS).min(1000));
+            self.fanim = Some((ticks().saturating_sub((1000 - done) * FOLDER_TICKS / 1000), false));
+            self.fhold = None;
+        }
     }
 
     /// An empty place: on `page` first, then on the pages after it, then on those before it (of those that have a grid).
@@ -1479,6 +1548,22 @@ impl Ui {
             }
         }
         // (the overview opening or closing: eased, quick at first)
+        if let Some((t0, opening)) = self.fanim {
+            let k = (ticks().saturating_sub(t0) * 1000 / FOLDER_TICKS).min(1000) as i64;
+            let u = 1000 - k;
+            let e = (1000 - u * u * u / 1_000_000) as i32;
+            if k >= 1000 {
+                if opening {
+                    self.fanim = None;
+                    self.place_folder(1000, false);
+                } else {
+                    self.close_pop();
+                }
+            } else {
+                self.place_folder(if opening { e } else { 1000 - e }, !opening);
+            }
+            moving = true;
+        }
         if let Some((t0, opening)) = self.ov_anim {
             let k = (ticks().saturating_sub(t0) * 1000 / OV_TICKS).min(1000) as i64;
             let u = 1000 - k;
@@ -1656,8 +1741,17 @@ impl Ui {
                 self.swallow = true;
                 return;
             }
+            // (a folder that is opening or closing takes no touch: the finger's rest is not heard)
+            if phase == Phase::Down && self.fanim.is_some() {
+                self.swallow = true;
+                return;
+            }
             if phase == Phase::Down && self.pop != Pop::None && window != self.menu.0 {
-                self.close_pop();
+                if matches!(self.pop, Pop::Folder(..)) {
+                    self.close_folder();
+                } else {
+                    self.close_pop();
+                }
                 self.swallow = true;
                 return;
             }
@@ -2205,6 +2299,8 @@ fn setup() -> Option<(Windows, Ui)> {
         fpos: None,
         ov_down: None,
         ov_anim: None,
+        fanim: None,
+        fat: Rect::default(),
         dhold: None,
         fhold: None,
         cards,
@@ -2269,9 +2365,9 @@ impl UIAbility for Home {
             ui.draw_all();
             println!("[home] up on the window service");
             loop {
-                let busy = ui.touch != Touch::None || ui.scroll != ui.scroll_to || ui.open != ui.open_to || ui.ov_anim.is_some();
+                let busy = ui.touch != Touch::None || ui.scroll != ui.scroll_to || ui.open != ui.open_to || ui.ov_anim.is_some() || ui.fanim.is_some();
                 // (the overview opening or closing: a step every tick, the finest the clock has)
-                if let Ok(e) = timeout(if ui.ov_anim.is_some() { 1 } else if busy { 2 } else { 10 }, win.next_event()).await {
+                if let Ok(e) = timeout(if ui.ov_anim.is_some() || ui.fanim.is_some() { 1 } else if busy { 2 } else { 10 }, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
                         ui.event(e);
