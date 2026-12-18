@@ -205,7 +205,7 @@ fn bad_requests_are_refused_and_change_nothing() {
     assert_eq!(t.req(1, op::CREATE, 0, 0, 0, 0)[0], E_PERM, "no hello yet");
     assert_eq!(t.req(1, op::HELLO, 0, 99, 0, 0)[0], E_INVAL);
     assert_eq!(t.req(1, op::HELLO, 0, 1, 0, 0)[0], 0);
-    assert_eq!(t.req(1, op::CREATE, 16, 0, 0, 0)[0], E_INVAL, "window number");
+    assert_eq!(t.req(1, op::CREATE, MAX_WINDOWS as u8, 0, 0, 0)[0], E_INVAL, "window number");
     assert_eq!(t.req(1, op::CREATE, 0, 77, 0, 0)[0], E_INVAL, "kind");
     assert_eq!(t.req(1, op::CREATE, 0, 0, 0, 5)[0], E_INVAL, "parent that does not exist");
     assert_eq!(t.create(1, 0, Kind::App, 0, 0), 0);

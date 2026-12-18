@@ -18,7 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub const VERSION: u32 = 1;
-pub const MAX_WINDOWS: usize = 16;
+pub const MAX_WINDOWS: usize = 24;
 pub const MAX_GLASS: usize = 4;
 /// The longest command list message, in bytes.
 pub const MAX_LIST_BYTES: usize = 256 * 1024;
