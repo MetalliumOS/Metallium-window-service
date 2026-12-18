@@ -215,18 +215,22 @@ fn item_icon(l: &mut CommandList, r: Rect, item: Item, folders: &[Folder]) {
         Item::App(a) => {
             let _ = l.fill_round(r, r.w / 4, ALL_APPS[a as usize % ALL_APPS.len()].1, 255);
         }
-        Item::Folder(f) => {
-            let _ = l.fill_round(r, r.w / 4, 0xFFFFFF, 80);
-            let pad = r.w / 9;
-            let mini = (r.w - 3 * pad) / 2;
-            if let Some(f) = folders.get(f as usize) {
-                for (k, a) in f.apps.iter().take(4).enumerate() {
-                    let (mx, my) = (r.x + pad + (k as i32 % 2) * (mini + pad), r.y + pad + (k as i32 / 2) * (mini + pad));
-                    let _ = l.fill_round(Rect::new(mx, my, mini, mini), mini / 4, ALL_APPS[*a as usize % ALL_APPS.len()].1, 255);
-                }
-            }
+        Item::Folder(_) => {
+            // (where it has no glass pane under it, see `folder_panes`: the app drawer's tint, a little stronger since nothing is blurred under it)
+            let _ = l.fill_round(r, r.w / 4, 0x0B1020, 150);
+            let _ = folders;
         }
     }
+}
+
+/// The glass under the folders of grid `r` (a page's or the dock's, in its window's coordinates): the rounded squares of its folders, but the one in the finger.
+fn folder_panes(r: Rect, cells: &[Option<Item>; SLOTS], hidden: Option<usize>) -> Vec<Rect> {
+    (0..SLOTS).filter(|&i| matches!(cells[i], Some(Item::Folder(_))) && hidden != Some(i)).map(|i| slot_rect(r, i)).collect()
+}
+
+/// A folder's frosted glass: the app drawer's.
+fn folder_glass(r: Rect) -> GlassSpec {
+    GlassSpec { radius: (r.w / 4).clamp(1, 255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }
 }
 
 fn item_name<'a>(item: Item, folders: &'a [Folder]) -> &'a str {
@@ -239,7 +243,9 @@ fn item_name<'a>(item: Item, folders: &'a [Folder]) -> &'a str {
 /// A page's icons: `pressed` is drawn smaller, `hidden` is the place whose icon is in the finger (an empty outline stays), `target` is the place the finger is over (lit). `names`: the
 /// names under them (none in the overview of the pages).
 #[allow(clippy::too_many_arguments)]
-fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: bool) {
+/// `glassed`: how many of its folders (the first ones) have a glass pane under them, and so nothing drawn of their own.
+fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: bool, glassed: usize) {
+    let mut nfolder = 0;
     let (cw, _, s) = cell_geometry(r);
     for i in 0..SLOTS {
         let full = slot_rect(r, i);
@@ -254,7 +260,13 @@ fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folde
         }
         let size = if pressed == Some(i) { s - 10 } else { s };
         let ir = Rect::new(full.x + (s - size) / 2, full.y + (s - size) / 2, size, size);
-        item_icon(l, ir, item, folders);
+        let glass = matches!(item, Item::Folder(_)) && {
+            nfolder += 1;
+            nfolder <= glassed
+        };
+        if !glass {
+            item_icon(l, ir, item, folders);
+        }
         if names {
             icon_name(l, full.x + s / 2, full.y + s + 14 + (s - size) / 2, item_name(item, folders));
         }
@@ -305,7 +317,7 @@ fn page_list(w: i32, sh: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder],
     let mut l = CommandList::new();
     let gr = grid_rect(w, sh);
     let (y0, _) = page_band(w, sh);
-    slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target, names);
+    slot_icons(&mut l, Rect::new(gr.x, gr.y - y0, gr.w, gr.h), cells, folders, pressed, hidden, target, names, 3);
     l
 }
 
@@ -849,7 +861,20 @@ impl Ui {
         let (pressed, hidden, target) = self.marks(DOCK);
         let g = dock_grid(w, h);
         let mut l = CommandList::new();
-        slot_icons(&mut l, Rect::new(g.x, 0, g.w, g.h), &self.slots[DOCK], &self.folders, pressed, hidden, target, true);
+        let gr = Rect::new(g.x, 0, g.w, g.h);
+        slot_icons(&mut l, gr, &self.slots[DOCK], &self.folders, pressed, hidden, target, true, 4);
+        // (the dock has no glass of its own: all its panes are its folders')
+        let panes = folder_panes(gr, &self.slots[DOCK], hidden);
+        for i in 0..4 {
+            match panes.get(i) {
+                Some(&f) => {
+                    let _ = self.win.set_glass(self.dock, i, (f.x, f.y, f.w, f.h), folder_glass(f));
+                }
+                None => {
+                    let _ = self.win.clear_glass(self.dock, i);
+                }
+            }
+        }
         let _ = self.win.draw(self.dock, &l, false);
     }
 
@@ -874,6 +899,20 @@ impl Ui {
         if p < self.npages && self.page_grid[p] {
             // (the overview shows the pages small: their icons without names)
             let names = !matches!(self.pop, Pop::Overview(_));
+            // the folders' glass: panes 1 to 3 of the page's window (pane 0 is the page's own in the overview); a fourth folder and more have the faint light alone
+            let gr = grid_rect(w, h);
+            let (y0, _) = page_band(w, h);
+            let panes = folder_panes(Rect::new(gr.x, gr.y - y0, gr.w, gr.h), &self.slots[p], hidden);
+            for i in 1..4 {
+                match panes.get(i - 1) {
+                    Some(&f) => {
+                        let _ = self.win.set_glass(self.pages[p], i, (f.x, f.y, f.w, f.h), folder_glass(f));
+                    }
+                    None => {
+                        let _ = self.win.clear_glass(self.pages[p], i);
+                    }
+                }
+            }
             let _ = self.win.draw(self.pages[p], &page_list(w, h, &self.slots[p], &self.folders, pressed, hidden, target, names), false);
         }
     }
@@ -2238,8 +2277,8 @@ impl Ui {
             let win = self.pages[p];
             let s = map(strip);
             let _ = self.win.set_scale(win, Some((s.x, s.y, s.w as u32, s.h as u32)));
-            // (the page's pane: the screen's size in the strip's coordinates, a frosted glass that comes in as the page shrinks; the chosen one lighter)
-            let pane = GlassSpec { radius: radius as u8, blur: lerp(0, 24) as u8, tint: 0xFFFFFF, tint_alpha: lerp(0, if p == sel { 64 } else { 30 }) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+            // (the page's pane: the card's size in the strip's coordinates, the app drawer's glass, which comes in as the page shrinks)
+            let pane = GlassSpec { radius: radius as u8, blur: lerp(0, 28) as u8, tint: 0x0B1020, tint_alpha: lerp(0, 70) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
             let _ = self.win.set_glass(win, 0, (0, -strip.y, w, pane_h), pane);
             let _ = self.win.set_shadow(win, 0, panel_shadow(t));
             for k in 0..self.cards.len() {
