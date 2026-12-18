@@ -98,7 +98,11 @@ struct Folder {
 
 /// The icon grid of a page: four columns, two rows, a place for each (a place can be empty: taking an icon away leaves a gap, as on Android).
 const COLS: i32 = 4;
-const ROWS: i32 = 2;
+/// The icon grid's rows: they reach from under the first card's place down to the dock (five on the phone's 1080 x 2340 screen; the grid was two rows once, and nothing
+/// could be put on the lower half of a page).
+const ROWS: i32 = 5;
+/// How many places of a page a new layout fills (two rows, less two places left free).
+const FIRST_PLACES: usize = 8;
 const SLOTS: usize = (COLS * ROWS) as usize;
 const FOLDER_MAX: usize = 9;
 /// The dock's places, and its row in [`Slots`] (after the pages'): a page's grid of which only the first row is used.
@@ -164,15 +168,15 @@ fn default_slots() -> Slots {
     // (the other apps on the first and the third page, two places on each left free, for a folder or an icon taken from another page; all of them are in the drawer too)
     let rest: Vec<u8> = (0..ALL_APPS.len() as u8).filter(|a| !DOCK_APPS.contains(a)).collect();
     for (k, a) in rest.iter().enumerate() {
-        let (page, i) = if k < SLOTS - 2 { (0, k) } else { (2, k - (SLOTS - 2)) };
-        if i < SLOTS - 2 {
+        let (page, i) = if k < FIRST_PLACES - 2 { (0, k) } else { (2, k - (FIRST_PLACES - 2)) };
+        if i < FIRST_PLACES - 2 {
             s[page][i] = Some(Item::App(*a));
         }
     }
     s
 }
 
-/// The dock's grid on the screen: a page's grid at the bottom (the same icons and spacing; only its first row is used, the second would be under the screen's edge).
+/// The dock's grid on the screen: a page's grid at the bottom (the same icons and spacing; only its first row is used, the others would be under the screen's edge).
 fn dock_grid(w: i32, h: i32) -> Rect {
     let pitch = row_pitch(w);
     Rect::new(w / 20, h - pitch + pitch / 10, w * 9 / 10, pitch * ROWS)
@@ -860,7 +864,19 @@ impl Ui {
 
     /// The place of page `p` (or the dock) under (x, y) on the screen.
     fn slot_hit(&self, p: usize, x: i32, y: i32) -> Option<usize> {
-        self.grid_on_screen(p).and_then(|g| slot_at(g, x, y)).filter(|&i| i < places(p))
+        self.grid_on_screen(p).and_then(|g| slot_at(g, x, y)).filter(|&i| i < places(p) && !self.under_card(p, i))
+    }
+
+    /// Whether place `i` of page `p` lies under one of the page's cards (nothing is put there).
+    fn under_card(&self, p: usize, i: usize) -> bool {
+        if p == DOCK || p >= self.npages {
+            return false;
+        }
+        let (w, h) = self.size;
+        let g = grid_rect(w, h);
+        let (cw, ch, _) = cell_geometry(g);
+        let cell = Rect::new(g.x + (i as i32 % COLS) * cw, g.y + (i as i32 / COLS) * ch, cw, ch);
+        self.card_rects(p).iter().any(|r| !r.intersect(&cell).is_empty())
     }
 
     /// The page to show for `p`: itself, or for the dock the page that is shown now.
@@ -971,7 +987,13 @@ impl Ui {
         }
         let g = grid_rect(w, h);
         if self.page_grid[p] {
-            obstacles.push(g);
+            // (the rows of the icon grid that have icons in them: a card goes in the others)
+            let ch_row = g.h / ROWS;
+            for row in 0..ROWS as usize {
+                if self.slots[p][row * COLS as usize..(row + 1) * COLS as usize].iter().any(|c| c.is_some()) {
+                    obstacles.push(Rect::new(g.x, g.y + row as i32 * ch_row, g.w, ch_row));
+                }
+            }
         }
         let d = self.dock_rect();
         let max_y = (d.1 - self.bar_h - gap - ch).max(0);
@@ -1121,7 +1143,7 @@ impl Ui {
         let order = (page..self.npages).chain(0..page.min(self.npages));
         for q in order {
             if self.grid_on_screen(q).is_some() {
-                if let Some(i) = self.slots[q][..places(q)].iter().position(|c| c.is_none()) {
+                if let Some(i) = (0..places(q)).find(|&i| self.slots[q][i].is_none() && !self.under_card(q, i)) {
                     return Some((q, i));
                 }
             }
