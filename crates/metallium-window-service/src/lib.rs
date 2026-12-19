@@ -179,7 +179,16 @@ pub struct WindowService<P: Pages> {
     brightness_new: bool,
     /// Something changed since the last frame (the first frame, a window, its place, its glass).
     dirty: bool,
+    /// The program whose app is in front, as the program manager last said (`Some(None)`: none, the home screen shows); `None` until it first says (then the app window raised last is).
+    front: Option<Option<u32>>,
+    /// What the shell's bars take at the screen's top and bottom while an app is in front (`op::SET_INSETS`).
+    insets: (i32, i32),
+    /// Recents' cards (`op::SHOW_APP`): a program (its task), where its app window shows, and the corners.
+    cards: Vec<(u32, Rect, u8)>,
 }
+
+/// The shadow under a recents card (the shell's floating panels').
+const CARD_SHADOW: ShadowSpec = ShadowSpec { spread: 34, alpha: 56, dx: 22, dy: 28 };
 
 fn rect_of(x: i32, y: i32, w: i32, h: i32) -> Rect {
     Rect::new(x, y, w.max(0), h.max(0))
@@ -204,6 +213,9 @@ impl<P: Pages> WindowService<P> {
             brightness: 100,
             brightness_new: false,
             dirty: true,
+            front: None,
+            insets: (0, 0),
+            cards: Vec::new(),
         }
     }
 
@@ -300,6 +312,18 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
+    /// The program manager says which program's app is in front (`None`: none, the home screen shows). Only its app windows are shown from now on, and its window raised last has the keys.
+    pub fn set_front(&mut self, client: Option<u32>) {
+        self.front = Some(client);
+        self.focus = None; // (the old front's window, still there but hidden, must not keep the keys: relayout gives them to the new one)
+        self.relayout();
+    }
+
+    /// Which program's app is in front (`None` when none is or the manager has not said).
+    pub fn front(&self) -> Option<u32> {
+        self.front.flatten()
+    }
+
     /// Whether `client` is the lock screen (the machine checks this before it checks a passphrase for it).
     pub fn is_lockscreen(&self, client: u32) -> bool {
         self.clients.iter().any(|c| c.id == client && c.lockscreen)
@@ -368,6 +392,54 @@ impl<P: Pages> WindowService<P> {
             _ => (),
         };
         let _ = r;
+        if op == op::BACK {
+            if !shell {
+                return [E_PERM, 0, 0];
+            }
+            let Some(top) = self.top_app() else { return [E_NOENT, 0, 0] };
+            let Some((c, n)) = self.wins.iter().find(|w| w.id == top).map(|w| (w.client, w.num)) else { return [E_NOENT, 0, 0] };
+            self.push_event(c, Event::Close { window: n });
+            return [0, 0, 0];
+        }
+        if op == op::SHOW_APP {
+            if !shell {
+                return [E_PERM, 0, 0];
+            }
+            let task = ((arg >> 16) & 0xFF_FFFF) as u32;
+            if arg & 1 == 0 {
+                if task == 0 {
+                    self.cards.clear();
+                } else {
+                    self.cards.retain(|c| c.0 != task);
+                }
+            } else {
+                let (x, y) = split_pos(w[1]);
+                let (cw, ch) = split_size(w[2]);
+                if task == 0 || cw == 0 || ch == 0 {
+                    return [E_INVAL, 0, 0];
+                }
+                let card = (task, rect_of(x, y, cw as i32, ch as i32), (arg >> 8) as u8);
+                match self.cards.iter_mut().find(|c| c.0 == task) {
+                    Some(c) => *c = card,
+                    None => self.cards.push(card),
+                }
+            }
+            self.dirty = true;
+            self.relayout();
+            return [0, 0, 0];
+        }
+        if op == op::SET_INSETS {
+            if !shell {
+                return [E_PERM, 0, 0];
+            }
+            let (t, b) = split_size(w[1]);
+            let (t, b) = ((t as i32).min(self.screen.1 / 4), (b as i32).min(self.screen.1 / 4));
+            if (t, b) != self.insets {
+                self.insets = (t, b);
+                self.relayout();
+            }
+            return [0, 0, 0];
+        }
         if op == op::BRIGHTNESS {
             // (no window: the screen's)
             if !shell {
@@ -404,7 +476,7 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             op::SET_RECT => {
-                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay | Kind::Home | Kind::Lock) {
+                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay | Kind::Home | Kind::Lock | Kind::Gesture) {
                     return [0, 0, 0]; // (apps and the wallpaper are placed by the service)
                 }
                 let (x, y) = split_pos(w[1]);
@@ -690,20 +762,36 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
+    /// The app window shown: the one raised last of the program in front (of any program until the manager has said which is).
     fn top_app(&self) -> Option<u32> {
-        self.wins.iter().filter(|w| w.kind == Kind::App).max_by_key(|w| w.stamp).map(|w| w.id)
+        let front = self.front;
+        self.wins.iter().filter(|w| w.kind == Kind::App && front.is_none_or(|f| f == Some(w.client))).max_by_key(|w| w.stamp).map(|w| w.id)
+    }
+
+    /// Where recents shows the app window `w` (and the card's corners): only a program's last raised app window has its card.
+    fn card_of(&self, w: &Win) -> Option<(Rect, u8)> {
+        if w.kind != Kind::App {
+            return None;
+        }
+        let &(_, r, radius) = self.cards.iter().find(|c| c.0 == w.client)?;
+        let last = self.wins.iter().filter(|x| x.kind == Kind::App && x.client == w.client).max_by_key(|x| x.stamp)?;
+        (last.id == w.id).then_some((r, radius))
     }
 
     fn is_shown(&self, w: &Win) -> bool {
         let top = self.top_app();
+        let recents = !self.cards.is_empty();
         match w.kind {
+            Kind::App if recents => self.card_of(w).is_some(),
             Kind::App => Some(w.id) == top,
             Kind::Popup => match w.parent {
+                Some(_) if recents => false,
                 Some(p) => self.wins.iter().find(|x| x.client == w.client && x.num == p).is_none_or(|x| Some(x.id) == top || x.kind != Kind::App),
                 None => true,
             },
-            // the home screen is under the apps: it is there while no app is
-            Kind::Home => top.is_none(),
+            // the home screen is under the apps: it is there while no app is; the gesture areas only while one is
+            Kind::Home => top.is_none() && !recents,
+            Kind::Gesture => top.is_some() || recents,
             _ => true,
         }
     }
@@ -754,7 +842,9 @@ impl<P: Pages> WindowService<P> {
             let shown = self.is_shown(&self.wins[i]);
             let w = &self.wins[i];
             let rect = match w.kind {
-                Kind::App | Kind::Wallpaper => screen,
+                Kind::Wallpaper => screen,
+                // (an app has the whole screen: the bars lie over it, and it is told how much they take)
+                Kind::App => screen,
                 Kind::Popup => {
                     let (dw, dh) = (if w.want.0 > 0 { w.want.0 } else { sw * 2 / 3 }, if w.want.1 > 0 { w.want.1 } else { sh / 3 });
                     let (dw, dh) = (dw.min(sw), dh.min(sh));
@@ -762,13 +852,16 @@ impl<P: Pages> WindowService<P> {
                 }
                 // (the lock window has no size until its client gives it one: it is then not in the way)
                 Kind::Lock => w.asked.unwrap_or_default().intersect(&screen),
-                Kind::Overlay | Kind::Home => {
+                Kind::Overlay | Kind::Home | Kind::Gesture => {
                     let (dw, dh) = (if w.want.0 > 0 { w.want.0 } else { sw }, if w.want.1 > 0 { w.want.1 } else { sh / 24 });
                     w.asked.unwrap_or(Rect::new(0, 0, dw.min(sw), dh.min(sh))).intersect(&screen)
                 }
             };
             let focused = focus == Some(w.id);
-            let state = shown as u32 | (focused as u32) << 1;
+            let mut state = shown as u32 | (focused as u32) << 1;
+            if w.kind == Kind::App {
+                state = with_insets(state, self.insets.0 as u32, self.insets.1 as u32);
+            }
             let cfg = (rect.w, rect.h, state);
             let (id, client, num) = (w.id, w.client, w.num);
             let moved = w.rect != rect;
@@ -803,7 +896,8 @@ impl<P: Pages> WindowService<P> {
             Kind::App => 2,
             Kind::Popup => 3,
             Kind::Overlay => 4,
-            Kind::Lock => 5,
+            Kind::Gesture => 5,
+            Kind::Lock => 6,
         };
         v.sort_by_key(|&i| (rank(self.wins[i].kind), self.wins[i].stamp));
         v
@@ -818,7 +912,7 @@ impl<P: Pages> WindowService<P> {
         if let Some(l) = self.locked() {
             return Some(l);
         }
-        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && w.rect.contains(x, y)).map(|w| w.id)
+        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && w.rect.contains(x, y)).map(|w| w.id)
     }
 
     fn deliver_pointer(&mut self, win: u32, id: u8, phase: Phase, x: i32, y: i32) {

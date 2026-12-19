@@ -128,8 +128,9 @@ impl<P: Pages> WindowService<P> {
             }
             ok &= self.scene_picture(i, size, gpu);
             let w = &self.wins[i];
-            if let Some(d) = w.scale {
-                // fitted into `d`: the glass panes and the whole picture, scaled
+            let card = self.card_of(w);
+            if let Some(d) = card.map(|c| c.0).or(w.scale) {
+                // fitted into `d`: the glass panes and the whole picture, scaled (a recents card: with the card's corners and the panel shadow)
                 let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
                 let (kx, ky) = (|v: i32| v * d.w / size.0, |v: i32| v * d.h / size.1);
                 for (pane, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.map(|g| (k, g))) {
@@ -137,10 +138,16 @@ impl<P: Pages> WindowService<P> {
                     if r.intersect(&screen).is_empty() || r.w < 8 || r.h < 8 || spec.blur < 3 {
                         continue;
                     }
+                    let mut spec = spec;
+                    if let Some((_, radius)) = card {
+                        spec.radius = radius;
+                        shadows.push((entries.len(), r, radius, CARD_SHADOW, 1000));
+                        entries.push(Entry::glass(r, &spec));
+                        continue;
+                    }
                     if let Some(sh) = w.shadow[pane] {
                         shadows.push((entries.len(), r, spec.radius, sh, (d.w * 1000 / size.0.max(1)).clamp(1, 4000)));
                     }
-                    let mut spec = spec;
                     spec.radius = kx(spec.radius as i32).clamp(0, 255) as _;
                     entries.push(Entry::glass(r, &spec));
                 }

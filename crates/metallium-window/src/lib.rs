@@ -21,6 +21,7 @@ use metallium_window_proto::*;
 
 #[cfg(feature = "os")]
 pub mod os;
+pub mod ui;
 
 /// What a program needs from its system.
 pub trait Transport {
@@ -212,13 +213,31 @@ impl Connection {
         check(t.call([word0(op::SHIFT_PAGE, w.0, dx.is_some() as u64), dx.unwrap_or(0) as u32 as u64, 0])).map(|_| ())
     }
 
-    /// Ask the lock screen to lock now (shell clients only; `w` is any window of the caller).
+    /// Back (shell clients only: the gesture bar): the app in front is asked to close its window (`op::BACK`).
+    pub fn back(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
+        check(t.call([word0(op::BACK, 0, 0), 0, 0])).map(|_| ())
+    }
+
+    /// Recents (shell clients only; see `op::SHOW_APP`): show the app window of the program with task `task` fitted into `card` (corners of `radius`), or (`None`) take its card
+    /// away; `task` 0 and `None` take every card away.
+    pub fn show_app(&mut self, t: &mut dyn Transport, task: u32, card: Option<(i32, i32, u32, u32)>, radius: u8) -> Result<(), Error> {
+        let r = card.unwrap_or((0, 0, 0, 0));
+        let arg = card.is_some() as u64 | (radius as u64) << 8 | ((task & 0xFF_FFFF) as u64) << 16;
+        check(t.call([word0(op::SHOW_APP, 0, arg), pos_word(r.0, r.1), size_word(r.2, r.3)])).map(|_| ())
+    }
+
+    /// What the shell's bars take at the top and bottom of the screen while an app is in front (shell clients only; see `op::SET_INSETS`).
+    pub fn set_insets(&mut self, t: &mut dyn Transport, top: u32, bottom: u32) -> Result<(), Error> {
+        check(t.call([word0(op::SET_INSETS, 0, 0), size_word(top, bottom), 0])).map(|_| ())
+    }
+
     /// The screen's brightness in percent: set it (`Some`) and/or read it (see `op::BRIGHTNESS`; shell clients only).
     pub fn brightness(&mut self, t: &mut dyn Transport, set: Option<u8>) -> Result<u8, Error> {
         let arg = set.map_or(0, |p| p.min(100) as u64 | 1 << 8);
         check(t.call([word0(op::BRIGHTNESS, 0, arg), 0, 0])).map(|r| r[1] as u8)
     }
 
+    /// Ask the lock screen to lock now (shell clients only; `w` is any window of the caller).
     pub fn lock(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::LOCK, w.0, 0), 0, 0])).map(|_| ())
     }
@@ -271,6 +290,11 @@ impl Connection {
 
     pub fn is_shown(&self, w: Window) -> bool {
         self.sizes.get(w.0 as usize).is_some_and(|s| s.2 & 1 != 0)
+    }
+
+    /// The shell's bars over an app window (top, bottom), as its last CONFIGURE said.
+    pub fn insets(&self, w: Window) -> (u32, u32) {
+        self.sizes.get(w.0 as usize).map_or((0, 0), |s| metallium_window_proto::app_insets(s.2))
     }
 
     pub fn is_focused(&self, w: Window) -> bool {

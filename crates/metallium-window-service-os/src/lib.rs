@@ -431,7 +431,11 @@ impl Os {
     fn handle(&mut self, sender: u32, w: [u64; 3]) -> [u64; 3] {
         let (o, _, arg) = metallium_window_proto::split0(w[0]);
         if o >= op::MGR_FIRST {
-            // the program manager's calls: only the manager, and only to say which program is the shell
+            // the program manager's calls: only the manager, to say which program is the shell, the launcher or the lock screen, and which app is in front
+            if Some(sender) == self.cfg.manager && o == op::MGR_SET_FRONT {
+                self.service.set_front(if w[1] == 0 { None } else { Some(w[1] as u32) });
+                return [0, 0, 0];
+            }
             return if Some(sender) == self.cfg.manager && o == op::MGR_SET_SHELL {
                 // (the role: 0 none, 1 the desktop, a shell client, 2 the launcher, 3 the lock screen)
                 self.service.connect(w[1] as u32, arg == 1);

@@ -10,6 +10,10 @@ use metallium_programs::async_rt::wait_until;
 use metallium_programs::sync::Mutex;
 use metallium_window_proto::{session, Event, GlassSpec, Kind, ShadowSpec};
 
+/// An application's main window: draw, touch, keys and back, with the window and its loop taken care of.
+#[path = "appwin.rs"]
+pub mod app;
+
 /// The service's endpoint in a program with `permission = display`.
 pub const SERVICE_SLOT: u64 = 2;
 const WAIT_WORD: u64 = 32;
@@ -162,6 +166,12 @@ impl Windows {
     pub fn brightness(&self, set: Option<u8>) -> Result<u8, Error> {
         self.with(|c, t| c.brightness(t, set))
     }
+    pub fn back(&self) -> Result<(), Error> {
+        self.with(|c, t| c.back(t))
+    }
+    pub fn set_insets(&self, top: u32, bottom: u32) -> Result<(), Error> {
+        self.with(|c, t| c.set_insets(t, top, bottom))
+    }
     pub fn lock(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.lock(t, w))
     }
@@ -176,6 +186,14 @@ impl Windows {
     }
     pub fn is_shown(&self, w: Window) -> bool {
         self.with(|c, _| c.is_shown(w))
+    }
+    /// Recents: show program `task`'s app window as a card (shell only; see [`Connection::show_app`]).
+    pub fn show_app(&self, task: u32, card: Option<(i32, i32, u32, u32)>, radius: u8) -> Result<(), Error> {
+        self.with(|c, t| c.show_app(t, task, card, radius))
+    }
+    /// The shell's bars over an app window (top, bottom).
+    pub fn insets(&self, w: Window) -> (u32, u32) {
+        self.with(|c, _| c.insets(w))
     }
     /// The next event, if one is waiting.
     pub fn poll_event(&self) -> Option<Event> {

@@ -1,12 +1,16 @@
 //! home: the home screen (the launcher, `role = launcher`) on the window service: the photo wallpaper (an image uploaded to the service), pages that slide sideways (three at first: a clock
 //! widget and icons, glass cards, more icons; a pinch in shows them all, with buttons to add a page or delete one, up to six), the dock (a row of pinned apps at the bottom, with nothing behind them, that stays while the pages slide), and the app drawer, a glass card pulled up from the
 //! lower half of the screen. The pages and the dock are under the apps; the drawer is an overlay. The status bar and the shade are `systemui`'s.
+//! The apps are the installed programs that have windows (the program manager's list, `metallium_programs::apps`): a tap starts one, or brings it back to the front. An app that
+//! is installed later is put on the first free place; one that is uninstalled leaves the home screen.
 #![no_std]
 #![no_main]
 extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
-use metallium_draw::{CommandList, FaceId, ImageId, Rect};
+use metallium_draw::{CommandList, FaceId, ImageId, Measure, Rect};
+use metallium_draw_soft::SoftMeasure;
+use metallium_programs::sync::Mutex;
 use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::*;
@@ -50,24 +54,98 @@ const MAX_PAGES: usize = 6;
 const FIRST_PAGES: usize = 3;
 const LAYOUT_PATH: &str = "/data/home-layout";
 
-const ALL_APPS: [(&str, u32); 16] = [
-    ("Phone", 0x2EC4B6),
-    ("Messages", 0x3A86FF),
-    ("Camera", 0xFB5607),
-    ("Photos", 0xFFB703),
-    ("Music", 0xFF006E),
-    ("Files", 0x8338EC),
-    ("Maps", 0x06D6A0),
-    ("Settings", 0x8D99AE),
-    ("Clock", 0xEF476F),
-    ("Calendar", 0x118AB2),
-    ("Notes", 0xFFD166),
-    ("Browser", 0x4CC9F0),
-    ("Weather", 0x48CAE4),
-    ("Mail", 0x7209B7),
-    ("Wallet", 0x2A9D8F),
-    ("Contacts", 0xF77F00),
-];
+/// The installed apps as the home screen knows them, for the whole session: an app's number (`Item::App`) is its place here, which never changes; an app that was uninstalled stays
+/// (not `present`) so that numbers are never reused. Ids and names live as long as the program (a few bytes an app).
+struct AppInfo {
+    id: &'static str,
+    name: &'static str,
+    color: u32,
+    present: bool,
+}
+
+static APPS: Mutex<Vec<AppInfo>> = Mutex::new(Vec::new());
+
+/// The icons' colours: an app gets one from its id, so it keeps it.
+const PALETTE: [u32; 12] = [0x2EC4B6, 0x3A86FF, 0xFB5607, 0xFFB703, 0xFF006E, 0x8338EC, 0x06D6A0, 0xEF476F, 0x118AB2, 0x7209B7, 0x2A9D8F, 0xF77F00];
+
+fn leak(s: &str) -> &'static str {
+    alloc::boxed::Box::leak(String::from(s).into_boxed_str())
+}
+
+/// The number of the app `id` (made when it is first seen: from the program manager's list, or a layout that names it).
+fn intern(id: &str) -> Option<u8> {
+    let mut apps = APPS.lock();
+    if let Some(i) = apps.iter().position(|a| a.id == id) {
+        return Some(i as u8);
+    }
+    if apps.len() >= 255 {
+        return None;
+    }
+    let h = id.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let id = leak(id);
+    apps.push(AppInfo { id, name: id, color: PALETTE[h as usize % PALETTE.len()], present: false });
+    Some(apps.len() as u8 - 1)
+}
+
+fn app_name(a: u8) -> &'static str {
+    APPS.lock().get(a as usize).map_or("?", |a| a.name)
+}
+
+fn app_id(a: u8) -> &'static str {
+    APPS.lock().get(a as usize).map_or("", |a| a.id)
+}
+
+fn app_color(a: u8) -> u32 {
+    APPS.lock().get(a as usize).map_or(0x8D99AE, |a| a.color)
+}
+
+fn app_present(a: u8) -> bool {
+    APPS.lock().get(a as usize).is_some_and(|a| a.present)
+}
+
+/// The installed apps, in the program manager's order (the drawer's).
+fn present_apps() -> Vec<u8> {
+    APPS.lock().iter().enumerate().filter(|(_, a)| a.present).map(|(i, _)| i as u8).collect()
+}
+
+/// Ask the program manager which apps are installed. True when that changed (an app came, went, or was renamed); `None` when it did not answer.
+fn refresh_apps() -> Option<bool> {
+    let list = metallium_programs::apps::list().ok()?;
+    let mut changed = false;
+    let mut seen: Vec<u8> = Vec::new();
+    for e in &list {
+        let Some(i) = intern(&e.id) else { continue };
+        seen.push(i);
+        let mut apps = APPS.lock();
+        let a = &mut apps[i as usize];
+        if !a.present || a.name != e.name {
+            changed = true;
+            a.present = true;
+            if a.name != e.name {
+                a.name = leak(&e.name);
+            }
+        }
+    }
+    for (i, a) in APPS.lock().iter_mut().enumerate() {
+        if a.present && !seen.contains(&(i as u8)) {
+            a.present = false;
+            changed = true;
+        }
+    }
+    Some(changed)
+}
+
+/// An app's icon in the square `r`: its colour, and the first letter of its name (the typeface has no images of the apps yet).
+fn app_square(l: &mut CommandList, r: Rect, a: u8, alpha: u32) {
+    let _ = l.fill_round(r, r.w / 4, app_color(a), alpha);
+    if r.w < 40 {
+        return;
+    }
+    let first: String = app_name(a).chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
+    let face = if r.w >= 110 { FaceId::Display } else { FaceId::Title };
+    let b = SoftMeasure.label_bounds(face, 0, 0, &first);
+    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, 0xFFFFFF, alpha, &first);
+}
 
 /// An icon's name, centred on `cx` (Creato Display Bold 29.5: about 16 px a letter, so half a name is 8 px a letter).
 /// The names' alpha at rest.
@@ -81,21 +159,21 @@ fn icon_name(l: &mut CommandList, cx: i32, y: i32, name: &str, alpha: u32) {
 }
 
 /// Icons in a grid inside `r` (a rectangle of the list's own coordinates): a rounded square and its name under it. `pressed` is drawn smaller.
-fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[(&str, u32)], pressed: Option<usize>) {
+fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[u8], pressed: Option<usize>) {
     let rows = (apps.len() as i32 + cols - 1) / cols;
     let (cw, ch) = (r.w / cols, r.h / rows.max(1));
     // (the icon leaves room for its name under it, in a cell of any shape)
     let s = cw.min(ch) * 6 / 10;
-    for (i, (name, c)) in apps.iter().enumerate() {
+    for (i, &a) in apps.iter().enumerate() {
         let (col, row) = (i as i32 % cols, i as i32 / cols);
         let size = if pressed == Some(i) { s - 10 } else { s };
         let (x, y) = (r.x + col * cw + (cw - size) / 2, r.y + row * ch + (ch - s) / 4 + (s - size) / 2);
-        let _ = l.fill_round(Rect::new(x, y, size, size), size / 4, *c, 255);
-        icon_name(l, r.x + col * cw + cw / 2, y + s + 14 + (s - size) / 2, name, NAME_ALPHA);
+        app_square(l, Rect::new(x, y, size, size), a, 255);
+        icon_name(l, r.x + col * cw + cw / 2, y + s + 14 + (s - size) / 2, app_name(a), NAME_ALPHA);
     }
 }
 
-/// What a place on a page holds: an app (its number in [`ALL_APPS`]) or a folder (its number in `Ui::folders`).
+/// What a place on a page holds: an app (its number in [`APPS`]) or a folder (its number in `Ui::folders`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
     App(u8),
@@ -112,15 +190,11 @@ const COLS: i32 = 4;
 /// The icon grid's rows: they reach from under the first card's place down to the dock (five on the phone's 1080 x 2340 screen; the grid was two rows once, and nothing
 /// could be put on the lower half of a page).
 const ROWS: i32 = 5;
-/// How many places of a page a new layout fills (two rows, less two places left free).
-const FIRST_PLACES: usize = 8;
 const SLOTS: usize = (COLS * ROWS) as usize;
 const FOLDER_MAX: usize = 9;
 /// The dock's places, and its row in [`Slots`] (after the pages'): a page's grid of which only the first row is used.
 const DOCK_SLOTS: usize = 4;
 const DOCK: usize = MAX_PAGES;
-/// The apps pinned to the dock at first: Phone, Messages, Browser, Camera.
-const DOCK_APPS: [u8; DOCK_SLOTS] = [0, 1, 11, 2];
 /// How long a finger stays still before it is a long press (ticks of 10 ms).
 const HOLD_TICKS: u64 = 45;
 /// How long the overview takes to open or close (ticks of 10 ms).
@@ -171,18 +245,12 @@ fn places(p: usize) -> usize {
     }
 }
 
+/// A new layout: the installed apps on the first page, then the third (the second has the cards), in the drawer's order; the dock is empty until the user puts apps on it.
 fn default_slots() -> Slots {
     let mut s: Slots = [[None; SLOTS]; MAX_PAGES + 1];
-    for (i, a) in DOCK_APPS.iter().enumerate() {
-        s[DOCK][i] = Some(Item::App(*a));
-    }
-    // (the other apps on the first and the third page, two places on each left free, for a folder or an icon taken from another page; all of them are in the drawer too)
-    let rest: Vec<u8> = (0..ALL_APPS.len() as u8).filter(|a| !DOCK_APPS.contains(a)).collect();
-    for (k, a) in rest.iter().enumerate() {
-        let (page, i) = if k < FIRST_PLACES - 2 { (0, k) } else { (2, k - (FIRST_PLACES - 2)) };
-        if i < FIRST_PLACES - 2 {
-            s[page][i] = Some(Item::App(*a));
-        }
+    let places = (0..SLOTS).map(|i| (0, i)).chain((0..SLOTS).map(|i| (2, i)));
+    for (a, (page, i)) in present_apps().into_iter().zip(places) {
+        s[page][i] = Some(Item::App(a));
     }
     s
 }
@@ -218,9 +286,7 @@ fn slot_at(r: Rect, x: i32, y: i32) -> Option<usize> {
 /// An app's or a folder's icon in the square `r` (a folder: a translucent square with the first four apps in it).
 fn item_icon(l: &mut CommandList, r: Rect, item: Item, folders: &[Folder]) {
     match item {
-        Item::App(a) => {
-            let _ = l.fill_round(r, r.w / 4, ALL_APPS[a as usize % ALL_APPS.len()].1, 255);
-        }
+        Item::App(a) => app_square(l, r, a, 255),
         Item::Folder(_) => {
             // (where it has no glass pane under it, see `folder_panes`: the app drawer's tint, a little stronger since nothing is blurred under it)
             let _ = l.fill_round(r, r.w / 4, 0x0B1020, 150);
@@ -241,7 +307,7 @@ fn folder_glass(r: Rect) -> GlassSpec {
 
 fn item_name<'a>(item: Item, folders: &'a [Folder]) -> &'a str {
     match item {
-        Item::App(a) => ALL_APPS[a as usize % ALL_APPS.len()].0,
+        Item::App(a) => app_name(a),
         Item::Folder(f) => folders.get(f as usize).map_or("Folder", |f| f.name.as_str()),
     }
 }
@@ -394,7 +460,8 @@ fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
 fn drawer_grid(cw: i32, ch: i32) -> (Rect, i32) {
     let cols = if cw > ch { 8 } else { 4 };
     let top = 150;
-    (Rect::new(cw / 20, top, cw * 9 / 10, (ch - top - 40).min(((ALL_APPS.len() as i32 + cols - 1) / cols) * (cw / cols * 6 / 10 + 120))), cols)
+    let n = present_apps().len().max(1) as i32;
+    (Rect::new(cw / 20, top, cw * 9 / 10, (ch - top - 40).min(((n + cols - 1) / cols) * (cw / cols * 6 / 10 + 120))), cols)
 }
 
 /// The app of the drawer under (x, y) (the card's own coordinates): its cell, as `icons` lays them out.
@@ -403,10 +470,11 @@ fn drawer_app_at(cw: i32, ch: i32, x: i32, y: i32) -> Option<u8> {
     if !g.contains(x, y) {
         return None;
     }
-    let rows = (ALL_APPS.len() as i32 + cols - 1) / cols;
+    let apps = present_apps();
+    let rows = (apps.len() as i32 + cols - 1) / cols;
     let (cellw, cellh) = (g.w / cols, g.h / rows.max(1));
     let i = ((y - g.y) / cellh.max(1)) * cols + (x - g.x) / cellw.max(1);
-    (i >= 0 && (i as usize) < ALL_APPS.len()).then_some(i as u8)
+    (i >= 0 && (i as usize) < apps.len()).then(|| apps[i as usize])
 }
 
 /// The drawer's picture (the card's own coordinates): the title and every app.
@@ -414,7 +482,11 @@ fn drawer_list(cw: i32, ch: i32) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.label(cw / 12, 56, FaceId::Display, 0xFFFFFF, 255, "Apps");
     let (g, cols) = drawer_grid(cw, ch);
-    icons(&mut l, g, cols, &ALL_APPS, None);
+    let apps = present_apps();
+    if apps.is_empty() {
+        let _ = l.label(cw / 12, g.y + 20, FaceId::Title, 0xFFFFFF, 170, "No apps installed");
+    }
+    icons(&mut l, g, cols, &apps, None);
     l
 }
 
@@ -487,7 +559,7 @@ fn folder_fade_list(r: Rect, s: Rect, apps: &[u8], cell: i32, alpha: u8) -> Comm
         let (col, row) = (i as i32 % cols, i as i32 / cols);
         let (x, y) = (g.x + col * cw + (cw - size) / 2, g.y + row * ch + (ch - size) / 4);
         let q = Rect::new(k(x), kh(y), k(size).max(1), kh(size).max(1));
-        let _ = l.fill_round(q, q.w / 4, ALL_APPS[*a as usize % ALL_APPS.len()].1, alpha as u32);
+        app_square(&mut l, q, *a, alpha as u32);
     }
     l
 }
@@ -511,10 +583,9 @@ fn folder_app_at(r: Rect, n: usize, cell: i32, x: i32, y: i32) -> Option<usize> 
 fn folder_list(r: Rect, f: &Folder, cell: i32) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.label(cell / 4, 50, FaceId::Display, 0xFFFFFF, 255, &f.name);
-    let apps: Vec<(&str, u32)> = f.apps.iter().map(|a| ALL_APPS[*a as usize % ALL_APPS.len()]).collect();
-    if !apps.is_empty() {
-        let (g, cols, _) = folder_grid(r, apps.len(), cell);
-        icons(&mut l, g, cols, &apps, None);
+    if !f.apps.is_empty() {
+        let (g, cols, _) = folder_grid(r, f.apps.len(), cell);
+        icons(&mut l, g, cols, &f.apps, None);
     }
     l
 }
@@ -718,6 +789,8 @@ struct Ui {
     pressed: Option<(usize, usize)>,
     shown_page: usize,
     minute: i64,
+    /// The apps the home screen has seen (kept with the layout): one that is not among them yet is put on a free place when it is installed.
+    known: Vec<&'static str>,
 }
 
 impl Ui {
@@ -1117,7 +1190,7 @@ impl Ui {
         let _ = self.win.set_rect(self.dragw, fx - size / 2, fy - size / 2, size as u32, size as u32);
         self.show_remove_bar();
         self.draw_folder_icons(f);
-        println!("[home] {} taken out of folder {}", ALL_APPS[app as usize].0, f);
+        println!("[home] {} taken out of folder {}", app_id(app), f);
     }
 
     /// The pages (and the dock) that show the folder `f`'s icon are drawn again (it shows the folder's first apps).
@@ -1143,7 +1216,7 @@ impl Ui {
         self.pop = Pop::AppMenu(app, r);
         let (fx, fy) = (c.x + x, c.y + y);
         self.show_panel(r, 40, &menu_list(r, &APP_MENU_ITEMS, &enabled), Rect::new(fx - r.w / 10, fy - r.h / 10, r.w / 5, r.h / 5), None);
-        println!("[home] long press on {} in the drawer", ALL_APPS[app as usize].0);
+        println!("[home] long press on {} in the drawer", app_id(app));
     }
 
     /// The app goes on the first free place (the page shown first, then the others): the drawer closes and that page comes into view.
@@ -1155,7 +1228,64 @@ impl Ui {
         self.scroll_to = self.page_for(q) as i32 * self.size.0;
         self.open_to = 0;
         self.save();
-        println!("[home] {} put on page {} place {}", ALL_APPS[app as usize].0, q, i);
+        println!("[home] {} put on page {} place {}", app_id(app), q, i);
+    }
+
+    /// A tap on an app: the program manager starts it (or brings it back to the front), and the window service shows it over the home screen.
+    fn launch(&mut self, a: u8) {
+        let id = app_id(a);
+        match metallium_programs::apps::launch(id) {
+            Ok(()) => println!("[home] tap: {id} started"),
+            Err(e) => println!("[home] tap: {id} not started ({e:?})"),
+        }
+    }
+
+    /// Ask the program manager which apps are installed; when that changed, the home screen follows: what was uninstalled leaves it, what is new goes on a free place.
+    fn refresh(&mut self) {
+        match refresh_apps() {
+            Some(true) => {
+                self.tidy();
+                self.place_new();
+                self.draw_all();
+                self.save();
+                println!("[home] apps: {}", present_apps().iter().map(|&a| app_id(a)).collect::<Vec<_>>().join(", "));
+            }
+            Some(false) => {}
+            None => println!("[home] the program manager did not list the apps"),
+        }
+    }
+
+    /// Apps that are not installed (any more) leave the pages, the dock and the folders.
+    fn tidy(&mut self) {
+        for p in 0..=DOCK {
+            for i in 0..SLOTS {
+                if let Some(Item::App(a)) = self.slots[p][i] {
+                    if !app_present(a) {
+                        self.slots[p][i] = None;
+                    }
+                }
+            }
+        }
+        for f in &mut self.folders {
+            f.apps.retain(|a| app_present(*a));
+        }
+    }
+
+    /// Apps the home screen has not seen before go on the first free place (an app the user took off the home screen is not put back: it is in the drawer).
+    fn place_new(&mut self) {
+        for a in present_apps() {
+            let id = app_id(a);
+            if self.known.contains(&id) {
+                continue;
+            }
+            self.known.push(id);
+            let on_home = self.slots.iter().flatten().any(|c| *c == Some(Item::App(a))) || self.folders.iter().any(|f| f.apps.contains(&a));
+            if !on_home {
+                if let Some((q, i)) = self.free_place(0) {
+                    self.slots[q][i] = Some(Item::App(a));
+                }
+            }
+        }
     }
 
     /// The folder `f`, whose icon is at place `i` of page `p` (or the dock), opens over its icon.
@@ -1537,19 +1667,20 @@ impl Ui {
     fn save(&self) {
         let mut t = String::new();
         // (`v 2`: the dock's places are written `s d`; before it the dock was the number after the last page there could be, 5, or 3 in a file with no `g` line)
-        t.push_str("v 2\n");
+        // (`v 3`: apps are named by their program's id, `a:ID`; the numbers before it were the placeholder apps of the first home screens, and are dropped)
+        t.push_str("v 3\n");
         t.push_str(&format!("g {}\n", self.page_grid[..self.npages].iter().map(|g| if *g { "1" } else { "0" }).collect::<Vec<_>>().join("")));
         for p in (0..self.npages).chain([DOCK]) {
             for i in 0..places(p) {
                 match self.slots[p][i] {
-                    Some(Item::App(a)) => t.push_str(&format!("s {} {i} a{a}\n", page_name(p))),
+                    Some(Item::App(a)) => t.push_str(&format!("s {} {i} a:{}\n", page_name(p), app_id(a))),
                     Some(Item::Folder(f)) => t.push_str(&format!("s {} {i} f{f}\n", page_name(p))),
                     None => {}
                 }
             }
         }
         for (i, f) in self.folders.iter().enumerate() {
-            let apps: Vec<String> = f.apps.iter().map(|a| format!("{a}")).collect();
+            let apps: Vec<&str> = f.apps.iter().map(|&a| app_id(a)).collect();
             t.push_str(&format!("f {i} {}|{}\n", f.name, apps.join(",")));
         }
         for (p, ids) in self.card_ids.iter().enumerate().take(self.npages) {
@@ -1560,6 +1691,9 @@ impl Ui {
             t.push_str(&format!("c {p} {}\n", ids.join(",")));
         }
         t.push_str(&format!("n {}\n", self.folder_seq));
+        for k in &self.known {
+            t.push_str(&format!("k {k}\n"));
+        }
         if fs::write(LAYOUT_PATH, t.as_bytes()).is_err() {
             println!("[home] layout not saved");
         }
@@ -1572,12 +1706,14 @@ impl Ui {
         let (mut npages, mut grids) = (FIRST_PAGES, default_grids());
         let mut g_seen = false;
         let mut v2 = false;
+        let mut v3 = false;
         let mut dock_seen = false;
         let mut folders: Vec<Folder> = Vec::new();
         let mut seq = 0;
         let mut cards = default_cards();
         let mut ys: [Option<i32>; 4] = [None; 4];
         let mut ys_seen = [false; 4];
+        let mut known: Vec<&'static str> = Vec::new();
         for line in t.lines() {
             let mut it = line.split(' ');
             match it.next() {
@@ -1593,10 +1729,10 @@ impl Ui {
                         continue;
                     }
                     dock_seen |= p == DOCK;
-                    let n = v.get(1..).and_then(|x| x.parse::<u8>().ok());
-                    slots[p][i] = match (v.as_bytes().first(), n) {
-                        (Some(b'a'), Some(n)) if (n as usize) < ALL_APPS.len() => Some(Item::App(n)),
-                        (Some(b'f'), Some(n)) => Some(Item::Folder(n)),
+                    slots[p][i] = match (v.strip_prefix("a:"), v.strip_prefix('f').and_then(|x| x.parse::<u8>().ok())) {
+                        (Some(id), _) if !id.is_empty() => intern(id).map(Item::App),
+                        (_, Some(n)) => Some(Item::Folder(n)),
+                        // (`a` and a number: a placeholder app of the first home screens)
                         _ => None,
                     };
                 }
@@ -1608,7 +1744,8 @@ impl Ui {
                     if idx.parse::<usize>().ok() != Some(folders.len()) {
                         continue;
                     }
-                    let apps = apps.split(',').filter_map(|a| a.parse::<u8>().ok()).filter(|a| (*a as usize) < ALL_APPS.len()).take(FOLDER_MAX).collect();
+                    // (ids; numbers were placeholder apps)
+                    let apps = apps.split(',').filter(|a| !a.is_empty() && a.parse::<u8>().is_err()).filter_map(intern).take(FOLDER_MAX).collect();
                     folders.push(Folder { name: String::from(name), apps });
                 }
                 Some("c") => {
@@ -1629,7 +1766,16 @@ impl Ui {
                     cards[p] = ids;
                 }
                 Some("n") => seq = it.next().and_then(|x| x.parse().ok()).unwrap_or(0),
-                Some("v") => v2 = it.next() == Some("2"),
+                Some("k") => {
+                    if let Some(a) = it.next().filter(|x| !x.is_empty()).and_then(intern) {
+                        known.push(app_id(a));
+                    }
+                }
+                Some("v") => {
+                    let v = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+                    v2 = v >= 2;
+                    v3 = v >= 3;
+                }
                 Some("g") => {
                     let g = it.next().unwrap_or("").as_bytes();
                     g_seen = true;
@@ -1643,13 +1789,23 @@ impl Ui {
                 _ => {}
             }
         }
-        // (a layout from before the dock: it gets the apps of the first dock that are not on a page)
-        if !dock_seen {
-            let mut k = 0;
-            for a in DOCK_APPS {
-                if !slots.iter().flatten().any(|c| *c == Some(Item::App(a))) {
-                    slots[DOCK][k] = Some(Item::App(a));
-                    k += 1;
+        let _ = dock_seen;
+        // (a folder of a layout from before `v 3` that had only placeholder apps is empty now: it goes, and the folders after it move up)
+        if !v3 {
+            let mut keep: Vec<Option<u8>> = Vec::new();
+            let mut kept: Vec<Folder> = Vec::new();
+            for f in folders {
+                if f.apps.is_empty() {
+                    keep.push(None);
+                } else {
+                    keep.push(Some(kept.len() as u8));
+                    kept.push(f);
+                }
+            }
+            folders = kept;
+            for c in slots.iter_mut().flatten() {
+                if let Some(Item::Folder(n)) = *c {
+                    *c = keep.get(n as usize).copied().flatten().map(Item::Folder);
                 }
             }
         }
@@ -1673,6 +1829,7 @@ impl Ui {
         self.card_ids = cards;
         self.card_y = ys;
         self.folder_seq = seq;
+        self.known = known;
         self.npages = npages;
         self.page_grid = grids;
         let icons: Vec<usize> = (0..=DOCK).filter(|&p| p < npages || p == DOCK).map(|p| self.slots[p].iter().filter(|c| c.is_some()).count()).collect();
@@ -2038,11 +2195,13 @@ impl Ui {
                         self.touch = Touch::None;
                     }
                     Phase::Up | Phase::Cancel => {
-                        // (a tap, no swipe and not held: a folder opens)
+                        // (a tap, no swipe and not held: a folder opens, an app starts)
                         if let (Some(hd), Phase::Up) = (self.hold.take(), phase) {
                             if let Some(i) = hd.slot {
-                                if let Some(Item::Folder(f)) = self.slots[hd.page][i] {
-                                    self.open_folder(f as usize, hd.page, i);
+                                match self.slots[hd.page][i] {
+                                    Some(Item::Folder(f)) => self.open_folder(f as usize, hd.page, i),
+                                    Some(Item::App(a)) => self.launch(a),
+                                    None => {}
                                 }
                             }
                         }
@@ -2089,6 +2248,17 @@ impl Ui {
                         self.fhold = None;
                     }
                 }
+                Phase::Up => {
+                    // (a tap on an app of the open folder starts it; the folder closes behind it)
+                    if let (Some((x0, y0, _)), Pop::Folder(f, r)) = (self.fhold.take(), self.pop) {
+                        let n = self.folders.get(f).map_or(0, |fo| fo.apps.len());
+                        if let Some(i) = folder_app_at(r, n, folder_cell(self.size.0, self.size.1), x0, y0) {
+                            let a = self.folders[f].apps[i];
+                            self.close_pop();
+                            self.launch(a);
+                        }
+                    }
+                }
                 _ => self.fhold = None,
             },
             Event::Pointer { window, phase, y, .. } if window == self.menu.0 => {
@@ -2128,8 +2298,17 @@ impl Ui {
                     }
                 }
                 Phase::Up | Phase::Cancel => {
-                    self.dhold = None;
+                    // (a tap on an app of the open drawer starts it; the drawer goes down behind it)
+                    let tap = self.dhold.take().filter(|_| phase == Phase::Up);
                     self.settle_drawer();
+                    if let Some(a) = tap.and_then(|(x0, y0, _)| {
+                        let (w, h) = self.size;
+                        let c = drawer_card(w, h, self.bar_h);
+                        drawer_app_at(c.w, c.h, x0, y0)
+                    }) {
+                        self.open_to = 0;
+                        self.launch(a);
+                    }
                 }
                 Phase::Hover => {}
             },
@@ -2602,8 +2781,18 @@ fn setup() -> Option<(Windows, Ui)> {
         pressed: None,
         shown_page: 0,
         minute: -1,
+        known: Vec::new(),
     };
+    let _ = refresh_apps();
+    ui.slots = default_slots();
+    let fresh = fs::metadata(LAYOUT_PATH).is_err();
     ui.load();
+    ui.tidy();
+    if fresh {
+        ui.known = present_apps().into_iter().map(app_id).collect();
+    }
+    ui.place_new();
+    ui.save();
     ui.layout();
     Some((win, ui))
 }
@@ -2626,7 +2815,8 @@ impl UIAbility for Home {
                 None => println!("[home] no wallpaper file"),
             }
             ui.draw_all();
-            println!("[home] up on the window service");
+            println!("[home] up on the window service; apps: {}", present_apps().iter().map(|&a| app_id(a)).collect::<Vec<_>>().join(", "));
+            let mut listed = ticks();
             loop {
                 let busy = ui.touch != Touch::None || ui.scroll != ui.scroll_to || ui.open != ui.open_to || ui.ov_anim.is_some() || ui.ov_snap.is_some() || ui.pan_moving();
                 // (the overview opening or closing: a step every tick, the finest the clock has)
@@ -2637,6 +2827,11 @@ impl UIAbility for Home {
                     }
                 }
                 ui.step();
+                // (every two seconds at rest: which apps are installed; the home screen follows when that changed)
+                if !busy && ui.pop == Pop::None && ui.drag.is_none() && ticks().saturating_sub(listed) >= 200 {
+                    listed = ticks();
+                    ui.refresh();
+                }
                 // (the clock on the first page: drawn again when the minute changes, and not while something is moving or the drawer is up: the drawer's picture is kept)
                 let (_, mm) = clock();
                 if mm != ui.minute && ui.open == 0 && !busy {

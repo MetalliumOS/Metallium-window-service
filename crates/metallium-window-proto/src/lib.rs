@@ -89,10 +89,24 @@ pub mod op {
     /// From the lock screen client only: is the passphrase (`arg` bytes in the scratch area, at most 128) the logged-in user's? `[0, 0, 0]` yes, `E_LOGIN` no (wrong passphrase, or too many tries in a row: `w1` then = the ticks to wait),
     /// `E_PERM` not the lock screen. Only the compositor's own machine can answer it (the session service), so it may be refused as `E_INVAL` where there is none.
     pub const LOCK_VERIFY: u8 = 19;
+    /// From a shell client (the gesture bar's back swipe): the app in front gets a CLOSE for its window, as Android's back; it decides what that means (the SDK's default: the app goes
+    /// to the background). `E_NOENT` when no app is in front. The window argument is ignored.
+    pub const BACK: u8 = 25;
+    /// From the shell only: what its bars take at the top and the bottom of the screen while an app is in front, `w1` = `size_word(top, bottom)`. App windows still
+    /// have the whole screen (the bars lie over them, and the app's glass background reaches under them): each app window is told the bars' heights with its
+    /// CONFIGURE ([`app_insets`]) and keeps what matters clear of them. The window argument is ignored.
+    pub const SET_INSETS: u8 = 26;
+    /// From the shell only (recents): show the app window of the program whose task is `arg` bits 16..40 (its last raised) fitted into a card: `w1` a position word, `w2` a
+    /// size word (as `SET_SCALE`), its glass with corners of `arg` bits 8..16 pixels and the panel shadow. `arg` bit 0 clear: that program's card goes; task 0 and bit 0
+    /// clear: every card goes. While any card shows, the app in front shows only as its card (if it has one), the home screen not at all, and no app window gets touches.
+    pub const SHOW_APP: u8 = 27;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 0 none; `w1` = the client's number.
     pub const MGR_SET_SHELL: u8 = 97;
+    /// From the manager only: which program's app is in front (`w1` = its task, 0 = none: the home screen shows). Only that program's app windows are shown; until the manager
+    /// first says, the app window raised last is.
+    pub const MGR_SET_FRONT: u8 = 98;
 }
 
 /// `LIST_COMMIT`/`LIST_ONE` flag: send FRAME_DONE when this frame has been shown.
@@ -125,6 +139,9 @@ pub enum Kind {
     Home = 4,
     /// The lock screen (the lock screen client only): a rectangle of its own above everything, which takes all input while it has any size.
     Lock = 5,
+    /// A gesture area (shell clients only: the gesture bar's handle at the bottom, the back strips at the sides): a rectangle of its own above the apps and the overlays, shown only
+    /// while an app is in front. A touch on it does not take the keys from the app.
+    Gesture = 6,
 }
 
 impl Kind {
@@ -136,6 +153,7 @@ impl Kind {
             3 => Kind::Wallpaper,
             4 => Kind::Home,
             5 => Kind::Lock,
+            6 => Kind::Gesture,
             _ => return None,
         })
     }
@@ -149,7 +167,7 @@ impl Kind {
             Kind::App => true,
             Kind::Lock => lockscreen,
             Kind::Wallpaper | Kind::Home => shell || launcher,
-            Kind::Popup => shell,
+            Kind::Popup | Kind::Gesture => shell,
             // (the launcher's own drawer is an overlay)
             Kind::Overlay => shell || launcher,
         }
@@ -194,6 +212,16 @@ pub fn pack_rect(x: i32, y: i32, w: i32, h: i32) -> u64 {
 pub fn unpack_rect(v: u64) -> (i32, i32, i32, i32) {
     let f = |s: u32| (v >> s) as u16 as i16 as i32;
     (f(0), f(16), f(32), f(48))
+}
+
+/// The shell's bars over an app window (top, bottom, in pixels), from its CONFIGURE's `state`.
+pub fn app_insets(state: u32) -> (u32, u32) {
+    ((state >> 8) & 0xFFF, state >> 20)
+}
+
+/// `state` with the bars' heights put in (each at most 4095).
+pub fn with_insets(state: u32, top: u32, bottom: u32) -> u32 {
+    (state & 0xFF) | top.min(0xFFF) << 8 | bottom.min(0xFFF) << 20
 }
 
 /// How a glass region looks (the parameters of `metallium-glass`, in the units it uses). Every field fits a byte on the wire; values are clamped when they are applied.
@@ -302,7 +330,8 @@ pub enum Phase {
 /// What the compositor tells a client. Coordinates are in the window's own pixels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
-    /// The size to draw for (and what the window is doing: bit 0 shown, bit 1 focused).
+    /// The size to draw for (and what the window is doing: bit 0 shown, bit 1 focused; for an app window, bits 8..20 and 20..32 the shell's bars at the top and the
+    /// bottom, [`app_insets`]).
     Configure { window: u8, w: u32, h: u32, state: u32 },
     /// A finger or the mouse: `id` 0 is the mouse, fingers are 1..
     Pointer { window: u8, id: u8, phase: Phase, x: i32, y: i32 },
@@ -584,10 +613,11 @@ mod tests {
 
     #[test]
     fn kinds() {
-        for v in 0..5 {
+        for v in 0..=6 {
             assert_eq!(Kind::from_u8(v).map(|k| k as u8), Some(v));
         }
-        assert_eq!(Kind::from_u8(6), None);
+        assert_eq!(Kind::from_u8(7), None);
+        assert!(Kind::Gesture.allowed(true, false, false) && !Kind::Gesture.allowed(false, true, true), "only a shell client may have gesture areas");
         assert!(Kind::Home.allowed(false, true, false) && Kind::Overlay.allowed(false, true, false) && !Kind::Popup.allowed(false, true, false) && Kind::Overlay.allowed(true, false, false) && Kind::App.allowed(false, false, false));
         assert!(Kind::Lock.allowed(false, false, true) && !Kind::Lock.allowed(true, true, false), "only the lock screen may have the lock window");
         assert!(!Kind::App.system_only() && Kind::Overlay.system_only() && Kind::Wallpaper.system_only() && Kind::Popup.system_only());

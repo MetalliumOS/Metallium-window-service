@@ -698,3 +698,142 @@ fn a_shell_client_sets_the_brightness_and_the_machine_is_told_the_latest_once() 
     assert_eq!(t.s.take_brightness(), None);
     assert_eq!(t.req(2, op::BRIGHTNESS, 0, 0, 0, 0)[1], 55);
 }
+
+#[test]
+fn the_manager_says_which_app_is_in_front_and_the_home_screen_shows_when_none_is() {
+    let mut t = T::new();
+    t.client(1, false); // an app
+    t.client(2, false); // another app
+    t.client(3, true); // the shell (also the home screen here)
+    t.create(3, 0, Kind::Home, SW as u32, SH as u32);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 0, &list_fill(SW, SH, 0x00AA00));
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.create(2, 0, Kind::App, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x222222));
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x222222, "before the manager says anything, the app raised last is shown");
+    // the manager puts app 1 in front: only its window shows, it has the keys, and app 2 is told it is hidden
+    t.events(1);
+    t.events(2);
+    t.s.set_front(Some(1));
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x111111);
+    assert!(t.events(2).iter().any(|e| matches!(e, Event::Configure { window: 0, state: 0, .. })), "the app that is not in front is told it is hidden");
+    t.s.key(30, true, 0);
+    assert!(t.events(1).iter().any(|e| matches!(e, Event::Key { code: 30, .. })), "the app in front has the keys");
+    // app 2 cannot bring itself to the front, by asking or by touch
+    assert_eq!(t.req(2, op::FOCUS, 0, 0, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x111111, "FOCUS does not put another program in front");
+    // none in front: the home screen
+    t.s.set_front(None);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x00AA00);
+    t.s.pointer(1, Phase::Down, 20, 20);
+    t.s.pointer(1, Phase::Up, 20, 20);
+    assert!(t.events(3).iter().any(|e| matches!(e, Event::Pointer { .. })), "the home screen has the touches");
+    assert!(!t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })));
+}
+
+#[test]
+fn gesture_areas_are_the_shells_and_exist_only_while_an_app_is_in_front_and_back_closes_that_app() {
+    let mut t = T::new();
+    t.client(1, false); // an app
+    t.client(3, true); // the shell
+    assert_eq!(t.create(1, 1, Kind::Gesture, 0, 0), E_PERM, "an app may not have a gesture area");
+    assert_eq!(t.create(3, 0, Kind::Gesture, 0, 0), 0);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, SH - 20), size_word(SW as u32, 20));
+    t.draw(3, 0, &list_fill(SW, 20, 0xFFFFFF));
+    assert_eq!(t.req(1, op::BACK, 0, 0, 0, 0)[0], E_PERM, "only the shell may say back");
+    assert_eq!(t.req(3, op::BACK, 0, 0, 0, 0)[0], E_NOENT, "no app in front: nothing to go back from");
+    t.s.set_front(None);
+    t.events(3);
+    t.s.pointer(1, Phase::Down, 50, SH - 5);
+    assert!(!t.events(3).iter().any(|e| matches!(e, Event::Pointer { .. })), "no gesture area while the home screen shows");
+    t.s.pointer(1, Phase::Up, 50, SH - 5);
+    // an app comes to the front: the area is there, above it, and a touch on it leaves the app the keys
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.s.set_front(Some(1));
+    t.compose();
+    assert_eq!((t.px(5, SH - 5), t.px(5, 100)), (0xFFFFFF, 0x111111));
+    t.events(3);
+    t.s.pointer(1, Phase::Down, 50, SH - 5);
+    t.s.pointer(1, Phase::Up, 50, SH - 5);
+    assert!(t.events(3).iter().any(|e| matches!(e, Event::Pointer { window: 0, .. })), "the gesture area has the swipe");
+    t.events(1);
+    t.s.key(30, true, 0);
+    assert!(t.events(1).iter().any(|e| matches!(e, Event::Key { .. })), "the app keeps the keys");
+    // back: the app in front is asked to close its window
+    assert_eq!(t.req(3, op::BACK, 0, 0, 0, 0)[0], 0);
+    assert!(t.events(1).contains(&Event::Close { window: 0 }));
+}
+
+#[test]
+fn an_app_is_placed_between_the_shells_bars() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    assert_eq!(t.req(1, op::SET_INSETS, 0, 0, size_word(30, 20), 0)[0], E_PERM);
+    assert_eq!(t.req(3, op::SET_INSETS, 0, 0, size_word(30, 20), 0)[0], 0);
+    t.create(1, 0, Kind::App, 0, 0);
+    let ev = t.events(1);
+    // (the app has the whole screen, under the bars, and is told what they take)
+    assert!(ev.contains(&Event::Configure { window: 0, w: SW as u32, h: SH as u32, state: with_insets(3, 30, 20) }), "{ev:?}");
+    assert_eq!(app_insets(with_insets(3, 30, 20)), (30, 20));
+    t.draw(1, 0, &list_fill(SW, SH, 0x123456));
+    t.compose();
+    assert_eq!((t.px(5, 0), t.px(5, SH - 1)), (0x123456, 0x123456), "the app's window reaches under the bars");
+    // the bars change: the app hears it
+    assert_eq!(t.req(3, op::SET_INSETS, 0, 0, size_word(40, 20), 0)[0], 0);
+    assert!(t.events(1).contains(&Event::Configure { window: 0, w: SW as u32, h: SH as u32, state: with_insets(3, 40, 20) }));
+    // a touch is in the window's own coordinates
+    t.s.pointer(1, Phase::Down, 10, 40);
+    assert!(t.events(1).contains(&Event::Pointer { window: 0, id: 1, phase: Phase::Down, x: 10, y: 40 }));
+}
+
+#[test]
+fn recents_shows_the_apps_as_cards_and_gives_them_back() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.client(3, true); // the shell, with the home screen and a recents overlay
+    t.create(3, 0, Kind::Home, SW as u32, SH as u32);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 0, &list_fill(SW, SH, 0x00AA00));
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.create(2, 0, Kind::App, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x222222));
+    t.s.set_front(Some(2));
+    t.compose();
+    let card = |on: bool, task: u64, r: (i32, i32, u32, u32)| (on as u64 | 20 << 8 | task << 16, pos_word(r.0, r.1), size_word(r.2, r.3));
+    // only the shell may
+    let (a, w1, w2) = card(true, 1, (10, 50, 80, 120));
+    assert_eq!(t.req(1, op::SHOW_APP, 0, a, w1, w2)[0], E_PERM);
+    t.events(1);
+    // two cards side by side: each app's window fitted into its card, the home screen gone, the wallpaper (black here) round them
+    assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+    let (a2, w1, w2) = card(true, 2, (110, 50, 80, 120));
+    assert_eq!(t.req(3, op::SHOW_APP, 0, a2, w1, w2)[0], 0);
+    t.compose();
+    assert_eq!((t.px(50, 110), t.px(150, 110), t.px(100, 20), t.px(5, 5)), (0x111111, 0x222222, 0, 0), "cards in their places, nothing else of the apps or the home screen");
+    // the app not in front is told it shows (it may draw), and no app gets touches: the shell decides what a touch on a card does
+    assert!(t.events(1).iter().any(|e| matches!(e, Event::Configure { window: 0, state, .. } if state & 1 != 0)));
+    t.s.pointer(1, Phase::Down, 50, 110);
+    t.s.pointer(1, Phase::Up, 50, 110);
+    assert!(!t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })) && !t.events(2).iter().any(|e| matches!(e, Event::Pointer { .. })));
+    // one card goes (the app was closed), then all: the app in front shows again, whole
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 << 16, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!((t.px(50, 110), t.px(150, 110)), (0, 0x222222));
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 0, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!((t.px(5, 5), t.px(150, 110)), (0x222222, 0x222222));
+    // none in front, no cards: the home screen
+    t.s.set_front(None);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x00AA00);
+}
