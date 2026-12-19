@@ -89,6 +89,10 @@ pub mod op {
     /// From the lock screen client only: is the passphrase (`arg` bytes in the scratch area, at most 128) the logged-in user's? `[0, 0, 0]` yes, `E_LOGIN` no (wrong passphrase, or too many tries in a row: `w1` then = the ticks to wait),
     /// `E_PERM` not the lock screen. Only the compositor's own machine can answer it (the session service), so it may be refused as `E_INVAL` where there is none.
     pub const LOCK_VERIFY: u8 = 19;
+    /// From the lock screen client only, while no one is logged in: log in. The scratch area holds the user's name (`arg` bits 0..8 bytes, at most 16) and then the
+    /// passphrase (bits 8..16 bytes, at most 128). `[0, 0, 0]` logged in (the desktop starts), `E_LOGIN` no (`w1` the ms to wait before the next try), `E_PERM` not the lock
+    /// screen, `E_INVAL` no session service here or somebody is logged in already.
+    pub const LOGIN: u8 = 33;
     /// From a shell client (the gesture bar's back swipe): the app in front gets a CLOSE for its window, as Android's back; it decides what that means (the SDK's default: the app goes
     /// to the background). `E_NOENT` when no app is in front. The window argument is ignored.
     pub const BACK: u8 = 25;

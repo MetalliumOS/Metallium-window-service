@@ -718,7 +718,7 @@ impl<P: Pages> WindowService<P> {
                 [0, 0, 0]
             }
             // (checked by the machine, which has the session service: here there is none)
-            op::LOCK_VERIFY => [E_INVAL, 0, 0],
+            op::LOCK_VERIFY | op::LOGIN => [E_INVAL, 0, 0],
             op::SET_LAYER => {
                 if self.wins[wi].kind != Kind::Overlay {
                     return [E_INVAL, 0, 0];
@@ -1141,6 +1141,11 @@ impl<P: Pages> WindowService<P> {
     pub fn unlock(&mut self) {
         self.session_locked = false;
         self.relayout();
+    }
+
+    /// Whether the launcher has its wallpaper up: the desktop of a session that has just started is there (the login screen may go).
+    pub fn has_wallpaper(&self) -> bool {
+        self.wins.iter().any(|w| w.kind == Kind::Wallpaper && self.is_launcher(w.client))
     }
 
     /// Whether the session is locked (see `session_locked`).

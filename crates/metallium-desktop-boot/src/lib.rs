@@ -6,10 +6,21 @@
 #![no_std]
 extern crate alloc;
 
-use metallium_window_service_os::{run, Config};
+use metallium_window_service_os::{login_then_run, run, Config};
 
 pub fn metallium_desktop_run(display: u64, gpu: u64, input: u64, framebuffer: u64, fb_handle: usize, manager: u32, power: u64, control: u64, sessions: u64) {
     // This crate's copy of `metallium-driver-rt` has its own statics: like every boot service, the screen task lets the kernel choose mapping addresses.
     metallium_driver_rt::auto_maps();
-    run(Config { display, gpu, input, framebuffer, fb_handle, manager: (manager != 0).then_some(manager), power: (power != 0).then_some(power), control, sessions });
+    run(Config { display, gpu, input, framebuffer, fb_handle, manager: (manager != 0).then_some(manager), power: (power != 0).then_some(power), control, sessions, store: 0 });
 }
+
+/// The window service before anybody is logged in: its lock screen is the login screen (`docs/DESKTOP-INTERFACE.md`, *Logging in*). The screen task calls it instead
+/// of the greeter. It returns false at once, having started nothing, where it cannot log anybody in (no session service, a data volume that is locked or damaged,
+/// no account yet): the greeter does it then. Otherwise somebody logs in, `session` (the screen task's) waits for that session's program manager and returns
+/// `[display, manager, power, control]` as `metallium_desktop_run` takes them, and the service goes on as the desktop with the same screen: it does not return.
+pub fn metallium_desktop_login(gpu: u64, input: u64, framebuffer: u64, fb_handle: usize, store: u64, sessions: u64, session: fn() -> [u64; 4]) -> bool {
+    metallium_driver_rt::auto_maps();
+    let cfg = Config { display: 0, gpu, input, framebuffer, fb_handle, manager: None, power: None, control: 0, sessions, store };
+    login_then_run(cfg, session)
+}
+

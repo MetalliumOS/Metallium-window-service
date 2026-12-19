@@ -32,6 +32,17 @@ impl Transport for Host {
             }
             return [E_LOGIN, if self.tries >= 3 { 2000 } else { 0 }, 0];
         }
+        if o == op::LOGIN {
+            // (the OS side's login: the session service logs the user in; then nobody is locked out)
+            let (nl, pl) = ((arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
+            let mut got = vec![0u8; nl + pl];
+            let read = self.s.pages().get(self.id).map_or(0, |p| ring::scratch_read(p, nl + pl, &mut got));
+            if read == nl + pl && &got[..nl] == b"phone" && &got[nl..] == PASS {
+                self.s.unlock();
+                return [0, 0, 0];
+            }
+            return [E_LOGIN, 0, 0];
+        }
         self.s.request(self.id, w)
     }
     fn page(&mut self, _slot: u64) -> Option<&mut [u32]> {
@@ -124,4 +135,46 @@ fn the_keys_on_the_screen_type_and_shift_makes_one_capital() {
     assert_eq!(l.text, b"Hi-");
     tap(&mut h, &mut l, Key::Backspace);
     assert_eq!(l.text, b"Hi");
+}
+
+#[test]
+fn the_login_screen_takes_a_name_and_a_passphrase_then_becomes_the_lock_screen() {
+    let (mut h, _) = host(9);
+    // (a second lock client stands for the window service's at boot: the first was only made by `host`)
+    h.s.disconnect(9);
+    h.s.unlock();
+    assert!(h.s.connect(11, false));
+    h.s.set_lockscreen(11, true);
+    h.id = 11;
+    let mut l = Lock::start_login(&mut h, 0).unwrap();
+    assert!(l.is_locked() && h.s.is_locked(), "nothing but the login screen until somebody logs in");
+    // a wrong passphrase
+    type_str(&mut h, &mut l, b"phone", 10);
+    assert!(!l.login.as_ref().unwrap().on_name, "Enter goes from the name to the passphrase");
+    type_str(&mut h, &mut l, b"nope", 20);
+    assert!(!l.logged_in() && h.s.is_locked());
+    assert!(l.note.starts_with("Wrong"));
+    // tap the name field, clear it, a name and the right passphrase
+    let nf = l.fields().0.unwrap();
+    h.s.pointer(1, Phase::Down, nf.x + 20, nf.y + 20);
+    h.s.pointer(1, Phase::Up, nf.x + 20, nf.y + 20);
+    l.step(&mut h, 30);
+    assert!(l.login.as_ref().unwrap().on_name);
+    for _ in 0..5 {
+        h.s.key(keymap::BACKSPACE, true, 0);
+    }
+    l.step(&mut h, 40);
+    assert!(l.login.as_ref().unwrap().name.is_empty());
+    type_str(&mut h, &mut l, b"phone", 50);
+    type_str(&mut h, &mut l, PASS, 60);
+    assert!(l.logged_in() && !h.s.is_locked(), "logged in");
+    assert!(l.is_locked(), "the welcome stays until the desktop is there");
+    l.desktop_ready(&mut h);
+    assert!(!l.is_locked() && !l.logged_in());
+    // from now on it is the lock screen
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 100);
+    assert!(l.is_locked() && l.login.is_none());
+    type_str(&mut h, &mut l, PASS, 200);
+    assert!(!h.s.is_locked());
 }

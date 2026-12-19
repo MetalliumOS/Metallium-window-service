@@ -289,6 +289,27 @@ impl Connection {
         }
     }
 
+    /// The lock screen logs `name` in with `passphrase` (`op::LOGIN`): `Ok(())` logged in, `Err(Verdict::Wrong(wait_ms))` not, `Err(Verdict::Failed)` it could not be done.
+    /// The bytes are cleared from the shared page afterwards.
+    pub fn login(&mut self, t: &mut dyn Transport, w: Window, name: &[u8], passphrase: &[u8]) -> Result<(), Verdict> {
+        if name.is_empty() || name.len() > 16 || passphrase.is_empty() || passphrase.len() > 128 {
+            return Err(Verdict::Failed);
+        }
+        let mut both = [0u8; 144];
+        both[..name.len()].copy_from_slice(name);
+        both[name.len()..name.len() + passphrase.len()].copy_from_slice(passphrase);
+        let n = name.len() + passphrase.len();
+        t.page(self.page).map(|p| ring::scratch_write(p, &both[..n]));
+        both.iter_mut().for_each(|b| *b = 0);
+        let r = t.call([word0(op::LOGIN, w.0, name.len() as u64 | (passphrase.len() as u64) << 8), 0, 0]);
+        t.page(self.page).map(|p| ring::scratch_write(p, &[0u8; 144][..n]));
+        match r[0] {
+            0 => Ok(()),
+            x if x == metallium_window_proto::E_LOGIN => Err(Verdict::Wrong(r[1])),
+            _ => Err(Verdict::Failed),
+        }
+    }
+
     /// Ask for the window to be in front and have the keys.
     pub fn focus(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::FOCUS, w.0, 0), 0, 0])).map(|_| ())

@@ -7,6 +7,9 @@
 //! What it shows while locked: the time, a passphrase field and the system keyboard (`metallium_window::keyboard`, drawn in the lock window: what is typed never passes
 //! through another program), on glass over a blur of whatever is behind. Unlocked, the lock window has no size. The power key (or the shell's `LOCK`) locks.
 //!
+//! It is the login screen too ([`Lock::start_login`]): before anybody is logged in it asks for the user's name and passphrase (`op::LOGIN`), and once the session has
+//! started it says welcome and goes when the desktop is there ([`Lock::desktop_ready`]).
+//!
 //! No system calls: the caller gives it the time (`now`, milliseconds since boot) and steps it ([`Lock::step`]); `tests.rs` runs it against the window service's core.
 #![no_std]
 extern crate alloc;
@@ -25,8 +28,16 @@ mod tests;
 /// The power key (Linux key code): it locks.
 pub const KEY_POWER: u32 = 116;
 
-/// The longest passphrase taken.
+/// The longest passphrase taken, and the longest user name.
 const MAX: usize = 120;
+const MAX_NAME: usize = 16;
+
+/// The login screen's state: the name typed, whether it is the field being typed in, and whether the login is done (the desktop is starting).
+struct Login {
+    name: Vec<u8>,
+    on_name: bool,
+    done: bool,
+}
 
 pub struct Lock {
     conn: Connection,
@@ -44,6 +55,8 @@ pub struct Lock {
     dirty: bool,
     /// The minute last drawn (the time moves on).
     minute: u64,
+    /// Before anybody is logged in: the login screen.
+    login: Option<Login>,
 }
 
 impl Lock {
@@ -67,7 +80,46 @@ impl Lock {
             wait_until: 0,
             dirty: false,
             minute: u64::MAX,
+            login: None,
         })
+    }
+
+    /// The login screen: the lock, asking for a name as well, shown at once (the window service starts before anybody is logged in).
+    pub fn start_login(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
+        let mut l = Lock::start(t)?;
+        l.login = Some(Login { name: Vec::new(), on_name: true, done: false });
+        l.lock(t, now);
+        Ok(l)
+    }
+
+    /// Somebody logged in at the login screen (the desktop is starting).
+    pub fn logged_in(&self) -> bool {
+        self.login.as_ref().is_some_and(|l| l.done)
+    }
+
+    /// The desktop of the session that logged in is on the screen: the login screen goes (it is the lock screen from now on).
+    pub fn desktop_ready(&mut self, t: &mut dyn Transport) {
+        if self.logged_in() {
+            self.login = None;
+            self.unlock(t);
+        }
+    }
+
+    /// The fields: the name (on the login screen) and the passphrase.
+    fn fields(&self) -> (Option<Rect>, Rect) {
+        let (w, h) = self.size;
+        let portrait = h > w;
+        let ty = if portrait { h / 9 } else { h / 12 };
+        let (fw, fh) = (if portrait { w * 8 / 10 } else { w / 2 }, if portrait { 120 } else { 80 });
+        let k = self.kb_rect();
+        let mut fy = (if portrait { h * 36 / 100 } else { ty + 9 * 9 + 90 }).min(k.y - fh - 90);
+        let pass = |y: i32| Rect::new(w / 2 - fw / 2, y, fw, fh);
+        if self.login.is_some() {
+            // (the name above the passphrase, both under the time)
+            fy = fy.max(ty + 9 * 9 + 90 + fh + 30).min(k.y - fh - 90);
+            return (Some(pass(fy - fh - 30)), pass(fy));
+        }
+        (None, pass(fy))
     }
 
     pub fn is_locked(&self) -> bool {
@@ -113,6 +165,10 @@ impl Lock {
         let (w, h) = self.size;
         let th = self.theme;
         let mut l = CommandList::new();
+        // (before anybody is logged in there is nothing behind the glass yet: the theme's colour, under everything else)
+        if self.login.is_some() {
+            let _ = l.fill(Rect::new(0, 0, w, h), th.tint);
+        }
         self.minute = now / 60_000;
         let s = now / 1000;
         let (hh, mm) = ((s / 3600) % 24, (s / 60) % 60);
@@ -122,13 +178,32 @@ impl Lock {
         // the time, large, and a line under it
         let time = alloc::format!("{hh:02}:{mm:02}");
         let _ = l.text(cx - 133, ty, 9, th.ink, Ink::Primary.alpha(&th), &time);
-        let _ = l.label(cx - 62, ty + 9 * 9 + 24, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), "Locked");
-        // the field: a control-coloured pill, a dot for each character
-        let fw = if portrait { w * 8 / 10 } else { w / 2 };
-        let fh = if portrait { 120 } else { 80 };
-        let k = self.kb_rect();
-        let fy = (if portrait { h * 36 / 100 } else { ty + 9 * 9 + 90 }).min(k.y - fh - 90);
-        let field = Rect::new(cx - fw / 2, fy, fw, fh);
+        let title = match &self.login {
+            Some(lg) if lg.done => "Welcome",
+            Some(_) => "Log in",
+            None => "Locked",
+        };
+        let _ = l.label(cx - title.len() as i32 * 10, ty + 9 * 9 + 24, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
+        let (name_field, field) = self.fields();
+        let (fy, fh) = (field.y, field.h);
+        let on_name = self.login.as_ref().is_some_and(|l| l.on_name && !l.done);
+        // the name: a control-coloured pill with the name in it, the accent round the one typed in
+        if let (Some(nf), Some(lg)) = (name_field, self.login.as_ref()) {
+            if on_name {
+                let _ = l.fill_round(nf.inflate(4), nf.h / 2 + 4, th.accent, 255);
+            }
+            let _ = l.fill_round(nf, nf.h / 2, th.control, 255);
+            if lg.name.is_empty() {
+                let _ = l.label(nf.x + 40, nf.y + nf.h / 2 - 18, FaceId::Large, th.ink, Ink::Dim.alpha(&th), "User name");
+            } else {
+                let name = core::str::from_utf8(&lg.name).unwrap_or("?");
+                let _ = l.label(nf.x + 40, nf.y + nf.h / 2 - 18, FaceId::Large, th.ink, Ink::Primary.alpha(&th), name);
+            }
+        }
+        // the passphrase: a control-coloured pill, a dot for each character
+        if self.login.is_some() && !on_name {
+            let _ = l.fill_round(field.inflate(4), fh / 2 + 4, th.accent, 255);
+        }
         let _ = l.fill_round(field, fh / 2, th.control, 255);
         let n = self.text.len().min(22) as i32;
         let step = 44;
@@ -217,9 +292,78 @@ impl Lock {
     }
 
     fn push(&mut self, c: u8) {
-        if self.text.len() < MAX {
-            self.text.push(c);
+        match self.login.as_mut() {
+            Some(lg) if lg.done => {}
+            Some(lg) if lg.on_name => {
+                if lg.name.len() < MAX_NAME {
+                    lg.name.push(c);
+                }
+            }
+            _ => {
+                if self.text.len() < MAX {
+                    self.text.push(c);
+                }
+            }
         }
+    }
+
+    fn backspace(&mut self) {
+        match self.login.as_mut() {
+            Some(lg) if lg.on_name && !lg.done => {
+                lg.name.pop();
+            }
+            _ => {
+                if let Some(b) = self.text.last_mut() {
+                    *b = 0;
+                }
+                self.text.pop();
+            }
+        }
+    }
+
+    /// Enter: from the name to the passphrase; on the passphrase, unlock or log in.
+    fn enter(&mut self, t: &mut dyn Transport, now: u64) {
+        match self.login.as_mut() {
+            Some(lg) if lg.done => {}
+            Some(lg) if lg.on_name => {
+                if !lg.name.is_empty() {
+                    lg.on_name = false;
+                    self.dirty = true;
+                }
+            }
+            Some(_) => self.submit_login(t, now),
+            None => self.submit(t, now),
+        }
+    }
+
+    fn submit_login(&mut self, t: &mut dyn Transport, now: u64) {
+        let Some(name) = self.login.as_ref().map(|l| l.name.clone()) else { return };
+        if self.text.is_empty() || name.is_empty() {
+            return;
+        }
+        if now < self.wait_until {
+            self.note = alloc::format!("Try again in {} s", (self.wait_until - now) / 1000 + 1);
+            self.dirty = true;
+            return;
+        }
+        self.note = String::from("Logging in...");
+        self.draw(t, now);
+        let verdict = self.conn.login(t, self.w, &name, &self.text);
+        self.clear_input();
+        match verdict {
+            Ok(()) => {
+                if let Some(lg) = self.login.as_mut() {
+                    lg.done = true;
+                }
+                self.note.clear();
+            }
+            Err(Verdict::Wrong(wait_ms)) => {
+                self.wait_until = now + wait_ms;
+                self.note = if wait_ms > 0 { alloc::format!("Wrong passphrase. Wait {} s", wait_ms / 1000 + 1) } else { String::from("Wrong name or passphrase") };
+            }
+            Err(Verdict::Failed) => self.note = String::from("Cannot log in"),
+        }
+        self.dirty = true;
     }
 
     fn key(&mut self, t: &mut dyn Transport, k: Key, now: u64) {
@@ -232,13 +376,8 @@ impl Lock {
                 }
             }
             Key::Space => self.push(b' '),
-            Key::Backspace => {
-                if let Some(b) = self.text.last_mut() {
-                    *b = 0;
-                }
-                self.text.pop();
-            }
-            Key::Enter => return self.submit(t, now),
+            Key::Backspace => self.backspace(),
+            Key::Enter => return self.enter(t, now),
             Key::Shift | Key::Symbols(_) | Key::More(_) => {}
         }
         // (a capital is for one letter, as on a phone; the page keys change the layer)
@@ -252,7 +391,7 @@ impl Lock {
             // (the session is locked but this lock is not: the window service kept the lock while the lock screen was gone, and tells it so)
             Event::Configure { state, .. } if state & 8 != 0 && !self.locked => self.lock(t, now),
             Event::Key { code, down: true, mods, .. } if self.locked => match code {
-                keymap::ENTER => self.submit(t, now),
+                keymap::ENTER => self.enter(t, now),
                 keymap::BACKSPACE => self.key(t, Key::Backspace, now),
                 c => {
                     if let Some(ch) = keymap::char_of(c, mods).filter(|ch| ch.is_ascii() && !ch.is_ascii_control()) {
@@ -262,6 +401,15 @@ impl Lock {
                     }
                 }
             },
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.login.as_ref().is_some_and(|l| !l.done) => {
+                // (a tap on a field of the login screen: type in it)
+                let (name, pass) = self.fields();
+                let to_name = if name.is_some_and(|r| r.contains(x, y)) { Some(true) } else if pass.contains(x, y) { Some(false) } else { None };
+                if let (Some(on), Some(lg)) = (to_name, self.login.as_mut()) {
+                    lg.on_name = on;
+                    self.dirty = true;
+                }
+            }
             Event::Pointer { phase, x, y, .. } if self.locked => {
                 let k = self.kb_rect();
                 let hit = kbd::key_at(&kbd::keys(self.layer, k.w), x - k.x, y - k.y);

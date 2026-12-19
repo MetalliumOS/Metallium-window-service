@@ -61,7 +61,28 @@ pub struct Config {
     pub power: Option<u64>,
     pub control: u64,
     pub sessions: u64,
+    /// The data store's endpoint (`proto::volume`): whether the volume is open, before the login screen is shown. 0 if there is none.
+    pub store: u64,
 }
+
+/// What the screen task hands over once a session has started (`login_then_run`): the display endpoint the session's programs call, its program manager, the power
+/// right and the manager's control endpoint (as `metallium_desktop_run` has them).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Session {
+    pub display: u64,
+    pub manager: u32,
+    pub power: u64,
+    pub control: u64,
+}
+
+// the session service's calls (Metallium-kernel `programs/src/bin/sessiond.rs`)
+const SS_BEGIN: u64 = 1;
+const SS_SECRET: u64 = 2;
+const SS_STATUS: u64 = 4;
+const SS_ACT_LOGIN: u64 = 2;
+const SS_OK: u64 = 0;
+const SS_MORE: u64 = 4;
+use metallium_driver_rt::proto::volume::{state as vol, LFS_STATUS};
 
 /// # Safety
 /// `addr` must be the address `MEM_MAP` returned for a writable mapping of at least `words` words that stays mapped for `'a`, with no other Rust reference to it live.
@@ -303,6 +324,8 @@ pub struct Os {
     rec_end: u64,
     /// The lock screen (`metallium-lock`), this task's own client `LOCK_CLIENT`: stepped after the programs' requests and the input of each step.
     lock: Option<metallium_lock::Lock>,
+    /// Started before anybody was logged in (`login_then_run`): whether somebody has logged in since (the session is then asked of the screen task).
+    logged_in: bool,
 }
 
 /// The lock screen's way to the service: its requests are handled here directly, as a program's would be, with `LOCK_CLIENT` as the sender.
@@ -370,7 +393,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -472,6 +495,40 @@ impl Os {
         [if ok { E_LOGIN } else { E_INVAL }, wait, 0]
     }
 
+    /// `LOGIN`: the login screen's name and passphrase go to the session service, as the greeter's do (this is the screen task: the session is this tty's). Logged in,
+    /// the session is no longer locked, and the screen task is asked for it (`login_then_run`).
+    fn login(&mut self, sender: u32, nl: usize, pl: usize) -> [u64; 3] {
+        if !self.service.is_lockscreen(sender) {
+            return [E_PERM, 0, 0];
+        }
+        if self.logged_in || self.cfg.sessions == 0 || nl == 0 || nl > 16 || pl == 0 || pl > 128 {
+            return [E_INVAL, 0, 0];
+        }
+        let now = now_ms();
+        if now < self.verify_after {
+            return [E_LOGIN, self.verify_after - now, 0];
+        }
+        let mut both = [0u8; 144];
+        let got = self.service.pages().get(sender).map_or(0, |p| ring::scratch_read(p, nl + pl, &mut both[..nl + pl]));
+        if got != nl + pl {
+            return [E_INVAL, 0, 0];
+        }
+        let ok = session_login(self.cfg.sessions, &both[..nl], &both[nl..nl + pl]);
+        both.iter_mut().for_each(|b| *b = 0);
+        if ok {
+            self.verify_fails = 0;
+            self.verify_after = 0;
+            self.logged_in = true;
+            self.service.unlock();
+            metallium_driver_rt::println!("[window-service] logged in at the login screen");
+            return [0, 0, 0];
+        }
+        self.verify_fails += 1;
+        let wait = if self.verify_fails >= 3 { (2_000u64 << (self.verify_fails - 3).min(5)).min(60_000) } else { 0 };
+        self.verify_after = now_ms() + wait;
+        [E_LOGIN, wait, 0]
+    }
+
     fn handle(&mut self, sender: u32, w: [u64; 3]) -> [u64; 3] {
         let (o, _, arg) = metallium_window_proto::split0(w[0]);
         if o >= op::MGR_FIRST {
@@ -500,6 +557,9 @@ impl Os {
         }
         if o == op::LOCK_VERIFY {
             return self.lock_verify(sender, arg as usize);
+        }
+        if o == op::LOGIN {
+            return self.login(sender, (arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
         }
         self.service.request(sender, w)
     }
@@ -614,7 +674,8 @@ impl Os {
         // (a program changes several windows for one frame with a request each, every one waiting for its answer: once something came, a moment more is given for the rest
         // before the frame is drawn, or each of them waited for a frame of its own: the pages of the home screen moved at a quarter of the screen's rate)
         let (mut last, start) = (0u64, svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        loop {
+        // (before a session there is no display endpoint: slot 0 is the screen task's own, the conductor's messages to it are not ours)
+        while self.cfg.display != 0 {
             let r = svc(IPC_RECV, self.cfg.display, 1, 0, 0, 0);
             let st = r[0] as i64;
             if st == E_AGAIN || st < 0 {
@@ -882,6 +943,96 @@ impl Os {
                 svc(SLEEP, 1, 0, 0, 0, 0);
             }
         }
+    }
+}
+
+/// The session service logs `name` in with `pass` (BEGIN with the login action and the name, then the passphrase in chunks of 16 bytes): true if it did.
+fn session_login(sessions: u64, name: &[u8], pass: &[u8]) -> bool {
+    let mut raw = [0u8; 16];
+    raw[..name.len().min(16)].copy_from_slice(&name[..name.len().min(16)]);
+    let w = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+    match call(sessions, [SS_BEGIN | SS_ACT_LOGIN << 8, w(&raw[..8]), w(&raw[8..])]) {
+        (0, r) if r[0] == SS_OK => {}
+        _ => return false,
+    }
+    for off in (0..pass.len()).step_by(16) {
+        let mut chunk = [0u8; 16];
+        let n = (pass.len() - off).min(16);
+        chunk[..n].copy_from_slice(&pass[off..off + n]);
+        let r = call(sessions, [SS_SECRET | (pass.len() as u64) << 8 | (off as u64) << 24, w(&chunk[..8]), w(&chunk[8..])]);
+        chunk.iter_mut().for_each(|b| *b = 0);
+        match r {
+            (0, r) if r[0] == SS_MORE && off + n < pass.len() => {}
+            (0, r) if off + n >= pass.len() => return r[0] == SS_OK,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether the login screen can log somebody in here: a session service, a data volume that is open (a locked one needs its passphrase first: the greeter asks for it)
+/// and at least one account (the first is made by the greeter's welcome).
+fn can_log_in(cfg: &Config) -> bool {
+    if cfg.sessions == 0 {
+        return false;
+    }
+    let open = cfg.store == 0 || matches!(call(cfg.store, [LFS_STATUS, 0, 0]), (0, r) if r[0] == vol::PLAIN || r[0] == vol::UNLOCKED);
+    let accounts = matches!(call(cfg.sessions, [SS_STATUS, 0, 0]), (0, r) if r[0] > 0);
+    open && accounts
+}
+
+/// The window service started before anybody is logged in: the lock screen is the login screen. Once somebody has logged in, `session` (the screen task's) waits for
+/// the session's program manager and gives what the desktop needs (`[display, manager, power, control]`); the service then goes on as `run` with the same screen, the login screen going when the desktop's
+/// wallpaper is there. Returns false at once, having started nothing, where the login screen cannot do it (`can_log_in`): the greeter does it then. Otherwise it does not return.
+pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
+    if !can_log_in(&cfg) {
+        return false;
+    }
+    cfg.display = 0;
+    cfg.manager = None;
+    cfg.control = 0;
+    let mut os = Os::new(cfg);
+    os.logged_in = false;
+    // Development builds only (as the greeter's): `METALLIUM_AUTOLOGIN=name:passphrase` logs that account in at once. The pair is in the image: never set it for one that is given to anyone.
+    if let Some((name, pass)) = option_env!("METALLIUM_AUTOLOGIN").and_then(|s| s.split_once(':')) {
+        if session_login(os.cfg.sessions, name.as_bytes(), pass.as_bytes()) {
+            metallium_driver_rt::println!("[window-service] automatic login as {name} (METALLIUM_AUTOLOGIN)");
+            os.logged_in = true;
+        }
+    }
+    // the login screen, unless that logged in already
+    if !os.logged_in {
+        // (the lock screen `Os::new` started goes: the login screen takes its place, as the same client)
+        os.lock = None;
+        os.service.disconnect(LOCK_CLIENT);
+        if os.service.connect(LOCK_CLIENT, false) {
+            os.service.set_lockscreen(LOCK_CLIENT, true);
+            match metallium_lock::Lock::start_login(&mut InProc { os: &mut os }, now_ms()) {
+                Ok(l) => os.lock = Some(l),
+                Err(e) => metallium_driver_rt::println!("[window-service] the login screen did not start: {}", e.0),
+            }
+        }
+        metallium_driver_rt::println!("[window-service] the login screen is up");
+    }
+    loop {
+        let busy = os.step();
+        if os.logged_in && os.cfg.display == 0 {
+            // somebody logged in: the screen task waits for the session's manager and hands over the display endpoint
+            let [display, manager, power, control] = session();
+            let s = Session { display, manager: manager as u32, power, control };
+            os.cfg.display = s.display;
+            os.cfg.manager = (s.manager != 0).then_some(s.manager);
+            os.cfg.power = (s.power != 0).then_some(s.power);
+            os.cfg.control = s.control;
+            metallium_driver_rt::println!("[window-service] the session's desktop starts: display endpoint {}, program manager task {}", s.display, s.manager);
+        }
+        if os.logged_in && os.service.has_wallpaper() && os.lock.as_ref().is_some_and(|l| l.logged_in()) {
+            if let Some(mut l) = os.lock.take() {
+                l.desktop_ready(&mut InProc { os: &mut os });
+                os.lock = Some(l);
+            }
+        }
+        os.pause(busy);
     }
 }
 
