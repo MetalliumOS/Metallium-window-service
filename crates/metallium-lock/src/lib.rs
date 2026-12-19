@@ -10,6 +10,9 @@
 //! It is the login screen too ([`Lock::start_login`]): before anybody is logged in it asks for the user's name and passphrase (`op::LOGIN`), and once the session has
 //! started it says welcome and goes when the desktop is there ([`Lock::desktop_ready`]).
 //!
+//! On a phone with no account yet it is the setup screen ([`Lock::start_setup`]): a name and the passphrase twice make the first user, the administrator
+//! (`op::CREATE_USER`, which the session service takes before login only for the first account), who is then logged in as at the login screen.
+//!
 //! Switch user: where the caller says there is somebody to switch to ([`Lock::set_switch`]), a button under the field asks for it; the caller takes the request
 //! ([`Lock::take_switch`]) and brings the next user's screen to the front (each user's session has a tty of its own, with this same screen).
 //!
@@ -37,11 +40,15 @@ pub const KEY_POWER: u32 = 116;
 const MAX: usize = 120;
 const MAX_NAME: usize = 16;
 
-/// The login screen's state: the name typed, whether it is the field being typed in, and whether the login is done (the desktop is starting).
+/// The login screen's state: the name typed, whether it is the field being typed in, and whether the login is done (the desktop is starting). Setting up (no
+/// account yet), the passphrase is asked for twice: `again`, and whether that is the field being typed in.
 struct Login {
     name: Vec<u8>,
     on_name: bool,
     done: bool,
+    setup: bool,
+    again: Vec<u8>,
+    on_again: bool,
 }
 
 pub struct Lock {
@@ -102,9 +109,23 @@ impl Lock {
     /// The login screen: the lock, asking for a name as well, shown at once (the window service starts before anybody is logged in).
     pub fn start_login(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
         let mut l = Lock::start(t)?;
-        l.login = Some(Login { name: Vec::new(), on_name: true, done: false });
+        l.login = Some(Login { name: Vec::new(), on_name: true, done: false, setup: false, again: Vec::new(), on_again: false });
         l.lock(t, now);
         Ok(l)
+    }
+
+    /// The setup screen: the login screen of a phone with no account yet, which makes the first one (the administrator) and logs it in.
+    pub fn start_setup(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
+        let mut l = Lock::start(t)?;
+        l.login = Some(Login { name: Vec::new(), on_name: true, done: false, setup: true, again: Vec::new(), on_again: false });
+        l.lock(t, now);
+        Ok(l)
+    }
+
+    /// The setup screen's third field, the passphrase again (under the passphrase), while setting up.
+    fn again_field(&self) -> Option<Rect> {
+        let (_, pass) = self.fields();
+        self.login.as_ref().filter(|l| l.setup && !l.done).map(|_| Rect::new(pass.x, pass.bottom() + 30, pass.w, pass.h))
     }
 
     /// Somebody logged in at the login screen (the desktop is starting).
@@ -129,9 +150,10 @@ impl Lock {
         let k = self.kb_rect();
         let mut fy = (if portrait { h * 36 / 100 } else { ty + 9 * 9 + 90 }).min(k.y - fh - 90);
         let pass = |y: i32| Rect::new(w / 2 - fw / 2, y, fw, fh);
-        if self.login.is_some() {
-            // (the name above the passphrase, both under the time)
-            fy = fy.max(ty + 9 * 9 + 90 + fh + 30).min(k.y - fh - 90);
+        if let Some(lg) = &self.login {
+            // (the name above the passphrase, both under the time; setting up, the passphrase again under them, all over the keyboard)
+            let under = if lg.setup && !lg.done { fh + 30 } else { 0 };
+            fy = fy.max(ty + 9 * 9 + 90 + fh + 30).min(k.y - fh - 90 - under);
             return (Some(pass(fy - fh - 30)), pass(fy));
         }
         (None, pass(fy))
@@ -152,6 +174,9 @@ impl Lock {
         if let Some(lg) = self.login.as_mut().filter(|l| !l.done) {
             lg.name.clear();
             lg.on_name = true;
+            lg.on_again = false;
+            lg.again.iter_mut().for_each(|b| *b = 0);
+            lg.again.clear();
         }
         self.dirty = true;
     }
@@ -238,13 +263,19 @@ impl Lock {
         let _ = l.text(cx - 133, ty, 9, th.ink, Ink::Primary.alpha(&th), &time);
         let title = match &self.login {
             Some(lg) if lg.done => "Welcome",
+            Some(lg) if lg.setup => "Set up",
             Some(_) => "Log in",
             None => "Locked",
         };
-        ui::label_centred(&mut l, Rect::new(0, ty + 9 * 9 + 24, w, ui::measure(FaceId::Large, "Ag").1), FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
+        let title_h = ui::measure(FaceId::Large, "Ag").1;
+        ui::label_centred(&mut l, Rect::new(0, ty + 9 * 9 + 24, w, title_h), FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
+        if self.login.as_ref().is_some_and(|lg| lg.setup && !lg.done) {
+            let r = Rect::new(0, ty + 9 * 9 + 24 + title_h + 12, w, ui::measure(FaceId::Body, "Ag").1);
+            ui::label_centred(&mut l, r, FaceId::Body, th.ink, Ink::Dim.alpha(&th), "Make the first user of this phone");
+        }
         let (name_field, field) = self.fields();
-        let (fy, fh) = (field.y, field.h);
         let on_name = self.login.as_ref().is_some_and(|l| l.on_name && !l.done);
+        let on_again = self.login.as_ref().is_some_and(|l| l.on_again && !l.done);
         // the name: a control-coloured pill with the name in it, the accent round the one typed in
         if let (Some(nf), Some(lg)) = (name_field, self.login.as_ref()) {
             if on_name {
@@ -259,22 +290,30 @@ impl Lock {
             }
         }
         // the passphrase: a control-coloured pill, a dot for each character
-        if self.login.is_some() && !on_name {
-            let _ = l.fill_round(field.inflate(4), fh / 2 + 4, th.accent, 255);
-        }
-        let _ = l.fill_round(field, fh / 2, th.control, 255);
-        let n = self.text.len().min(22) as i32;
-        let step = 44;
-        let x0 = cx - (n * step) / 2 + step / 2;
-        for i in 0..n {
-            let d = Rect::new(x0 + i * step - 13, fy + fh / 2 - 13, 26, 26);
-            let _ = l.fill_round(d, 13, th.ink, Ink::Primary.alpha(&th));
-        }
-        if self.text.is_empty() {
-            ui::label_centred(&mut l, field, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), "Passphrase");
+        // the passphrase (and, setting up, the passphrase again): a control-coloured pill, a dot for each character
+        let again = self.again_field();
+        let empty = Vec::new();
+        let again_text = self.login.as_ref().map_or(&empty, |lg| &lg.again);
+        for (r, text, on, hint) in [(Some(field), &self.text, self.login.is_some() && !on_name && !on_again, "Passphrase"), (again, again_text, on_again, "Passphrase again")] {
+            let Some(r) = r else { continue };
+            if on {
+                let _ = l.fill_round(r.inflate(4), r.h / 2 + 4, th.accent, 255);
+            }
+            let _ = l.fill_round(r, r.h / 2, th.control, 255);
+            let n = text.len().min(22) as i32;
+            let step = 44;
+            let x0 = cx - (n * step) / 2 + step / 2;
+            for i in 0..n {
+                let d = Rect::new(x0 + i * step - 13, r.y + r.h / 2 - 13, 26, 26);
+                let _ = l.fill_round(d, 13, th.ink, Ink::Primary.alpha(&th));
+            }
+            if text.is_empty() {
+                ui::label_centred(&mut l, r, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), hint);
+            }
         }
         if !self.note.is_empty() {
-            ui::label_centred(&mut l, Rect::new(0, fy + fh + 30, w, ui::measure(FaceId::Body, "Ag").1), FaceId::Body, 0xFF9A90, 255, &self.note);
+            let below = again.unwrap_or(field).bottom();
+            ui::label_centred(&mut l, Rect::new(0, below + 30, w, ui::measure(FaceId::Body, "Ag").1), FaceId::Body, 0xFF9A90, 255, &self.note);
         }
         if let Some(b) = self.switch_rect() {
             let _ = l.fill_round(b, b.h / 2, th.control, 200);
@@ -394,8 +433,14 @@ impl Lock {
         match self.login.as_mut() {
             Some(lg) if lg.done => {}
             Some(lg) if lg.on_name => {
+                // (a user name is lower case)
                 if lg.name.len() < MAX_NAME {
-                    lg.name.push(c);
+                    lg.name.push(if lg.setup { c.to_ascii_lowercase() } else { c });
+                }
+            }
+            Some(lg) if lg.on_again => {
+                if lg.again.len() < MAX {
+                    lg.again.push(c);
                 }
             }
             _ => {
@@ -410,6 +455,12 @@ impl Lock {
         match self.login.as_mut() {
             Some(lg) if lg.on_name && !lg.done => {
                 lg.name.pop();
+            }
+            Some(lg) if lg.on_again && !lg.done => {
+                if let Some(b) = lg.again.last_mut() {
+                    *b = 0;
+                }
+                lg.again.pop();
             }
             _ => {
                 if let Some(b) = self.text.last_mut() {
@@ -430,6 +481,13 @@ impl Lock {
                     self.dirty = true;
                 }
             }
+            Some(lg) if lg.setup && !lg.on_again => {
+                if !self.text.is_empty() {
+                    lg.on_again = true;
+                    self.dirty = true;
+                }
+            }
+            Some(lg) if lg.setup => self.submit_setup(t, now),
             Some(_) => self.submit_login(t, now),
             None => self.submit(t, now),
         }
@@ -468,6 +526,66 @@ impl Lock {
                 }
             }
             Err(Verdict::Failed) => self.note = String::from("Cannot log in"),
+        }
+        self.dirty = true;
+    }
+
+    /// Setting up: the first user is made with the name and passphrase typed (the same twice), then logged in.
+    fn submit_setup(&mut self, t: &mut dyn Transport, now: u64) {
+        let Some(lg) = self.login.as_mut() else { return };
+        let problem = if !form::valid_name(&lg.name) {
+            Some((0, "Name: small letters, digits, - or _"))
+        } else if self.text.is_empty() {
+            Some((1, "Choose a passphrase"))
+        } else if self.text != lg.again {
+            Some((2, "The passphrases differ"))
+        } else {
+            None
+        };
+        if let Some((f, p)) = problem {
+            self.note = String::from(p);
+            lg.on_name = f == 0;
+            lg.on_again = f == 2;
+            if f == 2 {
+                // (both again, as on a phone)
+                lg.again.iter_mut().for_each(|b| *b = 0);
+                lg.again.clear();
+                lg.on_again = false;
+                self.clear_input();
+            }
+            self.dirty = true;
+            return;
+        }
+        let name = lg.name.clone();
+        self.note = String::from("Setting up...");
+        self.draw(t, now);
+        let made = self.conn.create_user(t, self.w, &name, &self.text);
+        let verdict = made.map(|_| self.conn.login(t, self.w, &name, &self.text));
+        self.clear_input();
+        let Some(lg) = self.login.as_mut() else { return };
+        lg.again.iter_mut().for_each(|b| *b = 0);
+        lg.again.clear();
+        lg.on_again = false;
+        self.note.clear();
+        match verdict {
+            Ok(Ok(())) => {
+                lg.done = true;
+                lg.setup = false;
+            }
+            // (made, but not logged in: the login screen, for that user)
+            Ok(Err(_)) => {
+                lg.setup = false;
+                lg.on_name = false;
+                self.note = String::from("Set up. Log in to go on");
+            }
+            Err(e) => {
+                lg.on_name = true;
+                self.note = String::from(match e {
+                    x if x == metallium_window::proto::E_EXIST => "That name is taken",
+                    x if x == metallium_window::proto::E_INVAL => "That name is not allowed",
+                    _ => "The user could not be made",
+                });
+            }
         }
         self.dirty = true;
     }
@@ -533,9 +651,19 @@ impl Lock {
             Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.login.as_ref().is_some_and(|l| !l.done) => {
                 // (a tap on a field of the login screen: type in it)
                 let (name, pass) = self.fields();
-                let to_name = if name.is_some_and(|r| r.contains(x, y)) { Some(true) } else if pass.contains(x, y) { Some(false) } else { None };
-                if let (Some(on), Some(lg)) = (to_name, self.login.as_mut()) {
-                    lg.on_name = on;
+                let again = self.again_field();
+                let to = if name.is_some_and(|r| r.contains(x, y)) {
+                    Some((true, false))
+                } else if pass.contains(x, y) {
+                    Some((false, false))
+                } else if again.is_some_and(|r| r.contains(x, y)) {
+                    Some((false, true))
+                } else {
+                    None
+                };
+                if let (Some((on_name, on_again)), Some(lg)) = (to, self.login.as_mut()) {
+                    lg.on_name = on_name;
+                    lg.on_again = on_again;
                     self.dirty = true;
                 }
             }

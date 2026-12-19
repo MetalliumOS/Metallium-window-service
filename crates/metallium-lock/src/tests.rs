@@ -15,6 +15,8 @@ struct Host {
     s: WindowService<HeapPages>,
     id: u32,
     tries: u32,
+    /// The accounts made (name, passphrase): they log in too.
+    made: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Transport for Host {
@@ -37,7 +39,8 @@ impl Transport for Host {
             let (nl, pl) = ((arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
             let mut got = vec![0u8; nl + pl];
             let read = self.s.pages().get(self.id).map_or(0, |p| ring::scratch_read(p, nl + pl, &mut got));
-            if read == nl + pl && &got[..nl] == b"phone" && &got[nl..] == PASS {
+            let known = (&got[..nl] == b"phone" && &got[nl..] == PASS) || self.made.iter().any(|(n, p)| n[..] == got[..nl] && p[..] == got[nl..]);
+            if read == nl + pl && known {
                 self.s.unlock();
                 return [0, 0, 0];
             }
@@ -54,6 +57,7 @@ impl Transport for Host {
             if &got[..nl] == b"phone" {
                 return [E_EXIST, 0, 0];
             }
+            self.made.push((got[..nl].to_vec(), got[nl..].to_vec()));
             let key: [u8; 16] = core::array::from_fn(|i| i as u8 + 1);
             return [0, u64::from_le_bytes(key[..8].try_into().unwrap()), u64::from_le_bytes(key[8..].try_into().unwrap())];
         }
@@ -74,7 +78,7 @@ fn host(id: u32) -> (Host, Lock) {
     assert_eq!(s.request(1, [word0(op::CREATE, 0, Kind::App as u64), 0, 0])[0], 0);
     assert!(s.connect(id, false));
     s.set_lockscreen(id, true);
-    let mut h = Host { s, id, tries: 0 };
+    let mut h = Host { s, id, tries: 0, made: Vec::new() };
     let l = Lock::start(&mut h).expect("the lock screen starts");
     (h, l)
 }
@@ -270,4 +274,44 @@ fn locking_closes_the_add_user_form_and_forgets_what_was_typed() {
     h.s.key(KEY_POWER, true, 0);
     l.step(&mut h, 10);
     assert!(l.is_locked() && !l.adding_user());
+}
+
+#[test]
+fn the_setup_screen_makes_the_first_user_from_a_name_and_the_passphrase_twice_and_logs_them_in() {
+    let (mut h, _) = host(9);
+    h.s.disconnect(9);
+    assert!(h.s.connect(9, false));
+    h.s.set_lockscreen(9, true);
+    let mut l = Lock::start_setup(&mut h, 0).expect("the setup screen starts");
+    l.step(&mut h, 0);
+    assert!(l.is_locked() && h.s.is_locked(), "it covers the screen");
+    assert!(l.again_field().is_some(), "the passphrase is asked for twice");
+    // a name with capitals is made lower case; passphrases that differ: said so, and both typed again
+    type_str(&mut h, &mut l, b"Anthony", 1000);
+    type_str(&mut h, &mut l, b"one passphrase", 1000);
+    type_str(&mut h, &mut l, b"another", 1000);
+    assert_eq!(l.note, "The passphrases differ");
+    assert!(h.made.is_empty() && l.text.is_empty() && l.login.as_ref().unwrap().again.is_empty(), "nothing made; what was typed is gone");
+    assert_eq!(l.login.as_ref().unwrap().name, b"anthony");
+    // the same twice: made, and logged in
+    type_str(&mut h, &mut l, b"one passphrase", 2000);
+    type_str(&mut h, &mut l, b"one passphrase", 2000);
+    assert_eq!(h.made, vec![(b"anthony".to_vec(), b"one passphrase".to_vec())]);
+    assert!(l.logged_in() && !h.s.is_locked(), "logged in");
+    assert!(l.text.is_empty() && l.login.as_ref().unwrap().again.is_empty(), "nothing typed is kept");
+    assert!(l.again_field().is_none());
+}
+
+#[test]
+fn the_setup_screen_wants_a_name_the_session_service_takes() {
+    let (mut h, _) = host(9);
+    h.s.disconnect(9);
+    assert!(h.s.connect(9, false));
+    h.s.set_lockscreen(9, true);
+    let mut l = Lock::start_setup(&mut h, 0).unwrap();
+    type_str(&mut h, &mut l, b"9lives", 1000);
+    type_str(&mut h, &mut l, b"pass", 1000);
+    type_str(&mut h, &mut l, b"pass", 1000);
+    assert!(l.note.starts_with("Name:") && h.made.is_empty() && !l.logged_in());
+    assert!(l.login.as_ref().unwrap().on_name, "back on the name");
 }

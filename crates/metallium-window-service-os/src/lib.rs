@@ -638,13 +638,17 @@ impl Os {
         [E_LOGIN, wait, 0]
     }
 
-    /// `CREATE_USER`: the Add user form's name and passphrase go to the session service, which makes the account if this task's session is an administrator's.
+    /// `CREATE_USER`: the Add user form's name and passphrase go to the session service, which makes the account if this task's session is an administrator's;
+    /// before anybody is logged in, the setup screen's, only while there is no account (the session service makes the first one for anyone: the administrator).
     fn create_user(&mut self, sender: u32, nl: usize, pl: usize) -> [u64; 3] {
         if !self.service.is_lockscreen(sender) {
             return [E_PERM, 0, 0];
         }
-        if self.cfg.sessions == 0 || !self.logged_in || nl == 0 || nl > 16 || pl == 0 || pl > 128 {
+        if self.cfg.sessions == 0 || nl == 0 || nl > 16 || pl == 0 || pl > 128 {
             return [E_INVAL, 0, 0];
+        }
+        if !self.logged_in && accounts(self.cfg.sessions) != 0 {
+            return [E_PERM, 0, 0];
         }
         let mut both = [0u8; 144];
         let got = self.service.pages().get(sender).map_or(0, |p| ring::scratch_read(p, nl + pl, &mut both[..nl + pl]));
@@ -1135,15 +1139,21 @@ fn session_call(sessions: u64, action: u64, name: &[u8], pass: &[u8]) -> [u64; 3
     [u64::MAX, 0, 0]
 }
 
-/// Whether the login screen can log somebody in here: a session service, a data volume that is open (a locked one needs its passphrase first: the greeter asks for it)
-/// and at least one account (the first is made by the greeter's welcome).
+/// How many accounts the session service has (0 if it cannot say).
+fn accounts(sessions: u64) -> u64 {
+    match call(sessions, [SS_STATUS, 0, 0]) {
+        (0, r) => r[0],
+        _ => 0,
+    }
+}
+
+/// Whether the login screen can log somebody in here: a session service and a data volume that is open (a locked one needs its passphrase first: the greeter
+/// asks for it). With no account yet, it is the setup screen, which makes the first.
 fn can_log_in(cfg: &Config) -> bool {
     if cfg.sessions == 0 {
         return false;
     }
-    let open = cfg.store == 0 || matches!(call(cfg.store, [LFS_STATUS, 0, 0]), (0, r) if r[0] == vol::PLAIN || r[0] == vol::UNLOCKED);
-    let accounts = matches!(call(cfg.sessions, [SS_STATUS, 0, 0]), (0, r) if r[0] > 0);
-    open && accounts
+    cfg.store == 0 || matches!(call(cfg.store, [LFS_STATUS, 0, 0]), (0, r) if r[0] == vol::PLAIN || r[0] == vol::UNLOCKED)
 }
 
 /// The window service started before anybody is logged in: the lock screen is the login screen. Once somebody has logged in, `session` (the screen task's) waits for
@@ -1174,12 +1184,15 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
         os.service.disconnect(LOCK_CLIENT);
         if os.service.connect(LOCK_CLIENT, false) {
             os.service.set_lockscreen(LOCK_CLIENT, true);
-            match metallium_lock::Lock::start_login(&mut InProc { os: &mut os }, now_ms()) {
+            // (no account yet: the setup screen, which makes the first and logs it in)
+            let setup = accounts(os.cfg.sessions) == 0;
+            let started = if setup { metallium_lock::Lock::start_setup(&mut InProc { os: &mut os }, now_ms()) } else { metallium_lock::Lock::start_login(&mut InProc { os: &mut os }, now_ms()) };
+            match started {
                 Ok(l) => os.lock = Some(l),
                 Err(e) => metallium_driver_rt::println!("[window-service] the login screen did not start: {}", e.0),
             }
+            metallium_driver_rt::println!("[window-service] the {} screen is up", if setup { "setup" } else { "login" });
         }
-        metallium_driver_rt::println!("[window-service] the login screen is up");
     }
     loop {
         let busy = os.step();

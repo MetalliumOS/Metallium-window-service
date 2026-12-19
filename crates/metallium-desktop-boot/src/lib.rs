@@ -15,8 +15,8 @@ pub fn metallium_desktop_run(display: u64, gpu: u64, input: u64, framebuffer: u6
 }
 
 /// The window service before anybody is logged in: its lock screen is the login screen (`docs/DESKTOP-INTERFACE.md`, *Logging in*). The screen task calls it instead
-/// of the greeter. It returns false at once, having started nothing, where it cannot log anybody in (no session service, a data volume that is locked or damaged,
-/// no account yet): the greeter does it then. Otherwise somebody logs in, `session` (the screen task's) waits for that session's program manager and returns
+/// of the greeter. With no account yet it is the setup screen, which makes the first user and logs them in. It returns false at once, having started nothing,
+/// where it cannot log anybody in (no session service, a data volume that is locked or damaged): the greeter does it then. Otherwise somebody logs in, `session` (the screen task's) waits for that session's program manager and returns
 /// `[display, manager, power, control]` as `metallium_desktop_run` takes them, and the service goes on as the desktop with the same screen: it does not return.
 pub fn metallium_desktop_login(gpu: u64, input: u64, framebuffer: u64, fb_handle: usize, store: u64, sessions: u64, session: fn() -> [u64; 4]) -> bool {
     metallium_driver_rt::auto_maps();
