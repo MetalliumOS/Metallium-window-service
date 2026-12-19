@@ -187,6 +187,14 @@ impl Windows {
     pub fn is_shown(&self, w: Window) -> bool {
         self.with(|c, _| c.is_shown(w))
     }
+    /// `w` has a text field being typed in, or not any more (the shell shows the keyboard while one is).
+    pub fn input(&self, w: Window, on: bool) -> Result<(), Error> {
+        self.with(|c, t| c.input(t, w, on))
+    }
+    /// The on-screen keyboard's key for the window typed into (shell only).
+    pub fn type_key(&self, code: u32, down: bool, mods: u32) -> Result<(), Error> {
+        self.with(|c, t| c.type_key(t, code, down, mods))
+    }
     /// The system's look (any client).
     pub fn theme(&self) -> Result<Theme, Error> {
         self.with(|c, t| c.theme(t))

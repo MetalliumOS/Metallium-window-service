@@ -115,12 +115,14 @@ pub struct Frame {
     size: (i32, i32),
     insets: (i32, i32),
     theme: Theme,
+    /// A text field drawn into this frame is being typed in (the app wants the keyboard).
+    input: bool,
 }
 
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false }
     }
 
     /// The system's look this frame is drawn in: for colours of shapes the toolkit has no call for (`ink`, `accent`, ...).
@@ -204,6 +206,43 @@ impl Frame {
         let _ = self.list.fill_round(r, self.theme.card_radius as i32, self.theme.card, 255);
     }
 
+    /// A text field in `r`: its text (or `hint`, dimmed, while it is empty) on a control's body; while it is being typed in, an accent edge and the cursor, and the
+    /// keyboard comes up for it. Longer text than fits scrolls so that the cursor stays in sight.
+    pub fn text_field(&mut self, r: Rect, field: &TextField, hint: &str) {
+        let t = self.theme;
+        let radius = (r.h / 3).min(t.card_radius as i32 + 8);
+        if field.focused {
+            self.input = true;
+            let _ = self.list.fill_round(r, radius, t.accent, 255);
+            let _ = self.list.fill_round(r.inflate(-3), radius - 3, t.control, 255);
+        } else {
+            let _ = self.list.fill_round(r, radius, t.control, 255);
+        }
+        let pad = (r.h / 3).max(12);
+        let inner = Rect::new(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h);
+        let face = FIELD_FACE;
+        let (_, th) = measure(face, "Ag");
+        let y = r.y + (r.h - th) / 2;
+        let _ = self.list.push_clip(inner);
+        if field.text.is_empty() {
+            let _ = self.list.label(inner.x, y, face, t.ink, Ink::Dim.alpha(&t), hint);
+        }
+        let before = measure(face, &field.text[..field.byte_at(field.cursor)]).0;
+        let shift = (before - inner.w + 8).max(0);
+        if !field.text.is_empty() {
+            let _ = self.list.label(inner.x - shift, y, face, t.ink, Ink::Primary.alpha(&t), &field.text);
+        }
+        if field.focused {
+            let _ = self.list.fill_round(Rect::new(inner.x - shift + before, r.y + r.h / 5, 4, r.h * 3 / 5), 2, t.accent, 255);
+        }
+        let _ = self.list.pop_clip();
+    }
+
+    /// Whether a text field drawn into this frame is being typed in.
+    pub fn wants_input(&self) -> bool {
+        self.input
+    }
+
     /// The drawing itself, for shapes the toolkit has no call for (in the [`theme`](Self::theme)'s colours).
     pub fn list(&mut self) -> &mut CommandList {
         &mut self.list
@@ -212,6 +251,196 @@ impl Frame {
     /// The finished drawing.
     pub fn into_list(self) -> CommandList {
         self.list
+    }
+}
+
+/// The face text fields are drawn in.
+pub const FIELD_FACE: FaceId = FaceId::Large;
+
+/// Keys as characters (Linux key codes, a US layout): what a hardware keyboard and the on-screen keyboard both send.
+pub mod keymap {
+    pub const ESC: u32 = 1;
+    pub const BACKSPACE: u32 = 14;
+    pub const ENTER: u32 = 28;
+    pub const SPACE: u32 = 57;
+    pub const HOME: u32 = 102;
+    pub const LEFT: u32 = 105;
+    pub const RIGHT: u32 = 106;
+    pub const END: u32 = 107;
+    pub const DELETE: u32 = 111;
+    /// The modifier bit of shift.
+    pub const SHIFT: u32 = 1;
+
+    /// (code, the character, with shift)
+    const KEYS: [(u32, char, char); 47] = [
+        (2, '1', '!'), (3, '2', '@'), (4, '3', '#'), (5, '4', '$'), (6, '5', '%'), (7, '6', '^'), (8, '7', '&'), (9, '8', '*'), (10, '9', '('), (11, '0', ')'),
+        (12, '-', '_'), (13, '=', '+'),
+        (16, 'q', 'Q'), (17, 'w', 'W'), (18, 'e', 'E'), (19, 'r', 'R'), (20, 't', 'T'), (21, 'y', 'Y'), (22, 'u', 'U'), (23, 'i', 'I'), (24, 'o', 'O'), (25, 'p', 'P'),
+        (26, '[', '{'), (27, ']', '}'),
+        (30, 'a', 'A'), (31, 's', 'S'), (32, 'd', 'D'), (33, 'f', 'F'), (34, 'g', 'G'), (35, 'h', 'H'), (36, 'j', 'J'), (37, 'k', 'K'), (38, 'l', 'L'),
+        (39, ';', ':'), (40, '\'', '"'), (41, '`', '~'), (43, '\\', '|'),
+        (44, 'z', 'Z'), (45, 'x', 'X'), (46, 'c', 'C'), (47, 'v', 'V'), (48, 'b', 'B'), (49, 'n', 'N'), (50, 'm', 'M'),
+        (51, ',', '<'), (52, '.', '>'), (53, '/', '?'),
+    ];
+
+    /// The character a key types (`mods` with [`SHIFT`] or not).
+    pub fn char_of(code: u32, mods: u32) -> Option<char> {
+        if code == SPACE {
+            return Some(' ');
+        }
+        KEYS.iter().find(|k| k.0 == code).map(|k| if mods & SHIFT != 0 { k.2 } else { k.1 })
+    }
+
+    /// The key (and its modifiers) that types `c`.
+    pub fn key_of(c: char) -> Option<(u32, u32)> {
+        if c == ' ' {
+            return Some((SPACE, 0));
+        }
+        KEYS.iter().find_map(|k| if k.1 == c { Some((k.0, 0)) } else if k.2 == c { Some((k.0, SHIFT)) } else { None })
+    }
+}
+
+/// What a key did to a [`TextField`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edit {
+    /// Not a key for the field (or it is not being typed in).
+    Ignored,
+    /// The text or the cursor changed: draw again.
+    Changed,
+    /// Enter: the app acts on the text (send, search, add).
+    Submit,
+    /// Escape or back: typing is over (the field let go; draw again, the keyboard goes).
+    Done,
+}
+
+/// One line of text the user types (a name, a search, a note). Draw it with [`Frame::text_field`]; give it the taps ([`TextField::tap`]) and the keys
+/// ([`TextField::key`]) of the view; while it is being typed in the keyboard shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextField {
+    text: String,
+    /// Where the cursor is (in characters).
+    cursor: usize,
+    focused: bool,
+    /// At most this many characters (0: no limit).
+    pub max: usize,
+}
+
+impl TextField {
+    pub fn new() -> TextField {
+        TextField::default()
+    }
+    /// A field that takes at most `max` characters.
+    pub fn with_max(max: usize) -> TextField {
+        TextField { max, ..TextField::default() }
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    /// New text, the cursor at its end.
+    pub fn set_text(&mut self, s: &str) {
+        self.text = String::from(s);
+        self.cursor = self.text.chars().count();
+    }
+    pub fn clear(&mut self) {
+        self.set_text("");
+    }
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+    /// Start typing in it (the keyboard comes up), the cursor at the end.
+    pub fn focus(&mut self) {
+        self.focused = true;
+        self.cursor = self.text.chars().count();
+    }
+    /// Stop typing in it (the keyboard goes, unless another field is typed in).
+    pub fn blur(&mut self) {
+        self.focused = false;
+    }
+
+    fn byte_at(&self, chars: usize) -> usize {
+        self.text.char_indices().nth(chars).map(|(b, _)| b).unwrap_or(self.text.len())
+    }
+
+    /// A tap at (x, y) of the view, the field being drawn at `r`: on it, typing starts there (the cursor goes to the nearest place between two characters); elsewhere,
+    /// typing stops. True: draw again.
+    pub fn tap(&mut self, r: Rect, x: i32, y: i32) -> bool {
+        if !r.contains(x, y) {
+            let was = self.focused;
+            self.focused = false;
+            return was;
+        }
+        let pad = (r.h / 3).max(12);
+        let inner_w = (r.w - 2 * pad).max(0);
+        let shift = if self.focused { (measure(FIELD_FACE, &self.text[..self.byte_at(self.cursor)]).0 - inner_w + 8).max(0) } else { 0 };
+        let want = x - (r.x + pad) + shift;
+        let n = self.text.chars().count();
+        let mut best = (0, i32::MAX);
+        for i in 0..=n {
+            let d = (measure(FIELD_FACE, &self.text[..self.byte_at(i)]).0 - want).abs();
+            if d < best.1 {
+                best = (i, d);
+            }
+        }
+        self.focused = true;
+        self.cursor = best.0;
+        true
+    }
+
+    /// A key (`code`, `down`, `mods` as `View::key` has them). Only keys going down while it is being typed in do anything.
+    pub fn key(&mut self, code: u32, down: bool, mods: u32) -> Edit {
+        use keymap::*;
+        if !down || !self.focused {
+            return Edit::Ignored;
+        }
+        let n = self.text.chars().count();
+        match code {
+            ESC => {
+                self.focused = false;
+                Edit::Done
+            }
+            ENTER => Edit::Submit,
+            BACKSPACE if self.cursor > 0 => {
+                let b = self.byte_at(self.cursor - 1);
+                self.text.remove(b);
+                self.cursor -= 1;
+                Edit::Changed
+            }
+            DELETE if self.cursor < n => {
+                let b = self.byte_at(self.cursor);
+                self.text.remove(b);
+                Edit::Changed
+            }
+            LEFT if self.cursor > 0 => {
+                self.cursor -= 1;
+                Edit::Changed
+            }
+            RIGHT if self.cursor < n => {
+                self.cursor += 1;
+                Edit::Changed
+            }
+            HOME => {
+                self.cursor = 0;
+                Edit::Changed
+            }
+            END => {
+                self.cursor = n;
+                Edit::Changed
+            }
+            BACKSPACE | DELETE | LEFT | RIGHT => Edit::Changed,
+            _ => match char_of(code, mods) {
+                Some(c) if self.max == 0 || n < self.max => {
+                    let b = self.byte_at(self.cursor);
+                    self.text.insert(b, c);
+                    self.cursor += 1;
+                    Edit::Changed
+                }
+                Some(_) => Edit::Changed,
+                None => Edit::Ignored,
+            },
+        }
     }
 }
 
@@ -362,6 +591,63 @@ mod tests {
         assert_eq!((s1, g1, sh1.alpha), (r, t.glass(MENU_RADIUS), panel_shadow().alpha));
         assert_eq!((ease_out(0), ease_out(1000)), (0, 1000));
         assert!(ease_out(500) > 500);
+    }
+
+    #[test]
+    fn a_text_field_types_edits_and_asks_for_the_keyboard_only_while_typed_in() {
+        use keymap::*;
+        let mut f = TextField::new();
+        let r = Rect::new(100, 300, 800, 120);
+        // keys do nothing until it is tapped
+        assert_eq!(f.key(30, true, 0), Edit::Ignored);
+        assert!(f.tap(r, 150, 350) && f.is_focused());
+        for (code, mods) in [(35, SHIFT), (18, 0), (38, 0), (38, 0), (24, 0)] {
+            assert_eq!(f.key(code, true, mods), Edit::Changed);
+            assert_eq!(f.key(code, false, mods), Edit::Ignored, "only a key going down types");
+        }
+        assert_eq!(f.text(), "Hello");
+        assert_eq!(f.key(SPACE, true, 0), Edit::Changed);
+        for c in "w0rld!".chars() {
+            let (code, mods) = keymap::key_of(c).unwrap();
+            assert_eq!(char_of(code, mods), Some(c));
+            f.key(code, true, mods);
+        }
+        assert_eq!(f.text(), "Hello w0rld!");
+        // the cursor moves; deleting and inserting happen where it is
+        f.key(HOME, true, 0);
+        f.key(DELETE, true, 0);
+        f.key(35, true, SHIFT);
+        f.key(RIGHT, true, 0);
+        f.key(BACKSPACE, true, 0);
+        f.key(18, true, 0);
+        assert_eq!((f.text(), f.cursor()), ("Hello w0rld!", 2));
+        f.key(END, true, 0);
+        assert_eq!(f.key(ENTER, true, 0), Edit::Submit);
+        // a tap places the cursor between two characters; a tap elsewhere ends typing, as Escape does
+        assert!(f.tap(r, r.x + r.h / 3, 350));
+        assert_eq!(f.cursor(), 0);
+        assert!(f.tap(r, 10, 10) && !f.is_focused());
+        assert!(!f.tap(r, 10, 10), "already not typed in: nothing to draw");
+        f.focus();
+        assert_eq!(f.key(ESC, true, 0), Edit::Done);
+        assert!(!f.is_focused());
+        // a limit
+        let mut g = TextField { max: 2, ..TextField::new() };
+        g.focus();
+        for _ in 0..4 {
+            g.key(30, true, 0);
+        }
+        assert_eq!(g.text(), "aa");
+        // the frame asks for the keyboard only while a field is typed in
+        let mut fr = Frame::new((1080, 2340), (0, 0), Theme::default());
+        fr.text_field(r, &g, "Name");
+        assert!(fr.wants_input());
+        g.blur();
+        let mut fr = Frame::new((1080, 2340), (0, 0), Theme::default());
+        fr.text_field(r, &g, "Name");
+        assert!(!fr.wants_input());
+        let l = fr.into_list();
+        assert!(l.open_clips() == 0, "the clip is closed");
     }
 
     #[test]

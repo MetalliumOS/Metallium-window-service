@@ -106,6 +106,12 @@ pub mod op {
     /// From the shell only: a new look. `arg` = which half, `w1`, `w2` its words (as `THEME`); half 1 puts the whole in use: app windows' glass follows at once, and every
     /// app window is sent a CONFIGURE (an app draws again with the new look).
     pub const SET_THEME: u8 = 29;
+    /// Any client, for one of its windows: `arg` bit 0 set, the window has a text field being typed in (it wants the keyboard); clear, not any more. The shell is told
+    /// whether the keyboard is wanted ([`Event::Input`]): only while that window shows and its program is in front (never in recents).
+    pub const INPUT: u8 = 30;
+    /// From the shell only (the on-screen keyboard): a key for the window that wants the keyboard, as a hardware key would be (`Event::Key`): `w1` the key code, `w2` bit 0
+    /// down, bits 8.. the modifiers. Refused (E_INVAL) while no window wants the keyboard.
+    pub const TYPE: u8 = 31;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 0 none; `w1` = the client's number.
@@ -148,6 +154,9 @@ pub enum Kind {
     /// A gesture area (shell clients only: the gesture bar's handle at the bottom, the back strips at the sides): a rectangle of its own above the apps and the overlays, shown only
     /// while an app is in front. A touch on it does not take the keys from the app.
     Gesture = 6,
+    /// The on-screen keyboard (shell clients only): a rectangle of its own above the apps and their menus, below the bars, shown only while an app is in front; no size until its
+    /// client gives it one. A touch on it does not take the keys from the app. While it shows, the app's bottom inset is at least the height it was created with.
+    Keyboard = 7,
 }
 
 impl Kind {
@@ -160,6 +169,7 @@ impl Kind {
             4 => Kind::Home,
             5 => Kind::Lock,
             6 => Kind::Gesture,
+            7 => Kind::Keyboard,
             _ => return None,
         })
     }
@@ -173,7 +183,7 @@ impl Kind {
             Kind::App => true,
             Kind::Lock => lockscreen,
             Kind::Wallpaper | Kind::Home => shell || launcher,
-            Kind::Popup | Kind::Gesture => shell,
+            Kind::Popup | Kind::Gesture | Kind::Keyboard => shell,
             // (the launcher's own drawer is an overlay)
             Kind::Overlay => shell || launcher,
         }
@@ -379,6 +389,7 @@ pub mod ev {
     pub const FOCUS: u32 = 4;
     pub const CLOSE: u32 = 5;
     pub const FRAME_DONE: u32 = 6;
+    pub const INPUT: u32 = 7;
 }
 
 /// Phases of a pointer or finger.
@@ -407,6 +418,8 @@ pub enum Event {
     Close { window: u8 },
     /// The frame committed with `COMMIT_FRAME` has been shown.
     FrameDone { window: u8 },
+    /// To the shell: whether an app wants the keyboard now (`op::INPUT`); not about a window of its own.
+    Input { on: bool },
 }
 
 impl Event {
@@ -447,6 +460,10 @@ impl Event {
                 w[0] = ev::FRAME_DONE;
                 w[1] = window as u32;
             }
+            Event::Input { on } => {
+                w[0] = ev::INPUT;
+                w[2] = on as u32;
+            }
         }
         w
     }
@@ -474,6 +491,7 @@ impl Event {
             ev::FOCUS => Event::Focus { window, gained: w[2] != 0 },
             ev::CLOSE => Event::Close { window },
             ev::FRAME_DONE => Event::FrameDone { window },
+            ev::INPUT => Event::Input { on: w[2] != 0 },
             _ => return None,
         })
     }
@@ -689,10 +707,11 @@ mod tests {
 
     #[test]
     fn kinds() {
-        for v in 0..=6 {
+        for v in 0..=7 {
             assert_eq!(Kind::from_u8(v).map(|k| k as u8), Some(v));
         }
-        assert_eq!(Kind::from_u8(7), None);
+        assert_eq!(Kind::from_u8(8), None);
+        assert!(Kind::Keyboard.allowed(true, false, false) && !Kind::Keyboard.allowed(false, true, true), "only a shell client has the keyboard");
         assert!(Kind::Gesture.allowed(true, false, false) && !Kind::Gesture.allowed(false, true, true), "only a shell client may have gesture areas");
         assert!(Kind::Home.allowed(false, true, false) && Kind::Overlay.allowed(false, true, false) && !Kind::Popup.allowed(false, true, false) && Kind::Overlay.allowed(true, false, false) && Kind::App.allowed(false, false, false));
         assert!(Kind::Lock.allowed(false, false, true) && !Kind::Lock.allowed(true, true, false), "only the lock screen may have the lock window");

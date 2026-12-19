@@ -21,6 +21,7 @@ use metallium_window_proto::*;
 
 #[cfg(feature = "os")]
 pub mod os;
+pub mod keyboard;
 pub mod ui;
 
 /// What a program needs from its system.
@@ -216,6 +217,16 @@ impl Connection {
     /// Back (shell clients only: the gesture bar): the app in front is asked to close its window (`op::BACK`).
     pub fn back(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
         check(t.call([word0(op::BACK, 0, 0), 0, 0])).map(|_| ())
+    }
+
+    /// `w` has a text field being typed in (or not any more): the shell shows the keyboard (see `op::INPUT`).
+    pub fn input(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
+        check(t.call([word0(op::INPUT, w.0, on as u64), 0, 0])).map(|_| ())
+    }
+
+    /// The on-screen keyboard's key for the window typed into (shell clients only; see `op::TYPE`).
+    pub fn type_key(&mut self, t: &mut dyn Transport, code: u32, down: bool, mods: u32) -> Result<(), Error> {
+        check(t.call([word0(op::TYPE, 0, 0), code as u64, down as u64 | (mods as u64) << 8])).map(|_| ())
     }
 
     /// The system's look (see `op::THEME`).

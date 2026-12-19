@@ -941,3 +941,50 @@ fn an_app_has_menus_over_its_own_window_only_and_they_go_with_it() {
     t.compose();
     assert_eq!(t.px(20, 110), 0xFF0000, "back with its app");
 }
+
+#[test]
+fn an_app_asks_for_the_keyboard_the_shell_types_into_it_and_the_app_makes_room() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.compose();
+    assert_eq!(t.create(1, 1, Kind::Keyboard, SW as u32, 60), E_PERM, "the keyboard is the shell's");
+    assert_eq!(t.create(3, 5, Kind::Keyboard, SW as u32, 60), 0);
+    t.compose();
+    t.events(1);
+    t.events(3);
+    let input = |t: &mut T| t.events(3).into_iter().filter_map(|e| if let Event::Input { on } = e { Some(on) } else { None }).last();
+    let bottom = |t: &mut T| t.events(1).into_iter().filter_map(|e| if let Event::Configure { window: 0, state, .. } = e { Some(app_insets(state).1) } else { None }).last();
+    // nobody types yet: no keys from the keyboard
+    assert_eq!(t.req(3, op::TYPE, 0, 0, 30, 1)[0], E_INVAL);
+    // the app's text field is being typed in: the shell is told, and its keys reach the app
+    assert_eq!(t.req(1, op::INPUT, 0, 1, 0, 0)[0], 0);
+    assert_eq!(input(&mut t), Some(true));
+    assert_eq!(t.req(1, op::TYPE, 0, 0, 30, 1)[0], E_PERM, "only the shell types");
+    assert_eq!(t.req(3, op::TYPE, 0, 0, 30, 1 | 1 << 8)[0], 0);
+    assert!(t.events(1).contains(&Event::Key { window: 0, code: 30, down: true, mods: 1 }));
+    // the keyboard comes up: the app's bottom inset grows to its height, and back when it goes
+    assert_eq!(t.req(3, op::SET_RECT, 5, 0, pos_word(0, SH - 60), size_word(SW as u32, 60))[0], 0);
+    t.compose();
+    assert_eq!(bottom(&mut t), Some(60));
+    // another app in front: the keyboard is not wanted, and shows nothing over it
+    t.create(2, 0, Kind::App, 0, 0);
+    t.compose();
+    assert_eq!(input(&mut t), Some(false));
+    assert_eq!(t.req(3, op::TYPE, 0, 0, 30, 1)[0], E_INVAL);
+    t.req(1, op::FOCUS, 0, 0, 0, 0);
+    t.compose();
+    assert_eq!(input(&mut t), Some(true), "back with the app that types");
+    // done typing; or the window goes
+    assert_eq!(t.req(1, op::INPUT, 0, 0, 0, 0)[0], 0);
+    assert_eq!(input(&mut t), Some(false));
+    t.req(3, op::SET_RECT, 5, 0, 0, 0);
+    t.compose();
+    assert_eq!(bottom(&mut t), Some(0));
+    t.req(1, op::INPUT, 0, 1, 0, 0);
+    assert_eq!(input(&mut t), Some(true));
+    t.s.disconnect(1);
+    assert_eq!(input(&mut t), Some(false));
+}

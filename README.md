@@ -31,6 +31,10 @@ The roles: the program manager tells the compositor which program is which (`MGR
 
 **Apps look like the system.** The look is the window service's, not the apps': a `Theme` (the glass, the ink and its strengths, the controls' and cards' colours, the pressed highlight, the corners), MetalliumOS's design by default. Any client reads it (`THEME`); only the shell changes it (`SET_THEME`), and then every app window is sent a CONFIGURE and draws again in the new look. The window service itself puts the theme's glass under every app window (pane 0; an app cannot change or clear it), so even an app that draws without the toolkit sits on the blurred wallpaper. `ui::Frame` draws in the theme it is given (`os::app` reads it from the window service), so no app carries the design's values in its code; apps keep what matters inside `Frame::safe`.
 
+**Typing.** An app draws its text fields with `ui::TextField` and `Frame::text_field`; while one is being typed in, `os::app` tells the window service (`INPUT`), which tells the shell (`Event::Input`). SystemUI's keyboard (`Kind::Keyboard`, the keys in `metallium_window::keyboard`) slides up; the app's bottom inset grows to its height, so the field stays in sight; each key reaches the app as a hardware key would (`TYPE`, `ui::keymap`). The keyboard shows only while that app is in front, never in recents; back while typing closes it.
+
+**Menus.** An app may have popup windows over its own app window only (`ui::Menu`, opened by a long press or by the app): they show only while that app is in front.
+
 Not done: app icons, a keyboard, pixel buffers for programs that draw their own pixels (games, video), an `ImageId` store (lists carry no images in version 1), animation of window changes.
 
 Run it: `make run-window DESKTOP=../Metallium-window-service` in Metallium-kernel (with `GREETER=../Metallium-greeter` and a build-time `METALLIUM_AUTOLOGIN` for a throwaway QEMU account).

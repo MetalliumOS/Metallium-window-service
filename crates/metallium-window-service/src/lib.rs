@@ -185,6 +185,9 @@ pub struct WindowService<P: Pages> {
     front: Option<Option<u32>>,
     /// What the shell's bars take at the screen's top and bottom while an app is in front (`op::SET_INSETS`).
     insets: (i32, i32),
+    /// The window with a text field being typed in (`op::INPUT`), and what the shell was last told about the keyboard.
+    input: Option<u32>,
+    input_told: bool,
     /// Recents' cards (`op::SHOW_APP`): a program (its task), where its app window shows, the corners, and how far its text has faded.
     cards: Vec<(u32, Rect, u8, u8)>,
     /// The system's look (`op::THEME`), and the first half of a new one the shell is sending (`op::SET_THEME`).
@@ -259,6 +262,8 @@ impl<P: Pages> WindowService<P> {
             dirty: true,
             front: None,
             insets: (0, 0),
+            input: None,
+            input_told: false,
             cards: Vec::new(),
             theme: Theme::default(),
             theme_half: None,
@@ -502,6 +507,18 @@ impl<P: Pages> WindowService<P> {
             self.apply_fades();
             return [0, 0, 0];
         }
+        if op == op::TYPE {
+            if !shell {
+                return [E_PERM, 0, 0];
+            }
+            let Some(target) = self.input_window() else { return [E_INVAL, 0, 0] };
+            let (code, down, mods) = (w[1] as u32, w[2] & 1 != 0, (w[2] >> 8) as u32);
+            if let Some(x) = self.wins.iter().find(|x| x.id == target) {
+                let (client, num) = (x.client, x.num);
+                self.push_event(client, Event::Key { window: num, code, down, mods });
+            }
+            return [0, 0, 0];
+        }
         if op == op::SET_INSETS {
             if !shell {
                 return [E_PERM, 0, 0];
@@ -550,7 +567,7 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             op::SET_RECT => {
-                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay | Kind::Home | Kind::Lock | Kind::Gesture) {
+                if !matches!(self.wins[wi].kind, Kind::Popup | Kind::Overlay | Kind::Home | Kind::Lock | Kind::Gesture | Kind::Keyboard) {
                     return [0, 0, 0]; // (apps and the wallpaper are placed by the service)
                 }
                 let (x, y) = split_pos(w[1]);
@@ -744,6 +761,16 @@ impl<P: Pages> WindowService<P> {
                 self.relayout();
                 [0, 0, 0]
             }
+            op::INPUT => {
+                let id = self.wins[wi].id;
+                if arg & 1 != 0 {
+                    self.input = Some(id);
+                } else if self.input == Some(id) {
+                    self.input = None;
+                }
+                self.relayout();
+                [0, 0, 0]
+            }
             _ => [E_NOSYS, 0, 0],
         }
     }
@@ -843,6 +870,15 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
+    /// The window keys of the on-screen keyboard go to: the one that wants it (`op::INPUT`), while it shows and is its program's in front (an app window or a menu over it),
+    /// and no recents are up.
+    fn input_window(&self) -> Option<u32> {
+        let id = self.input?;
+        let w = self.wins.iter().find(|w| w.id == id)?;
+        let top = self.top_app().and_then(|t| self.wins.iter().find(|x| x.id == t))?;
+        (self.cards.is_empty() && w.client == top.client && matches!(w.kind, Kind::App | Kind::Popup) && self.is_shown(w)).then_some(id)
+    }
+
     /// The app window shown: the one raised last of the program in front (of any program until the manager has said which is).
     fn top_app(&self) -> Option<u32> {
         let front = self.front;
@@ -892,6 +928,7 @@ impl<P: Pages> WindowService<P> {
             // the home screen is under the apps: it is there while no app is; the gesture areas only while one is
             Kind::Home => top.is_none() && !recents,
             Kind::Gesture => top.is_some() || recents,
+            Kind::Keyboard => top.is_some() && !recents,
             _ => true,
         }
     }
@@ -906,6 +943,9 @@ impl<P: Pages> WindowService<P> {
     }
 
     fn remove_window(&mut self, id: u32) {
+        if self.input == Some(id) {
+            self.input = None;
+        }
         if let Some(i) = self.wins.iter().position(|w| w.id == id) {
             let w = self.wins.remove(i);
             if let Some((id, _, _)) = w.scene.pic {
@@ -938,6 +978,15 @@ impl<P: Pages> WindowService<P> {
         let top = self.top_app();
         let focus = self.focus;
         let mut tell: Vec<(u32, Event)> = Vec::new();
+        // (while the keyboard shows, an app's bottom inset is at least its height: what it types into stays in sight)
+        let kb = self
+            .wins
+            .iter()
+            .filter(|w| w.kind == Kind::Keyboard && w.asked.is_some_and(|a| !a.intersect(&screen).is_empty()) && self.is_shown(w))
+            .map(|w| w.want.1.min(sh * 2 / 3))
+            .max()
+            .unwrap_or(0);
+        let app_insets = (self.insets.0, self.insets.1.max(kb));
         for i in 0..self.wins.len() {
             let shown = self.is_shown(&self.wins[i]);
             let w = &self.wins[i];
@@ -950,8 +999,8 @@ impl<P: Pages> WindowService<P> {
                     let (dw, dh) = (dw.min(sw), dh.min(sh));
                     w.asked.unwrap_or(Rect::new((sw - dw) / 2, (sh - dh) / 2, dw, dh)).intersect(&screen)
                 }
-                // (the lock window has no size until its client gives it one: it is then not in the way)
-                Kind::Lock => w.asked.unwrap_or_default().intersect(&screen),
+                // (the lock window and the keyboard have no size until their client gives them one: they are then not in the way)
+                Kind::Lock | Kind::Keyboard => w.asked.unwrap_or_default().intersect(&screen),
                 Kind::Overlay | Kind::Home | Kind::Gesture => {
                     let (dw, dh) = (if w.want.0 > 0 { w.want.0 } else { sw }, if w.want.1 > 0 { w.want.1 } else { sh / 24 });
                     w.asked.unwrap_or(Rect::new(0, 0, dw.min(sw), dh.min(sh))).intersect(&screen)
@@ -960,7 +1009,7 @@ impl<P: Pages> WindowService<P> {
             let focused = focus == Some(w.id);
             let mut state = shown as u32 | (focused as u32) << 1;
             if w.kind == Kind::App {
-                state = with_insets(state, self.insets.0 as u32, self.insets.1 as u32);
+                state = with_insets(state, app_insets.0 as u32, app_insets.1 as u32);
             }
             // an app window has the system's glass under all of it (the wallpaper blurred, as under the app drawer), whatever the app draws
             let sys_glass = (w.kind == Kind::App).then(|| (Rect::new(0, 0, rect.w, rect.h), self.theme.glass(0)));
@@ -987,6 +1036,14 @@ impl<P: Pages> WindowService<P> {
             }
             let _ = (id, top);
         }
+        // the shell hears whether the keyboard is wanted
+        let want = self.input_window().is_some();
+        if want != self.input_told {
+            self.input_told = want;
+            for c in self.clients.iter().filter(|c| c.shell).map(|c| c.id).collect::<Vec<_>>() {
+                tell.push((c, Event::Input { on: want }));
+            }
+        }
         for (c, e) in tell {
             self.push_event(c, e);
         }
@@ -1001,9 +1058,10 @@ impl<P: Pages> WindowService<P> {
             Kind::Home => 1,
             Kind::App => 2,
             Kind::Popup => 3,
-            Kind::Overlay => 4,
-            Kind::Gesture => 5,
-            Kind::Lock => 6,
+            Kind::Keyboard => 4,
+            Kind::Overlay => 5,
+            Kind::Gesture => 6,
+            Kind::Lock => 7,
         };
         v.sort_by_key(|&i| (rank(self.wins[i].kind), self.wins[i].stamp));
         v

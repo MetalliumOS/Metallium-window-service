@@ -20,6 +20,10 @@
 //! ([`AppWindow::show_menu`], for a "more" button). The menu ([`ui::Menu`]) is the system's: glass in the system's look, growing out of the finger and fading in, shrinking
 //! and fading back out when it closes. A tap on an item closes it and tells the view ([`View::menu_chosen`]); a tap anywhere else, back, or Escape closes it and does
 //! nothing else (that tap does not reach the view).
+//!
+//! Text: a view draws its [`ui::TextField`]s with [`Frame::text_field`] and gives them its taps and keys. While one is being typed in, the system's keyboard is up
+//! (the window service is told after each drawing), the window's bottom inset grows to the keyboard's height ([`Frame::safe`] is above it), and the keyboard's keys
+//! come as [`View::key`], as a hardware keyboard's do. Back while typing ends the typing (the view gets Escape) instead of leaving.
 use super::{connect, Windows};
 use crate::ui::{self, Frame, Menu, Theme};
 use crate::Window;
@@ -122,6 +126,8 @@ struct State<V: View> {
     hold: Option<(u8, i32, i32, u64)>,
     /// A finger whose touches the view no longer gets (it opened a menu, or closed one).
     swallow: Option<u8>,
+    /// A text field of the view is being typed in (as last drawn, and as the window service was told).
+    input: bool,
 }
 
 async fn run<V: View>(h: AppWindow, title: String, view: V) {
@@ -141,7 +147,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let wait = if s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
@@ -187,7 +193,13 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.h.dirty.set(false);
             let mut frame = Frame::new(size, s.win.insets(s.w), s.theme);
             s.view.draw(&mut frame);
+            // (the keyboard is up while a text field drawn is being typed in)
+            let input = frame.wants_input();
             let _ = s.win.draw(s.w, &frame.into_list(), false);
+            if input != s.input {
+                s.input = input;
+                let _ = s.win.input(s.w, input);
+            }
         }
     }
 }
@@ -243,6 +255,13 @@ impl<V: View> State<V> {
             Event::Close { window } if window == w.0 || Some(window) == menu_win => {
                 if self.menu.as_ref().is_some_and(|m| m.closing.is_none()) {
                     self.close_menu();
+                } else if self.input {
+                    // (back while typing: typing is over (the field hears Escape), the keyboard goes; the app stays)
+                    let a = self.view.key(ui::keymap::ESC, true, 0);
+                    let b = self.view.key(ui::keymap::ESC, false, 0);
+                    if a || b {
+                        h.dirty.set(true);
+                    }
                 } else if self.view.back() {
                     h.dirty.set(true);
                 } else {
