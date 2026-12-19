@@ -15,21 +15,27 @@
 //! drawn when the window first shows, when its size changes, after a touch or a key the view says changed it, and when the app asks ([`AppWindow::invalidate`]), and never while
 //! it is hidden. Back (the gesture bar's edge swipe) goes to [`View::back`] first: a view that has somewhere to go back to inside the app returns true; otherwise the app leaves the
 //! screen (`move_to_background`) and the home screen, or the app before, shows.
+//!
+//! Context menus: a finger held still on the window for half a second asks the view for one ([`View::context_menu`]); the app can also open one itself
+//! ([`AppWindow::show_menu`], for a "more" button). The menu ([`ui::Menu`]) is the system's: glass in the system's look, growing out of the finger and fading in, shrinking
+//! and fading back out when it closes. A tap on an item closes it and tells the view ([`View::menu_chosen`]); a tap anywhere else, back, or Escape closes it and does
+//! nothing else (that tap does not reach the view).
 use super::{connect, Windows};
+use crate::ui::{self, Frame, Menu, Theme};
 use crate::Window;
 use alloc::rc::Rc;
 use alloc::string::String;
-use core::cell::Cell;
-use crate::ui::Frame;
+use core::cell::{Cell, RefCell};
+use metallium_draw::Rect;
 use metallium_programs::app::AppContext;
-use metallium_programs::async_rt;
+use metallium_programs::{async_rt, ticks};
 use metallium_window_proto::{Event, Kind, Phase};
 
 /// What an app shows in its main window.
 pub trait View {
     /// Draw everything into `frame` (it is empty, over the window's glass; coordinates are the window's own).
     fn draw(&mut self, frame: &mut Frame);
-    /// A finger (or the mouse, `id` 0) in the window's own coordinates. True: the view changed, draw it again.
+    /// A finger (or the mouse, `id` 0) in the window's own coordinates. True: the view changed, draw it again. A finger held for a context menu ends with `Phase::Cancel`.
     fn pointer(&mut self, _id: u8, _phase: Phase, _x: i32, _y: i32) -> bool {
         false
     }
@@ -41,6 +47,14 @@ pub trait View {
     fn back(&mut self) -> bool {
         false
     }
+    /// A finger held still at (x, y): the menu for what is there, if it has one.
+    fn context_menu(&mut self, _x: i32, _y: i32) -> Option<Menu> {
+        None
+    }
+    /// Item `item` of the menu `tag` was chosen. True: draw again.
+    fn menu_chosen(&mut self, _tag: u32, _item: usize) -> bool {
+        false
+    }
 }
 
 /// The app's handle on its main window (cheap to clone, for the ability's callbacks).
@@ -48,6 +62,7 @@ pub trait View {
 pub struct AppWindow {
     dirty: Rc<Cell<bool>>,
     shown: Rc<Cell<bool>>,
+    menu: Rc<RefCell<Option<((i32, i32), Menu)>>>,
 }
 
 impl AppWindow {
@@ -59,19 +74,57 @@ impl AppWindow {
     pub fn is_shown(&self) -> bool {
         self.shown.get()
     }
+    /// Open `menu` as if a finger were held at `at` (window coordinates; a "more" button's middle, say). One menu at a time: another one open is closed.
+    pub fn show_menu(&self, at: (i32, i32), menu: Menu) {
+        *self.menu.borrow_mut() = Some((at, menu));
+    }
 }
 
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
     handle
 }
 
-async fn run<V: View>(h: AppWindow, title: String, mut view: V) {
+/// How long a finger is held still for a context menu, how far it may wander meanwhile, and how long a menu takes to open and to close (ticks of 10 ms).
+const HOLD_TICKS: u64 = 50;
+const HOLD_SLOP: i32 = 24;
+const OPEN_TICKS: u64 = 24;
+const CLOSE_TICKS: u64 = 18;
+
+/// An open (or opening, or closing) menu.
+struct OpenMenu {
+    menu: Menu,
+    win: Window,
+    /// Where it is when open (the screen's coordinates, which are the app window's) and the finger it grows out of.
+    r: Rect,
+    at: (i32, i32),
+    /// When it started opening, or closing (and how far open it was then).
+    t0: u64,
+    closing: Option<i32>,
+    pressed: Option<usize>,
+    /// The last step drawn (of 1000; -1: none yet).
+    drawn: i32,
+}
+
+struct State<V: View> {
+    h: AppWindow,
+    view: V,
+    win: Windows,
+    w: Window,
+    theme: Theme,
+    menu: Option<OpenMenu>,
+    /// A finger down on the window that may become a long press: its id, where, since when.
+    hold: Option<(u8, i32, i32, u64)>,
+    /// A finger whose touches the view no longer gets (it opened a menu, or closed one).
+    swallow: Option<u8>,
+}
+
+async fn run<V: View>(h: AppWindow, title: String, view: V) {
     let win: Windows = loop {
         match connect() {
             Some(w) => break w,
@@ -87,59 +140,224 @@ async fn run<V: View>(h: AppWindow, title: String, mut view: V) {
     let _ = win.set_title(w, &title);
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
-    let mut theme = win.theme().unwrap_or_default();
+    let theme = win.theme().unwrap_or_default();
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None };
     loop {
-        if let Ok(e) = async_rt::timeout(10, win.next_event()).await {
+        // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
+        let wait = if s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
+        if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
             let mut configured = matches!(e, Event::Configure { .. });
-            handle(&h, &mut view, w, e);
-            while let Some(e) = win.poll_event() {
+            s.handle(e);
+            while let Some(e) = s.win.poll_event() {
                 configured |= matches!(e, Event::Configure { .. });
-                handle(&h, &mut view, w, e);
+                s.handle(e);
             }
             if configured {
-                if let Ok(t) = win.theme() {
-                    if t != theme {
-                        theme = t;
-                        h.dirty.set(true);
+                if let Ok(t) = s.win.theme() {
+                    if t != s.theme {
+                        s.theme = t;
+                        s.h.dirty.set(true);
+                        if let Some(m) = s.menu.as_mut() {
+                            m.drawn = -1;
+                        }
                     }
                 }
             }
         }
-        let shown = win.is_shown(w);
-        if shown && !h.shown.get() {
-            h.dirty.set(true); // (it was hidden: what it shows may be old)
+        let shown = s.win.is_shown(s.w);
+        if shown && !s.h.shown.get() {
+            s.h.dirty.set(true); // (it was hidden: what it shows may be old)
         }
-        h.shown.set(shown);
-        let size = win.size(w);
-        if shown && h.dirty.get() && size.0 > 0 && size.1 > 0 {
-            h.dirty.set(false);
-            let mut frame = Frame::new(size, win.insets(w), theme);
-            view.draw(&mut frame);
-            let _ = win.draw(w, &frame.into_list(), false);
+        if !shown {
+            // (the app left the screen: its menu goes at once, a held finger is forgotten)
+            s.drop_menu();
+            s.hold = None;
+        }
+        s.h.shown.set(shown);
+        s.long_press();
+        let asked = s.h.menu.borrow_mut().take();
+        if let Some((at, m)) = asked {
+            if shown {
+                s.open_menu(at, m);
+            }
+        }
+        s.step_menu();
+        let size = s.win.size(s.w);
+        if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 {
+            s.h.dirty.set(false);
+            let mut frame = Frame::new(size, s.win.insets(s.w), s.theme);
+            s.view.draw(&mut frame);
+            let _ = s.win.draw(s.w, &frame.into_list(), false);
         }
     }
 }
 
-fn handle<V: View>(h: &AppWindow, view: &mut V, w: Window, e: Event) {
-    match e {
-        Event::Configure { window, .. } if window == w.0 => h.dirty.set(true),
-        Event::Pointer { window, id, phase, x, y } if window == w.0 => {
-            if view.pointer(id, phase, x, y) {
-                h.dirty.set(true);
+impl<V: View> State<V> {
+    fn handle(&mut self, e: Event) {
+        let (h, w) = (self.h.clone(), self.w);
+        let menu_win = self.menu.as_ref().map(|m| m.win.0);
+        match e {
+            Event::Configure { window, .. } if window == w.0 => h.dirty.set(true),
+            Event::Pointer { window, id, phase, x, y } if Some(window) == menu_win => self.menu_pointer(id, phase, x, y),
+            Event::Pointer { window, id, phase, x, y } if window == w.0 => {
+                if self.swallow == Some(id) {
+                    if matches!(phase, Phase::Up | Phase::Cancel) {
+                        self.swallow = None;
+                    }
+                    return;
+                }
+                if phase == Phase::Down && self.menu.as_ref().is_some_and(|m| m.closing.is_none()) {
+                    // (a touch outside the menu closes it, and only that)
+                    self.close_menu();
+                    self.swallow = Some(id);
+                    return;
+                }
+                match phase {
+                    Phase::Down => self.hold = Some((id, x, y, ticks())),
+                    Phase::Move => {
+                        if self.hold.is_some_and(|(i, hx, hy, _)| i == id && ((x - hx).abs() > HOLD_SLOP || (y - hy).abs() > HOLD_SLOP)) {
+                            self.hold = None;
+                        }
+                    }
+                    _ => {
+                        if self.hold.is_some_and(|hd| hd.0 == id) {
+                            self.hold = None;
+                        }
+                    }
+                }
+                if self.view.pointer(id, phase, x, y) {
+                    h.dirty.set(true);
+                }
+            }
+            Event::Key { window, code, down, .. } if (window == w.0 || Some(window) == menu_win) && self.menu.is_some() => {
+                // (Escape closes a menu; while one is open, keys are its)
+                if code == 1 && down {
+                    self.close_menu();
+                }
+            }
+            Event::Key { window, code, down, mods } if window == w.0 => {
+                if self.view.key(code, down, mods) {
+                    h.dirty.set(true);
+                }
+            }
+            Event::Close { window } if window == w.0 || Some(window) == menu_win => {
+                if self.menu.as_ref().is_some_and(|m| m.closing.is_none()) {
+                    self.close_menu();
+                } else if self.view.back() {
+                    h.dirty.set(true);
+                } else {
+                    let _ = metallium_programs::apps::move_to_background();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A finger held still long enough: the view's menu for that place.
+    fn long_press(&mut self) {
+        let Some((id, x, y, t0)) = self.hold else { return };
+        if ticks().saturating_sub(t0) < HOLD_TICKS {
+            return;
+        }
+        self.hold = None;
+        if let Some(m) = self.view.context_menu(x, y) {
+            // (the view's touch ends here: the finger is the menu's)
+            if self.view.pointer(id, Phase::Cancel, x, y) {
+                self.h.dirty.set(true);
+            }
+            self.swallow = Some(id);
+            self.open_menu((x, y), m);
+        }
+    }
+
+    fn open_menu(&mut self, at: (i32, i32), menu: Menu) {
+        self.drop_menu();
+        if menu.is_empty() {
+            return;
+        }
+        let size = self.win.size(self.w);
+        let r = ui::menu_rect((size.0 as i32, size.1 as i32), {
+            let i = self.win.insets(self.w);
+            (i.0 as i32, i.1 as i32)
+        }, at, &menu);
+        let Ok(win) = self.win.create(Kind::Popup, (r.w as u32, r.h as u32), Some(self.w)) else { return };
+        self.menu = Some(OpenMenu { menu, win, r, at, t0: ticks(), closing: None, pressed: None, drawn: -1 });
+        // (its first step is given whole before it has a place, so that it never shows half set up)
+        self.step_menu();
+        let _ = self.win.set_rect(win, r.x, r.y, r.w as u32, r.h as u32);
+    }
+
+    /// Start closing the menu (from as far open as it is).
+    fn close_menu(&mut self) {
+        if let Some(m) = self.menu.as_mut() {
+            if m.closing.is_none() {
+                m.closing = Some(m.drawn.max(0));
+                m.t0 = ticks();
             }
         }
-        Event::Key { window, code, down, mods } if window == w.0 => {
-            if view.key(code, down, mods) {
-                h.dirty.set(true);
+    }
+
+    /// The menu gone at once.
+    fn drop_menu(&mut self) {
+        if let Some(m) = self.menu.take() {
+            self.win.destroy(m.win);
+        }
+    }
+
+    fn menu_pointer(&mut self, _id: u8, phase: Phase, x: i32, y: i32) {
+        let Some(m) = self.menu.as_mut() else { return };
+        if m.closing.is_some() {
+            return;
+        }
+        let at = ui::menu_item_at((m.r.w, m.r.h), &m.menu, x, y).filter(|&i| m.menu.enabled(i));
+        match phase {
+            Phase::Down | Phase::Move => {
+                if m.pressed != at {
+                    m.pressed = at;
+                    m.drawn = -1;
+                }
+            }
+            Phase::Up => {
+                let (tag, chosen) = (m.menu.tag, at.filter(|&i| m.pressed == Some(i)));
+                self.close_menu();
+                if let Some(i) = chosen {
+                    // (told at once: the app answers while its menu fades)
+                    if self.view.menu_chosen(tag, i) {
+                        self.h.dirty.set(true);
+                    }
+                }
+            }
+            _ => {
+                m.pressed = None;
+                m.drawn = -1;
             }
         }
-        Event::Close { window } if window == w.0 => {
-            if view.back() {
-                h.dirty.set(true);
-            } else {
-                let _ = metallium_programs::apps::move_to_background();
+    }
+
+    /// The menu's next step: its place, glass, shadow and picture for how far open it is now.
+    fn step_menu(&mut self) {
+        let Some(m) = self.menu.as_mut() else { return };
+        let dt = ticks().saturating_sub(m.t0);
+        let t = match m.closing {
+            None => ui::ease_out((dt * 1000 / OPEN_TICKS).min(1000) as i32),
+            Some(from) => {
+                let k = (dt * 1000 / CLOSE_TICKS).min(1000) as i32;
+                if k >= 1000 {
+                    self.drop_menu();
+                    return;
+                }
+                from * (1000 - ui::ease_out(k)) / 1000
             }
+        };
+        if t == m.drawn {
+            return;
         }
-        _ => {}
+        m.drawn = t;
+        let (s, g, sh) = ui::menu_step(&self.theme, m.r, m.at, t);
+        let _ = self.win.set_glass(m.win, 0, (0, 0, m.r.w, m.r.h), g);
+        let _ = self.win.set_shadow(m.win, 0, Some(sh));
+        let shown = (255 * t / 1000) as u32;
+        let _ = self.win.draw(m.win, &ui::menu_list(&self.theme, (m.r.w, m.r.h), &m.menu, m.pressed, shown), false);
+        let _ = self.win.set_scale(m.win, if t >= 1000 { None } else { Some((s.x, s.y, s.w as u32, s.h as u32)) });
     }
 }

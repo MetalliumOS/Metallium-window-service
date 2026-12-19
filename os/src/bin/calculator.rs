@@ -11,7 +11,7 @@ use metallium_programs::app::*;
 use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{self, Frame, Ink, Tone};
+use metallium_window::ui::{self, Frame, Ink, Menu, Tone};
 
 /// The most digits a number may have.
 const MAX_DIGITS: usize = 15;
@@ -405,6 +405,21 @@ impl View for CalcView {
             Phase::Cancel => self.pressed.take().is_some(),
             _ => false,
         }
+    }
+
+    /// A finger held on the expression (not on a key): what can be done to it.
+    fn context_menu(&mut self, x: i32, y: i32) -> Option<Menu> {
+        if self.key_at(x, y).is_some() || self.keys.first().is_some_and(|(r, _)| y >= r.y) {
+            return None;
+        }
+        let typed = !self.calc.toks.is_empty();
+        Some(Menu::new(0).item_if("Clear all", typed || self.calc.error).item_if("Delete last", typed && !self.calc.done).item_if("Change sign", typed))
+    }
+
+    fn menu_chosen(&mut self, _tag: u32, item: usize) -> bool {
+        let k = [K::Clear, K::Del, K::Sign][item.min(2)];
+        self.calc.press(k);
+        true
     }
 
     fn key(&mut self, code: u32, down: bool, mods: u32) -> bool {

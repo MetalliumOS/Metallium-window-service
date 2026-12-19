@@ -916,3 +916,28 @@ fn the_system_look_is_the_window_services_and_the_shell_changes_it_for_every_app
     assert_eq!(t.s.wins.iter().find(|w| w.kind == Kind::App).and_then(|w| w.glass[0]).map(|g| g.1.tint), Some(0x200810), "its glass follows at once");
     assert_eq!(t.req(3, op::SET_THEME, 0, 1, w[2], w[3])[0], E_INVAL, "a second half without a first");
 }
+
+#[test]
+fn an_app_has_menus_over_its_own_window_only_and_they_go_with_it() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x00FF00));
+    // (no popup of its own: none without a parent, none over a window that is not an app window)
+    assert_eq!(t.create(1, 1, Kind::Popup, 40, 20), E_PERM);
+    assert_eq!(t.req(1, op::CREATE, 1, Kind::Popup as u64, size_word(40, 20), 1)[0], 0, "a menu over its own app window");
+    assert_eq!(t.req(1, op::CREATE, 2, Kind::Popup as u64, size_word(40, 20), 2)[0], E_PERM, "not over its menu");
+    assert_eq!(t.req(1, op::SET_RECT, 1, 0, pos_word(10, 100), size_word(40, 20))[0], 0);
+    t.draw(1, 1, &list_fill(40, 20, 0xFF0000));
+    t.compose();
+    assert_eq!(t.px(20, 110), 0xFF0000, "the menu shows over its app");
+    // another app in front: the menu goes with its app
+    t.create(2, 0, Kind::App, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x0000FF));
+    t.compose();
+    assert_eq!(t.px(20, 110), 0x0000FF, "not over another app");
+    t.req(1, op::FOCUS, 0, 0, 0, 0);
+    t.compose();
+    assert_eq!(t.px(20, 110), 0xFF0000, "back with its app");
+}

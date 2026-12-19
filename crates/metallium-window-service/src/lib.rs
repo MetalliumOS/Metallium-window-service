@@ -750,7 +750,14 @@ impl<P: Pages> WindowService<P> {
 
     fn create(&mut self, client: u32, (shell, launcher, lock): (bool, bool, bool), num: u8, arg: u64, w1: u64, w2: u64) -> [u64; 3] {
         let Some(kind) = Kind::from_u8(arg as u8) else { return [E_INVAL, 0, 0] };
-        if !kind.allowed(shell, launcher, lock) {
+        let parent = match w2 {
+            0 => None,
+            p if (p - 1) < MAX_WINDOWS as u64 && self.wins.iter().any(|x| x.client == client && x.num == (p - 1) as u8) => Some((p - 1) as u8),
+            _ => return [E_INVAL, 0, 0],
+        };
+        // (an app's own popup (a menu): only over its own app window, so it shows only while that app is in front and never in recents)
+        let app_popup = kind == Kind::Popup && parent.is_some_and(|p| self.wins.iter().any(|x| x.client == client && x.num == p && x.kind == Kind::App));
+        if !kind.allowed(shell, launcher, lock) && !app_popup {
             return [E_PERM, 0, 0];
         }
         if self.wins.iter().any(|x| x.client == client && x.num == num) {
@@ -759,11 +766,6 @@ impl<P: Pages> WindowService<P> {
         if self.wins.len() >= MAX_WINDOWS_TOTAL {
             return [E_NOSPC, 0, 0];
         }
-        let parent = match w2 {
-            0 => None,
-            p if (p - 1) < MAX_WINDOWS as u64 && self.wins.iter().any(|x| x.client == client && x.num == (p - 1) as u8) => Some((p - 1) as u8),
-            _ => return [E_INVAL, 0, 0],
-        };
         let (ww, hh) = split_size(w1);
         self.stamp += 1;
         let id = self.next_id;

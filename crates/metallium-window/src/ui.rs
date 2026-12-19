@@ -8,7 +8,9 @@
 use metallium_draw::{CommandList, FaceId, Measure, Rect};
 use metallium_draw_soft::SoftMeasure;
 pub use metallium_window_proto::Theme;
-use metallium_window_proto::ShadowSpec;
+use metallium_window_proto::{GlassSpec, ShadowSpec};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// The shadow under a panel that floats (a folder, a menu): light from the top left.
 pub fn panel_shadow() -> ShadowSpec {
@@ -213,6 +215,104 @@ impl Frame {
     }
 }
 
+/// A context menu: a short list of actions on a glass panel over the app's window, opened by a long press ([`crate::os::app`]'s `View::context_menu`) or by the app
+/// (`AppWindow::show_menu`). It grows out of the finger and fades in, and shrinks and fades back when it closes, as the home screen's menus do; the app hears which item
+/// was chosen (`View::menu_chosen`) with the menu's `tag`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menu {
+    /// The app's name for this menu (which one it was, when an item is chosen).
+    pub tag: u32,
+    items: Vec<(String, bool)>,
+}
+
+impl Menu {
+    pub fn new(tag: u32) -> Menu {
+        Menu { tag, items: Vec::new() }
+    }
+    /// An item that can be chosen.
+    pub fn item(self, label: &str) -> Menu {
+        self.item_if(label, true)
+    }
+    /// An item that can be chosen only when `enabled` (else it shows dimmed).
+    pub fn item_if(mut self, label: &str, enabled: bool) -> Menu {
+        self.items.push((String::from(label), enabled));
+        self
+    }
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn label(&self, i: usize) -> &str {
+        self.items.get(i).map(|x| x.0.as_str()).unwrap_or("")
+    }
+    pub fn enabled(&self, i: usize) -> bool {
+        self.items.get(i).is_some_and(|x| x.1)
+    }
+}
+
+/// How high a menu's item is, the room above the first and below the last, and its corners (the home screen's menus').
+pub const MENU_ITEM_H: i32 = 120;
+const MENU_PAD: i32 = 12;
+pub const MENU_RADIUS: i32 = 40;
+
+/// Where a menu of `m` opens for a press at `at`, on a screen of `size` whose bars take `insets`: above the finger if it fits, else below it, inside the screen less its bars.
+pub fn menu_rect(size: (i32, i32), insets: (i32, i32), at: (i32, i32), m: &Menu) -> Rect {
+    let (w, h) = size;
+    let side = w / 12;
+    let widest = (0..m.len()).map(|i| measure(FaceId::Title, m.label(i)).0).max().unwrap_or(0);
+    let mw = (w * 56 / 100).max(widest + 2 * side).min(w - 40);
+    let mh = m.len() as i32 * MENU_ITEM_H + 2 * MENU_PAD;
+    let x = (at.0 - mw / 2).clamp(20, (w - mw - 20).max(20));
+    let (top, bottom) = (insets.0 + 10, h - insets.1 - 10);
+    let y = if at.1 - mh - 40 >= top { at.1 - mh - 40 } else { at.1 + 40 };
+    let y = y.min(bottom - mh).max(top);
+    Rect::new(x, y, mw, mh)
+}
+
+/// Which item is at (x, y) of the menu's own window (`size` its size).
+pub fn menu_item_at(size: (i32, i32), m: &Menu, x: i32, y: i32) -> Option<usize> {
+    if x < 0 || x >= size.0 || y < MENU_PAD {
+        return None;
+    }
+    let i = ((y - MENU_PAD) / MENU_ITEM_H) as usize;
+    (i < m.len()).then_some(i)
+}
+
+/// A menu's picture (its own coordinates; the glass under it is the window's): its items, `pressed` lit, everything at `shown` (of 255: it fades in and out).
+pub fn menu_list(t: &Theme, size: (i32, i32), m: &Menu, pressed: Option<usize>, shown: u32) -> CommandList {
+    let mut l = CommandList::new();
+    let k = |a: u32| a * shown.min(255) / 255;
+    for i in 0..m.len() {
+        let y = MENU_PAD + i as i32 * MENU_ITEM_H;
+        if pressed == Some(i) && m.enabled(i) {
+            let _ = l.fill_round(Rect::new(MENU_PAD, y, size.0 - 2 * MENU_PAD, MENU_ITEM_H), MENU_RADIUS - MENU_PAD, t.ink, k(t.pressed as u32));
+        }
+        let ink = if m.enabled(i) { Ink::Primary } else { Ink::Disabled };
+        let b = SoftMeasure.label_bounds(FaceId::Title, 0, 0, m.label(i));
+        let _ = l.label(size.0 / 12, y + (MENU_ITEM_H - b.h) / 2 - b.y, FaceId::Title, t.ink, k(ink.alpha(t)), m.label(i));
+    }
+    l
+}
+
+/// A menu at `t` (of 1000) of its way open: where it shows (growing out of `at`, a fifth of its size there), its glass (clearing in) and its shadow.
+pub fn menu_step(th: &Theme, r: Rect, at: (i32, i32), t: i32) -> (Rect, GlassSpec, ShadowSpec) {
+    let t = t.clamp(0, 1000);
+    let lerp = |a: i32, b: i32| a + (b - a) * t / 1000;
+    let small = Rect::new(at.0.clamp(r.x, r.x + r.w) - r.w / 10, at.1.clamp(r.y, r.y + r.h) - r.h / 10, r.w / 5, r.h / 5);
+    let s = Rect::new(lerp(small.x, r.x), lerp(small.y, r.y), lerp(small.w, r.w).max(1), lerp(small.h, r.h).max(1));
+    let g = GlassSpec { blur: lerp(0, th.blur as i32) as u8, tint_alpha: lerp(0, th.tint_alpha as i32) as u8, ..th.glass(MENU_RADIUS) };
+    let sh = panel_shadow();
+    (s, g, ShadowSpec { alpha: lerp(0, sh.alpha as i32) as u8, ..sh })
+}
+
+/// Fast at first, gentle at the end (of 1000).
+pub fn ease_out(t: i32) -> i32 {
+    let u = 1000 - t.clamp(0, 1000) as i64;
+    (1000 - u * u * u / 1_000_000) as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +326,42 @@ mod tests {
         assert_eq!((c.x, c.y, c.x + c.w + m, c.y + c.h + m), (m, 120 + m, 1080, 2340 - 60));
         // (no bars: the whole window)
         assert_eq!(Frame::new((100, 200), (0, 0), Theme::default()).safe(), Rect::new(0, 0, 100, 200));
+    }
+
+    #[test]
+    fn a_menu_opens_by_the_finger_inside_the_screen_and_knows_its_items() {
+        let m = Menu::new(7).item("Copy").item_if("Paste", false).item("Select all");
+        let (size, insets) = ((1080, 2340), (120, 60));
+        // above the finger when there is room, below it near the top; never under the bars or off the sides
+        let r = menu_rect(size, insets, (540, 1500), &m);
+        assert!(r.bottom() <= 1500 && r.h == 3 * MENU_ITEM_H + 24, "{r:?}");
+        let r = menu_rect(size, insets, (1070, 200), &m);
+        assert!(r.y >= 200 && r.x + r.w <= 1060 && r.y >= 130, "{r:?}");
+        let r = menu_rect(size, insets, (10, 2330), &m);
+        assert!(r.x >= 20 && r.bottom() <= 2340 - 60, "{r:?}");
+        // its items, top to bottom; nothing in the room around them
+        let own = (r.w, r.h);
+        assert_eq!(menu_item_at(own, &m, 50, 5), None);
+        assert_eq!(menu_item_at(own, &m, 50, 12 + 10), Some(0));
+        assert_eq!(menu_item_at(own, &m, 50, 12 + MENU_ITEM_H + 1), Some(1));
+        assert_eq!(menu_item_at(own, &m, 50, r.h - 13), Some(2));
+        assert_eq!(menu_item_at(own, &m, 50, r.h - 5), None);
+        assert!(m.enabled(0) && !m.enabled(1) && !m.enabled(9));
+        // a disabled item is dimmed and is not lit under the finger; everything fades with `shown`
+        let t = Theme::default();
+        let l = menu_list(&t, own, &m, Some(1), 255);
+        assert_eq!(l.commands().len(), 3, "no highlight under a disabled item");
+        assert!(matches!(l.commands()[1], metallium_draw::Cmd::Label { alpha: 110, .. }));
+        let l = menu_list(&t, own, &m, Some(0), 128);
+        assert!(matches!(l.commands()[0], metallium_draw::Cmd::FillRound { .. }));
+        assert!(matches!(l.commands()[1], metallium_draw::Cmd::Label { alpha: 128, .. }));
+        // it grows out of the finger into its place, its glass clearing in
+        let (s0, g0, sh0) = menu_step(&t, r, (500, 1500), 0);
+        let (s1, g1, sh1) = menu_step(&t, r, (500, 1500), 1000);
+        assert!(s0.w == r.w / 5 && s0.h == r.h / 5 && (g0.blur, g0.tint_alpha, sh0.alpha) == (0, 0, 0));
+        assert_eq!((s1, g1, sh1.alpha), (r, t.glass(MENU_RADIUS), panel_shadow().alpha));
+        assert_eq!((ease_out(0), ease_out(1000)), (0, 1000));
+        assert!(ease_out(500) > 500);
     }
 
     #[test]
