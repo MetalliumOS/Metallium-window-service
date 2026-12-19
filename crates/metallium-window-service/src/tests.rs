@@ -1172,6 +1172,43 @@ fn a_closed_or_sliding_drawer_leaves_no_ghost_in_the_home_card() {
 }
 
 #[test]
+fn a_closed_drawers_text_is_whole_again_when_it_opens_after_recents() {
+    let mut t = T::new();
+    t.client(2, false);
+    t.s.set_launcher(2, true);
+    t.client(3, true);
+    t.create(2, 0, Kind::Wallpaper, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x000040));
+    // the drawer as home has it (a sliding layer), with white text on it, open, then closed
+    let (dw, dh) = (SW, SH * 3 / 4);
+    t.create(2, 1, Kind::Overlay, dw as u32, dh as u32);
+    assert_eq!(t.req(2, op::SET_LAYER, 1, 1 | 20 << 8 | 1 << 16, pos_word(0, SH - dh), size_word(dw as u32, dh as u32))[0], 0);
+    assert_eq!(t.req(2, op::SET_RECT, 1, 0, pos_word(0, SH - dh), size_word(dw as u32, dh as u32))[0], 0);
+    let mut l = list_fill(dw, dh, 0x203020);
+    l.label(10, 10, metallium_draw::FaceId::Large, 0xFFFFFF, 255, "HHHH").unwrap();
+    t.draw(2, 1, &l);
+    t.compose();
+    let text = |t: &T| (10..60).flat_map(|x| (SH - dh + 10..SH - dh + 50).map(move |y| (x, y))).map(|(x, y)| t.px(x, y) >> 16).max().unwrap();
+    assert_eq!(text(&t), 0xFF, "the text shows");
+    // the home screen into recents and back, the drawer sliding closed meanwhile: its card faded part way with the drawer open, further with it half way,
+    // all the way with it closed, then not at all
+    let card = |fade: u64| (1 | (op::HOME_CARD as u64) << 16, pos_word(0, 0), size_word(SW as u32, SH as u32) | fade << 32);
+    for (fade, open) in [(100u64, dh), (180, dh / 2), (255, 0), (0, 0)] {
+        let r = if open > 0 { (pos_word(0, SH - open), size_word(dw as u32, dh as u32)) } else { (0, 0) };
+        assert_eq!(t.req(2, op::SET_RECT, 1, 0, r.0, r.1)[0], 0);
+        let (a, w1, w2) = card(fade);
+        assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+        t.compose();
+    }
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 << 16 | (op::HOME_CARD as u64) << 16, 0, 0)[0], 0);
+    t.compose();
+    // opened again: its text is whole
+    assert_eq!(t.req(2, op::SET_RECT, 1, 0, pos_word(0, SH - dh), size_word(dw as u32, dh as u32))[0], 0);
+    t.compose();
+    assert_eq!(text(&t), 0xFF, "the text is whole again");
+}
+
+#[test]
 fn an_apps_menu_goes_into_its_card_and_is_told_how_far_the_card_has_come() {
     let mut t = T::new();
     t.client(1, false);

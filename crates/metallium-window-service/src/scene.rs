@@ -467,8 +467,6 @@ impl<P: Pages> WindowService<P> {
                 self.scene_ids[id as usize] = false;
                 w.scene.ctiles.clear();
                 w.scene.old = None;
-                // (drawn whole again, as faded as it is now)
-                w.off_fade = w.text_fade;
                 any = true;
             }
         }
