@@ -16,6 +16,7 @@ use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::*;
 use metallium_window::os::Windows;
 use metallium_window::proto::{Event, GlassSpec, Kind, Phase, ShadowSpec, MAX_GLASS};
+use metallium_window::ui::{Ink, Theme};
 use metallium_window::Window;
 
 #[derive(Default)]
@@ -64,6 +65,24 @@ struct AppInfo {
 }
 
 static APPS: Mutex<Vec<AppInfo>> = Mutex::new(Vec::new());
+
+/// The system's look (the window service's), for every drawing of the home screen: read at the start and again when it changes.
+static THEME: Mutex<Option<Theme>> = Mutex::new(None);
+
+fn th() -> Theme {
+    THEME.lock().unwrap_or_default()
+}
+
+/// Text strengths of the look: the primary, dim and disabled ones.
+fn primary() -> u32 {
+    Ink::Primary.alpha(&th())
+}
+fn dim() -> u32 {
+    Ink::Dim.alpha(&th())
+}
+fn disabled() -> u32 {
+    Ink::Disabled.alpha(&th())
+}
 
 /// The icons' colours: an app gets one from its id, so it keeps it.
 const PALETTE: [u32; 12] = [0x2EC4B6, 0x3A86FF, 0xFB5607, 0xFFB703, 0xFF006E, 0x8338EC, 0x06D6A0, 0xEF476F, 0x118AB2, 0x7209B7, 0x2A9D8F, 0xF77F00];
@@ -144,7 +163,7 @@ fn app_square(l: &mut CommandList, r: Rect, a: u8, alpha: u32) {
     let first: String = app_name(a).chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
     let face = if r.w >= 110 { FaceId::Display } else { FaceId::Title };
     let b = SoftMeasure.label_bounds(face, 0, 0, &first);
-    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, 0xFFFFFF, alpha, &first);
+    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, th().ink, alpha, &first);
 }
 
 /// An icon's name, centred on `cx` (Creato Display Bold 29.5: about 16 px a letter, so half a name is 8 px a letter).
@@ -155,7 +174,7 @@ fn icon_name(l: &mut CommandList, cx: i32, y: i32, name: &str, alpha: u32) {
     if alpha == 0 {
         return;
     }
-    let _ = l.label(cx - name.chars().count() as i32 * 8, y, FaceId::Large, 0xFFFFFF, alpha, name);
+    let _ = l.label(cx - name.chars().count() as i32 * 8, y, FaceId::Large, th().ink, alpha, name);
 }
 
 /// Icons in a grid inside `r` (a rectangle of the list's own coordinates): a rounded square and its name under it. `pressed` is drawn smaller.
@@ -289,7 +308,7 @@ fn item_icon(l: &mut CommandList, r: Rect, item: Item, folders: &[Folder]) {
         Item::App(a) => app_square(l, r, a, 255),
         Item::Folder(_) => {
             // (where it has no glass pane under it, see `folder_panes`: the app drawer's tint, a little stronger since nothing is blurred under it)
-            let _ = l.fill_round(r, r.w / 4, 0x0B1020, 150);
+            let _ = l.fill_round(r, r.w / 4, th().tint, 150);
             let _ = folders;
         }
     }
@@ -302,7 +321,7 @@ fn folder_panes(r: Rect, cells: &[Option<Item>; SLOTS], hidden: Option<usize>) -
 
 /// A folder's frosted glass: the app drawer's.
 fn folder_glass(r: Rect) -> GlassSpec {
-    GlassSpec { radius: (r.w / 4).clamp(1, 255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }
+    th().glass((r.w / 4).clamp(1, 255))
 }
 
 fn item_name<'a>(item: Item, folders: &'a [Folder]) -> &'a str {
@@ -323,11 +342,11 @@ fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folde
         let full = slot_rect(r, i);
         if target == Some(i) {
             let g = s / 6;
-            let _ = l.fill_round(full.inflate(g), s / 4 + g, 0xFFFFFF, 70);
+            let _ = l.fill_round(full.inflate(g), s / 4 + g, th().ink, 70);
         }
         let Some(item) = cells[i] else { continue };
         if hidden == Some(i) {
-            let _ = l.fill_round(full, s / 4, 0xFFFFFF, 28);
+            let _ = l.fill_round(full, s / 4, th().ink, 28);
             continue;
         }
         let size = if pressed == Some(i) { s - 10 } else { s };
@@ -346,7 +365,7 @@ fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folde
 
 fn glass_card(_radius_div: i32, r: Rect) -> GlassSpec {
     // (the blur look of the shade: no rim, no refraction, no highlight; the GPU shades it in a few milliseconds)
-    GlassSpec { radius: (r.h / 6).min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }
+    th().glass(r.h / 6)
 }
 
 /// The icon grid of a page (in the page's coordinates): the same place on every page that has one, under the clock's first place. Its rows are close together; cards snap to them.
@@ -418,7 +437,7 @@ fn panel_shadow(k: i32) -> Option<ShadowSpec> {
 }
 
 fn button_glass(r: Rect) -> GlassSpec {
-    GlassSpec { radius: (r.h / 3).min(255) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 }
+    th().glass(r.h / 3)
 }
 
 /// What the card window of page `p` shows, in its own coordinates: the cards of the page are `panes` (also in its coordinates).
@@ -431,12 +450,12 @@ fn card_list(ids: &[u8], panes: &[Rect], hidden: Option<u8>) -> CommandList {
         }
         if *id == 0 {
             let (hh, mm) = clock();
-            let _ = l.text(r.x + r.w / 12, r.y + r.h / 7, 7, 0xFFFFFF, 255, &format!("{hh:02}:{mm:02}"));
-            let _ = l.label(r.x + r.w / 12, r.y + r.h * 6 / 10, FaceId::Large, 0xFFFFFF, 220, "Metallium-OS");
+            let _ = l.text(r.x + r.w / 12, r.y + r.h / 7, 7, th().ink, primary(), &format!("{hh:02}:{mm:02}"));
+            let _ = l.label(r.x + r.w / 12, r.y + r.h * 6 / 10, FaceId::Large, th().ink, 220, "Metallium-OS");
         } else if let Some((title, big, small)) = texts.get(*id as usize - 1) {
-            let _ = l.label(r.x + r.w / 14, r.y + r.h / 9, FaceId::Title, 0xFFFFFF, 190, title);
-            let _ = l.label(r.x + r.w / 14, r.y + r.h * 3 / 10, FaceId::Display, 0xFFFFFF, 255, big);
-            let _ = l.label(r.x + r.w / 14, r.y + r.h * 7 / 10, FaceId::Title, 0xFFFFFF, 190, small);
+            let _ = l.label(r.x + r.w / 14, r.y + r.h / 9, FaceId::Title, th().ink, 190, title);
+            let _ = l.label(r.x + r.w / 14, r.y + r.h * 3 / 10, FaceId::Display, th().ink, primary(), big);
+            let _ = l.label(r.x + r.w / 14, r.y + r.h * 7 / 10, FaceId::Title, th().ink, 190, small);
         }
     }
     l
@@ -480,11 +499,11 @@ fn drawer_app_at(cw: i32, ch: i32, x: i32, y: i32) -> Option<u8> {
 /// The drawer's picture (the card's own coordinates): the title and every app.
 fn drawer_list(cw: i32, ch: i32) -> CommandList {
     let mut l = CommandList::new();
-    let _ = l.label(cw / 12, 56, FaceId::Display, 0xFFFFFF, 255, "Apps");
+    let _ = l.label(cw / 12, 56, FaceId::Display, th().ink, primary(), "Apps");
     let (g, cols) = drawer_grid(cw, ch);
     let apps = present_apps();
     if apps.is_empty() {
-        let _ = l.label(cw / 12, g.y + 20, FaceId::Title, 0xFFFFFF, 170, "No apps installed");
+        let _ = l.label(cw / 12, g.y + 20, FaceId::Title, th().ink, dim(), "No apps installed");
     }
     icons(&mut l, g, cols, &apps, None);
     l
@@ -502,7 +521,7 @@ fn menu_list(r: Rect, labels: &[&str], enabled: &[bool]) -> CommandList {
     let mut l = CommandList::new();
     for (i, t) in labels.iter().enumerate() {
         let on = enabled.get(i).copied().unwrap_or(true);
-        let _ = l.label(r.w / 12, 12 + i as i32 * MENU_ITEM_H + MENU_ITEM_H / 2 - 18, FaceId::Title, 0xFFFFFF, if on { 255 } else { 110 }, t);
+        let _ = l.label(r.w / 12, 12 + i as i32 * MENU_ITEM_H + MENU_ITEM_H / 2 - 18, FaceId::Title, th().ink, if on { primary() } else { disabled() }, t);
     }
     l
 }
@@ -517,7 +536,7 @@ fn remove_list(r: Rect, hot: bool) -> CommandList {
     if hot {
         let _ = l.fill_round(Rect::new(0, 0, r.w, r.h), r.h / 2, 0xE63946, 170);
     }
-    let _ = l.label(r.w / 2 - 6 * 14, r.h / 2 - 18, FaceId::Title, 0xFFFFFF, 255, "Remove");
+    let _ = l.label(r.w / 2 - 6 * 14, r.h / 2 - 18, FaceId::Title, th().ink, primary(), "Remove");
     l
 }
 
@@ -582,7 +601,7 @@ fn folder_app_at(r: Rect, n: usize, cell: i32, x: i32, y: i32) -> Option<usize> 
 
 fn folder_list(r: Rect, f: &Folder, cell: i32) -> CommandList {
     let mut l = CommandList::new();
-    let _ = l.label(cell / 4, 50, FaceId::Display, 0xFFFFFF, 255, &f.name);
+    let _ = l.label(cell / 4, 50, FaceId::Display, th().ink, primary(), &f.name);
     if !f.apps.is_empty() {
         let (g, cols, _) = folder_grid(r, f.apps.len(), cell);
         icons(&mut l, g, cols, &f.apps, None);
@@ -863,7 +882,7 @@ impl Ui {
         // the drawer: a card whose picture (kept by the compositor) is made once at its place when it is all the way up, blurred and tinted; while it is pulled the window is that picture, moved
         let c = drawer_card(w, h, self.bar_h);
         let _ = self.win.set_layer_slide(self.drawer, (c.x, c.y, c.w as u32, c.h as u32), 56);
-        let g = GlassSpec { radius: 56, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        let g = th().glass(56);
         let _ = self.win.set_glass(self.drawer, 0, (0, 0, c.w, c.h), g);
         self.sent_open = -1;
         self.place_pages();
@@ -1168,7 +1187,7 @@ impl Ui {
     fn show_remove_bar(&mut self) {
         let rr = remove_rect(self.size.0, self.bar_h);
         let _ = self.win.set_rect(self.barw, rr.x, rr.y, rr.w as u32, rr.h as u32);
-        let _ = self.win.set_glass(self.barw, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+        let _ = self.win.set_glass(self.barw, 0, (0, 0, rr.w, rr.h), th().glass(rr.h / 2));
         let _ = self.win.draw(self.barw, &remove_list(rr, false), false);
     }
 
@@ -1317,7 +1336,7 @@ impl Ui {
                 self.pan = Some(PopAnim { fade: Some(s0), ..a });
             }
             let own = Rect::new(0, 0, s0.w, s0.h);
-            let g = GlassSpec { radius: (a.radius * s0.w / r.w.max(1)).clamp(1, 255) as u8, blur: (28 * fade / 1000) as u8, tint: 0x0B1020, tint_alpha: (70 * fade / 1000) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+            let g = { let t = th(); GlassSpec { blur: (t.blur as i32 * fade / 1000) as u8, tint_alpha: (t.tint_alpha as i32 * fade / 1000) as u8, ..t.glass((a.radius * s0.w / r.w.max(1)).clamp(1, 255)) } };
             let _ = self.win.set_glass(self.fadew, 0, (0, 0, s0.w, s0.h), g);
             let _ = self.win.set_shadow(self.fadew, 0, panel_shadow(fade));
             let list = match a.folder {
@@ -1343,7 +1362,7 @@ impl Ui {
         } else {
             let _ = self.win.set_scale(self.menu, Some((s.x, s.y, s.w as u32, s.h as u32)));
         }
-        let g = GlassSpec { radius: a.radius.min(255) as u8, blur: lerp(0, 28) as u8, tint: 0x0B1020, tint_alpha: lerp(20, 70) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+        let g = { let t = th(); GlassSpec { blur: lerp(0, t.blur as i32) as u8, tint_alpha: lerp(20 * t.tint_alpha as i32 / 70, t.tint_alpha as i32) as u8, ..t.glass(a.radius) } };
         let _ = self.win.set_glass(self.menu, 0, (0, 0, r.w, r.h), g);
         let _ = self.win.set_shadow(self.menu, 0, panel_shadow(t));
     }
@@ -1437,7 +1456,7 @@ impl Ui {
         let _ = self.win.draw(self.dragw, &card_list(&[id], &[own], None), false);
         let rr = remove_rect(self.size.0, self.bar_h);
         let _ = self.win.set_rect(self.barw, rr.x, rr.y, rr.w as u32, rr.h as u32);
-        let _ = self.win.set_glass(self.barw, 0, (0, 0, rr.w, rr.h), GlassSpec { radius: (rr.h / 2) as u8, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 });
+        let _ = self.win.set_glass(self.barw, 0, (0, 0, rr.w, rr.h), th().glass(rr.h / 2));
         let _ = self.win.draw(self.barw, &remove_list(rr, false), false);
         if let Some(k) = self.cards.iter().position(|c| c.0 == page) {
             self.draw_card(k);
@@ -1481,7 +1500,7 @@ impl Ui {
                 Some(y) => {
                     let _ = self.win.set_rect(self.ghost, c.x, y + self.bar_h, c.w as u32, c.h as u32);
                     let mut l = CommandList::new();
-                    let _ = l.fill_round(Rect::new(0, 0, c.w, c.h), (c.h / 6).min(255), 0xFFFFFF, 34);
+                    let _ = l.fill_round(Rect::new(0, 0, c.w, c.h), (c.h / 6).min(255), th().ink, 34);
                     let _ = self.win.draw(self.ghost, &l, false);
                 }
                 None => {
@@ -2098,6 +2117,16 @@ impl Ui {
                     self.size = (cw as i32, ch as i32);
                     self.layout();
                 }
+                // (a new look comes with a CONFIGURE: the panes' glass is set again and everything drawn again in it)
+                if let Ok(t) = self.win.theme() {
+                    if Some(t) != *THEME.lock() {
+                        println!("[home] a new look");
+                        *THEME.lock() = Some(t);
+                        self.close_pop();
+                        self.layout();
+                        self.draw_all();
+                    }
+                }
             }
             Event::Pointer { window, phase, x, y, .. } if window == self.wall.0 || window == self.dock.0 || self.pages.iter().any(|p| p.0 == window) || self.cards.iter().any(|c| c.1 .0 == window) => {
                 // (the finger's place on the screen: a page's coordinates are where the page is, a card's start at its home place, the wallpaper's are the screen's)
@@ -2435,8 +2464,8 @@ impl Ui {
         for (r, text, on) in [(add, "Add page", self.npages < MAX_PAGES), (del, "Delete page", self.npages > 1)] {
             let r = Rect::new(r.x, 0, r.w, r.h);
             // (a faint light inside the glass: the buttons lie over the dark lake, where the glass alone hardly shows)
-            let _ = l.fill_round(r, r.h / 3, 0xFFFFFF, if on { 34 } else { 14 });
-            let _ = l.label(r.x + r.w / 2 - text.len() as i32 * 7, r.h / 2 - 18, FaceId::Title, 0xFFFFFF, if on { 255 } else { 110 }, text);
+            let _ = l.fill_round(r, r.h / 3, th().ink, if on { 34 } else { 14 });
+            let _ = l.label(r.x + r.w / 2 - text.len() as i32 * 7, r.h / 2 - 18, FaceId::Title, th().ink, if on { primary() } else { disabled() }, text);
         }
         let _ = self.win.set_glass(self.menu, 0, (add.x, 0, add.w, add.h), button_glass(add));
         let _ = self.win.set_glass(self.menu, 1, (del.x, 0, del.w, del.h), button_glass(del));
@@ -2467,7 +2496,7 @@ impl Ui {
             let s = map(strip);
             let _ = self.win.set_scale(win, Some((s.x, s.y, s.w as u32, s.h as u32)));
             // (the page's pane: the card's size in the strip's coordinates, the app drawer's glass, which comes in as the page shrinks)
-            let pane = GlassSpec { radius: radius as u8, blur: lerp(0, 28) as u8, tint: 0x0B1020, tint_alpha: lerp(0, 70) as u8, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+            let pane = { let t = th(); GlassSpec { blur: lerp(0, t.blur as i32) as u8, tint_alpha: lerp(0, t.tint_alpha as i32) as u8, ..t.glass(radius) } };
             let _ = self.win.set_glass(win, 0, (0, -strip.y, w, pane_h), pane);
             let _ = self.win.set_shadow(win, 0, panel_shadow(t));
             for k in 0..self.cards.len() {
@@ -2672,6 +2701,7 @@ impl Ui {
 /// Connect and make the windows; `None` while the window service is not up yet or has not made this program the launcher (the manager says so a moment after the session starts).
 fn setup() -> Option<(Windows, Ui)> {
     let win = metallium_window::os::connect()?;
+    *THEME.lock() = Some(win.theme().unwrap_or_default());
     let (sw, sh) = win.screen();
     let wall = win.create(Kind::Wallpaper, (0, 0), None).ok()?;
     let mut made: Vec<Window> = Vec::new();

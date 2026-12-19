@@ -15,7 +15,8 @@ use metallium_programs::apps::RunningApp;
 use metallium_programs::notifications::{Entry, Shade};
 use metallium_programs::*;
 use metallium_window::os::Windows;
-use metallium_window::proto::{Event, GlassSpec, Kind, Phase, ShadowSpec};
+use metallium_window::proto::{Event, Kind, Phase, ShadowSpec};
+use metallium_window::ui::{Ink, Theme};
 use metallium_window::Window;
 
 #[derive(Default)]
@@ -27,11 +28,12 @@ fn clock() -> (i64, i64) {
     ((s / 3600) % 24, (s / 60) % 60)
 }
 
-fn status_bar(w: i32, h: i32) -> CommandList {
+fn status_bar(w: i32, h: i32, t: &Theme) -> CommandList {
     let mut l = CommandList::new();
     let (hh, mm) = clock();
-    let _ = l.label(w / 12, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, &format!("{hh:02}:{mm:02}"));
-    let _ = l.label(w - w / 4, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, "5G  100%");
+    let a = Ink::Primary.alpha(t);
+    let _ = l.label(w / 12, (h - 37) / 2, FaceId::Large, t.ink, a, &format!("{hh:02}:{mm:02}"));
+    let _ = l.label(w - w / 4, (h - 37) / 2, FaceId::Large, t.ink, a, "5G  100%");
     l
 }
 
@@ -117,6 +119,8 @@ struct Ui {
     /// The handle's finger: its last places on the screen (tick, y), to tell a quick flick (home) from a slide that stops (recents).
     trail: Vec<(u64, i32)>,
     recents: Option<Recents>,
+    /// The system's look (the window service's: read at the start and again when it changes).
+    theme: Theme,
 }
 
 impl Ui {
@@ -169,7 +173,7 @@ impl Ui {
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
         // the bar is see-through: only its text is drawn, over whatever is under it
         let _ = self.win.clear_glass(self.bar, 0);
-        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h), false);
+        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme), false);
         self.layout_gestures();
     }
 
@@ -563,7 +567,7 @@ impl Ui {
         // the glass covers the whole screen under the bar (square corners), set once: the window's size says how much of it shows, blurred at rest and while it moves
         let fh = self.full();
         if self.glass_h != fh {
-            let g = GlassSpec { radius: 0, blur: 28, tint: 0x0B1020, tint_alpha: 70, refract: 0, edge: 1, dispersion: 0, specular: 0, clarity: 0 };
+            let g = self.theme.glass(0);
             let _ = self.win.set_glass(s, 0, (0, 0, w, fh), g);
             self.glass_h = fh;
         }
@@ -581,28 +585,29 @@ impl Ui {
         let r = self.slider();
         let radius = r.h / 3;
         let fw = (r.w * self.bright as i32 / 100).max(2 * radius);
-        let _ = l.fill_round(r, radius, 0x3B4660, 255);
-        let _ = l.fill_round(Rect::new(r.x, r.y, fw, r.h), radius, 0x2EC4B6, 255);
+        let t = self.theme;
+        let _ = l.fill_round(r, radius, t.control, 255);
+        let _ = l.fill_round(Rect::new(r.x, r.y, fw, r.h), radius, t.accent, 255);
         let ty = self.tiles_y();
         for (i, name) in TILES.iter().enumerate() {
             let x = gap + i as i32 * (side + gap);
             // (solid colours: a blended fill costs much more per pixel than a plain one, and the shade is drawn again with every frame of its pull)
-            let (c, a) = if self.tiles[i] { (0x2EC4B6, 255) } else { (0x3B4660, 255) };
+            let (c, a) = if self.tiles[i] { (t.accent, 255) } else { (t.control, 255) };
             let _ = l.fill_round(Rect::new(x, ty, side, side), side / 3, c, a);
-            let _ = l.label(x + side / 2 - name.len() as i32 * 7, ty + side + 18, FaceId::Title, 0xFFFFFF, 230, name);
+            let _ = l.label(x + side / 2 - name.len() as i32 * 7, ty + side + 18, FaceId::Title, t.ink, 230, name);
         }
         let y0 = ty + side + 70;
-        let _ = l.label(gap, y0, FaceId::Display, 0xFFFFFF, 255, "Notifications");
+        let _ = l.label(gap, y0, FaceId::Display, t.ink, Ink::Primary.alpha(&t), "Notifications");
         if self.notes.is_empty() {
-            let _ = l.label(gap, y0 + 90, FaceId::Large, 0xFFFFFF, 170, "Nothing new");
+            let _ = l.label(gap, y0 + 90, FaceId::Large, t.ink, Ink::Dim.alpha(&t), "Nothing new");
         }
         for (i, n) in self.notes.iter().take(10).enumerate() {
             let y = y0 + 90 + i as i32 * 160;
-            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 148), 28, 0x2E3850, 255);
-            let _ = l.label(gap, y + 12, FaceId::Title, 0xFFFFFF, 180, &n.app);
-            let _ = l.label(gap, y + 48, FaceId::Large, 0xFFFFFF, 255, &n.title);
+            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 148), t.card_radius as i32, t.card, 255);
+            let _ = l.label(gap, y + 12, FaceId::Title, t.ink, 180, &n.app);
+            let _ = l.label(gap, y + 48, FaceId::Large, t.ink, Ink::Primary.alpha(&t), &n.title);
             if !n.text.is_empty() {
-                let _ = l.label(gap, y + 98, FaceId::Title, 0xFFFFFF, 210, &n.text);
+                let _ = l.label(gap, y + 98, FaceId::Title, t.ink, Ink::Secondary.alpha(&t), &n.text);
             }
         }
         let _ = self.win.draw(s, &l, false);
@@ -644,8 +649,21 @@ impl Ui {
                 let which = self.gest.iter().position(|g| g.0 == window).unwrap_or(0);
                 self.gesture(which, phase, x, y);
             }
-            Event::Configure { window, w, h, .. } if window == self.bar.0 && w > 0 => {
-                let _ = h;
+            Event::Configure { window, w, .. } if window == self.bar.0 && w > 0 => {
+                // (a new look comes with a CONFIGURE: everything is drawn again in it)
+                if let Ok(t) = self.win.theme() {
+                    if t != self.theme {
+                        println!("[systemui] a new look");
+                        self.theme = t;
+                        self.glass_h = 0;
+                        self.dirty = true;
+                        self.layout();
+                        if let Some(sh) = self.shade {
+                            let h = self.shade_h;
+                            self.draw_shade(sh, h);
+                        }
+                    }
+                }
             }
             Event::Pointer { window, phase, x, y, .. } if window == self.bar.0 || self.shade.is_some_and(|s| s.0 == window) => {
                 // (the shade covers the screen from the top, the bar too, so a window's y is the screen's)
@@ -732,7 +750,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let bar = win.create(Kind::Overlay, (sw, 40), None).ok()?;
     let _ = win.set_title(bar, "Status bar");
     let gest = [win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?];
-    let mut ui = Ui { gest, gest_h: 0, swipe: None, trail: Vec::new(), recents: None, win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { gest, gest_h: 0, swipe: None, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -742,6 +760,7 @@ fn setup() -> Option<(Windows, Ui)> {
         }
         None => ui.win.brightness(None).unwrap_or(100),
     };
+    ui.theme = ui.win.theme().unwrap_or_default();
     ui.layout();
     Some((win, ui))
 }
@@ -776,7 +795,7 @@ impl UIAbility for SystemUi {
                 // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
                 if n % 50 == 0 && ui.shade.is_none() {
                     let (w, _) = ui.size;
-                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h), false);
+                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme), false);
                 }
             }
         });
