@@ -1,8 +1,11 @@
 //! The on-screen keyboard's keys (`metallium_window::keyboard`): where they are, which one a finger is on, what each one sends, and how they look. The window and when it
 //! shows are SystemUI's; the keys go to the app typing as hardware keys do (`op::TYPE`, [`crate::ui::keymap`]).
 //!
-//! Two layers: letters (shift for one capital) and symbols. The keys sit on the keyboard's glass in the system's look: characters on control tiles, the keys that do
-//! something else on card tiles, Enter in the accent.
+//! Three layers: letters (shift for one capital), symbols, and more symbols: between them every printable ASCII character, so any passphrase can be typed. The keys sit on
+//! the keyboard's glass in the system's look: characters on control tiles, the keys that do something else on card tiles, Enter in the accent.
+//!
+//! It is the system's one keyboard. SystemUI shows it for apps; a program that takes a secret (the lock screen, the login screen) draws these same keys in its own
+//! window instead, so what is typed there never passes through another program.
 use crate::ui::{self, keymap, Ink, Theme};
 use alloc::vec::Vec;
 use metallium_draw::{CommandList, FaceId, Rect};
@@ -17,6 +20,8 @@ pub enum Key {
     Enter,
     /// To the symbols (true) or back to the letters.
     Symbols(bool),
+    /// From the symbols to the more symbols (true) or back.
+    More(bool),
 }
 
 /// Which keys show.
@@ -25,10 +30,13 @@ pub struct Layer {
     pub symbols: bool,
     /// The next letter is a capital.
     pub shift: bool,
+    /// The second page of symbols (with `symbols`).
+    pub more: bool,
 }
 
 const LETTERS: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
-const SYMBOLS: [&str; 3] = ["1234567890", "@#$_&-+()", "*\"':;!?"];
+const SYMBOLS: [&str; 3] = ["1234567890", "@#$_&-+()/", "*\"':;!?"];
+const MORE: [&str; 3] = ["[]{}#%^*+=", "_\\|~<>`$&", ".,?!'\"/"];
 
 /// How high the keys' part of a keyboard `w` wide is (four rows and the gaps).
 pub fn keys_height(w: i32) -> i32 {
@@ -36,15 +44,35 @@ pub fn keys_height(w: i32) -> i32 {
     4 * kh + 5 * gap
 }
 
+/// How wide the keyboard is on a screen `w` x `h`: the screen's width, but on a wide screen three fifths of it, and never so wide that the keys take more than
+/// 45 % of the screen's height (a short screen keeps room for what is typed into).
+pub fn width_on(w: i32, h: i32) -> i32 {
+    let mut kw = if h > w { w } else { w * 3 / 5 };
+    while kw > 160 && keys_height(kw) > h * 45 / 100 {
+        kw -= 4;
+    }
+    kw
+}
+
+/// The widest keyboard, no wider than `w`, whose keys fit in `h`.
+pub fn width_within(w: i32, h: i32) -> i32 {
+    let mut kw = w;
+    while kw > 160 && keys_height(kw) > h {
+        kw -= 4;
+    }
+    kw
+}
+
 fn sizes(w: i32) -> (i32, i32) {
     let gap = (w / 90).max(4);
-    (w * 13 / 100, gap)
+    // (a key is 52/300 of the keyboard's width high: a phone's keys a third higher than wide ones look, for a thumb)
+    (w * 52 / 300, gap)
 }
 
 /// The keys of `layer` on a keyboard `w` wide (its own coordinates, from its top).
 pub fn keys(layer: Layer, w: i32) -> Vec<(Rect, Key)> {
     let (kh, gap) = sizes(w);
-    let rows = if layer.symbols { SYMBOLS } else { LETTERS };
+    let rows = if !layer.symbols { LETTERS } else if layer.more { MORE } else { SYMBOLS };
     let unit = (w - gap) / 10; // a character key and the gap after it
     let kw = unit - gap;
     let mut v = Vec::with_capacity(34);
@@ -57,11 +85,11 @@ pub fn keys(layer: Layer, w: i32) -> Vec<(Rect, Key)> {
             v.push((Rect::new(x0 + i as i32 * unit, row_y(r as i32), kw, kh), Key::Char(c)));
         }
     }
-    // the third: shift (on the letters) or '=' (on the symbols), its characters, backspace; the outer keys share what is left at the sides
+    // the third: shift (on the letters) or the other symbols page, its characters, backspace; the outer keys share what is left at the sides
     let n = rows[2].chars().count() as i32;
     let side = (w - 4 * gap - (n * unit - gap)) / 2;
     let y = row_y(2);
-    v.push((Rect::new(gap, y, side, kh), if layer.symbols { Key::Char('=') } else { Key::Shift }));
+    v.push((Rect::new(gap, y, side, kh), if layer.symbols { Key::More(!layer.more) } else { Key::Shift }));
     for (i, c) in rows[2].chars().enumerate() {
         v.push((Rect::new(2 * gap + side + i as i32 * unit, y, kw, kh), Key::Char(c)));
     }
@@ -109,13 +137,21 @@ pub fn press(layer: Layer, key: Key) -> (Option<(u32, u32)>, Layer) {
         Key::Backspace => (Some((keymap::BACKSPACE, 0)), layer),
         Key::Space => (Some((keymap::SPACE, 0)), layer),
         Key::Enter => (Some((keymap::ENTER, 0)), layer),
-        Key::Symbols(s) => (None, Layer { symbols: s, shift: false }),
+        Key::Symbols(s) => (None, Layer { symbols: s, shift: false, more: false }),
+        Key::More(m) => (None, Layer { more: m, shift: false, ..layer }),
     }
 }
 
 /// The keys drawn (keyboard coordinates), `pressed` lit (several fingers may be down).
 pub fn draw(t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) -> CommandList {
     let mut l = CommandList::new();
+    draw_into(&mut l, t, layer, keys, pressed);
+    l
+}
+
+/// The keys drawn into `l`, after what it has (a window that draws the keyboard with the rest of its picture: the lock screen).
+pub fn draw_into(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) {
+    let l = &mut *l;
     for (i, &(r, k)) in keys.iter().enumerate() {
         let tone = match k {
             Key::Char(_) | Key::Space => t.control,
@@ -132,37 +168,38 @@ pub fn draw(t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) ->
             Key::Char(ch) => {
                 let ch = if layer.shift && !layer.symbols { ch.to_ascii_uppercase() } else { ch };
                 let mut b = [0u8; 4];
-                label(&mut l, t, r, FaceId::Large, ch.encode_utf8(&mut b), a);
+                label(l, t, r, FaceId::Large, ch.encode_utf8(&mut b), a);
             }
             Key::Space => {}
-            Key::Symbols(true) => label(&mut l, t, r, FaceId::Title, "?123", a),
-            Key::Symbols(false) => label(&mut l, t, r, FaceId::Title, "ABC", a),
+            Key::Symbols(true) => label(l, t, r, FaceId::Title, "?123", a),
+            Key::Symbols(false) => label(l, t, r, FaceId::Title, "ABC", a),
+            Key::More(true) => label(l, t, r, FaceId::Title, "=\\<", a),
+            Key::More(false) => label(l, t, r, FaceId::Title, "?123", a),
             // (the typeface has no arrows: they are glyph shapes, which a recents card would fade as text)
             Key::Shift => {
                 let (h, sw) = (s / 2, s / 4);
-                ui::polygon(&mut l, &[(cx, cy - h), (cx + h, cy), (cx + sw, cy), (cx + sw, cy + h), (cx - sw, cy + h), (cx - sw, cy), (cx - h, cy)], t.ink, a);
+                ui::polygon(l, &[(cx, cy - h), (cx + h, cy), (cx + sw, cy), (cx + sw, cy + h), (cx - sw, cy + h), (cx - sw, cy), (cx - h, cy)], t.ink, a);
             }
             Key::Backspace => {
                 let (h, bw) = (s * 2 / 5, s * 3 / 5);
-                ui::polygon(&mut l, &[(cx - bw, cy), (cx - bw / 3, cy - h), (cx + bw, cy - h), (cx + bw, cy + h), (cx - bw / 3, cy + h)], t.ink, a);
+                ui::polygon(l, &[(cx - bw, cy), (cx - bw / 3, cy - h), (cx + bw, cy - h), (cx + bw, cy + h), (cx - bw / 3, cy + h)], t.ink, a);
                 // (the ×, cut out in the key's colour)
                 let x0 = cx + bw / 4;
                 let k = h / 2;
                 let th = (s / 14).max(2);
-                ui::polygon(&mut l, &[(x0 - k, cy - k + th), (x0 - k + th, cy - k), (x0 + k, cy + k - th), (x0 + k - th, cy + k)], c, 255);
-                ui::polygon(&mut l, &[(x0 + k - th, cy - k), (x0 + k, cy - k + th), (x0 - k + th, cy + k), (x0 - k, cy + k - th)], c, 255);
+                ui::polygon(l, &[(x0 - k, cy - k + th), (x0 - k + th, cy - k), (x0 + k, cy + k - th), (x0 + k - th, cy + k)], c, 255);
+                ui::polygon(l, &[(x0 + k - th, cy - k), (x0 + k, cy - k + th), (x0 - k + th, cy + k), (x0 - k, cy + k - th)], c, 255);
             }
             Key::Enter => {
                 // a return arrow: down the right, then left to a head
                 let th = (s / 7).max(3);
                 let (right, left, y) = (cx + s / 2, cx - s / 2, cy + s / 5);
-                ui::polygon(&mut l, &[(right - th, cy - s / 2), (right, cy - s / 2), (right, y + th / 2), (right - th, y + th / 2)], t.ink, a);
-                ui::polygon(&mut l, &[(left + s / 3, y - th / 2), (right, y - th / 2), (right, y + th / 2), (left + s / 3, y + th / 2)], t.ink, a);
-                ui::polygon(&mut l, &[(left, y), (left + s / 3, y - s / 3), (left + s / 3, y + s / 3)], t.ink, a);
+                ui::polygon(l, &[(right - th, cy - s / 2), (right, cy - s / 2), (right, y + th / 2), (right - th, y + th / 2)], t.ink, a);
+                ui::polygon(l, &[(left + s / 3, y - th / 2), (right, y - th / 2), (right, y + th / 2), (left + s / 3, y + th / 2)], t.ink, a);
+                ui::polygon(l, &[(left, y), (left + s / 3, y - s / 3), (left + s / 3, y + s / 3)], t.ink, a);
             }
         }
     }
-    l
 }
 
 fn label(l: &mut CommandList, t: &Theme, r: Rect, face: FaceId, s: &str, alpha: u32) {
@@ -178,9 +215,10 @@ mod tests {
     #[test]
     fn the_keys_fill_the_keyboard_without_overlapping_and_every_one_is_reachable() {
         for w in [1080, 720, 400] {
-            for layer in [Layer::default(), Layer { symbols: true, shift: false }] {
+            for layer in [Layer::default(), Layer { symbols: true, ..Layer::default() }, Layer { symbols: true, more: true, shift: false }] {
                 let k = keys(layer, w);
-                assert_eq!(k.len(), 10 + 9 + 2 + if layer.symbols { 7 } else { 7 } + 5);
+                let n2 = if layer.symbols && !layer.more { 10 } else { 9 };
+                assert_eq!(k.len(), 10 + n2 + 2 + 7 + 5);
                 for (i, (a, _)) in k.iter().enumerate() {
                     assert!(a.x >= 0 && a.right() <= w && a.bottom() <= keys_height(w) && a.w > 0, "{w} {a:?}");
                     for (b, _) in &k[i + 1..] {
@@ -202,6 +240,11 @@ mod tests {
         let (q, w) = (k[0].0, k[1].0);
         assert!(matches!(key_at(&k, (q.right() + w.x) / 2, q.y + 10), Some(0 | 1)));
         assert_eq!(key_at(&k, 500, keys_height(1080) + 200), None);
+        // a phone in portrait: the screen's width; a short wide screen: narrower, the keys under half its height
+        assert_eq!(width_on(1080, 2340), 1080);
+        let kw = width_on(1024, 768);
+        assert!(kw <= 1024 * 3 / 5 && keys_height(kw) <= 768 * 45 / 100, "{kw}");
+        assert!(keys_height(width_within(1024, 300)) <= 300);
     }
 
     #[test]
@@ -229,5 +272,27 @@ mod tests {
         let b = draw(&t, l, &k, &[0]);
         assert!(!a.is_empty() && a.commands()[0] != b.commands()[0]);
     }
-}
 
+    #[test]
+    fn the_three_layers_type_every_printable_character() {
+        let mut typed: Vec<char> = Vec::new();
+        for layer in [Layer::default(), Layer { shift: true, ..Layer::default() }, Layer { symbols: true, ..Layer::default() }, Layer { symbols: true, more: true, shift: false }] {
+            for (_, k) in keys(layer, 1080) {
+                if let Key::Char(c) = k {
+                    typed.push(if layer.shift { c.to_ascii_uppercase() } else { c });
+                }
+            }
+        }
+        for c in ' '..='~' {
+            assert!(c == ' ' || typed.contains(&c), "{c:?} cannot be typed");
+        }
+        // the page keys: letters -> symbols -> more -> symbols -> letters
+        let l = press(Layer::default(), Key::Symbols(true)).1;
+        let l = press(l, Key::More(true)).1;
+        assert!(l.symbols && l.more);
+        assert!(keys(l, 1080).iter().any(|k| k.1 == Key::More(false)));
+        let l = press(l, Key::More(false)).1;
+        assert!(l.symbols && !l.more);
+        assert_eq!(press(press(l, Key::More(true)).1, Key::Symbols(false)).1, Layer::default());
+    }
+}
