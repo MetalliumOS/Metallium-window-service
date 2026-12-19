@@ -9,8 +9,9 @@
 //! }
 //! ```
 //!
-//! The window is the app's (`Kind::App`): the whole screen, glass (the wallpaper blurred, as under the drawer and the shade; [`crate::ui`]), with the shell's bars over its top
-//! and bottom. The view draws on it with a [`Frame`], in the system's look, and keeps what matters inside [`Frame::safe`]. The program manager decides when the app is in front, and only then does the window show; the view is
+//! The window is the app's (`Kind::App`): the whole screen, glass (the wallpaper blurred, as under the drawer and the shade: the window service puts it there; [`crate::ui`]),
+//! with the shell's bars over its top and bottom. The view draws on it with a [`Frame`] in the system's look (read from the window service, and again when it changes), and
+//! keeps what matters inside [`Frame::safe`]. The program manager decides when the app is in front, and only then does the window show; the view is
 //! drawn when the window first shows, when its size changes, after a touch or a key the view says changed it, and when the app asks ([`AppWindow::invalidate`]), and never while
 //! it is hidden. Back (the gesture bar's edge swipe) goes to [`View::back`] first: a view that has somewhere to go back to inside the app returns true; otherwise the app leaves the
 //! screen (`move_to_background`) and the home screen, or the app before, shows.
@@ -19,7 +20,7 @@ use crate::Window;
 use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::Cell;
-use crate::ui::{self, Frame};
+use crate::ui::Frame;
 use metallium_programs::app::AppContext;
 use metallium_programs::async_rt;
 use metallium_window_proto::{Event, Kind, Phase};
@@ -84,13 +85,24 @@ async fn run<V: View>(h: AppWindow, title: String, mut view: V) {
         }
     };
     let _ = win.set_title(w, &title);
-    // (the glass under the whole window, set again when its size changes)
-    let mut glassed = (0, 0);
+    // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
+    // window itself)
+    let mut theme = win.theme().unwrap_or_default();
     loop {
         if let Ok(e) = async_rt::timeout(10, win.next_event()).await {
+            let mut configured = matches!(e, Event::Configure { .. });
             handle(&h, &mut view, w, e);
             while let Some(e) = win.poll_event() {
+                configured |= matches!(e, Event::Configure { .. });
                 handle(&h, &mut view, w, e);
+            }
+            if configured {
+                if let Ok(t) = win.theme() {
+                    if t != theme {
+                        theme = t;
+                        h.dirty.set(true);
+                    }
+                }
             }
         }
         let shown = win.is_shown(w);
@@ -99,13 +111,9 @@ async fn run<V: View>(h: AppWindow, title: String, mut view: V) {
         }
         h.shown.set(shown);
         let size = win.size(w);
-        if shown && size != glassed && size.0 > 0 && size.1 > 0 {
-            let _ = win.set_glass(w, 0, (0, 0, size.0 as i32, size.1 as i32), ui::glass(0));
-            glassed = size;
-        }
         if shown && h.dirty.get() && size.0 > 0 && size.1 > 0 {
             h.dirty.set(false);
-            let mut frame = Frame::new(size, win.insets(w));
+            let mut frame = Frame::new(size, win.insets(w), theme);
             view.draw(&mut frame);
             let _ = win.draw(w, &frame.into_list(), false);
         }

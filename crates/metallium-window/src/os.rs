@@ -8,7 +8,7 @@ use metallium_draw::CommandList;
 use metallium_programs::app::AppContext;
 use metallium_programs::async_rt::wait_until;
 use metallium_programs::sync::Mutex;
-use metallium_window_proto::{session, Event, GlassSpec, Kind, ShadowSpec};
+use metallium_window_proto::{session, Event, GlassSpec, Kind, ShadowSpec, Theme};
 
 /// An application's main window: draw, touch, keys and back, with the window and its loop taken care of.
 #[path = "appwin.rs"]
@@ -186,6 +186,14 @@ impl Windows {
     }
     pub fn is_shown(&self, w: Window) -> bool {
         self.with(|c, _| c.is_shown(w))
+    }
+    /// The system's look (any client).
+    pub fn theme(&self) -> Result<Theme, Error> {
+        self.with(|c, t| c.theme(t))
+    }
+    /// A new look for the whole system (shell only).
+    pub fn set_theme(&self, theme: &Theme) -> Result<(), Error> {
+        self.with(|c, t| c.set_theme(t, theme))
     }
     /// Recents: show program `task`'s app window as a card (shell only; see [`Connection::show_app`]).
     pub fn show_app(&self, task: u32, card: Option<(i32, i32, u32, u32)>, radius: u8, fade: u8) -> Result<(), Error> {

@@ -101,6 +101,11 @@ pub mod op {
     /// panel shadow. `arg` bit 0 clear: that program's card goes; task 0 and bit 0
     /// clear: every card goes. While any card shows, the app in front shows only as its card (if it has one), the home screen not at all, and no app window gets touches.
     pub const SHOW_APP: u8 = 27;
+    /// Any client: the system's look ([`Theme`]), `arg` = which half (0 or 1): the reply's `w1`, `w2` are [`Theme::pack`]'s words `2 * arg` and `2 * arg + 1`.
+    pub const THEME: u8 = 28;
+    /// From the shell only: a new look. `arg` = which half, `w1`, `w2` its words (as `THEME`); half 1 puts the whole in use: app windows' glass follows at once, and every
+    /// app window is sent a CONFIGURE (an app draws again with the new look).
+    pub const SET_THEME: u8 = 29;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 0 none; `w1` = the client's number.
@@ -213,6 +218,66 @@ pub fn pack_rect(x: i32, y: i32, w: i32, h: i32) -> u64 {
 pub fn unpack_rect(v: u64) -> (i32, i32, i32, i32) {
     let f = |s: u32| (v >> s) as u16 as i16 as i32;
     (f(0), f(16), f(32), f(48))
+}
+
+/// The system's look, which the window service keeps and every app draws with (`metallium_window::ui`): the glass under every app window (the window service puts
+/// it there; an app cannot take it away), text on it, and the controls' colours. The default is MetalliumOS's design.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Theme {
+    /// The glass: how far it blurs, its tint (`0xRRGGBB`) and how strong, its bright edge.
+    pub blur: u8,
+    pub tint: u32,
+    pub tint_alpha: u8,
+    pub edge: u8,
+    /// Text and symbols on the glass, and their strengths: primary, secondary, dim, disabled.
+    pub ink: u32,
+    pub ink_alpha: [u8; 4],
+    /// A control at rest, on (the accent), and a card.
+    pub control: u32,
+    pub accent: u32,
+    pub card: u32,
+    /// How much white goes over a control under the finger (of 255), and a card's corners.
+    pub pressed: u8,
+    pub card_radius: u8,
+}
+
+impl Default for Theme {
+    fn default() -> Theme {
+        Theme { blur: 28, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x2EC4B6, card: 0x2E3850, pressed: 40, card_radius: 28 }
+    }
+}
+
+impl Theme {
+    /// Four words (two `THEME` replies).
+    pub fn pack(&self) -> [u64; 4] {
+        let rgb = |c: u32| (c & 0xFF_FFFF) as u64;
+        [
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40,
+            rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24,
+            rgb(self.control) | rgb(self.accent) << 24,
+            rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32,
+        ]
+    }
+    pub fn unpack(w: [u64; 4]) -> Theme {
+        let rgb = |v: u64| (v & 0xFF_FFFF) as u32;
+        Theme {
+            blur: w[0] as u8,
+            tint: rgb(w[0] >> 8),
+            tint_alpha: (w[0] >> 32) as u8,
+            edge: (w[0] >> 40) as u8,
+            ink: rgb(w[1]),
+            ink_alpha: ((w[1] >> 24) as u32).to_le_bytes(),
+            control: rgb(w[2]),
+            accent: rgb(w[2] >> 24),
+            card: rgb(w[3]),
+            pressed: (w[3] >> 24) as u8,
+            card_radius: (w[3] >> 32) as u8,
+        }
+    }
+    /// The glass in this look, with corners of `radius` (0 square, as an app window's).
+    pub fn glass(&self, radius: i32) -> GlassSpec {
+        GlassSpec { radius: radius.clamp(0, 255) as u8, blur: self.blur, tint: self.tint, tint_alpha: self.tint_alpha, refract: 0, edge: self.edge, dispersion: 0, specular: 0, clarity: 0 }
+    }
 }
 
 /// The shell's bars over an app window (top, bottom, in pixels), from its CONFIGURE's `state`.
@@ -501,6 +566,16 @@ pub mod ring {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_theme_survives_its_words() {
+        let t = Theme::default();
+        assert_eq!(Theme::unpack(t.pack()), t);
+        let u = Theme { blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99 };
+        assert_eq!(Theme::unpack(u.pack()), u);
+        assert_eq!(t.glass(0).tint_alpha, 70);
+    }
+
     extern crate std;
     use super::*;
 

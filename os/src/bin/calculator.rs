@@ -11,7 +11,7 @@ use metallium_programs::app::*;
 use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{self, style, Frame, Ink, Tone};
+use metallium_window::ui::{self, Frame, Ink, Tone};
 
 /// The most digits a number may have.
 const MAX_DIGITS: usize = 15;
@@ -289,10 +289,10 @@ fn op_shape(l: &mut CommandList, op: u8, cx: i32, cy: i32, s: i32, color: u32, a
 }
 
 /// The backspace key's sign: a box with a point at its left, and an × in it (cut out: drawn in the key's colour, `under`).
-fn del_shape(l: &mut CommandList, cx: i32, cy: i32, s: i32, under: u32) {
+fn del_shape(l: &mut CommandList, cx: i32, cy: i32, s: i32, ink: u32, under: u32) {
     let (w, h) = (s, s * 7 / 10);
     let pts = [(cx - w / 2, cy), (cx - w / 2 + h / 2, cy - h / 2), (cx + w / 2, cy - h / 2), (cx + w / 2, cy + h / 2), (cx - w / 2 + h / 2, cy + h / 2)];
-    ui::polygon(l, &pts, style::INK, 255);
+    ui::polygon(l, &pts, ink, 255);
     op_shape(l, b'*', cx + w / 8, cy, h * 6 / 10, under, 255);
 }
 
@@ -307,6 +307,8 @@ fn tone(k: K) -> Tone {
 
 impl View for CalcView {
     fn draw(&mut self, f: &mut Frame) {
+        // (the system's look: the symbols in its accent and ink)
+        let (accent, ink) = (f.theme().accent, f.theme().ink);
         let c = f.content();
         // the keys at the bottom of the content, as large as fit in its width and in three fifths of its height
         let gap = (c.w / 28).max(6);
@@ -334,7 +336,7 @@ impl View for CalcView {
             for (i, part) in expr.split(' ').enumerate() {
                 if part.len() == 1 && matches!(part.as_bytes()[0], b'+' | b'-' | b'*' | b'/') && i % 2 == 1 {
                     let (pw, _) = ui::measure(face, " + ");
-                    op_shape(f.list(), part.as_bytes()[0], x + pw / 2, ey + eh / 2, eh * 4 / 10, style::ACCENT, 255);
+                    op_shape(f.list(), part.as_bytes()[0], x + pw / 2, ey + eh / 2, eh * 4 / 10, accent, 255);
                     x += pw;
                 } else {
                     f.text(x, ey, face, Ink::Primary, part);
@@ -352,24 +354,24 @@ impl View for CalcView {
                 let rect = Rect::new(x0 + col as i32 * (key + gap), y0 + r as i32 * (key + gap), key, key);
                 self.keys.push((rect, k));
                 let pressed = self.pressed == Some(k);
-                let under = if pressed { ui::mix(tone(k).color(), 0xFFFFFF, style::PRESSED) } else { tone(k).color() };
+                let under = f.color(tone(k), pressed);
                 let (cx, cy) = (rect.x + key / 2, rect.y + key / 2);
                 match k {
                     K::Op(o) => {
                         f.tile(rect, tone(k), pressed);
-                        op_shape(f.list(), o, cx, cy, key * 3 / 10, style::ACCENT, 255);
+                        op_shape(f.list(), o, cx, cy, key * 3 / 10, accent, 255);
                     }
                     K::Equals => {
                         f.tile(rect, tone(k), pressed);
                         let s = key * 3 / 10;
                         let t = (s / 9).max(2);
                         let l = f.list();
-                        ui::glyph_bar(l, Rect::new(cx - s / 2, cy - s / 5 - t / 2, s, t), style::INK, 255);
-                        ui::glyph_bar(l, Rect::new(cx - s / 2, cy + s / 5 - t / 2, s, t), style::INK, 255);
+                        ui::glyph_bar(l, Rect::new(cx - s / 2, cy - s / 5 - t / 2, s, t), ink, 255);
+                        ui::glyph_bar(l, Rect::new(cx - s / 2, cy + s / 5 - t / 2, s, t), ink, 255);
                     }
                     K::Del => {
                         f.tile(rect, tone(k), pressed);
-                        del_shape(f.list(), cx, cy, key * 36 / 100, under);
+                        del_shape(f.list(), cx, cy, key * 36 / 100, ink, under);
                     }
                     _ => {
                         let s = match k {

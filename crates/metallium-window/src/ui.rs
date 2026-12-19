@@ -1,37 +1,14 @@
 //! The MetalliumOS look, for apps (`metallium_window::ui`): what the shell's own screens are made of (the app drawer, the shade, the folders), so that an app looks as they do.
 //!
-//! An app's window is glass: the wallpaper, blurred and tinted dark, as under the drawer and the shade (the app window sets it up, [`crate::os::app`]). On it an app draws with a
-//! [`Frame`]: white text in a few strengths ([`Ink`]), solid rounded controls in the shade's tile colours ([`Tone`]), cards as the notifications are. The bars of the shell lie over
-//! the window's top and bottom: [`Frame::safe`] is the rest, and [`Frame::content`] that less the screens' side margin.
-//!
-//! The values here are the design's; the shell's programs use the same ones.
+//! The look is the system's, not the app's: the window service keeps it ([`Theme`], `op::THEME`; the default is MetalliumOS's design) and puts its glass under every app
+//! window itself (the wallpaper, blurred and tinted, as under the drawer and the shade; an app cannot take it away). An app draws on it with a [`Frame`], which has the look
+//! of the moment: text in a few strengths ([`Ink`]), rounded controls in the theme's colours ([`Tone`]), cards. When the look changes, the app is told (a CONFIGURE) and
+//! draws again with the new one: no app has the design's values in its code. The bars of the shell lie over the window's top and bottom: [`Frame::safe`] is the rest, and
+//! [`Frame::content`] that less the screens' side margin.
 use metallium_draw::{CommandList, FaceId, Measure, Rect};
 use metallium_draw_soft::SoftMeasure;
-use metallium_window_proto::{GlassSpec, ShadowSpec};
-
-/// The design's values.
-pub mod style {
-    /// The glass: how far it blurs, the dark tint over it and how strong, the thin bright edge.
-    pub const BLUR: u8 = 28;
-    pub const TINT: u32 = 0x0B1020;
-    pub const TINT_ALPHA: u8 = 70;
-    pub const EDGE: u8 = 1;
-    /// Text and shapes on glass: white.
-    pub const INK: u32 = 0xFFFFFF;
-    /// A control at rest (an inactive tile, the slider's track), on (an active tile, the accent) and a card (a notification).
-    pub const CONTROL: u32 = 0x3B4660;
-    pub const ACCENT: u32 = 0x2EC4B6;
-    pub const CARD: u32 = 0x2E3850;
-    /// A control under the finger: this much (of 255) white over its colour.
-    pub const PRESSED: u32 = 40;
-    /// A card's corners.
-    pub const CARD_RADIUS: i32 = 28;
-}
-
-/// The glass of a surface with corners of `radius` (0: square, as an app's window and the shade).
-pub fn glass(radius: i32) -> GlassSpec {
-    GlassSpec { radius: radius.clamp(0, 255) as u8, blur: style::BLUR, tint: style::TINT, tint_alpha: style::TINT_ALPHA, refract: 0, edge: style::EDGE, dispersion: 0, specular: 0, clarity: 0 }
-}
+pub use metallium_window_proto::Theme;
+use metallium_window_proto::ShadowSpec;
 
 /// The shadow under a panel that floats (a folder, a menu): light from the top left.
 pub fn panel_shadow() -> ShadowSpec {
@@ -52,13 +29,9 @@ pub enum Ink {
 }
 
 impl Ink {
-    pub fn alpha(self) -> u32 {
-        match self {
-            Ink::Primary => 255,
-            Ink::Secondary => 210,
-            Ink::Dim => 170,
-            Ink::Disabled => 110,
-        }
+    /// Its strength in the look `t`.
+    pub fn alpha(self, t: &Theme) -> u32 {
+        t.ink_alpha[self as usize] as u32
     }
 }
 
@@ -74,11 +47,12 @@ pub enum Tone {
 }
 
 impl Tone {
-    pub fn color(self) -> u32 {
+    /// Its colour in the look `t`.
+    pub fn color(self, t: &Theme) -> u32 {
         match self {
-            Tone::Control => style::CONTROL,
-            Tone::Accent => style::ACCENT,
-            Tone::Card => style::CARD,
+            Tone::Control => t.control,
+            Tone::Accent => t.accent,
+            Tone::Card => t.card,
         }
     }
 }
@@ -133,17 +107,29 @@ pub fn measure(face: FaceId, s: &str) -> (i32, i32) {
     (b.w, b.h)
 }
 
-/// What an app draws for one picture of its window: its size, where the shell's bars are, and the drawing.
+/// What an app draws for one picture of its window: its size, where the shell's bars are, the system's look, and the drawing.
 pub struct Frame {
     list: CommandList,
     size: (i32, i32),
     insets: (i32, i32),
+    theme: Theme,
 }
 
 impl Frame {
-    /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`).
-    pub fn new(size: (u32, u32), insets: (u32, u32)) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32) }
+    /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
+    pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme }
+    }
+
+    /// The system's look this frame is drawn in: for colours of shapes the toolkit has no call for (`ink`, `accent`, ...).
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// A tone's colour, lighter while `pressed` (as [`tile`](Self::tile) draws it).
+    pub fn color(&self, tone: Tone, pressed: bool) -> u32 {
+        let c = tone.color(&self.theme);
+        if pressed { mix(c, 0xFFFFFF, self.theme.pressed as u32) } else { c }
     }
 
     /// The window's size.
@@ -177,13 +163,13 @@ impl Frame {
     pub fn title(&mut self, s: &str) -> i32 {
         let c = self.content();
         let (_, h) = measure(FaceId::Display, s);
-        let _ = self.list.label(c.x, c.y, FaceId::Display, style::INK, Ink::Primary.alpha(), s);
+        let _ = self.list.label(c.x, c.y, FaceId::Display, self.theme.ink, Ink::Primary.alpha(&self.theme), s);
         c.y + h + self.margin()
     }
 
     /// Text with its top left at (x, y).
     pub fn text(&mut self, x: i32, y: i32, face: FaceId, ink: Ink, s: &str) {
-        let _ = self.list.label(x, y, face, style::INK, ink.alpha(), s);
+        let _ = self.list.label(x, y, face, self.theme.ink, ink.alpha(&self.theme), s);
     }
 
     /// Text with its top right at (right, y).
@@ -195,12 +181,12 @@ impl Frame {
     /// Text in the middle of `r`.
     pub fn text_centered(&mut self, r: Rect, face: FaceId, ink: Ink, s: &str) {
         let b = SoftMeasure.label_bounds(face, 0, 0, s);
-        let _ = self.list.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, style::INK, ink.alpha(), s);
+        let _ = self.list.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, self.theme.ink, ink.alpha(&self.theme), s);
     }
 
     /// A control's body: rounded as the shade's tiles are (a third of its height), lighter while `pressed`.
     pub fn tile(&mut self, r: Rect, tone: Tone, pressed: bool) {
-        let c = if pressed { mix(tone.color(), 0xFFFFFF, style::PRESSED) } else { tone.color() };
+        let c = self.color(tone, pressed);
         let _ = self.list.fill_round(r, r.w.min(r.h) / 3, c, 255);
     }
 
@@ -213,10 +199,10 @@ impl Frame {
 
     /// A card (a group of things, a notification).
     pub fn card(&mut self, r: Rect) {
-        let _ = self.list.fill_round(r, style::CARD_RADIUS, style::CARD, 255);
+        let _ = self.list.fill_round(r, self.theme.card_radius as i32, self.theme.card, 255);
     }
 
-    /// The drawing itself, for shapes the toolkit has no call for (in [`style::INK`] or the tones' colours).
+    /// The drawing itself, for shapes the toolkit has no call for (in the [`theme`](Self::theme)'s colours).
     pub fn list(&mut self) -> &mut CommandList {
         &mut self.list
     }
@@ -233,13 +219,13 @@ mod tests {
 
     #[test]
     fn safe_area_and_content_keep_clear_of_the_bars() {
-        let f = Frame::new((1080, 2340), (120, 60));
+        let f = Frame::new((1080, 2340), (120, 60), Theme::default());
         assert_eq!(f.bounds(), Rect::new(0, 0, 1080, 2340));
         assert_eq!(f.safe(), Rect::new(0, 120, 1080, 2160));
         let (c, m) = (f.content(), f.margin());
         assert_eq!((c.x, c.y, c.x + c.w + m, c.y + c.h + m), (m, 120 + m, 1080, 2340 - 60));
         // (no bars: the whole window)
-        assert_eq!(Frame::new((100, 200), (0, 0)).safe(), Rect::new(0, 0, 100, 200));
+        assert_eq!(Frame::new((100, 200), (0, 0), Theme::default()).safe(), Rect::new(0, 0, 100, 200));
     }
 
     #[test]
@@ -263,18 +249,27 @@ mod tests {
     }
 
     #[test]
-    fn the_look_is_the_shells() {
-        let g = glass(0);
+    fn the_default_look_is_the_shells_and_a_frame_draws_in_the_look_it_is_given() {
+        let t = Theme::default();
+        let g = t.glass(0);
         assert_eq!((g.blur, g.tint, g.tint_alpha, g.edge, g.radius), (28, 0x0B1020, 70, 1, 0));
-        assert_eq!(glass(999).radius, 255);
-        assert_eq!((Tone::Control.color(), Tone::Accent.color(), Tone::Card.color()), (0x3B4660, 0x2EC4B6, 0x2E3850));
+        assert_eq!(t.glass(999).radius, 255);
+        assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (0x3B4660, 0x2EC4B6, 0x2E3850));
         assert_eq!(mix(0x000000, 0xFFFFFF, 255), 0xFFFFFF);
         assert_eq!(mix(0x3B4660, 0xFFFFFF, 0), 0x3B4660);
-        assert!(Ink::Primary.alpha() > Ink::Secondary.alpha() && Ink::Secondary.alpha() > Ink::Dim.alpha() && Ink::Dim.alpha() > Ink::Disabled.alpha());
+        assert!(Ink::Primary.alpha(&t) > Ink::Secondary.alpha(&t) && Ink::Secondary.alpha(&t) > Ink::Dim.alpha(&t) && Ink::Dim.alpha(&t) > Ink::Disabled.alpha(&t));
+        // another look: the same calls draw in its colours
+        let orange = Theme { accent: 0xFF8800, ink: 0x101010, ..t };
+        let mut f = Frame::new((400, 400), (0, 0), orange);
+        f.tile(Rect::new(0, 0, 90, 90), Tone::Accent, false);
+        f.text(10, 200, FaceId::Title, Ink::Dim, "a");
+        let l = f.into_list();
+        assert!(matches!(l.commands()[0], metallium_draw::Cmd::FillRound { color: 0xFF8800, .. }));
+        assert!(matches!(l.commands()[1], metallium_draw::Cmd::Label { color: 0x101010, alpha: 170, .. }));
         let mut l = CommandList::new();
         polygon(&mut l, &[(1, 2), (3, 4), (5, 2)], 0xFFFFFF, 255);
         assert!(!l.is_empty());
-        let mut f = Frame::new((400, 400), (0, 0));
+        let mut f = Frame::new((400, 400), (0, 0), t);
         f.button(Rect::new(10, 10, 150, 150), Tone::Accent, "=", true);
         assert!(!f.into_list().is_empty());
     }

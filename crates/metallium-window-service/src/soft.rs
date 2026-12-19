@@ -59,9 +59,10 @@ impl SoftFrame<'_> {
             return 0;
         }
         for r in r0..r1 {
-            let from = ((sy + r) * pw + sx) as usize;
-            let to = (y + r) as usize * self.stride + x as usize;
-            let (src, dst) = (&p[from + c0 as usize..from + c1 as usize], &mut self.buf[to + c0 as usize..to + c1 as usize]);
+            // (the clip's columns added before the casts: `x` or `sx` may be negative, `x + c0` and `sx + c0` are not)
+            let from = ((sy + r) * pw) as usize;
+            let to = (y + r) as usize * self.stride;
+            let (src, dst) = (&p[from + (sx + c0) as usize..from + (sx + c1) as usize], &mut self.buf[to + (x + c0) as usize..to + (x + c1) as usize]);
             if blend {
                 for (d, &s) in dst.iter_mut().zip(src) {
                     *d = over(s, *d);

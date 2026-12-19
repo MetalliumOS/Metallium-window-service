@@ -187,6 +187,9 @@ pub struct WindowService<P: Pages> {
     insets: (i32, i32),
     /// Recents' cards (`op::SHOW_APP`): a program (its task), where its app window shows, the corners, and how far its text has faded.
     cards: Vec<(u32, Rect, u8, u8)>,
+    /// The system's look (`op::THEME`), and the first half of a new one the shell is sending (`op::SET_THEME`).
+    theme: Theme,
+    theme_half: Option<[u64; 2]>,
 }
 
 /// A command that draws an app's content, which fades in a recents card: text (label, text, mono), a symbol (a polygon: the toolkit draws the symbols the typeface
@@ -257,6 +260,8 @@ impl<P: Pages> WindowService<P> {
             front: None,
             insets: (0, 0),
             cards: Vec::new(),
+            theme: Theme::default(),
+            theme_half: None,
         }
     }
 
@@ -442,6 +447,33 @@ impl<P: Pages> WindowService<P> {
             self.push_event(c, Event::Close { window: n });
             return [0, 0, 0];
         }
+        if op == op::THEME {
+            let w4 = self.theme.pack();
+            return match arg {
+                0 => [0, w4[0], w4[1]],
+                1 => [0, w4[2], w4[3]],
+                _ => [E_INVAL, 0, 0],
+            };
+        }
+        if op == op::SET_THEME {
+            if !shell {
+                return [E_PERM, 0, 0];
+            }
+            match (arg, self.theme_half.take()) {
+                (0, _) => self.theme_half = Some([w[1], w[2]]),
+                (1, Some(first)) => {
+                    self.theme = Theme::unpack([first[0], first[1], w[1], w[2]]);
+                    // (every window is told again: the apps draw with the new look; their glass follows in `relayout`)
+                    for x in &mut self.wins {
+                        x.told = None;
+                    }
+                    self.dirty = true;
+                    self.relayout();
+                }
+                _ => return [E_INVAL, 0, 0],
+            }
+            return [0, 0, 0];
+        }
         if op == op::SHOW_APP {
             if !shell {
                 return [E_PERM, 0, 0];
@@ -616,6 +648,10 @@ impl<P: Pages> WindowService<P> {
                 let idx = (arg & 0xFF) as usize;
                 if idx >= MAX_GLASS {
                     return [E_INVAL, 0, 0];
+                }
+                // (an app window's pane 0 is the system's glass under all of it: the app cannot change it)
+                if idx == 0 && self.wins[wi].kind == Kind::App {
+                    return [E_PERM, 0, 0];
                 }
                 if arg >> 8 & 1 == 0 {
                     self.wins[wi].glass[idx] = None;
@@ -924,10 +960,16 @@ impl<P: Pages> WindowService<P> {
             if w.kind == Kind::App {
                 state = with_insets(state, self.insets.0 as u32, self.insets.1 as u32);
             }
+            // an app window has the system's glass under all of it (the wallpaper blurred, as under the app drawer), whatever the app draws
+            let sys_glass = (w.kind == Kind::App).then(|| (Rect::new(0, 0, rect.w, rect.h), self.theme.glass(0)));
             let cfg = (rect.w, rect.h, state);
             let (id, client, num) = (w.id, w.client, w.num);
             let moved = w.rect != rect;
             let w = &mut self.wins[i];
+            if sys_glass.is_some() && w.glass[0] != sys_glass {
+                w.glass[0] = sys_glass;
+                self.dirty = true;
+            }
             let was_shown = w.told.is_some_and(|t| t.2 & 1 != 0);
             if moved || was_shown != shown {
                 w.rect = rect;

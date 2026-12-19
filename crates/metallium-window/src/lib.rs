@@ -218,6 +218,20 @@ impl Connection {
         check(t.call([word0(op::BACK, 0, 0), 0, 0])).map(|_| ())
     }
 
+    /// The system's look (see `op::THEME`).
+    pub fn theme(&mut self, t: &mut dyn Transport) -> Result<Theme, Error> {
+        let a = check(t.call([word0(op::THEME, 0, 0), 0, 0]))?;
+        let b = check(t.call([word0(op::THEME, 0, 1), 0, 0]))?;
+        Ok(Theme::unpack([a[1], a[2], b[1], b[2]]))
+    }
+
+    /// A new look for the whole system (shell clients only; see `op::SET_THEME`).
+    pub fn set_theme(&mut self, t: &mut dyn Transport, theme: &Theme) -> Result<(), Error> {
+        let w = theme.pack();
+        check(t.call([word0(op::SET_THEME, 0, 0), w[0], w[1]]))?;
+        check(t.call([word0(op::SET_THEME, 0, 1), w[2], w[3]])).map(|_| ())
+    }
+
     /// Recents (shell clients only; see `op::SHOW_APP`): show the app window of the program with task `task` fitted into `card` (corners of `radius`, its text faded by
     /// `fade`: 0 not at all, 255 gone), or (`None`) take its card away; `task` 0 and `None` take every card away.
     pub fn show_app(&mut self, t: &mut dyn Transport, task: u32, card: Option<(i32, i32, u32, u32)>, radius: u8, fade: u8) -> Result<(), Error> {

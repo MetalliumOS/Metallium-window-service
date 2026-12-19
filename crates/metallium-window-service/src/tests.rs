@@ -231,8 +231,10 @@ fn bad_requests_are_refused_and_change_nothing() {
     // glass
     let g = GlassSpec::default();
     assert_eq!(t.glass(1, 0, MAX_GLASS as u64, (0, 0, 10, 10), g), E_INVAL);
-    assert_eq!(t.glass(1, 0, 0, (0, 0, 0, 10), g), E_INVAL);
-    assert_eq!(t.glass(1, 0, 0, (0, 0, 5000, 10), g), E_INVAL);
+    assert_eq!(t.glass(1, 0, 1, (0, 0, 0, 10), g), E_INVAL);
+    assert_eq!(t.glass(1, 0, 1, (0, 0, 5000, 10), g), E_INVAL);
+    // (an app window's pane 0 is the system's glass: the app may not change it)
+    assert_eq!(t.glass(1, 0, 0, (0, 0, 10, 10), g), E_PERM);
     // titles
     ring::scratch_write(t.s.pages().get(1).unwrap(), b"Home");
     assert_eq!(t.req(1, op::SET_TITLE, 0, 4, 0, 0)[0], 0);
@@ -509,9 +511,12 @@ fn a_scene_blends_transparent_windows_draws_only_their_tiles_and_sends_only_what
     t.draw(1, 1, &list_fill(80, 60, 0x30C030));
     t.compose();
     assert_eq!(t.px(5, 5), 0x2050A0, "the app's opaque band");
+    // where the app has nothing, the system's glass under every app window shows: the blue wallpaper, blurred (still blue) and tinted darker
+    let under = t.px(5, 150);
+    assert!(under != 0x0000FF && (0xA0..=0xD8).contains(&(under & 0xFF)) && under >> 16 < 0x10, "the system glass over the blue wallpaper: {under:06x}");
     let mid = t.px(5, 90);
-    assert!((0x70..=0x90).contains(&(mid >> 16)) && (0x70..=0x90).contains(&(mid & 0xFF)), "half red over the blue wallpaper: {mid:06x}");
-    assert_eq!(t.px(5, 150), 0x0000FF, "where the app has nothing the wallpaper shows");
+    let half_blue = (under & 0xFF) / 2;
+    assert!((0x70..=0x90).contains(&(mid >> 16)) && (half_blue.saturating_sub(0x10)..=half_blue + 0x10).contains(&(mid & 0xFF)), "half red over the glass: {mid:06x}, glass {under:06x}");
     assert_eq!(t.px(10, 220), 0x30C030, "the overlay, from its 21st column");
     // the app's picture is drawn only where it has something: its two bands (two rows of tiles each at most), not the empty rest of the screen; the overlay is opaque
     assert!(t.soft.tile_px > 0 && t.soft.tile_px <= (SW * 3 * TILE + 80 * 60) as usize, "{} pixels drawn from tiles", t.soft.tile_px);
@@ -884,4 +889,30 @@ fn a_recents_card_fades_its_apps_text_symbols_and_images_only() {
     assert_eq!(t.req(3, op::SHOW_APP, 0, 1 << 16, 0, 0)[0], 0);
     t.compose();
     assert_eq!(text(&t), 0xFF);
+}
+
+#[test]
+fn the_system_look_is_the_window_services_and_the_shell_changes_it_for_every_app() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    let read = |t: &mut T, c: u32| {
+        let (a, b) = (t.req(c, op::THEME, 0, 0, 0, 0), t.req(c, op::THEME, 0, 1, 0, 0));
+        assert_eq!((a[0], b[0]), (0, 0));
+        Theme::unpack([a[1], a[2], b[1], b[2]])
+    };
+    assert_eq!(read(&mut t, 1), Theme::default(), "any app reads the look; it is the design until the shell says otherwise");
+    assert_eq!(t.s.wins.iter().find(|w| w.kind == Kind::App).and_then(|w| w.glass[0]).map(|g| g.1), Some(Theme::default().glass(0)), "the window service puts the glass under the app's window");
+    let new = Theme { accent: 0xFF8800, tint: 0x200810, ..Theme::default() };
+    let w = new.pack();
+    assert_eq!(t.req(1, op::SET_THEME, 0, 0, w[0], w[1])[0], E_PERM, "an app may not change the look");
+    t.events(1);
+    assert_eq!(t.req(3, op::SET_THEME, 0, 0, w[0], w[1])[0], 0);
+    assert_eq!(read(&mut t, 1), Theme::default(), "half a look is not used");
+    assert_eq!(t.req(3, op::SET_THEME, 0, 1, w[2], w[3])[0], 0);
+    assert_eq!(read(&mut t, 1), new);
+    assert!(t.events(1).iter().any(|e| matches!(e, Event::Configure { window: 0, .. })), "the app is told, so that it draws again with the new look");
+    assert_eq!(t.s.wins.iter().find(|w| w.kind == Kind::App).and_then(|w| w.glass[0]).map(|g| g.1.tint), Some(0x200810), "its glass follows at once");
+    assert_eq!(t.req(3, op::SET_THEME, 0, 1, w[2], w[3])[0], E_INVAL, "a second half without a first");
 }
