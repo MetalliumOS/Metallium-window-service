@@ -38,7 +38,7 @@ The roles: the program manager tells the compositor which program is which (`MGR
 
 Not done: app icons, a keyboard, pixel buffers for programs that draw their own pixels (games, video), an `ImageId` store (lists carry no images in version 1), animation of window changes.
 
-Run it: `make run-window DESKTOP=../Metallium-window-service` in Metallium-kernel (with `GREETER=../Metallium-greeter` and a build-time `METALLIUM_AUTOLOGIN` for a throwaway QEMU account).
+Run it: `make run-window DESKTOP=../Metallium-window-service` in Metallium-kernel (its lock screen is the login screen: the first boot makes the first user; a build-time `METALLIUM_AUTOLOGIN=name:passphrase` logs a throwaway QEMU account in at once).
 
 `cargo test`. For `--features os`: `RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check -p metallium-window --features os --target aarch64-unknown-none-softfloat` (needs `Metallium-kernel` next to this repository).
 

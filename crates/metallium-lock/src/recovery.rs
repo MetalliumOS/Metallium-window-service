@@ -1,4 +1,4 @@
-//! The recovery key as a person handles it (as Metallium-greeter's `greeter-core/src/recovery.rs` writes it: the greeter's recovery screen reads it back): 128 bits written as 26 base-32 characters (Crockford's alphabet: no I, L, O or U, and the look-alikes read as their
+//! The recovery key as a person handles it (as the old greeter wrote it, so keys written down then read the same): 128 bits written as 26 base-32 characters (Crockford's alphabet: no I, L, O or U, and the look-alikes read as their
 //! digits), shown in groups of four. Reading it back ignores case, dashes and spaces.
 use alloc::string::String;
 

@@ -321,7 +321,7 @@ pub struct Os {
     waiting: [u64; 3],
     /// Where the mouse is and whether its button is down (the driver reports them separately).
     mouse: (i32, i32, bool),
-    /// A touchscreen has sent a finger: its driver sends each finger as a pointer too (for the greeter, which reads the pointer), and that copy is not a second pointer.
+    /// A touchscreen has sent a finger: its driver sends each finger as a pointer too (for the console, which reads the pointer), and that copy is not a second pointer.
     touchscreen: bool,
     /// Time spent presenting (ns) since the last report, and when that was (ms).
     present_ns: u64,
@@ -628,7 +628,7 @@ impl Os {
         [if ok { E_LOGIN } else { E_INVAL }, wait, 0]
     }
 
-    /// `LOGIN`: the login screen's name and passphrase go to the session service, as the greeter's do (this is the screen task: the session is this tty's). Logged in,
+    /// `LOGIN`: the login screen's name and passphrase go to the session service (this is the screen task: the session is this tty's). Logged in,
     /// the session is no longer locked, and the screen task is asked for it (`login_then_run`).
     fn login(&mut self, sender: u32, nl: usize, pl: usize) -> [u64; 3] {
         if !self.service.is_lockscreen(sender) {
@@ -1254,7 +1254,7 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
         }
         os.cfg.sessions = sessions;
     }
-    // Development builds only (as the greeter's): `METALLIUM_AUTOLOGIN=name:passphrase` logs that account in at once. The pair is in the image: never set it for one that is given to anyone.
+    // Development builds only: `METALLIUM_AUTOLOGIN=name:passphrase` logs that account in at once. The pair is in the image: never set it for one that is given to anyone.
     // Only for the boot's first login: the other ttys' login screens are for other users (Switch user).
     let nobody = !matches!(call(os.cfg.sessions, [SS_ACTIVE, 0, 0]), (0, r) if r[0] & 0xFF == 0);
     if let Some((name, pass)) = option_env!("METALLIUM_AUTOLOGIN").and_then(|s| s.split_once(':')).filter(|_| nobody) {

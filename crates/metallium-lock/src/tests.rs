@@ -249,7 +249,7 @@ fn add_user_takes_a_name_and_the_passphrase_twice_then_shows_the_recovery_key_on
     a.again.clear();
     type_in(&mut h, &mut l, "abc");
     assert_eq!(l.adding.as_ref().unwrap().note, "That name is taken");
-    // another name: made, and the key shown as the greeter writes it
+    // another name: made, and the key shown in groups of four
     let a = l.adding.as_mut().unwrap();
     a.name = b"guest".to_vec();
     a.field = 2;

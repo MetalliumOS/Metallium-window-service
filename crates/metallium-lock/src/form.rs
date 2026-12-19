@@ -1,6 +1,6 @@
 //! The Add user form: SystemUI asks for it (`op::ADD_USER`), the window service opens it here ([`Lock::open_add_user`]). It is drawn by this client, in a window of its
 //! own (an overlay over everything but the lock), with the system keyboard: the new user's passphrase is typed here and goes to the window service only
-//! (`op::CREATE_USER`), never through a program. Made, the account's recovery key is shown once, as the greeter shows it (`recovery`).
+//! (`op::CREATE_USER`), never through a program. Made, the account's recovery key is shown once (`recovery`).
 
 use super::*;
 
