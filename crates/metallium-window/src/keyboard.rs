@@ -65,8 +65,8 @@ pub fn width_within(w: i32, h: i32) -> i32 {
 
 fn sizes(w: i32) -> (i32, i32) {
     let gap = (w / 90).max(4);
-    // (a key is 52/300 of the keyboard's width high: a phone's keys a third higher than wide ones look, for a thumb)
-    (w * 52 / 300, gap)
+    // (a key is 47/300 of the keyboard's width high: higher than wide ones look, for a thumb, and not so high that the keyboard looks stretched)
+    (w * 47 / 300, gap)
 }
 
 /// The keys of `layer` on a keyboard `w` wide (its own coordinates, from its top).
