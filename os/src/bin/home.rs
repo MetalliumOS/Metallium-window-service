@@ -2099,6 +2099,19 @@ impl Ui {
             }
         }
         match e {
+            // (recents came up from the handle at the bottom while the drawer was open: the drawer is in the home screen's card then (bit 2), and slides down in it as
+            // it does when it is closed by hand; hidden altogether, it goes at once)
+            Event::Configure { window, state, .. } if window == self.drawer.0 && (self.open_to > 0 && state & 4 != 0 || state & 1 == 0 && self.open > 0) => {
+                println!("[home] recents: the drawer closes");
+                self.open_to = 0;
+                if matches!(self.touch, Touch::Drawer { .. }) {
+                    self.touch = Touch::None;
+                }
+                if state & 1 == 0 {
+                    self.open = 0;
+                    self.place_drawer();
+                }
+            }
             Event::Configure { window, w: cw, h: ch, .. } if window == self.wall.0 => {
                 if (cw as i32, ch as i32) != self.size && cw > 0 {
                     self.drag_drop(true);

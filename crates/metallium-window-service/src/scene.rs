@@ -139,6 +139,37 @@ impl<P: Pages> WindowService<P> {
             ok &= self.scene_picture(i, size, gpu);
             let w = &self.wins[i];
             let card = self.card_of(w);
+            // a home screen window in recents' home card: only what of it is on the screen (`shows`; a closed drawer keeps its picture but shows nothing, a sliding one
+            // shows its upper part), fitted into the card as the screen is
+            if let Some(hc) = self.home_card().filter(|_| w.scale.is_none() && self.in_home_card(w, at, size).is_some()).map(|h| h.0) {
+                let (sw, sh) = (self.screen.0.max(1), self.screen.1.max(1));
+                let map = |r: Rect| Rect::new(hc.x + r.x * hc.w / sw, hc.y + r.y * hc.h / sh, (r.w * hc.w / sw).max(1), (r.h * hc.h / sh).max(1));
+                if shows.is_empty() {
+                    continue;
+                }
+                for (pane, (gr, spec)) in w.glass.iter().enumerate().filter_map(|(k, g)| g.map(|g| (k, g))) {
+                    let on = Rect::new(gr.x + at.0, gr.y + at.1, gr.w, gr.h).intersect(&shows);
+                    if on.w < 8 || on.h < 8 || spec.blur < 3 {
+                        continue;
+                    }
+                    let r = map(on);
+                    let mut spec = spec;
+                    spec.radius = (spec.radius as i32 * hc.w / sw).clamp(0, 255) as _;
+                    if let Some(sh) = w.shadow[pane] {
+                        shadows.push((entries.len(), r, spec.radius, sh, (hc.w * 1000 / sw).clamp(1, 4000)));
+                    }
+                    entries.push(Entry::glass(r, &spec));
+                }
+                if let Some((id, pw, ph)) = w.scene.pic {
+                    let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
+                    if !src.is_empty() {
+                        let d = map(Rect::new(src.x + at.0, src.y + at.1, src.w, src.h));
+                        entries.push(Entry::scaled(id, src, d, w.kind != Kind::Wallpaper));
+                    }
+                }
+                continue;
+            }
+            // (one the launcher scales itself, the overview's pages: its scaled place fitted into the home card)
             if let Some(d) = card.map(|c| c.0).or_else(|| self.in_home_card(w, at, size)).or(w.scale) {
                 // fitted into `d`: the glass panes and the whole picture, scaled (a recents card: with the card's corners and the panel shadow)
                 let screen = Rect::new(0, 0, self.screen.0, self.screen.1);

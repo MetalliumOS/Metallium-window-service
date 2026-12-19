@@ -902,9 +902,18 @@ impl<P: Pages> WindowService<P> {
         self.cards.iter().find(|c| c.0 == op::HOME_CARD).map(|c| (c.1, c.2))
     }
 
+    fn is_launcher(&self, client: u32) -> bool {
+        self.clients.iter().any(|c| c.id == client && c.launcher)
+    }
+
+    /// Whether `w` is part of the home screen (what recents' home card shows): its pieces, and the launcher's overlays (the drawer, its menus).
+    fn of_home(&self, w: &Win) -> bool {
+        w.kind == Kind::Home || (w.kind == Kind::Overlay && self.is_launcher(w.client))
+    }
+
     /// Where a home screen window shows while the home card does: its place on the screen fitted into the card as the screen is (`at`, `size`: its picture's place).
     pub(crate) fn in_home_card(&self, w: &Win, at: (i32, i32), size: (i32, i32)) -> Option<Rect> {
-        if w.kind != Kind::Home {
+        if !self.of_home(w) {
             return None;
         }
         let (h, _) = self.home_card()?;
@@ -922,10 +931,13 @@ impl<P: Pages> WindowService<P> {
         (last.id == w.id).then_some((r, radius, fade))
     }
 
-    /// Each app window's content (text, symbols, images) as faded as its card says (none without a card): where it changed, the text's places are drawn again.
+    /// Each app window's content (text, symbols, images) as faded as its card says, and the home screen's windows' as the home card says (none without a card):
+    /// where it changed, the text's places are drawn again.
     fn apply_fades(&mut self) {
+        let home_fade = self.cards.iter().find(|c| c.0 == op::HOME_CARD).map_or(0, |c| c.3);
         for i in 0..self.wins.len() {
-            let want = self.card_of(&self.wins[i]).map_or(0, |c| c.2);
+            let w = &self.wins[i];
+            let want = if self.of_home(w) { home_fade } else { self.card_of(w).map_or(0, |c| c.2) };
             if want == self.wins[i].text_fade {
                 continue;
             }
@@ -956,8 +968,8 @@ impl<P: Pages> WindowService<P> {
             // the home screen too, if its client says so)
             Kind::Home => (top.is_none() && !recents) || (recents && self.home_card().is_some()),
             Kind::Gesture => top.is_some() || recents || w.on_home,
-            // (the launcher's own overlays, its drawer, are part of the home screen: not over recents)
-            Kind::Overlay if recents && self.clients.iter().any(|c| c.id == w.client && c.launcher) => false,
+            // (the launcher's own overlays, its drawer, are part of the home screen: in recents only in its card)
+            Kind::Overlay if recents && self.is_launcher(w.client) => self.home_card().is_some(),
             Kind::Keyboard => top.is_some() && !recents,
             _ => true,
         }
@@ -1038,6 +1050,10 @@ impl<P: Pages> WindowService<P> {
             };
             let focused = focus == Some(w.id);
             let mut state = shown as u32 | (focused as u32) << 1;
+            // (a home screen window in recents' home card is told so: the launcher closes what it had open, its drawer sliding down in the card)
+            if shown && self.home_card().is_some() && self.of_home(w) {
+                state |= 4;
+            }
             if w.kind == Kind::App {
                 state = with_insets(state, app_insets.0 as u32, app_insets.1 as u32);
             }
@@ -1107,7 +1123,7 @@ impl<P: Pages> WindowService<P> {
             return Some(l);
         }
         let homed = self.home_card().is_some();
-        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && !(homed && w.kind == Kind::Home) && w.rect.contains(x, y)).map(|w| w.id)
+        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && !(homed && self.of_home(w)) && w.rect.contains(x, y)).map(|w| w.id)
     }
 
     fn deliver_pointer(&mut self, win: u32, id: u8, phase: Phase, x: i32, y: i32) {

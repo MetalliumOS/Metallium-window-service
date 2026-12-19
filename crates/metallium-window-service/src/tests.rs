@@ -1025,8 +1025,87 @@ fn recents_from_the_home_screen_its_handle_strip_and_the_home_card() {
     t.s.pointer(1, Phase::Down, cx + cw / 2, cy + ch / 2);
     t.s.pointer(1, Phase::Up, cx + cw / 2, cy + ch / 2);
     assert!(t.events(3).iter().all(|e| !matches!(e, Event::Pointer { window: 1, .. })));
+    // its text fades as an app card's does
+    let mut l = list_fill(SW, SH, 0x000040);
+    l.label(10, 10, metallium_draw::FaceId::Large, 0xFFFFFF, 255, "HHHH").unwrap();
+    t.draw(3, 1, &l);
+    let full = |fade: u64| (1 | (op::HOME_CARD as u64) << 16, pos_word(0, 0), size_word(SW as u32, SH as u32) | fade << 32);
+    let text = |t: &T| (10..60).flat_map(|x| (10..50).map(move |y| (x, y))).map(|(x, y)| t.px(x, y) >> 16).max().unwrap();
+    for (fade, lo, hi) in [(0u64, 0xFF, 0xFF), (255, 0, 0x10), (0, 0xFF, 0xFF)] {
+        let (a, w1, w2) = full(fade);
+        assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+        t.compose();
+        let v = text(&t);
+        assert!((lo..=hi).contains(&v), "home card fade {fade}: text red {v:#x}");
+    }
     // recents goes: the home screen is back where it was
     assert_eq!(t.req(3, op::SHOW_APP, 0, 0, 0, 0)[0], 0);
     t.compose();
-    assert_eq!(t.px(5, 5), 0xFF0000);
+    assert_eq!(t.px(5, 5), 0x000040);
+}
+
+#[test]
+fn the_launchers_drawer_goes_into_the_home_card_and_is_told_so() {
+    let mut t = T::new();
+    t.client(2, false);
+    t.s.set_launcher(2, true);
+    t.client(3, true);
+    t.create(2, 0, Kind::Wallpaper, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x0000FF));
+    // the drawer: an overlay of the launcher's, over the lower half
+    t.create(2, 1, Kind::Overlay, SW as u32, SH as u32 / 2);
+    assert_eq!(t.req(2, op::SET_RECT, 1, 0, pos_word(0, SH / 2), size_word(SW as u32, SH as u32 / 2))[0], 0);
+    t.draw(2, 1, &list_fill(SW, SH / 2, 0x00FF00));
+    t.compose();
+    assert_eq!(t.px(5, SH - 5), 0x00FF00);
+    t.events(2);
+    let told = |t: &mut T| t.events(2).into_iter().filter_map(|e| if let Event::Configure { window: 1, state, .. } = e { Some(state) } else { None }).last();
+    // recents with the home card in the middle: the drawer is in the card, fitted as the screen is, and told it is there
+    let (cx, cy, cw, ch) = (SW / 4, SH / 4, SW / 2, SH / 2);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 40 << 8 | (op::HOME_CARD as u64) << 16, pos_word(cx, cy), size_word(cw as u32, ch as u32))[0], 0);
+    t.compose();
+    assert_eq!(told(&mut t).map(|s| s & 5), Some(5), "shown, in the home card");
+    assert_eq!(t.px(cx + cw / 2, cy + ch * 3 / 4), 0x00FF00, "the drawer in the card's lower half");
+    assert_ne!(t.px(5, SH - 5), 0x00FF00, "not where it was");
+    // an app's card only (no home card): the drawer does not show
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 0, 0, 0)[0], 0);
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.compose();
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 1 << 16, pos_word(cx, cy), size_word(cw as u32, ch as u32))[0], 0);
+    t.compose();
+    assert_eq!(told(&mut t).map(|s| s & 1), Some(0));
+}
+
+#[test]
+fn a_closed_or_sliding_drawer_leaves_no_ghost_in_the_home_card() {
+    let mut t = T::new();
+    t.client(2, false);
+    t.s.set_launcher(2, true);
+    t.client(3, true);
+    t.create(2, 0, Kind::Wallpaper, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x0000FF));
+    // the drawer as home has it: a sliding layer (its picture the whole card, kept while it is closed), opened all the way, then closed (no rectangle)
+    let (dw, dh) = (SW, SH * 3 / 4);
+    t.create(2, 1, Kind::Overlay, dw as u32, dh as u32);
+    assert_eq!(t.req(2, op::SET_LAYER, 1, 1 | 20 << 8 | 1 << 16, pos_word(0, SH - dh), size_word(dw as u32, dh as u32))[0], 0);
+    assert_eq!(t.req(2, op::SET_RECT, 1, 0, pos_word(0, SH - dh), size_word(dw as u32, dh as u32))[0], 0);
+    t.draw(2, 1, &list_fill(dw, dh, 0x00FF00));
+    t.compose();
+    assert_eq!(t.px(SW / 2, SH - 5), 0x00FF00, "open");
+    assert_eq!(t.req(2, op::SET_RECT, 1, 0, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!(t.px(SW / 2, SH - 5), 0x0000FF, "closed");
+    let (cx, cy, cw, ch) = (SW / 4, SH / 4, SW / 2, SH / 2);
+    let green_in_card = |t: &T| (cx..cx + cw).step_by(4).flat_map(|x| (cy..cy + ch).step_by(4).map(move |y| (x, y))).filter(|&(x, y)| t.px(x, y) == 0x00FF00).count();
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 40 << 8 | (op::HOME_CARD as u64) << 16, pos_word(cx, cy), size_word(cw as u32, ch as u32))[0], 0);
+    t.compose();
+    assert_eq!(green_in_card(&t), 0, "a closed drawer shows nothing in the card");
+    // half way up: its upper part shows, at the bottom of the card, and nothing of it below the card
+    assert_eq!(t.req(2, op::SET_RECT, 1, 0, pos_word(0, SH - dh / 2), size_word(dw as u32, dh as u32))[0], 0);
+    t.compose();
+    assert!(green_in_card(&t) > 0);
+    assert_eq!(t.px(cx + cw / 2, cy + ch - 2), 0x00FF00);
+    assert_ne!(t.px(cx + cw / 2, cy + ch / 2), 0x00FF00, "only the part on the screen");
+    assert!((cy + ch + 2..SH).all(|y| t.px(cx + cw / 2, y) != 0x00FF00), "nothing below the card");
 }

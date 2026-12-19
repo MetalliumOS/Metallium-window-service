@@ -517,6 +517,8 @@ impl Ui {
         r.lift = None;
         r.open = Some(i);
         r.after = After::Opened;
+        // (what is on the screen after it: an app, or the home screen; the back strips do not say so when recents ends, they showed all through it)
+        self.in_app = r.cards.get(i).is_some_and(|c| c.app.is_some());
         if launch || i != r.front {
             match r.cards.get(i).map(|c| c.app.as_ref()) {
                 Some(Some(app)) => match metallium_programs::apps::launch(&app.id) {
@@ -552,6 +554,7 @@ impl Ui {
     /// Home: the app in front goes to the background, and recents, if it showed, goes.
     fn go_home(&mut self) {
         self.end_recents();
+        self.in_app = false;
         if !metallium_programs::ctl::home() {
             println!("[systemui] the program manager did not take home");
         }
