@@ -839,14 +839,25 @@ fn recents_shows_the_apps_as_cards_and_gives_them_back() {
 }
 
 #[test]
-fn a_recents_card_fades_its_apps_text_only() {
+fn a_recents_card_fades_its_apps_text_symbols_and_images_only() {
     let mut t = T::new();
     t.client(1, false);
     t.client(3, true);
     t.create(1, 0, Kind::App, 0, 0);
+    // (a red image, 20 by 20)
+    assert_eq!(t.req(1, op::IMAGE_BEGIN, 0, 5, 20, 20)[0], 0);
+    let bytes: Vec<u8> = std::vec![0xFF0000u32; 400].iter().flat_map(|p| p.to_le_bytes()).collect();
+    ring::scratch_write(t.s.pages().get(1).unwrap(), &bytes);
+    assert_eq!(t.req(1, op::IMAGE_CHUNK, 0, bytes.len() as u64, 0, 0)[0], 0);
+    assert_eq!(t.req(1, op::IMAGE_COMMIT, 0, 0, 0, 0)[0], 0);
     let mut l = list_fill(SW, SH, 0x000040);
     l.fill(DRect::new(100, 100, 40, 40), 0x00FF00).unwrap();
     l.label(10, 10, metallium_draw::FaceId::Large, 0xFFFFFF, 255, "HHHH").unwrap();
+    // (a glyph shape: a white square as a polygon, in sixteenths)
+    l.poly(&[(150 * 16, 20 * 16), (180 * 16, 20 * 16), (180 * 16, 50 * 16), (150 * 16, 50 * 16)], 0xFFFFFF, 255).unwrap();
+    // (the image copied as it is, and scaled)
+    l.blit(metallium_draw::ImageId(5), 20, 200).unwrap();
+    l.blit_scaled(metallium_draw::ImageId(5), DRect::new(100, 200, 40, 40), 0, 255).unwrap();
     t.draw(1, 0, &l);
     t.s.set_front(Some(1));
     t.compose();
@@ -862,6 +873,12 @@ fn a_recents_card_fades_its_apps_text_only() {
         let v = text(&t);
         assert!((lo..=hi).contains(&v), "fade {fade}: text red {v:#x}");
         assert_eq!(t.px(110, 110), 0x00FF00, "fade {fade}: what is not text stays as it was");
+        let g = t.px(165, 35) >> 16;
+        assert!((lo..=hi).contains(&g), "fade {fade}: glyph red {g:#x}");
+        for (x, y) in [(30, 210), (120, 220)] {
+            let i = t.px(x, y) >> 16;
+            assert!((lo..=hi).contains(&i), "fade {fade}: image red at ({x}, {y}) {i:#x}");
+        }
     }
     // the card goes: the text is whole again
     assert_eq!(t.req(3, op::SHOW_APP, 0, 1 << 16, 0, 0)[0], 0);

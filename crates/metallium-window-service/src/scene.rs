@@ -252,8 +252,8 @@ impl<P: Pages> WindowService<P> {
         let cols = tiles_in(pw);
         self.wins[i].scene.old = Some(Vec::new());
         let mut ok = true;
-        // (a recents card's text, faded: drawn from a copy of the list)
-        let faded = (self.wins[i].text_fade > 0).then(|| self.wins[i].frame.as_ref().map(|f| fade_text(&f.list, 255 - self.wins[i].text_fade as u32))).flatten();
+        // (a recents card's content, faded: drawn from a copy of the list)
+        let faded = (self.wins[i].text_fade > 0).then(|| self.wins[i].frame.as_ref().map(|f| fade_content(&f.list, &self.wins[i].pics, 255 - self.wins[i].text_fade as u32))).flatten();
         for r in merge_rects(old) {
             // over black and over white: the two together give each pixel's colour and how much of what is under it shows through
             let n = (r.w * r.h) as usize;

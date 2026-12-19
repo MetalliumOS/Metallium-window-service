@@ -131,7 +131,7 @@ struct Win {
     page_shift: Option<i32>,
     /// Shown fitted into this rectangle of the screen (`op::SET_SCALE`).
     scale: Option<Rect>,
-    /// How far its text is faded in its picture (recents' cards: `op::SHOW_APP`), 0 not at all.
+    /// How far its content (text, symbols, images) is faded in its picture (recents' cards: `op::SHOW_APP`), 0 not at all.
     text_fade: u8,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
@@ -189,13 +189,16 @@ pub struct WindowService<P: Pages> {
     cards: Vec<(u32, Rect, u8, u8)>,
 }
 
-/// A command that draws text.
-fn is_text(c: &metallium_draw::Cmd) -> bool {
-    matches!(c, metallium_draw::Cmd::Label { .. } | metallium_draw::Cmd::Text { .. } | metallium_draw::Cmd::Mono { .. })
+/// A command that draws an app's content, which fades in a recents card: text (label, text, mono), a symbol (a polygon: the toolkit draws the symbols the typeface
+/// lacks as polygons, `metallium_window::ui::glyph_bar`) or an image.
+fn is_content(c: &metallium_draw::Cmd) -> bool {
+    use metallium_draw::Cmd;
+    matches!(c, Cmd::Label { .. } | Cmd::Text { .. } | Cmd::Mono { .. } | Cmd::Poly { .. } | Cmd::Blit { .. } | Cmd::BlitScaled { .. })
 }
 
-/// `list` with its text `keep` (of 255) as strong as it was, everything else as it is.
-fn fade_text(list: &metallium_draw::CommandList, keep: u32) -> metallium_draw::CommandList {
+/// `list` with its content (see [`is_content`]) `keep` (of 255) as strong as it was, everything else as it is. An image copied as it is (`Blit`, which has no
+/// strength) is drawn as the same image scaled to its own size, which does.
+fn fade_content(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Images, keep: u32) -> metallium_draw::CommandList {
     use metallium_draw::Cmd;
     let mut l = metallium_draw::CommandList::with_limit(usize::MAX, usize::MAX);
     let k = |a: u32| a * keep / 255;
@@ -209,12 +212,15 @@ fn fade_text(list: &metallium_draw::CommandList, keep: u32) -> metallium_draw::C
             Cmd::FillRound { r, radius, color, alpha } => l.fill_round(r, radius, color, alpha),
             Cmd::Shadow { r, radius, layers, strength, offset_y } => l.shadow(r, radius, layers, strength, offset_y),
             Cmd::ShadowColor { r, radius, blur, strength, offset_y, color } => l.shadow_color(r, radius, blur, strength, offset_y, color),
-            Cmd::Blit { image, x, y } => l.blit(image, x, y),
-            Cmd::BlitScaled { image, dst, radius, alpha } => l.blit_scaled(image, dst, radius, alpha),
+            Cmd::Blit { image, x, y } => match images.image(image) {
+                Some(im) if keep < 255 => l.blit_scaled(image, metallium_draw::Rect::new(x, y, im.w.min(im.stride), im.h), 0, keep),
+                _ => l.blit(image, x, y),
+            },
+            Cmd::BlitScaled { image, dst, radius, alpha } => l.blit_scaled(image, dst, radius, k(alpha)),
             Cmd::Text { x, y, scale, color, alpha, text } => l.text(x, y, scale, color, k(alpha), list.text_of(text)),
             Cmd::Mono { x, y, percent, color, alpha, text } => l.mono(x, y, percent, color, k(alpha), list.text_of(text)),
             Cmd::Label { x, y, face, color, alpha, text } => l.label(x, y, face, color, k(alpha), list.text_of(text)),
-            Cmd::Poly { pts, color, alpha } => l.poly(list.points_of(pts), color, alpha),
+            Cmd::Poly { pts, color, alpha } => l.poly(list.points_of(pts), color, k(alpha)),
             Cmd::Line { a, b, width, color, alpha } => l.line(a, b, width, color, alpha),
             Cmd::Disc { c, r, color, alpha } => l.disc(c, r, color, alpha),
         };
@@ -815,7 +821,7 @@ impl<P: Pages> WindowService<P> {
         (last.id == w.id).then_some((r, radius, fade))
     }
 
-    /// Each app window's text as faded as its card says (none without a card): where it changed, the text's places are drawn again.
+    /// Each app window's content (text, symbols, images) as faded as its card says (none without a card): where it changed, the text's places are drawn again.
     fn apply_fades(&mut self) {
         for i in 0..self.wins.len() {
             let want = self.card_of(&self.wins[i]).map_or(0, |c| c.2);
@@ -826,7 +832,7 @@ impl<P: Pages> WindowService<P> {
             let w = &self.wins[i];
             let Some(f) = &w.frame else { continue };
             let d = f.list.damage_per_command(&w.pics, &SoftMeasure);
-            let rects: Vec<Rect> = f.list.commands().iter().zip(d).filter(|(c, r)| is_text(c) && !r.is_empty()).map(|(_, r)| Rect::new(r.x, r.y, r.w, r.h)).collect();
+            let rects: Vec<Rect> = f.list.commands().iter().zip(d).filter(|(c, r)| is_content(c) && !r.is_empty()).map(|(_, r)| Rect::new(r.x, r.y, r.w, r.h)).collect();
             if let Some(old) = self.wins[i].scene.old.as_mut() {
                 old.extend(rects);
             }

@@ -89,10 +89,41 @@ pub fn mix(a: u32, b: u32, t: u32) -> u32 {
     ch(16) | ch(8) | ch(0)
 }
 
-/// A filled polygon with its corners in whole pixels (the list keeps polygons in sixteenths of a pixel, for smooth edges).
+/// A filled polygon with its corners in whole pixels (the list keeps polygons in sixteenths of a pixel, for smooth edges). Polygons are glyph shapes: see [`glyph_dot`].
 pub fn polygon(l: &mut CommandList, px: &[(i32, i32)], color: u32, alpha: u32) {
     let mut pts = alloc::vec::Vec::with_capacity(px.len());
     pts.extend(px.iter().map(|&(x, y)| (x * 16, y * 16)));
+    let _ = l.poly(&pts, color, alpha);
+}
+
+/// A circle's points every 22.5 degrees, from the right going down (thousandths).
+const CIRCLE: [(i32, i32); 16] = [(1000, 0), (924, 383), (707, 707), (383, 924), (0, 1000), (-383, 924), (-707, 707), (-924, 383), (-1000, 0), (-924, -383), (-707, -707), (-383, -924), (0, -1000), (383, -924), (707, -707), (924, -383)];
+
+/// A glyph's dot: a disc of radius `r` (pixels) at (cx, cy). Glyph shapes (the symbols the typeface lacks: ×, ÷, −, ⌫) are polygons: the window service treats them as
+/// text (a recents card fades them with the text).
+pub fn glyph_dot(l: &mut CommandList, cx: i32, cy: i32, r: i32, color: u32, alpha: u32) {
+    let pts: alloc::vec::Vec<(i32, i32)> = CIRCLE.iter().map(|&(c, s)| (cx * 16 + c * r * 16 / 1000, cy * 16 + s * r * 16 / 1000)).collect();
+    let _ = l.poly(&pts, color, alpha);
+}
+
+/// A glyph's stroke: a bar with round ends filling `r` (along its longer side), as a polygon (see [`glyph_dot`]).
+pub fn glyph_bar(l: &mut CommandList, r: Rect, color: u32, alpha: u32) {
+    let flat = r.w >= r.h;
+    let rad = r.w.min(r.h) * 8; // (half the short side, in sixteenths)
+    let (cx, cy) = (r.x * 16 + r.w * 8, r.y * 16 + r.h * 8);
+    let half = if flat { r.w * 8 - rad } else { r.h * 8 - rad };
+    // the two round ends: one centre `half` before the middle, one after; each end is the half circle facing away from the other
+    let (a, b) = if flat { ((cx - half, cy), (cx + half, cy)) } else { ((cx, cy - half), (cx, cy + half)) };
+    let start = if flat { 4 } else { 8 };
+    let mut pts = alloc::vec::Vec::with_capacity(18);
+    for k in 0..=8 {
+        let (c, s) = CIRCLE[(start + k) % 16];
+        pts.push((a.0 + c * rad / 1000, a.1 + s * rad / 1000));
+    }
+    for k in 0..=8 {
+        let (c, s) = CIRCLE[(start + 8 + k) % 16];
+        pts.push((b.0 + c * rad / 1000, b.1 + s * rad / 1000));
+    }
     let _ = l.poly(&pts, color, alpha);
 }
 
@@ -209,6 +240,26 @@ mod tests {
         assert_eq!((c.x, c.y, c.x + c.w + m, c.y + c.h + m), (m, 120 + m, 1080, 2340 - 60));
         // (no bars: the whole window)
         assert_eq!(Frame::new((100, 200), (0, 0)).safe(), Rect::new(0, 0, 100, 200));
+    }
+
+    #[test]
+    fn glyph_shapes_are_round_and_filled() {
+        let mut l = CommandList::new();
+        glyph_bar(&mut l, Rect::new(10, 10, 60, 12), 0xFFFFFF, 255); // across
+        glyph_bar(&mut l, Rect::new(100, 10, 12, 60), 0xFFFFFF, 255); // down
+        glyph_dot(&mut l, 150, 40, 10, 0xFFFFFF, 255);
+        let (w, h) = (200, 100);
+        let mut buf = alloc::vec![0u32; (w * h) as usize];
+        let mut c = metallium_gfx::Canvas::new(&mut buf, w, h, w);
+        metallium_draw_soft::render(&l, &metallium_draw::NoImages, &mut c);
+        let px = |x: i32, y: i32| buf[(y * w + x) as usize] & 0xFF;
+        // filled in the middle and at the ends' centres; the corners of their boxes are outside the round ends; nothing past them
+        for (x, y) in [(40, 16), (12, 16), (68, 16), (106, 40), (106, 12), (106, 68), (150, 40), (150, 32)] {
+            assert_eq!(px(x, y), 0xFF, "filled at ({x}, {y})");
+        }
+        for (x, y) in [(10, 10), (69, 21), (100, 10), (111, 69), (141, 31), (40, 8), (40, 24), (98, 40), (161, 40)] {
+            assert_eq!(px(x, y), 0, "empty at ({x}, {y})");
+        }
     }
 
     #[test]

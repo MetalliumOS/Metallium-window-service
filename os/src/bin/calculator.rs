@@ -261,9 +261,7 @@ impl CalcView {
 /// An operator as a shape (the typeface has no ×, ÷ or −), centred on `(cx, cy)`, `s` pixels across.
 fn op_shape(l: &mut CommandList, op: u8, cx: i32, cy: i32, s: i32, color: u32, alpha: u32) {
     let t = (s / 9).max(2); // (the stroke)
-    let bar = |l: &mut CommandList, w: i32, h: i32| {
-        let _ = l.fill_round(Rect::new(cx - w / 2, cy - h / 2, w, h), t / 2, color, alpha);
-    };
+    let bar = |l: &mut CommandList, w: i32, h: i32| ui::glyph_bar(l, Rect::new(cx - w / 2, cy - h / 2, w, h), color, alpha);
     match op {
         b'+' => {
             bar(l, s, t);
@@ -273,8 +271,8 @@ fn op_shape(l: &mut CommandList, op: u8, cx: i32, cy: i32, s: i32, color: u32, a
         b'/' => {
             bar(l, s, t);
             let d = t + t / 2;
-            let _ = l.fill_round(Rect::new(cx - d / 2, cy - s / 3 - d / 2, d, d), d / 2, color, alpha);
-            let _ = l.fill_round(Rect::new(cx - d / 2, cy + s / 3 - d / 2, d, d), d / 2, color, alpha);
+            ui::glyph_dot(l, cx, cy - s / 3, d / 2, color, alpha);
+            ui::glyph_dot(l, cx, cy + s / 3, d / 2, color, alpha);
         }
         b'*' => {
             // two bars at 45 degrees: each from one corner to the other, `k` either side of its middle line
@@ -366,8 +364,8 @@ impl View for CalcView {
                         let s = key * 3 / 10;
                         let t = (s / 9).max(2);
                         let l = f.list();
-                        let _ = l.fill_round(Rect::new(cx - s / 2, cy - s / 5 - t / 2, s, t), t / 2, style::INK, 255);
-                        let _ = l.fill_round(Rect::new(cx - s / 2, cy + s / 5 - t / 2, s, t), t / 2, style::INK, 255);
+                        ui::glyph_bar(l, Rect::new(cx - s / 2, cy - s / 5 - t / 2, s, t), style::INK, 255);
+                        ui::glyph_bar(l, Rect::new(cx - s / 2, cy + s / 5 - t / 2, s, t), style::INK, 255);
                     }
                     K::Del => {
                         f.tile(rect, tone(k), pressed);
