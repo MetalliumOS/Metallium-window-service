@@ -107,18 +107,30 @@ impl Lock {
         let (cancel, add) = self.form_buttons();
         let button = |l: &mut CommandList, r: Rect, label: &str, main: bool| {
             let _ = l.fill_round(r, r.h / 2, if main { th.accent } else { th.control }, 255);
-            let _ = l.label(r.x + r.w / 2 - label.len() as i32 * 10, r.y + r.h / 2 - 18, FaceId::Large, th.ink, Ink::Primary.alpha(&th), label);
+            ui::label_centred(l, r, FaceId::Title, th.ink, Ink::Primary.alpha(&th), label);
         };
         if let Some((name, key)) = &a.made {
             // made: the recovery key, once
+            // (the screen's title; what it means as body text; the key, big, in the accent)
+            let (bh, kh) = (ui::measure(FaceId::Body, "Ag").1, ui::measure(FaceId::Large, "Ag").1);
             let _ = l.label(x, ty, FaceId::Display, th.ink, Ink::Primary.alpha(&th), "User added");
-            let _ = l.label(x, ty + 110, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), &alloc::format!("{name} can log in now. Their recovery key:"));
+            let mut y = ty + ui::measure(FaceId::Display, "Ag").1 + 30;
+            for line in [&*alloc::format!("{name} can log in now."), "Their recovery key:"] {
+                let _ = l.label(x, y, FaceId::Body, th.ink, Ink::Secondary.alpha(&th), line);
+                y += bh + 6;
+            }
+            y += 24;
             // (26 characters in groups of four: two lines)
             let (one, two) = key.split_at(key.len().min(19));
-            let _ = l.label(x, ty + 200, FaceId::Display, th.accent, 255, one);
-            let _ = l.label(x, ty + 290, FaceId::Display, th.accent, 255, two.trim_start_matches('-'));
-            let _ = l.label(x, ty + 400, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), "Write it down: it is shown only now. It replaces");
-            let _ = l.label(x, ty + 450, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), "a forgotten passphrase.");
+            for line in [one, two.trim_start_matches('-')] {
+                let _ = l.label(x, y, FaceId::Large, th.accent, 255, line);
+                y += kh + 10;
+            }
+            y += 30;
+            for line in ["Write it down: it is shown only now.", "It replaces a forgotten passphrase."] {
+                let _ = l.label(x, y, FaceId::Body, th.ink, Ink::Secondary.alpha(&th), line);
+                y += bh + 6;
+            }
             button(&mut l, add, "Done", true);
             let _ = self.conn.draw(t, form, &l, false);
             self.dirty = false;
@@ -133,9 +145,9 @@ impl Lock {
             let text = [&a.name, &a.pass, &a.again][i];
             if text.is_empty() {
                 let hint = ["User name", "Passphrase", "Passphrase again"][i];
-                let _ = l.label(r.x + 40, r.y + r.h / 2 - 18, FaceId::Large, th.ink, Ink::Dim.alpha(&th), hint);
+                ui::label_mid(&mut l, r.x + 40, *r, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), hint);
             } else if i == 0 {
-                let _ = l.label(r.x + 40, r.y + r.h / 2 - 18, FaceId::Large, th.ink, Ink::Primary.alpha(&th), core::str::from_utf8(text).unwrap_or("?"));
+                ui::label_mid(&mut l, r.x + 40, *r, ui::FIELD_FACE, th.ink, Ink::Primary.alpha(&th), core::str::from_utf8(text).unwrap_or("?"));
             } else {
                 for j in 0..text.len().min(22) as i32 {
                     let d = Rect::new(r.x + 40 + j * 44, r.y + r.h / 2 - 13, 26, 26);
@@ -144,7 +156,7 @@ impl Lock {
             }
         }
         if !a.note.is_empty() {
-            let _ = l.label(x, f[2].bottom() + 30, FaceId::Large, 0xFF9A90, 255, &a.note);
+            let _ = l.label(x, f[2].bottom() + 30, FaceId::Body, 0xFF9A90, 255, &a.note);
         }
         button(&mut l, cancel, "Cancel", false);
         button(&mut l, add, "Add", true);

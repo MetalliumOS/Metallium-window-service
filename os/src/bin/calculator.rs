@@ -325,9 +325,11 @@ impl View for CalcView {
             self.calc.text()
         };
         let preview = if self.calc.done || self.calc.error || self.calc.toks.len() < 3 { String::new() } else { self.calc.value().map(show).unwrap_or_default() };
-        let face = if self.calc.done { FaceId::Display } else { FaceId::Large };
+        // (the expression as big as the keys' labels, as Android's calculator; one too long for that in the big title face; what it comes to under it, smaller)
+        let face = if ui::measure(FaceId::Display, &expr).0 <= pad_w { FaceId::Display } else { FaceId::Large };
         let (ew, eh) = ui::measure(face, &expr);
-        let ey = y0 - gap * 3 - eh - if preview.is_empty() { 0 } else { 60 };
+        let ph = ui::measure(FaceId::Large, "0").1;
+        let ey = y0 - gap * 3 - eh - if preview.is_empty() { 0 } else { ph + gap };
         if self.calc.error {
             f.text_right(right, ey, face, Ink::Dim, &expr);
         } else {
@@ -345,7 +347,7 @@ impl View for CalcView {
             }
         }
         if !preview.is_empty() {
-            f.text_right(right, y0 - gap * 3 - 50, FaceId::Title, Ink::Dim, &preview);
+            f.text_right(right, y0 - gap * 3 - ph, FaceId::Large, Ink::Dim, &preview);
         }
         // the keys
         self.keys.clear();
@@ -382,7 +384,8 @@ impl View for CalcView {
                             K::Sign => String::from("+/-"),
                             _ => String::new(),
                         };
-                        f.button(rect, tone(k), &s, pressed);
+                        f.tile(rect, tone(k), pressed);
+                        f.text_centered(rect, FaceId::Display, Ink::Primary, &s);
                     }
                 }
             }

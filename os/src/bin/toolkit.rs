@@ -156,7 +156,7 @@ impl View for ToolkitView {
             f.button(at(r), BUTTONS[3].1, BUTTONS[3].0, pressed == Some(Target::Button(3)));
             hits.push((r, Target::Button(3)));
             y += r.h;
-            f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "A button 120 px or taller labels itself in Large, a smaller one in Title");
+            f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "120 px or taller: a Large label, else Title");
             y += 12 + line_h(FaceId::Caption);
             y = said(f, x, top, y, &said_now[1]) + m * 2;
 
@@ -172,12 +172,12 @@ impl View for ToolkitView {
 
             // Card
             y = heading(f, x, top, y, "Card", m);
-            let r = Rect::new(x, y, w, 220);
+            let r = Rect::new(x, y, w, 260);
             f.card(at(r));
             hits.push((r, Target::Card));
             let p = 32;
             f.text(x + p, top + y + p, FaceId::Title, Ink::Primary, "A card");
-            f.text(x + p, top + y + p + line_h(FaceId::Title) + 14, FaceId::Body, Ink::Secondary, "Groups things together, as a notification does");
+            f.text(x + p, top + y + p + line_h(FaceId::Title) + 14, FaceId::Body, Ink::Secondary, "Groups things, as a notification");
             f.text(x + p, top + y + r.h - p - line_h(FaceId::Caption), FaceId::Caption, Ink::Dim, "Hold a finger here: its menu");
             y += r.h + m * 2;
 
@@ -215,11 +215,11 @@ impl View for ToolkitView {
             for (name, face) in [("Display", FaceId::Display), ("Large", FaceId::Large), ("Title", FaceId::Title), ("Body", FaceId::Body), ("Caption", FaceId::Caption), ("Mono", FaceId::Mono)] {
                 f.text(x, top + y, face, Ink::Primary, name);
                 let hint = match face {
-                    FaceId::Display => "a screen's title",
-                    FaceId::Large => "text fields, big values",
-                    FaceId::Title => "headings, buttons",
-                    FaceId::Body => "running text",
-                    FaceId::Caption => "small print",
+                    FaceId::Display => "screen titles, 30 sp",
+                    FaceId::Large => "big titles, keys, 22 sp",
+                    FaceId::Title => "headings, buttons, 17 sp",
+                    FaceId::Body => "text, menus, 16 sp",
+                    FaceId::Caption => "labels, 12 sp",
                     _ => "the terminal",
                 };
                 f.text_right(x + w, top + y + (line_h(face) - line_h(FaceId::Caption)) / 2, FaceId::Caption, Ink::Dim, hint);
@@ -236,7 +236,7 @@ impl View for ToolkitView {
                 glyph(f, i, r.x, top + r.y, gw);
             }
             y += gw;
-            f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "Bars, dots and polygons: faded with text in a recents card");
+            f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "Shapes the typeface lacks; they fade as text");
             y += 12 + line_h(FaceId::Caption) + m * 2;
 
             // The look

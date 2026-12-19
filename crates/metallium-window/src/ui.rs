@@ -104,6 +104,23 @@ pub fn glyph_bar(l: &mut CommandList, r: Rect, color: u32, alpha: u32) {
     let _ = l.poly(&pts, color, alpha);
 }
 
+/// The box a label of `s` in `face` drawn at (0, 0) covers (its `x`, `y`: where it starts from the place given): to centre or align text exactly.
+pub fn bounds(face: FaceId, s: &str) -> Rect {
+    SoftMeasure.label_bounds(face, 0, 0, s)
+}
+
+/// A label of `s` in `face` in the middle of `r`, in `color` at `alpha`.
+pub fn label_centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s: &str) {
+    let b = bounds(face, s);
+    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, color, alpha, s);
+}
+
+/// A label of `s` in `face` starting at `x`, in the middle of `r` from top to bottom (a field's text).
+pub fn label_mid(l: &mut CommandList, x: i32, r: Rect, face: FaceId, color: u32, alpha: u32, s: &str) {
+    let b = bounds(face, s);
+    let _ = l.label(x - b.x, r.y + (r.h - b.h) / 2 - b.y, face, color, alpha, s);
+}
+
 /// How wide and high `s` is in `face` (what a label of it covers).
 pub fn measure(face: FaceId, s: &str) -> (i32, i32) {
     let b = SoftMeasure.label_bounds(face, 0, 0, s);
@@ -171,8 +188,9 @@ impl Frame {
         s.set_bounds(r.h, content_h);
         s.update(self.now);
         if self.layered {
-            // (the band: as much of the content as a picture may hold (twice the screen, from the window's top), started so that what shows is in it, with room either way)
-            let band = (2 * self.size.1 - r.y).min(content_h.max(r.h)).max(r.h);
+            // (the band: as much of the content as a picture may hold (twice the screen, and no more than the GPU takes, from the window's top), started so that what
+            // shows is in it, with room either way)
+            let band = ((2 * self.size.1).min(metallium_window_proto::MAX_PICTURE) - r.y).min(content_h.max(r.h)).max(r.h);
             let off = s.offset();
             let most = (content_h - band).max(0);
             if off < s.band0 || off + r.h > s.band0 + band || s.band0 > most {
@@ -339,7 +357,7 @@ impl Frame {
 }
 
 /// The face text fields are drawn in.
-pub const FIELD_FACE: FaceId = FaceId::Large;
+pub const FIELD_FACE: FaceId = FaceId::Body;
 
 /// Keys as characters (Linux key codes, a US layout): what a hardware keyboard and the on-screen keyboard both send.
 pub mod keymap {
@@ -566,7 +584,9 @@ impl Menu {
 }
 
 /// How high a menu's item is, the room above the first and below the last, and its corners (the home screen's menus').
-pub const MENU_ITEM_H: i32 = 120;
+/// A menu's rows (48 dp on the phone, as Android's) and the face of its items (body text, as Android's).
+pub const MENU_ITEM_H: i32 = 126;
+pub const MENU_FACE: FaceId = FaceId::Body;
 const MENU_PAD: i32 = 12;
 pub const MENU_RADIUS: i32 = 40;
 
@@ -574,7 +594,7 @@ pub const MENU_RADIUS: i32 = 40;
 pub fn menu_rect(size: (i32, i32), insets: (i32, i32), at: (i32, i32), m: &Menu) -> Rect {
     let (w, h) = size;
     let side = w / 12;
-    let widest = (0..m.len()).map(|i| measure(FaceId::Title, m.label(i)).0).max().unwrap_or(0);
+    let widest = (0..m.len()).map(|i| measure(MENU_FACE, m.label(i)).0).max().unwrap_or(0);
     let mw = (w * 56 / 100).max(widest + 2 * side).min(w - 40);
     let mh = m.len() as i32 * MENU_ITEM_H + 2 * MENU_PAD;
     let x = (at.0 - mw / 2).clamp(20, (w - mw - 20).max(20));
@@ -603,8 +623,8 @@ pub fn menu_list(t: &Theme, size: (i32, i32), m: &Menu, pressed: Option<usize>, 
             let _ = l.fill_round(Rect::new(MENU_PAD, y, size.0 - 2 * MENU_PAD, MENU_ITEM_H), MENU_RADIUS - MENU_PAD, t.ink, k(t.pressed as u32));
         }
         let ink = if m.enabled(i) { Ink::Primary } else { Ink::Disabled };
-        let b = SoftMeasure.label_bounds(FaceId::Title, 0, 0, m.label(i));
-        let _ = l.label(size.0 / 12, y + (MENU_ITEM_H - b.h) / 2 - b.y, FaceId::Title, t.ink, k(ink.alpha(t)), m.label(i));
+        let b = SoftMeasure.label_bounds(MENU_FACE, 0, 0, m.label(i));
+        let _ = l.label(size.0 / 12, y + (MENU_ITEM_H - b.h) / 2 - b.y, MENU_FACE, t.ink, k(ink.alpha(t)), m.label(i));
     }
     l
 }

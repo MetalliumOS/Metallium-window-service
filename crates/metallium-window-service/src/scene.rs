@@ -61,6 +61,8 @@ pub const SCENE_PICS: usize = 63;
 
 /// The side of the squares a picture's emptiness is kept for.
 pub const TILE: i32 = 64;
+/// The most rows of a picture drawn again at once (a whole number of tiles).
+const STRIP: i32 = 8 * TILE;
 /// A tile with nothing in it, one with see-through pixels, one whose pixels are all opaque.
 const EMPTY: u8 = 0;
 /// How many tiles `v` pixels take.
@@ -100,8 +102,8 @@ impl<P: Pages> WindowService<P> {
                 (w.rect.right() - o.0, w.rect.bottom() - o.1)
             }
         };
-        // (no picture larger than twice the screen either way, whatever a client asks)
-        let size = (size.0.min(2 * sw), size.1.min(2 * sh));
+        // (no picture larger than twice the screen either way, nor than the GPU takes, whatever a client asks)
+        let size = (size.0.min(2 * sw).min(MAX_PICTURE), size.1.min(2 * sh).min(MAX_PICTURE));
         // (a sliding layer is drawn at its rectangle, from its picture's top left; anything else from where its coordinates start)
         let at = if w.layer_slide && w.layer_rect.is_some() { (w.rect.x, w.rect.y) } else { w.origin() };
         let shows = if w.layer_slide { Rect::new(at.0, at.1, size.0, size.1).intersect(&w.rect) } else { w.rect };
@@ -306,7 +308,11 @@ impl<P: Pages> WindowService<P> {
         let mut ok = true;
         // (a recents card's content, faded: drawn from a copy of the list)
         let faded = (self.wins[i].text_fade > 0).then(|| self.wins[i].frame.as_ref().map(|f| fade_content(&f.list, &self.wins[i].pics, 255 - self.wins[i].text_fade as u32))).flatten();
-        for r in merge_rects(old) {
+        // (in strips of at most `STRIP` rows: a tall picture (a part that scrolls) drawn whole would need two buffers of its size at once)
+        let strips = merge_rects(old).into_iter().flat_map(|r| {
+            (0..(r.h + STRIP - 1) / STRIP).map(move |k| Rect::new(r.x, r.y + k * STRIP, r.w, (r.h - k * STRIP).min(STRIP)))
+        });
+        for r in strips {
             // over black and over white: the two together give each pixel's colour and how much of what is under it shows through
             let n = (r.w * r.h) as usize;
             let mut black = alloc::vec![0u32; n];

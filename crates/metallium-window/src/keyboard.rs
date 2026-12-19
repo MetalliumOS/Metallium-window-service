@@ -171,10 +171,10 @@ pub fn draw_into(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Ke
                 label(l, t, r, FaceId::Large, ch.encode_utf8(&mut b), a);
             }
             Key::Space => {}
-            Key::Symbols(true) => label(l, t, r, FaceId::Title, "?123", a),
-            Key::Symbols(false) => label(l, t, r, FaceId::Title, "ABC", a),
-            Key::More(true) => label(l, t, r, FaceId::Title, "=\\<", a),
-            Key::More(false) => label(l, t, r, FaceId::Title, "?123", a),
+            Key::Symbols(true) => label(l, t, r, FaceId::Body, "?123", a),
+            Key::Symbols(false) => label(l, t, r, FaceId::Body, "ABC", a),
+            Key::More(true) => label(l, t, r, FaceId::Body, "=\\<", a),
+            Key::More(false) => label(l, t, r, FaceId::Body, "?123", a),
             // (the typeface has no arrows: they are glyph shapes, which a recents card would fade as text)
             Key::Shift => {
                 let (h, sw) = (s / 2, s / 4);

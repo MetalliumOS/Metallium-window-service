@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use metallium_draw::{CommandList, FaceId, Rect};
 use metallium_window::keyboard::{self as kbd, Key, Layer};
 use metallium_window::proto::{Event, Kind, Phase};
-use metallium_window::ui::{keymap, Ink, Theme};
+use metallium_window::ui::{self, keymap, Ink, Theme};
 use metallium_window::{Connection, Error, Transport, Verdict, Window};
 
 mod form;
@@ -241,7 +241,7 @@ impl Lock {
             Some(_) => "Log in",
             None => "Locked",
         };
-        let _ = l.label(cx - title.len() as i32 * 10, ty + 9 * 9 + 24, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
+        ui::label_centred(&mut l, Rect::new(0, ty + 9 * 9 + 24, w, ui::measure(FaceId::Large, "Ag").1), FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
         let (name_field, field) = self.fields();
         let (fy, fh) = (field.y, field.h);
         let on_name = self.login.as_ref().is_some_and(|l| l.on_name && !l.done);
@@ -252,10 +252,10 @@ impl Lock {
             }
             let _ = l.fill_round(nf, nf.h / 2, th.control, 255);
             if lg.name.is_empty() {
-                let _ = l.label(nf.x + 40, nf.y + nf.h / 2 - 18, FaceId::Large, th.ink, Ink::Dim.alpha(&th), "User name");
+                ui::label_mid(&mut l, nf.x + 40, nf, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), "User name");
             } else {
                 let name = core::str::from_utf8(&lg.name).unwrap_or("?");
-                let _ = l.label(nf.x + 40, nf.y + nf.h / 2 - 18, FaceId::Large, th.ink, Ink::Primary.alpha(&th), name);
+                ui::label_mid(&mut l, nf.x + 40, nf, ui::FIELD_FACE, th.ink, Ink::Primary.alpha(&th), name);
             }
         }
         // the passphrase: a control-coloured pill, a dot for each character
@@ -271,15 +271,15 @@ impl Lock {
             let _ = l.fill_round(d, 13, th.ink, Ink::Primary.alpha(&th));
         }
         if self.text.is_empty() {
-            let _ = l.label(cx - 150, fy + fh / 2 - 18, FaceId::Large, th.ink, Ink::Dim.alpha(&th), "Passphrase");
+            ui::label_centred(&mut l, field, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), "Passphrase");
         }
         if !self.note.is_empty() {
-            let _ = l.label(cx - self.note.len() as i32 * 10, fy + fh + 30, FaceId::Large, 0xFF9A90, 255, &self.note);
+            ui::label_centred(&mut l, Rect::new(0, fy + fh + 30, w, ui::measure(FaceId::Body, "Ag").1), FaceId::Body, 0xFF9A90, 255, &self.note);
         }
         if let Some(b) = self.switch_rect() {
             let _ = l.fill_round(b, b.h / 2, th.control, 200);
             let label = "Switch user";
-            let _ = l.label(b.x + b.w / 2 - label.len() as i32 * 10, b.y + b.h / 2 - 18, FaceId::Large, th.ink, Ink::Primary.alpha(&th), label);
+            ui::label_centred(&mut l, b, FaceId::Title, th.ink, Ink::Primary.alpha(&th), label);
         }
         // the keys: the system's keyboard
         let keys = self.keys();

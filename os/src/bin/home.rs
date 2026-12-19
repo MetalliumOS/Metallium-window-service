@@ -16,7 +16,7 @@ use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::*;
 use metallium_window::os::Windows;
 use metallium_window::proto::{card_progress, recents_card_width, Event, GlassSpec, Kind, Phase, ShadowSpec, MAX_GLASS};
-use metallium_window::ui::{Ink, Theme};
+use metallium_window::ui::{self, Ink, Theme};
 use metallium_window::Window;
 
 #[derive(Default)]
@@ -161,20 +161,27 @@ fn app_square(l: &mut CommandList, r: Rect, a: u8, alpha: u32) {
         return;
     }
     let first: String = app_name(a).chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
-    let face = if r.w >= 110 { FaceId::Display } else { FaceId::Title };
+    let face = if r.w >= 170 { FaceId::Display } else if r.w >= 90 { FaceId::Large } else { FaceId::Title };
     let b = SoftMeasure.label_bounds(face, 0, 0, &first);
     let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, th().ink, alpha, &first);
 }
 
-/// An icon's name, centred on `cx` (Creato Display Bold 29.5: about 16 px a letter, so half a name is 8 px a letter).
 /// The names' alpha at rest.
 const NAME_ALPHA: u32 = 245;
 
+/// An icon's name, centred on `cx`: a label (the caption face, 12 sp, as Android's launcher).
 fn icon_name(l: &mut CommandList, cx: i32, y: i32, name: &str, alpha: u32) {
     if alpha == 0 {
         return;
     }
-    let _ = l.label(cx - name.chars().count() as i32 * 8, y, FaceId::Large, th().ink, alpha, name);
+    let b = SoftMeasure.label_bounds(FaceId::Caption, 0, 0, name);
+    let _ = l.label(cx - b.w / 2 - b.x, y, FaceId::Caption, th().ink, alpha, name);
+}
+
+/// `s` in the middle of `r`, measured.
+fn centred(l: &mut CommandList, r: Rect, face: FaceId, alpha: u32, s: &str) {
+    let b = SoftMeasure.label_bounds(face, 0, 0, s);
+    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, th().ink, alpha, s);
 }
 
 /// Icons in a grid inside `r` (a rectangle of the list's own coordinates): a rounded square and its name under it. `pressed` is drawn smaller; `left` is how much of
@@ -227,7 +234,7 @@ const MENU_CLOSE_TICKS: u64 = 18;
 const OV_TICKS: u64 = 28;
 /// How far a finger may wander before the touch is a swipe and not a press (pixels: a finger that stays is never quite still).
 const SLOP: i32 = 24;
-const MENU_ITEM_H: i32 = 120;
+const MENU_ITEM_H: i32 = ui::MENU_ITEM_H;
 const MENU_ITEMS: [&str; 2] = ["New folder", "Reset layout"];
 /// The menu of a long press on an app in the drawer.
 const APP_MENU_ITEMS: [&str; 1] = ["Add to home screen"];
@@ -464,7 +471,8 @@ fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
 /// Where the drawer's apps are (the card's own coordinates), and in how many columns.
 fn drawer_grid(cw: i32, ch: i32) -> (Rect, i32) {
     let cols = if cw > ch { 8 } else { 4 };
-    let top = 150;
+    // (under the title)
+    let top = 175;
     let n = present_apps().len().max(1) as i32;
     (Rect::new(cw / 20, top, cw * 9 / 10, (ch - top - 40).min(((n + cols - 1) / cols) * (cw / cols * 6 / 10 + 120))), cols)
 }
@@ -489,11 +497,11 @@ fn drawer_list(cw: i32, ch: i32, left: u32) -> CommandList {
     if left == 0 {
         return l;
     }
-    let _ = l.label(cw / 12, 56, FaceId::Display, th().ink, primary() * left / 1000, "Apps");
+    let _ = l.label(cw / 12, 44, FaceId::Display, th().ink, primary() * left / 1000, "Apps");
     let (g, cols) = drawer_grid(cw, ch);
     let apps = present_apps();
     if apps.is_empty() {
-        let _ = l.label(cw / 12, g.y + 20, FaceId::Title, th().ink, dim(), "No apps installed");
+        let _ = l.label(cw / 12, g.y + 20, FaceId::Body, th().ink, dim(), "No apps installed");
     }
     icons(&mut l, g, cols, &apps, None, left);
     l
@@ -513,7 +521,8 @@ fn menu_list(r: Rect, labels: &[&str], enabled: &[bool], left: u32) -> CommandLi
     for (i, t) in labels.iter().enumerate() {
         let on = enabled.get(i).copied().unwrap_or(true);
         let ink = if on { primary() } else { disabled() };
-        let _ = l.label(r.w / 12, 12 + i as i32 * MENU_ITEM_H + MENU_ITEM_H / 2 - 18, FaceId::Title, th().ink, ink * left / 1000, t);
+        let b = SoftMeasure.label_bounds(ui::MENU_FACE, 0, 0, t);
+        let _ = l.label(r.w / 12, 12 + i as i32 * MENU_ITEM_H + (MENU_ITEM_H - b.h) / 2 - b.y, ui::MENU_FACE, th().ink, ink * left / 1000, t);
     }
     l
 }
@@ -528,7 +537,7 @@ fn remove_list(r: Rect, hot: bool) -> CommandList {
     if hot {
         let _ = l.fill_round(Rect::new(0, 0, r.w, r.h), r.h / 2, 0xE63946, 170);
     }
-    let _ = l.label(r.w / 2 - 6 * 14, r.h / 2 - 18, FaceId::Title, th().ink, primary(), "Remove");
+    centred(&mut l, Rect::new(0, 0, r.w, r.h), FaceId::Title, primary(), "Remove");
     l
 }
 
@@ -536,15 +545,17 @@ fn remove_list(r: Rect, hot: bool) -> CommandList {
 fn folder_rect(w: i32, h: i32, bar_h: i32, n: usize, name: &str, at: Rect) -> Rect {
     let cell = folder_cell(w, h);
     let (cols, rows) = folder_shape(n);
-    // (as wide as its columns of apps, and its name: a folder of one app is narrow; the name's width is reckoned generously, the display face's letters are about
-    // 25 pixels wide)
-    let pw = (cols * cell + cell / 2).max(name.chars().count() as i32 * 25 + cell / 2).min(w - w / 10);
-    let ph = 170 + rows * (cell * 7 / 6) + 40;
+    // (as wide as its columns of apps, and its name: a folder of one app is narrow)
+    let pw = (cols * cell + cell / 2).max(ui::measure(FaceId::Display, name).0 + cell / 2).min(w - w / 10);
+    let ph = FOLDER_TOP + rows * (cell * 7 / 6) + 60;
     let (cx, cy) = (at.x + at.w / 2, at.y + at.h / 2);
     let x = (cx - pw / 2).clamp(w / 20, (w - w / 20 - pw).max(w / 20));
     let y = (cy - ph / 2).clamp(bar_h + 10, (h - 20 - ph).max(bar_h + 10));
     Rect::new(x, y, pw, ph)
 }
+
+/// Where an open folder's apps start, under its name.
+const FOLDER_TOP: i32 = 165;
 
 /// The width of a column of an open folder (its apps' cells are a little taller than wide).
 fn folder_cell(w: i32, h: i32) -> i32 {
@@ -578,7 +589,7 @@ fn folder_fade_list(r: Rect, s: Rect, apps: &[u8], cell: i32, alpha: u8) -> Comm
 /// Where the apps of an open folder are (the panel's own coordinates, `cell` from [`folder_cell`]): the grid, centred across the panel, its columns and rows.
 fn folder_grid(r: Rect, n: usize, cell: i32) -> (Rect, i32, i32) {
     let (cols, rows) = folder_shape(n);
-    (Rect::new((r.w - cols * cell) / 2, 150, cols * cell, rows * (cell * 7 / 6)), cols, rows)
+    (Rect::new((r.w - cols * cell) / 2, FOLDER_TOP, cols * cell, rows * (cell * 7 / 6)), cols, rows)
 }
 
 /// The app of an open folder of `n` apps under (x, y) (the panel's own coordinates): its index.
@@ -593,7 +604,7 @@ fn folder_app_at(r: Rect, n: usize, cell: i32, x: i32, y: i32) -> Option<usize> 
 
 fn folder_list(r: Rect, f: &Folder, cell: i32) -> CommandList {
     let mut l = CommandList::new();
-    let _ = l.label(cell / 4, 50, FaceId::Display, th().ink, primary(), &f.name);
+    let _ = l.label(cell / 4, 40, FaceId::Display, th().ink, primary(), &f.name);
     if !f.apps.is_empty() {
         let (g, cols, _) = folder_grid(r, f.apps.len(), cell);
         icons(&mut l, g, cols, &f.apps, None, 1000);
@@ -2507,7 +2518,7 @@ impl Ui {
             let r = Rect::new(r.x, 0, r.w, r.h);
             // (a faint light inside the glass: the buttons lie over the dark lake, where the glass alone hardly shows)
             let _ = l.fill_round(r, r.h / 3, th().ink, if on { 34 } else { 14 });
-            let _ = l.label(r.x + r.w / 2 - text.len() as i32 * 7, r.h / 2 - 18, FaceId::Title, th().ink, if on { primary() } else { disabled() }, text);
+            centred(&mut l, r, FaceId::Title, if on { primary() } else { disabled() }, text);
         }
         let _ = self.win.set_glass(self.menu, 0, (add.x, 0, add.w, add.h), button_glass(add));
         let _ = self.win.set_glass(self.menu, 1, (del.x, 0, del.w, del.h), button_glass(del));
@@ -2758,7 +2769,7 @@ impl Ui {
             let r = Rect::new(r.x, 0, r.w, r.h);
             let a = |x: u32| (x as i32 * left / 1000) as u32;
             let _ = l.fill_round(r, r.h / 3, th().ink, a(if on { 34 } else { 14 }));
-            let _ = l.label(r.x + r.w / 2 - text.len() as i32 * 7, r.h / 2 - 18, FaceId::Title, th().ink, a(if on { primary() } else { disabled() }), text);
+            centred(&mut l, r, FaceId::Title, a(if on { primary() } else { disabled() }), text);
         }
         for (i, r) in [add, del].into_iter().enumerate() {
             let g = button_glass(r);

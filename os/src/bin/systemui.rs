@@ -17,7 +17,7 @@ use metallium_programs::*;
 use metallium_window::os::Windows;
 use metallium_window::proto::{Event, Kind, Phase, ShadowSpec};
 use metallium_window::keyboard::{self as kbd, Key, Layer};
-use metallium_window::ui::{Ink, Theme};
+use metallium_window::ui::{self, Ink, Theme};
 use metallium_window::Window;
 
 #[derive(Default)]
@@ -33,8 +33,16 @@ fn status_bar(w: i32, h: i32, t: &Theme) -> CommandList {
     let mut l = CommandList::new();
     let (hh, mm) = clock();
     let a = Ink::Primary.alpha(t);
-    let _ = l.label(w / 12, (h - 37) / 2, FaceId::Large, t.ink, a, &format!("{hh:02}:{mm:02}"));
-    let _ = l.label(w - w / 4, (h - 37) / 2, FaceId::Large, t.ink, a, "5G  100%");
+    // (body text, as Android's status bar; the clock in the title face, as iOS's)
+    let at = |face: FaceId, s: &str| {
+        let b = ui::bounds(face, s);
+        (b, (h - b.h) / 2 - b.y)
+    };
+    let clock = format!("{hh:02}:{mm:02}");
+    let (_, y) = at(FaceId::Title, &clock);
+    let _ = l.label(w / 12, y, FaceId::Title, t.ink, a, &clock);
+    let (b, y) = at(FaceId::Body, "5G  100%");
+    let _ = l.label(w - w / 12 - b.w - b.x, y, FaceId::Body, t.ink, a, "5G  100%");
     l
 }
 
@@ -788,20 +796,23 @@ impl Ui {
             // (solid colours: a blended fill costs much more per pixel than a plain one, and the shade is drawn again with every frame of its pull)
             let (c, a) = if self.tiles[i] { (t.accent, 255) } else { (t.control, 255) };
             let _ = l.fill_round(Rect::new(x, ty, side, side), side / 3, c, a);
-            let _ = l.label(x + side / 2 - name.len() as i32 * 7, ty + side + 18, FaceId::Title, t.ink, 230, name);
+            let b = ui::bounds(FaceId::Caption, name);
+            let _ = l.label(x + (side - b.w) / 2 - b.x, ty + side + 14, FaceId::Caption, t.ink, 230, name);
         }
         let y0 = ty + (TILE_ROWS - 1) * row_h + side + 70;
-        let _ = l.label(gap, y0, FaceId::Display, t.ink, Ink::Primary.alpha(&t), "Notifications");
+        // (the heading a big title; a notification its app as a label, its title, its text as body text, as Android's)
+        let _ = l.label(gap, y0, FaceId::Large, t.ink, Ink::Primary.alpha(&t), "Notifications");
+        let y1 = y0 + 90;
         if self.notes.is_empty() {
-            let _ = l.label(gap, y0 + 90, FaceId::Large, t.ink, Ink::Dim.alpha(&t), "Nothing new");
+            let _ = l.label(gap, y1, FaceId::Body, t.ink, Ink::Dim.alpha(&t), "Nothing new");
         }
         for (i, n) in self.notes.iter().take(10).enumerate() {
-            let y = y0 + 90 + i as i32 * 160;
-            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 148), t.card_radius as i32, t.card, 255);
-            let _ = l.label(gap, y + 12, FaceId::Title, t.ink, 180, &n.app);
-            let _ = l.label(gap, y + 48, FaceId::Large, t.ink, Ink::Primary.alpha(&t), &n.title);
+            let y = y1 + i as i32 * 196;
+            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 180), t.card_radius as i32, t.card, 255);
+            let _ = l.label(gap, y + 16, FaceId::Caption, t.ink, 180, &n.app);
+            let _ = l.label(gap, y + 56, FaceId::Title, t.ink, Ink::Primary.alpha(&t), &n.title);
             if !n.text.is_empty() {
-                let _ = l.label(gap, y + 98, FaceId::Title, t.ink, Ink::Secondary.alpha(&t), &n.text);
+                let _ = l.label(gap, y + 112, FaceId::Body, t.ink, Ink::Secondary.alpha(&t), &n.text);
             }
         }
         let _ = self.win.draw(s, &l, false);

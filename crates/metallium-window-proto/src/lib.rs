@@ -309,6 +309,9 @@ impl Theme {
     }
 }
 
+/// The largest picture a window may have either way (pixels): what the GPU takes as a texture. A part of an app that scrolls is drawn as a band at most this high.
+pub const MAX_PICTURE: i32 = 4096;
+
 /// How wide a card in recents is on a screen `sw` wide (the app drawer's card is too): the screen less a margin of a 22nd of it on each side.
 pub fn recents_card_width(sw: i32) -> i32 {
     sw - 2 * (sw / 22)

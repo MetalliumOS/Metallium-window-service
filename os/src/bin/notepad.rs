@@ -56,14 +56,14 @@ fn draw_note(f: &mut Frame, r: Rect, n: &str, m: i32) {
     let mut shown = String::new();
     for ch in n.chars() {
         shown.push(ch);
-        if ui::measure(FaceId::Large, &shown).0 > r.w - 2 * m - 40 {
+        if ui::measure(FaceId::Body, &shown).0 > r.w - 2 * m - 40 {
             shown.pop();
             shown.push_str("...");
             break;
         }
     }
-    let (_, th) = ui::measure(FaceId::Large, "Ag");
-    f.text(r.x + m, r.y + (r.h - th) / 2, FaceId::Large, Ink::Primary, &shown);
+    let (_, th) = ui::measure(FaceId::Body, "Ag");
+    f.text(r.x + m, r.y + (r.h - th) / 2, FaceId::Body, Ink::Primary, &shown);
 }
 
 impl View for NotesView {
@@ -80,7 +80,7 @@ impl View for NotesView {
         self.list_at = Rect::default();
         let y0 = top + fh + m;
         if self.notes.is_empty() {
-            f.text(c.x, y0, FaceId::Title, Ink::Dim, "No notes yet");
+            f.text(c.x, y0, FaceId::Body, Ink::Dim, "No notes yet");
             return;
         }
         let rh = 110;
