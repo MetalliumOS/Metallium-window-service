@@ -120,12 +120,34 @@ pub struct Frame {
     input: bool,
     /// The tick it is drawn at (10 ms; what scrolling moves by).
     now: u64,
+    /// Parts that scroll are drawn apart, each as a layer the window service moves ([`scrolled`](Self::scrolled)), and what they are.
+    layered: bool,
+    subs: Vec<Scrolled>,
+    /// While a part that scrolls is drawn: what of the frame is drawn ([`visible`](Self::visible)).
+    visible: Option<Rect>,
+}
+
+/// A part that scrolls, drawn apart from the frame (see [`Frame::scrolled`]): `list` is drawn in the window's coordinates as if it were scrolled `band0` (the content
+/// from `band0` down, `band` high, starting at `at.y`); it shows at `at`, moved up by how far it is scrolled past `band0` (`shift`, negative: up).
+#[derive(Clone, Debug)]
+pub struct Scrolled {
+    pub at: Rect,
+    pub shift: i32,
+    pub band: i32,
+    pub list: CommandList,
 }
 
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0 }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), visible: None }
+    }
+
+    /// The same frame, its parts that scroll drawn apart ([`into_parts`](Self::into_parts)) for the window to show as layers that move without being drawn again
+    /// (`os::app` does this).
+    pub fn layered(mut self) -> Frame {
+        self.layered = true;
+        self
     }
 
     /// The same frame, drawn at tick `now` (`os::app` gives the clock's).
@@ -139,13 +161,36 @@ impl Frame {
         self.now
     }
 
-    /// A scrolling part at `r`, its content `content_h` high: `draw` draws the content with its top at the `y` it is given (`r.y` less how far it is scrolled), clipped
-    /// to `r`; the bar shows at the right while it moves. Draw only what is between `r.y` and `r.bottom()` (the rest is cut off anyway).
+    /// A scrolling part at `r`, its content `content_h` high: `draw` draws the content with its top at the `y` it is given, clipped to `r`; the bar shows at the right
+    /// while it moves. Draw only what is inside [`visible`](Self::visible) (the rest is cut off anyway), and keep where things are in the content's own coordinates
+    /// (what `Scroll::pointer` gives back): where the content is on the screen is not the `y` given.
+    ///
+    /// In a [`layered`](Self::layered) frame (an app's, from `os::app`) the content is drawn apart, a band of it up to about twice the screen high, as if scrolled to
+    /// where that band starts; the window service keeps its picture and only moves it while it scrolls, so scrolling costs no drawing until the band runs out.
     pub fn scrolled(&mut self, r: Rect, s: &mut Scroll, content_h: i32, draw: impl FnOnce(&mut Frame, i32)) {
         s.set_bounds(r.h, content_h);
         s.update(self.now);
-        let _ = self.list.push_clip(r);
-        draw(self, r.y - s.offset());
+        if self.layered {
+            // (the band: as much of the content as a picture may hold (twice the screen, from the window's top), started so that what shows is in it, with room either way)
+            let band = (2 * self.size.1 - r.y).min(content_h.max(r.h)).max(r.h);
+            let off = s.offset();
+            let most = (content_h - band).max(0);
+            if off < s.band0 || off + r.h > s.band0 + band || s.band0 > most {
+                s.band0 = (off - (band - r.h) / 2).clamp(0, most);
+            }
+            let b0 = s.band0;
+            let mut sub = Frame::new((self.size.0 as u32, self.size.1 as u32), (self.insets.0 as u32, self.insets.1 as u32), self.theme).at(self.now);
+            sub.visible = Some(Rect::new(r.x, r.y, r.w, band));
+            draw(&mut sub, r.y - b0);
+            self.input |= sub.input;
+            self.subs.push(Scrolled { at: r, shift: b0 - off, band, list: sub.list });
+            let _ = self.list.push_clip(r);
+        } else {
+            let _ = self.list.push_clip(r);
+            let was = self.visible.replace(r);
+            draw(self, r.y - s.offset());
+            self.visible = was;
+        }
         let a = s.bar_alpha(self.now);
         if a > 0 {
             let b = s.bar(r);
@@ -163,6 +208,11 @@ impl Frame {
     pub fn color(&self, tone: Tone, pressed: bool) -> u32 {
         let c = tone.color(&self.theme);
         if pressed { mix(c, 0xFFFFFF, self.theme.pressed as u32) } else { c }
+    }
+
+    /// What of the frame is drawn: inside [`scrolled`](Self::scrolled)'s `draw`, the part of the content that is (draw only what is in it); elsewhere the whole window.
+    pub fn visible(&self) -> Rect {
+        self.visible.unwrap_or(self.bounds())
     }
 
     /// The window's size.
@@ -280,6 +330,11 @@ impl Frame {
     /// The finished drawing.
     pub fn into_list(self) -> CommandList {
         self.list
+    }
+
+    /// The finished drawing and, in a [`layered`](Self::layered) frame, its parts that scroll, in the order they were drawn.
+    pub fn into_parts(self) -> (CommandList, Vec<Scrolled>) {
+        (self.list, self.subs)
     }
 }
 

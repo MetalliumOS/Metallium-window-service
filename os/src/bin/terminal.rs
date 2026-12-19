@@ -202,10 +202,11 @@ impl View for Term {
         let mut scroll = self.scroll;
         let lines = &self.lines;
         f.scrolled(out_at, &mut scroll, pad + n * lh, |f, top| {
-            let first = ((out_at.y - top - pad) / lh).max(0) as usize;
+            let vis = f.visible();
+            let first = ((vis.y - top - pad) / lh).max(0) as usize;
             for (k, l) in lines.iter().enumerate().skip(first) {
                 let y = top + pad + k as i32 * lh;
-                if y > out_at.bottom() {
+                if y > vis.bottom() {
                     break;
                 }
                 // (the commands typed in the accent, their output in the ink)

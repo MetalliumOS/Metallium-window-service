@@ -1203,3 +1203,33 @@ fn an_apps_menu_goes_into_its_card_and_is_told_how_far_the_card_has_come() {
     t.s.pointer(1, Phase::Down, cx + cw / 2, cy + ch / 2);
     assert!(!t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })));
 }
+
+#[test]
+fn an_apps_part_that_scrolls_is_a_layer_moved_without_drawing_again() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.s.set_front(Some(1));
+    // the part: a popup over the app window, its picture twice the part's height (two bands of colour), showing in the middle of the screen
+    let (py, ph) = (SH / 4, SH / 2);
+    assert_eq!(t.req(1, op::CREATE, 1, Kind::Popup as u64, size_word(SW as u32, (py + 2 * ph) as u32), 1)[0], 0);
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, py, SW, ph), 0xAA0000).unwrap();
+    l.fill(DRect::new(0, py + ph, SW, ph), 0x00AA00).unwrap();
+    t.draw(1, 1, &l);
+    assert_eq!(t.req(1, op::SET_LAYER, 1, 1, pos_word(0, 0), size_word(SW as u32, (py + 2 * ph) as u32))[0], 0, "an app's own window may be a layer");
+    assert_eq!(t.req(1, op::SET_RECT, 1, 0, pos_word(0, py), size_word(SW as u32, ph as u32))[0], 0);
+    t.compose();
+    assert_eq!((t.px(5, py + 5), t.px(5, py - 5), t.px(5, py + ph + 5)), (0xAA0000, 0x111111, 0x111111), "the first band, inside the part only");
+    t.s.take_stats();
+    // scrolled to the second band: the layer moves up, nothing is drawn again
+    assert_eq!(t.req(1, op::SET_LAYER, 1, 1, pos_word(0, -ph), size_word(SW as u32, (py + 2 * ph) as u32))[0], 0);
+    t.compose();
+    assert_eq!((t.px(5, py + 5), t.px(5, py + ph + 5)), (0x00AA00, 0x111111));
+    assert_eq!(t.s.take_stats().redrawn_px, 0, "moved, not drawn again");
+    // a touch on it comes in its picture's coordinates
+    t.events(1);
+    t.s.pointer(1, Phase::Down, 5, py + 5);
+    assert!(t.events(1).contains(&Event::Pointer { window: 1, id: 1, phase: Phase::Down, x: 5, y: py + 5 + ph }));
+}

@@ -725,7 +725,9 @@ impl<P: Pages> WindowService<P> {
             // (checked by the machine, which has the session service: here there is none)
             op::LOCK_VERIFY | op::LOGIN | op::ADD_USER | op::CREATE_USER => [E_INVAL, 0, 0],
             op::SET_LAYER => {
-                if self.wins[wi].kind != Kind::Overlay {
+                // (the shell's and the launcher's overlays, and an app's own windows over its app window: a part of it that scrolls (the toolkit's `Frame::scrolled`) is
+                // a layer whose picture is drawn once and moved)
+                if !(self.wins[wi].kind == Kind::Overlay || self.wins[wi].kind == Kind::Popup && self.wins[wi].parent.is_some()) {
                     return [E_INVAL, 0, 0];
                 }
                 self.wins[wi].layer_round = ((arg >> 8) & 0xFF) as i32;
@@ -943,21 +945,28 @@ impl<P: Pages> WindowService<P> {
         Some(Rect::new(h.x + r.x * h.w / sw, h.y + r.y * h.h / sh, (r.w * h.w / sw).max(1), (r.h * h.h / sh).max(1)))
     }
 
-    /// The card of the app window an app's popup (its menu) is over, while it has one in recents.
-    fn popup_card(&self, w: &Win) -> Option<Rect> {
+    /// The card of the app window an app's popup (its menu, a part that scrolls) is over, while it has one in recents: the card, how faded its content is, and the app
+    /// window's rectangle.
+    fn popup_card_of(&self, w: &Win) -> Option<(Rect, u8, Rect)> {
         let p = w.parent.filter(|_| w.kind == Kind::Popup)?;
         let parent = self.wins.iter().find(|x| x.client == w.client && x.num == p && x.kind == Kind::App)?;
-        self.card_of(parent).map(|c| c.0)
+        self.card_of(parent).map(|c| (c.0, c.2, parent.rect))
+    }
+
+    fn popup_card(&self, w: &Win) -> Option<Rect> {
+        self.popup_card_of(w).map(|c| c.0)
+    }
+
+    /// A rectangle of the screen over an app window, fitted into the app's card as the window is (`card`, `pr`: from [`popup_card_of`](Self::popup_card_of)).
+    pub(crate) fn fit_in_card(r: Rect, card: Rect, pr: Rect) -> Rect {
+        let (pw, ph) = (pr.w.max(1), pr.h.max(1));
+        Rect::new(card.x + (r.x - pr.x) * card.w / pw, card.y + (r.y - pr.y) * card.h / ph, (r.w * card.w / pw).max(1), (r.h * card.h / ph).max(1))
     }
 
     /// Where an app's popup shows while its app is in a recents card: its place over the app window fitted into the card as the window is (`at`, `size`: its picture's place).
     pub(crate) fn popup_in_card(&self, w: &Win, at: (i32, i32), size: (i32, i32)) -> Option<Rect> {
-        let card = self.popup_card(w)?;
-        let p = w.parent?;
-        let pr = self.wins.iter().find(|x| x.client == w.client && x.num == p)?.rect;
-        let r = w.scale.unwrap_or(Rect::new(at.0, at.1, size.0, size.1));
-        let (pw, ph) = (pr.w.max(1), pr.h.max(1));
-        Some(Rect::new(card.x + (r.x - pr.x) * card.w / pw, card.y + (r.y - pr.y) * card.h / ph, (r.w * card.w / pw).max(1), (r.h * card.h / ph).max(1)))
+        let (card, _, pr) = self.popup_card_of(w)?;
+        Some(Self::fit_in_card(w.scale.unwrap_or(Rect::new(at.0, at.1, size.0, size.1)), card, pr))
     }
 
     fn card_of(&self, w: &Win) -> Option<(Rect, u8, u8)> {
@@ -975,7 +984,8 @@ impl<P: Pages> WindowService<P> {
         let home_fade = self.cards.iter().find(|c| c.0 == op::HOME_CARD).map_or(0, |c| c.3);
         for i in 0..self.wins.len() {
             let w = &self.wins[i];
-            let want = if self.of_home(w) { home_fade } else { self.card_of(w).map_or(0, |c| c.2) };
+            // (an app's own windows over it, a part that scrolls, with it)
+            let want = if self.of_home(w) { home_fade } else { self.card_of(w).map(|c| c.2).or_else(|| self.popup_card_of(w).map(|c| c.1)).unwrap_or(0) };
             if want == self.wins[i].text_fade {
                 continue;
             }

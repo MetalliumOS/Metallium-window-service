@@ -9,7 +9,10 @@
 /// How far a finger moves before a touch is a scroll and not a tap (pixels), how much a flick slows each tick (of 1000), how slow it stops (sixteenths of a pixel a
 /// tick), how long the content takes to spring back from beyond an end, and how long the bar stays after the content stops (ticks).
 const SLOP: i32 = 24;
-const FRICTION: i32 = 955;
+const FRICTION: i32 = 975;
+/// A flick goes this much faster than the finger did (of 1000), and one that follows another in the same direction while the content still moves adds the speed it had
+/// left: quick flicks one after another go further each time.
+const FLING: i32 = 1300;
 const STOP: i32 = 8;
 const SPRING_TICKS: u64 = 22;
 const BAR_TICKS: u64 = 60;
@@ -53,12 +56,16 @@ pub struct Scroll {
     v: i32,
     last: u64,
     drag: Option<Drag>,
+    /// The flick's speed when a finger stopped it (given back if the finger flicks on the same way).
+    carry: i32,
     /// Springing back from beyond an end: from what offset, since when.
     spring: Option<(i32, u64)>,
     /// When the content last moved (the bar shows a while after).
     moved_at: u64,
     /// Kept at the end while content is added (a log, a chat): the end is where it starts, and where it stays while the user is there.
     pub stick_to_end: bool,
+    /// Where the band of the content drawn apart starts (`Frame::scrolled` in a layered frame).
+    pub(crate) band0: i32,
 }
 
 impl Scroll {
@@ -177,6 +184,7 @@ impl Scroll {
                 }
                 // (a finger on a moving list stops it, and is not a tap)
                 let stopped = self.v != 0;
+                self.carry = self.v;
                 self.v = 0;
                 if let Some((from, t0)) = self.spring.take() {
                     let k = ((now.saturating_sub(t0)) * 1000 / SPRING_TICKS).min(1000) as i32;
@@ -221,9 +229,14 @@ impl Scroll {
                 let n = d.n.min(6);
                 let oldest = (0..n).map(|k| d.trail[(d.n - 1 - k) % 6]).filter(|t| now.saturating_sub(t.0) <= 8).last();
                 self.v = match oldest {
-                    Some((t, oy)) if now > t => ((oy - y) * 16 / (now - t) as i32).clamp(-16 * 400, 16 * 400),
+                    Some((t, oy)) if now > t => ((oy - y) * 16 / (now - t) as i32) * FLING / 1000,
                     _ => 0,
                 };
+                if self.v != 0 && (self.v > 0) == (self.carry > 0) {
+                    self.v += self.carry;
+                }
+                self.carry = 0;
+                self.v = self.v.clamp(-16 * 500, 16 * 500);
                 if self.v.abs() < STOP * 4 {
                     self.v = 0;
                 }
@@ -285,9 +298,27 @@ mod tests {
         s.update(30);
         let later = s.offset();
         assert!(later > at_up + 200, "{at_up} {later}");
-        s.update(60);
+        // (the next 16 ticks: less far)
+        s.update(46);
         let (a, b) = (later - at_up, s.offset() - later);
         assert!(b < a, "slower: {a} then {b}");
+        // a second flick the same way while it still moves goes faster than the first
+        let flick = |s: &mut Scroll, t: u64| {
+            s.pointer(R, 1, Phase::Down, 50, 900, t);
+            s.pointer(R, 1, Phase::Move, 50, 860, t + 1);
+            s.pointer(R, 1, Phase::Move, 50, 820, t + 2);
+            s.pointer(R, 1, Phase::Up, 50, 820, t + 2);
+        };
+        let mut one = list();
+        flick(&mut one, 10);
+        let mut two = list();
+        flick(&mut two, 10);
+        two.update(14);
+        flick(&mut two, 14);
+        let (o1, o2) = (one.offset(), two.offset());
+        one.update(40);
+        two.update(44);
+        assert!(two.offset() - o2 > one.offset() - o1, "{} {}", two.offset() - o2, one.offset() - o1);
         // a stronger flick reaches the end and stops there
         let mut s = list();
         s.pointer(R, 1, Phase::Down, 50, 1000, 10);

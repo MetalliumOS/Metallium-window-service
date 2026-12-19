@@ -169,6 +169,17 @@ impl<P: Pages> WindowService<P> {
                 }
                 continue;
             }
+            // an app's part that scrolls (a layer over its app window), in the app's card: only what of it shows, fitted into the card as the app window is
+            if let (Some((card, _, pr)), true) = (self.popup_card_of(w), w.layer_rect.is_some() && w.scale.is_none()) {
+                if let (Some((id, pw, ph)), false) = (w.scene.pic, shows.is_empty()) {
+                    let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
+                    if !src.is_empty() {
+                        let d = Self::fit_in_card(Rect::new(src.x + at.0, src.y + at.1, src.w, src.h), card, pr);
+                        entries.push(Entry::scaled(id, src, d, true));
+                    }
+                }
+                continue;
+            }
             // (one the launcher scales itself, the overview's pages: its scaled place fitted into the home card)
             if let Some(d) = card.map(|c| c.0).or_else(|| self.in_home_card(w, at, size)).or_else(|| self.popup_in_card(w, at, size)).or(w.scale) {
                 // fitted into `d`: the glass panes and the whole picture, scaled (a recents card: with the card's corners and the panel shadow)

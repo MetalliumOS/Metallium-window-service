@@ -29,6 +29,7 @@ use crate::ui::{self, Frame, Menu, Theme};
 use crate::Window;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use metallium_draw::Rect;
 use metallium_programs::app::AppContext;
@@ -135,6 +136,16 @@ struct State<V: View> {
     swallow: Option<u8>,
     /// A text field of the view is being typed in (as last drawn, and as the window service was told).
     input: bool,
+    /// The view's parts that scroll, each a window of its own over the app window: a layer the window service keeps and moves ([`ui::Frame::scrolled`]).
+    parts: Vec<Part>,
+}
+
+/// A part that scrolls, as its window was last given it: what it shows (encoded, to send it again only when it changes), its layer's rectangle and where it shows.
+struct Part {
+    win: Window,
+    sent: Vec<u8>,
+    layer: (i32, i32, u32, u32),
+    at: Rect,
 }
 
 async fn run<V: View>(h: AppWindow, title: String, view: V) {
@@ -154,7 +165,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false, parts: Vec::new() };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.view.animating(ticks());
@@ -202,11 +213,13 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         let size = s.win.size(s.w);
         if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 {
             s.h.dirty.set(false);
-            let mut frame = Frame::new(size, s.win.insets(s.w), s.theme).at(ticks());
+            let mut frame = Frame::new(size, s.win.insets(s.w), s.theme).at(ticks()).layered();
             s.view.draw(&mut frame);
             // (the keyboard is up while a text field drawn is being typed in)
             let input = frame.wants_input();
-            let _ = s.win.draw(s.w, &frame.into_list(), false);
+            let (list, parts) = frame.into_parts();
+            s.place_parts(size.0, parts);
+            let _ = s.win.draw(s.w, &list, false);
             if input != s.input {
                 s.input = input;
                 let _ = s.win.input(s.w, input);
@@ -216,7 +229,50 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
 }
 
 impl<V: View> State<V> {
+    /// The view's parts that scroll into their windows: a part's picture is sent only when what it shows changed (its band of the content), and otherwise only its
+    /// layer moves (as far as it is scrolled), which the window service shows without drawing anything again.
+    fn place_parts(&mut self, sw: u32, parts: Vec<ui::Scrolled>) {
+        while self.parts.len() > parts.len() {
+            if let Some(p) = self.parts.pop() {
+                self.win.destroy(p.win);
+            }
+        }
+        for (i, p) in parts.into_iter().enumerate() {
+            let h = (p.at.y + p.band).max(1) as u32;
+            if i >= self.parts.len() {
+                let Ok(win) = self.win.create(Kind::Popup, (sw, h), Some(self.w)) else { return };
+                self.parts.push(Part { win, sent: Vec::new(), layer: (0, 0, 0, 0), at: Rect::default() });
+            }
+            let part = &mut self.parts[i];
+            let bytes = metallium_draw::wire::encode(&p.list).unwrap_or_default();
+            if bytes != part.sent {
+                let _ = self.win.draw(part.win, &p.list, false);
+                part.sent = bytes;
+            }
+            // (the picture's top left, in the app window's coordinates: the band drawn as if scrolled to its start, moved up by how far past it the content is)
+            let layer = (0, p.shift, sw, h);
+            if layer != part.layer {
+                let _ = self.win.set_layer_rect(part.win, layer);
+                part.layer = layer;
+            }
+            if p.at != part.at {
+                let _ = self.win.set_rect(part.win, p.at.x, p.at.y, p.at.w as u32, p.at.h as u32);
+                part.at = p.at;
+            }
+        }
+    }
+
     fn handle(&mut self, e: Event) {
+        // (a part that scrolls is the app window's: its touches (in its picture's coordinates), keys and back are the view's as the window's are)
+        let e = match e {
+            Event::Pointer { window, id, phase, x, y } => match self.parts.iter().find(|p| p.win.0 == window) {
+                Some(p) => Event::Pointer { window: self.w.0, id, phase, x: x + p.layer.0, y: y + p.layer.1 },
+                None => e,
+            },
+            Event::Key { window, code, down, mods } if self.parts.iter().any(|p| p.win.0 == window) => Event::Key { window: self.w.0, code, down, mods },
+            Event::Close { window } if self.parts.iter().any(|p| p.win.0 == window) => Event::Close { window: self.w.0 },
+            e => e,
+        };
         let (h, w) = (self.h.clone(), self.w);
         let menu_win = self.menu.as_ref().map(|m| m.win.0);
         match e {

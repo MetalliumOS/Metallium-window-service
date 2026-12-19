@@ -20,7 +20,7 @@ struct NotesView {
     storage: Storage,
     field: TextField,
     notes: Vec<String>,
-    /// Where the field and each note shown were drawn last (to find what a finger is on).
+    /// Where the field was drawn last, and each note (in the list's content: as `Scroll` gives touches), to find what a finger is on.
     field_at: Rect,
     rows: Vec<(Rect, usize)>,
     /// The list under the field: where it is, and how far it is scrolled.
@@ -93,14 +93,14 @@ impl View for NotesView {
         let mut rows = core::mem::take(&mut self.rows);
         let mut scroll = self.scroll;
         f.scrolled(list_at, &mut scroll, notes.len() as i32 * step - m / 2 + m, |f, top| {
+            let vis = f.visible();
             for (i, n) in notes.iter().enumerate() {
                 let y = top + i as i32 * step;
-                if y + rh < list_at.y || y > list_at.bottom() {
+                if y + rh < vis.y || y > vis.bottom() {
                     continue;
                 }
                 draw_note(f, Rect::new(list_at.x, y, list_at.w, rh), n, m);
-                // (only the part of a card inside the list can be pressed)
-                rows.push((Rect::new(list_at.x, y, list_at.w, rh).intersect(&list_at), i));
+                rows.push((Rect::new(0, i as i32 * step, list_at.w, rh), i));
             }
         });
         self.scroll = scroll;
@@ -139,7 +139,12 @@ impl View for NotesView {
     }
 
     fn context_menu(&mut self, x: i32, y: i32) -> Option<Menu> {
-        let &(_, i) = self.rows.iter().find(|(r, _)| r.contains(x, y))?;
+        // (only the part of the list that shows: a card's part under its edge cannot be pressed)
+        if !self.list_at.contains(x, y) {
+            return None;
+        }
+        let (cx, cy) = (x - self.list_at.x, y - self.list_at.y + self.scroll.offset());
+        let &(_, i) = self.rows.iter().find(|(r, _)| r.contains(cx, cy))?;
         Some(Menu::new(i as u32).item("Delete"))
     }
 
