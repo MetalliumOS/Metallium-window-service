@@ -13,6 +13,9 @@
 //! While the data volume is locked (before anything else: the phone's storage did not open with its own secret) it asks for the volume's passphrase
 //! ([`Lock::start_volume`]; the window service sends it to the store, not the session service).
 //!
+//! Where nothing can be done (the data volume is damaged: it is never formatted over) it says so and takes no input ([`Lock::start_notice`]; its line may be
+//! broken with `\n`).
+//!
 //! On a phone with no account yet it is the setup screen ([`Lock::start_setup`]): a name and the passphrase twice make the first user, the administrator
 //! (`op::CREATE_USER`, which the session service takes before login only for the first account), who is then logged in as at the login screen.
 //!
@@ -80,6 +83,8 @@ pub struct Lock {
     form: Option<Window>,
     /// Asking for the data volume's passphrase.
     volume: bool,
+    /// Only saying something (a title and a line): no fields, no keys.
+    notice: Option<(&'static str, &'static str)>,
 }
 
 impl Lock {
@@ -109,6 +114,7 @@ impl Lock {
             adding: None,
             form: None,
             volume: false,
+            notice: None,
         })
     }
 
@@ -124,6 +130,14 @@ impl Lock {
     pub fn start_volume(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
         let mut l = Lock::start(t)?;
         l.volume = true;
+        l.lock(t, now);
+        Ok(l)
+    }
+
+    /// A screen that only says something (`title`, and `line` under it) and takes no input: what shows where the phone cannot go on (a damaged data volume).
+    pub fn start_notice(t: &mut dyn Transport, now: u64, title: &'static str, line: &'static str) -> Result<Lock, Error> {
+        let mut l = Lock::start(t)?;
+        l.notice = Some((title, line));
         l.lock(t, now);
         Ok(l)
     }
@@ -159,7 +173,9 @@ impl Lock {
     /// The fields: the name (on the login screen) and the passphrase.
     /// The line under the title, if any.
     fn subtitle(&self) -> Option<&'static str> {
-        if self.volume {
+        if let Some((_, line)) = self.notice {
+            Some(line)
+        } else if self.volume {
             Some("Type the passphrase of this phone's storage")
         } else if self.login.as_ref().is_some_and(|lg| lg.setup && !lg.done) {
             Some("Make the first user of this phone")
@@ -176,7 +192,8 @@ impl Lock {
         let ty = if portrait { h / 9 } else { h / 12 };
         let fh = if portrait { 120 } else { 80 };
         let n = self.field_count();
-        let below = ui::measure(FaceId::Large, "Ag").1 + self.subtitle().map_or(0, |_| 12 + ui::measure(FaceId::Body, "Ag").1) + 40;
+        let lines = self.subtitle().map_or(0, |t| t.lines().count() as i32);
+        let below = ui::measure(FaceId::Large, "Ag").1 + lines * (12 + ui::measure(FaceId::Body, "Ag").1) + 40;
         let need = n * fh + (n - 1) * 30 + 60;
         let time = ty + 9 * 9 + 24 + below + need <= self.kb_rect().y;
         let title_y = if time { ty + 9 * 9 + 24 } else { (h / 30).max(12) };
@@ -185,6 +202,9 @@ impl Lock {
 
     /// How many fields show: the passphrase; the name too on the login screen; and the passphrase again while setting up.
     fn field_count(&self) -> i32 {
+        if self.notice.is_some() {
+            return 0;
+        }
         match &self.login {
             Some(lg) if lg.setup && !lg.done => 3,
             Some(_) => 2,
@@ -303,7 +323,7 @@ impl Lock {
         let th = self.theme;
         let mut l = CommandList::new();
         // (before anybody is logged in there is nothing behind the glass yet: the theme's colour, under everything else)
-        if self.login.is_some() || self.volume {
+        if self.login.is_some() || self.volume || self.notice.is_some() {
             let _ = l.fill(Rect::new(0, 0, w, h), th.tint);
         }
         self.minute = now / 60_000;
@@ -319,6 +339,7 @@ impl Lock {
             let _ = l.text(cx - 133, ty, 9, th.ink, Ink::Primary.alpha(&th), &time);
         }
         let title = match &self.login {
+            _ if self.notice.is_some() => self.notice.map_or("", |n| n.0),
             Some(lg) if lg.done => "Welcome",
             Some(lg) if lg.setup => "Set up",
             Some(_) => "Log in",
@@ -326,9 +347,19 @@ impl Lock {
         };
         let title_h = ui::measure(FaceId::Large, "Ag").1;
         ui::label_centred(&mut l, Rect::new(0, title_y, w, title_h), FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
-        if let Some(line) = self.subtitle() {
-            let r = Rect::new(0, title_y + title_h + 12, w, ui::measure(FaceId::Body, "Ag").1);
-            ui::label_centred(&mut l, r, FaceId::Body, th.ink, Ink::Dim.alpha(&th), line);
+        if let Some(text) = self.subtitle() {
+            // (a line each, under the title)
+            let bh = ui::measure(FaceId::Body, "Ag").1;
+            for (i, line) in text.lines().enumerate() {
+                let r = Rect::new(0, title_y + title_h + 12 + i as i32 * (bh + 12), w, bh);
+                ui::label_centred(&mut l, r, FaceId::Body, th.ink, Ink::Dim.alpha(&th), line);
+            }
+        }
+        if self.notice.is_some() {
+            // (nothing to type: no fields, no keys)
+            let _ = self.conn.draw(t, self.w, &l, false);
+            self.dirty = false;
+            return;
         }
         let (name_field, field) = self.fields();
         let on_name = self.login.as_ref().is_some_and(|l| l.on_name && !l.done);
@@ -403,7 +434,9 @@ impl Lock {
         g.tint_alpha = g.tint_alpha.max(150);
         let _ = self.conn.set_glass(t, self.w, 0, (0, 0, w, h), g);
         let lw = self.w;
-        self.keyboard_glass(t, lw);
+        if self.notice.is_none() {
+            self.keyboard_glass(t, lw);
+        }
         self.draw(t, now);
         let _ = self.conn.set_rect(t, self.w, 0, 0, w as u32, h as u32);
     }
@@ -667,6 +700,9 @@ impl Lock {
     }
 
     fn event(&mut self, t: &mut dyn Transport, e: Event, now: u64) {
+        if self.notice.is_some() {
+            return;
+        }
         let form = self.form.map(|f| f.0);
         match e {
             // the Add user form's window

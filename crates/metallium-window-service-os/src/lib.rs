@@ -1191,15 +1191,16 @@ fn volume_state(cfg: &Config) -> Option<u64> {
     }
 }
 
-/// Whether the login screen can log somebody in here: a session service and a data volume that is open or locked (its passphrase is asked for first). With no
-/// account yet, it is the setup screen, which makes the first.
+/// Whether the login screen is for here: a session service (without one, as in the conductor's test modes, there are no accounts to log in to). Whatever
+/// the data volume is, the window service then has the screen: a locked one's passphrase is asked for first, a damaged one is said to be, and with no
+/// account yet it is the setup screen. There is no other login screen behind it.
 fn can_log_in(cfg: &Config) -> bool {
-    cfg.sessions != 0 && volume_state(cfg) != Some(vol::DAMAGED)
+    cfg.sessions != 0
 }
 
 /// The window service started before anybody is logged in: the lock screen is the login screen. Once somebody has logged in, `session` (the screen task's) waits for
 /// the session's program manager and gives what the desktop needs (`[display, manager, power, control]`); the service then goes on as `run` with the same screen, the login screen going when the desktop's
-/// wallpaper is there. Returns false at once, having started nothing, where the login screen cannot do it (`can_log_in`): the greeter does it then. Otherwise it does not return.
+/// wallpaper is there. Returns false at once, having started nothing, only where there is no session service (`can_log_in`). Otherwise it does not return.
 pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
     if !can_log_in(&cfg) {
         return false;
@@ -1209,13 +1210,32 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
     cfg.control = 0;
     // a locked data volume: its passphrase first. Nothing asks the session service before it is open: the service is a program, started only once the file system
     // serves (until then a call to it would wait)
-    let locked = volume_state(&cfg) == Some(vol::LOCKED);
+    let state = volume_state(&cfg);
+    let locked = state == Some(vol::LOCKED);
+    let damaged = state == Some(vol::DAMAGED);
     let sessions = cfg.sessions;
-    if locked {
+    if locked || damaged {
         cfg.sessions = 0;
     }
     let mut os = Os::new(cfg);
     os.logged_in = false;
+    if damaged {
+        // the volume does not read (it is never formatted over): nothing can be done from here, and it stays said
+        os.lock = None;
+        os.service.disconnect(LOCK_CLIENT);
+        if os.service.connect(LOCK_CLIENT, false) {
+            os.service.set_lockscreen(LOCK_CLIENT, true);
+            match metallium_lock::Lock::start_notice(&mut InProc { os: &mut os }, now_ms(), "Storage damaged", "This phone's storage cannot be read.\nNothing on it was changed.") {
+                Ok(l) => os.lock = Some(l),
+                Err(e) => metallium_driver_rt::println!("[window-service] the notice did not start: {}", e.0),
+            }
+        }
+        metallium_driver_rt::println!("[window-service] the data volume is damaged: said so; nobody can log in");
+        loop {
+            let busy = os.step();
+            os.pause(busy);
+        }
+    }
     if locked {
         os.volume = os.cfg.store;
         os.lock = None;

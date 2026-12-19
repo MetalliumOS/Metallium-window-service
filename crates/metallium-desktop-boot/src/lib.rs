@@ -14,10 +14,12 @@ pub fn metallium_desktop_run(display: u64, gpu: u64, input: u64, framebuffer: u6
     run(Config { display, gpu, input, framebuffer, fb_handle, manager: (manager != 0).then_some(manager), power: (power != 0).then_some(power), control, sessions, store: 0 });
 }
 
-/// The window service before anybody is logged in: its lock screen is the login screen (`docs/DESKTOP-INTERFACE.md`, *Logging in*). The screen task calls it instead
-/// of the greeter. With no account yet it is the setup screen, which makes the first user and logs them in. It returns false at once, having started nothing,
-/// where it cannot log anybody in (no session service, a data volume that is locked or damaged): the greeter does it then. Otherwise somebody logs in, `session` (the screen task's) waits for that session's program manager and returns
-/// `[display, manager, power, control]` as `metallium_desktop_run` takes them, and the service goes on as the desktop with the same screen: it does not return.
+/// The window service before anybody is logged in: its lock screen is the login screen (`docs/DESKTOP-INTERFACE.md`, *Logging in*). The screen task calls it first,
+/// and it has the screen from then on: a locked data volume's passphrase is asked for first, a damaged volume is said to be (and nothing more happens), and with no
+/// account yet it is the setup screen, which makes the first user and logs them in. There is no other login screen behind it. It returns false at once, having
+/// started nothing, only where there is no session service (the conductor's test modes). Otherwise somebody logs in, `session` (the screen task's) waits for that
+/// session's program manager and returns `[display, manager, power, control]` as `metallium_desktop_run` takes them, and the service goes on as the desktop with
+/// the same screen: it does not return.
 pub fn metallium_desktop_login(gpu: u64, input: u64, framebuffer: u64, fb_handle: usize, store: u64, sessions: u64, session: fn() -> [u64; 4]) -> bool {
     metallium_driver_rt::auto_maps();
     let cfg = Config { display: 0, gpu, input, framebuffer, fb_handle, manager: None, power: None, control: 0, sessions, store };

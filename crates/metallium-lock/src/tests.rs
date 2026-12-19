@@ -360,3 +360,20 @@ fn the_fields_lie_between_the_header_and_the_keyboard_on_a_phone_and_on_a_short_
         }
     }
 }
+
+#[test]
+fn a_notice_says_its_piece_and_takes_no_input() {
+    let (mut h, _) = host(9);
+    h.s.disconnect(9);
+    assert!(h.s.connect(9, false));
+    h.s.set_lockscreen(9, true);
+    let mut l = Lock::start_notice(&mut h, 0, "Storage damaged", "This phone's storage cannot be read").unwrap();
+    l.step(&mut h, 0);
+    assert!(l.is_locked() && h.s.is_locked(), "it covers the screen and stays");
+    type_str(&mut h, &mut l, PASS, 1000);
+    let k = l.kb_rect();
+    h.s.pointer(0, Phase::Down, k.x + k.w / 2, k.y + k.h / 2);
+    h.s.pointer(0, Phase::Up, k.x + k.w / 2, k.y + k.h / 2);
+    l.step(&mut h, 2000);
+    assert!(l.text.is_empty() && l.is_locked() && h.s.is_locked() && h.tries == 0, "nothing typed, nothing checked");
+}
