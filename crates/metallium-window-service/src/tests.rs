@@ -1247,6 +1247,32 @@ fn an_apps_scrolling_pieces_go_into_its_card_each_where_it_is() {
 }
 
 #[test]
+fn pieces_that_meet_in_a_card_leave_no_gap_between_them() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &CommandList::new());
+    t.s.set_front(Some(1));
+    // two pieces of one grey, 37 rows each, meeting at row py + 37 of the screen (a place where the card's rounding left a row between them)
+    let py = 50;
+    for k in 0..2u8 {
+        assert_eq!(t.req(1, op::CREATE, 1 + k, Kind::Popup as u64, size_word(SW as u32, 37), 1)[0], 0);
+        t.draw(1, 1 + k, &list_fill(SW, 37, 0x404040));
+        assert_eq!(t.req(1, op::SET_LAYER, 1 + k, 1, pos_word(0, py + 37 * k as i32), size_word(SW as u32, 37))[0], 0);
+        assert_eq!(t.req(1, op::SET_RECT, 1 + k, 0, pos_word(0, py), size_word(SW as u32, 74))[0], 0);
+    }
+    // a card of an awkward size: every row of the two pieces in it is their grey
+    let (cw, ch) = (SW * 7 / 13, SH * 7 / 13);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 1 << 16, pos_word(3, 5), size_word(cw as u32, ch as u32))[0], 0);
+    t.compose();
+    let (y0, y1) = (5 + py * ch / SH + 1, 5 + (py + 74) * ch / SH - 1);
+    for y in y0..y1 {
+        assert_eq!(t.px(3 + cw / 2, y), 0x404040, "row {y} of the card ({y0}..{y1})");
+    }
+}
+
+#[test]
 fn an_apps_part_that_scrolls_is_a_layer_moved_without_drawing_again() {
     let mut t = T::new();
     t.client(1, false);

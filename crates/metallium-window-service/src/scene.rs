@@ -190,7 +190,11 @@ impl<P: Pages> WindowService<P> {
             // shows its upper part), fitted into the card as the screen is
             if let Some(hc) = self.home_card().filter(|_| w.scale.is_none() && self.in_home_card(w, at, size).is_some()).map(|h| h.0) {
                 let (sw, sh) = (self.screen.0.max(1), self.screen.1.max(1));
-                let map = |r: Rect| Rect::new(hc.x + r.x * hc.w / sw, hc.y + r.y * hc.h / sh, (r.w * hc.w / sw).max(1), (r.h * hc.h / sh).max(1));
+                // (each edge mapped, so that windows that meet still meet in the card)
+                let map = |r: Rect| {
+                    let (x0, y0) = (hc.x + r.x * hc.w / sw, hc.y + r.y * hc.h / sh);
+                    Rect::new(x0, y0, (hc.x + r.right() * hc.w / sw - x0).max(1), (hc.y + r.bottom() * hc.h / sh - y0).max(1))
+                };
                 if shows.is_empty() {
                     continue;
                 }

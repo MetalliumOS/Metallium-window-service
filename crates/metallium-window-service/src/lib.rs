@@ -990,7 +990,11 @@ impl<P: Pages> WindowService<P> {
     /// A rectangle of the screen over an app window, fitted into the app's card as the window is (`card`, `pr`: from [`popup_card_of`](Self::popup_card_of)).
     pub(crate) fn fit_in_card(r: Rect, card: Rect, pr: Rect) -> Rect {
         let (pw, ph) = (pr.w.max(1), pr.h.max(1));
-        Rect::new(card.x + (r.x - pr.x) * card.w / pw, card.y + (r.y - pr.y) * card.h / ph, (r.w * card.w / pw).max(1), (r.h * card.h / ph).max(1))
+        // (each edge mapped, not the corner and the size apart: two rectangles that meet still meet, with no row or column between them)
+        let x = |v: i32| card.x + (v - pr.x) * card.w / pw;
+        let y = |v: i32| card.y + (v - pr.y) * card.h / ph;
+        let (x0, y0) = (x(r.x), y(r.y));
+        Rect::new(x0, y0, (x(r.right()) - x0).max(1), (y(r.bottom()) - y0).max(1))
     }
 
     /// Where an app's popup shows while its app is in a recents card: its place over the app window fitted into the card as the window is (`at`, `size`: its picture's place).
