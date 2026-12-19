@@ -315,3 +315,48 @@ fn the_setup_screen_wants_a_name_the_session_service_takes() {
     assert!(l.note.starts_with("Name:") && h.made.is_empty() && !l.logged_in());
     assert!(l.login.as_ref().unwrap().on_name, "back on the name");
 }
+
+#[test]
+fn the_storage_lock_takes_the_volumes_passphrase_through_the_lock_check() {
+    let (mut h, _) = host(9);
+    h.s.disconnect(9);
+    assert!(h.s.connect(9, false));
+    h.s.set_lockscreen(9, true);
+    let mut l = Lock::start_volume(&mut h, 0).expect("the storage's lock starts");
+    l.step(&mut h, 0);
+    assert!(l.is_locked() && h.s.is_locked() && l.login.is_none(), "a passphrase only, no name");
+    type_str(&mut h, &mut l, b"wrong", 1000);
+    assert!(l.is_locked() && l.note.starts_with("Wrong passphrase"));
+    type_str(&mut h, &mut l, PASS, 2000);
+    assert!(!l.is_locked() && !h.s.is_locked(), "open");
+    assert!(l.text.is_empty());
+}
+
+#[test]
+fn the_fields_lie_between_the_header_and_the_keyboard_on_a_phone_and_on_a_short_wide_screen() {
+    for (w, h) in [(SW, SH), (1024, 768), (1280, 720)] {
+        for mode in 0..3 {
+            let mut s = WindowService::new(w, h, HeapPages::default());
+            assert!(s.connect(9, false));
+            s.set_lockscreen(9, true);
+            let mut host = Host { s, id: 9, tries: 0, made: Vec::new() };
+            let l = match mode {
+                0 => Lock::start_volume(&mut host, 0),
+                1 => Lock::start_login(&mut host, 0),
+                _ => Lock::start_setup(&mut host, 0),
+            }
+            .unwrap();
+            let (_, title_y, top) = l.header();
+            let (name, pass) = l.fields();
+            let all: Vec<Rect> = name.into_iter().chain([pass]).chain(l.again_field()).collect();
+            let k = l.kb_rect();
+            for (i, r) in all.iter().enumerate() {
+                assert!(r.y >= top && r.bottom() <= k.y, "{w}x{h} mode {mode}: field {i} {r:?} between the header ({top}) and the keys ({})", k.y);
+                for q in &all[i + 1..] {
+                    assert!(r.intersect(q).is_empty(), "{w}x{h} mode {mode}: fields apart");
+                }
+            }
+            assert!(title_y >= 0);
+        }
+    }
+}

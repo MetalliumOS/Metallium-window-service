@@ -10,6 +10,9 @@
 //! It is the login screen too ([`Lock::start_login`]): before anybody is logged in it asks for the user's name and passphrase (`op::LOGIN`), and once the session has
 //! started it says welcome and goes when the desktop is there ([`Lock::desktop_ready`]).
 //!
+//! While the data volume is locked (before anything else: the phone's storage did not open with its own secret) it asks for the volume's passphrase
+//! ([`Lock::start_volume`]; the window service sends it to the store, not the session service).
+//!
 //! On a phone with no account yet it is the setup screen ([`Lock::start_setup`]): a name and the passphrase twice make the first user, the administrator
 //! (`op::CREATE_USER`, which the session service takes before login only for the first account), who is then logged in as at the login screen.
 //!
@@ -75,6 +78,8 @@ pub struct Lock {
     /// The Add user form, while it shows, and its window (made the first time).
     adding: Option<form::AddUser>,
     form: Option<Window>,
+    /// Asking for the data volume's passphrase.
+    volume: bool,
 }
 
 impl Lock {
@@ -103,6 +108,7 @@ impl Lock {
             switch_asked: false,
             adding: None,
             form: None,
+            volume: false,
         })
     }
 
@@ -110,6 +116,14 @@ impl Lock {
     pub fn start_login(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
         let mut l = Lock::start(t)?;
         l.login = Some(Login { name: Vec::new(), on_name: true, done: false, setup: false, again: Vec::new(), on_again: false });
+        l.lock(t, now);
+        Ok(l)
+    }
+
+    /// The storage's lock: the data volume is locked, and its passphrase opens it (then the caller goes on to the login or setup screen).
+    pub fn start_volume(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
+        let mut l = Lock::start(t)?;
+        l.volume = true;
         l.lock(t, now);
         Ok(l)
     }
@@ -125,7 +139,8 @@ impl Lock {
     /// The setup screen's third field, the passphrase again (under the passphrase), while setting up.
     fn again_field(&self) -> Option<Rect> {
         let (_, pass) = self.fields();
-        self.login.as_ref().filter(|l| l.setup && !l.done).map(|_| Rect::new(pass.x, pass.bottom() + 30, pass.w, pass.h))
+        let gap = if self.size.1 > self.size.0 { 30 } else { 16 };
+        self.login.as_ref().filter(|l| l.setup && !l.done).map(|_| Rect::new(pass.x, pass.bottom() + gap, pass.w, pass.h))
     }
 
     /// Somebody logged in at the login screen (the desktop is starting).
@@ -142,19 +157,58 @@ impl Lock {
     }
 
     /// The fields: the name (on the login screen) and the passphrase.
-    fn fields(&self) -> (Option<Rect>, Rect) {
+    /// The line under the title, if any.
+    fn subtitle(&self) -> Option<&'static str> {
+        if self.volume {
+            Some("Type the passphrase of this phone's storage")
+        } else if self.login.as_ref().is_some_and(|lg| lg.setup && !lg.done) {
+            Some("Make the first user of this phone")
+        } else {
+            None
+        }
+    }
+
+    /// The top of the screen: whether the time shows, and the tops of the title and of what may go under the header. On a short screen whose fields would not
+    /// fit between the header and the keyboard, the time is left out.
+    fn header(&self) -> (bool, i32, i32) {
         let (w, h) = self.size;
         let portrait = h > w;
         let ty = if portrait { h / 9 } else { h / 12 };
-        let (fw, fh) = (if portrait { w * 8 / 10 } else { w / 2 }, if portrait { 120 } else { 80 });
+        let fh = if portrait { 120 } else { 80 };
+        let n = self.field_count();
+        let below = ui::measure(FaceId::Large, "Ag").1 + self.subtitle().map_or(0, |_| 12 + ui::measure(FaceId::Body, "Ag").1) + 40;
+        let need = n * fh + (n - 1) * 30 + 60;
+        let time = ty + 9 * 9 + 24 + below + need <= self.kb_rect().y;
+        let title_y = if time { ty + 9 * 9 + 24 } else { (h / 30).max(12) };
+        (time, title_y, title_y + below)
+    }
+
+    /// How many fields show: the passphrase; the name too on the login screen; and the passphrase again while setting up.
+    fn field_count(&self) -> i32 {
+        match &self.login {
+            Some(lg) if lg.setup && !lg.done => 3,
+            Some(_) => 2,
+            None => 1,
+        }
+    }
+
+    fn fields(&self) -> (Option<Rect>, Rect) {
+        let (w, h) = self.size;
+        let portrait = h > w;
         let k = self.kb_rect();
-        let mut fy = (if portrait { h * 36 / 100 } else { ty + 9 * 9 + 90 }).min(k.y - fh - 90);
+        let (_, _, top) = self.header();
+        // (as high as they are meant to be, or, on a short screen, as high as fits between the header and the keys)
+        let n = self.field_count();
+        let gap = if portrait { 30 } else { 16 };
+        let fw = if portrait { w * 8 / 10 } else { w / 2 };
+        let fh = (if portrait { 120 } else { 80 }).min((k.y - 20 - top - (n - 1) * gap) / n).max(40);
+        let mut fy = (if portrait { h * 36 / 100 } else { top }).max(top).min(k.y - fh - 90);
         let pass = |y: i32| Rect::new(w / 2 - fw / 2, y, fw, fh);
         if let Some(lg) = &self.login {
-            // (the name above the passphrase, both under the time; setting up, the passphrase again under them, all over the keyboard)
-            let under = if lg.setup && !lg.done { fh + 30 } else { 0 };
-            fy = fy.max(ty + 9 * 9 + 90 + fh + 30).min(k.y - fh - 90 - under);
-            return (Some(pass(fy - fh - 30)), pass(fy));
+            // (the name above the passphrase, both under the header; setting up, the passphrase again under them, all over the keyboard)
+            let under = if lg.setup && !lg.done { fh + gap } else { 0 };
+            fy = fy.max(top + fh + gap).min(k.y - fh - 20 - under);
+            return (Some(pass(fy - fh - gap)), pass(fy));
         }
         (None, pass(fy))
     }
@@ -249,7 +303,7 @@ impl Lock {
         let th = self.theme;
         let mut l = CommandList::new();
         // (before anybody is logged in there is nothing behind the glass yet: the theme's colour, under everything else)
-        if self.login.is_some() {
+        if self.login.is_some() || self.volume {
             let _ = l.fill(Rect::new(0, 0, w, h), th.tint);
         }
         self.minute = now / 60_000;
@@ -258,9 +312,12 @@ impl Lock {
         let cx = w / 2;
         let portrait = h > w;
         let ty = if portrait { h / 9 } else { h / 12 };
-        // the time, large, and a line under it
-        let time = alloc::format!("{hh:02}:{mm:02}");
-        let _ = l.text(cx - 133, ty, 9, th.ink, Ink::Primary.alpha(&th), &time);
+        let (show_time, title_y, _) = self.header();
+        // the time, large (where there is room), and a line under it
+        if show_time {
+            let time = alloc::format!("{hh:02}:{mm:02}");
+            let _ = l.text(cx - 133, ty, 9, th.ink, Ink::Primary.alpha(&th), &time);
+        }
         let title = match &self.login {
             Some(lg) if lg.done => "Welcome",
             Some(lg) if lg.setup => "Set up",
@@ -268,10 +325,10 @@ impl Lock {
             None => "Locked",
         };
         let title_h = ui::measure(FaceId::Large, "Ag").1;
-        ui::label_centred(&mut l, Rect::new(0, ty + 9 * 9 + 24, w, title_h), FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
-        if self.login.as_ref().is_some_and(|lg| lg.setup && !lg.done) {
-            let r = Rect::new(0, ty + 9 * 9 + 24 + title_h + 12, w, ui::measure(FaceId::Body, "Ag").1);
-            ui::label_centred(&mut l, r, FaceId::Body, th.ink, Ink::Dim.alpha(&th), "Make the first user of this phone");
+        ui::label_centred(&mut l, Rect::new(0, title_y, w, title_h), FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
+        if let Some(line) = self.subtitle() {
+            let r = Rect::new(0, title_y + title_h + 12, w, ui::measure(FaceId::Body, "Ag").1);
+            ui::label_centred(&mut l, r, FaceId::Body, th.ink, Ink::Dim.alpha(&th), line);
         }
         let (name_field, field) = self.fields();
         let on_name = self.login.as_ref().is_some_and(|l| l.on_name && !l.done);

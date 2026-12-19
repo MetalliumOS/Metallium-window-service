@@ -94,7 +94,7 @@ const SS_ACT_CREATE: u64 = 1;
 const SS_BAD: u64 = 1;
 const SS_EXISTS: u64 = 2;
 const SS_DENIED: u64 = 5;
-use metallium_driver_rt::proto::volume::{state as vol, LFS_STATUS};
+use metallium_driver_rt::proto::volume::{state as vol, LFS_STATUS, LFS_UNLOCK, MORE as LFS_MORE};
 
 /// # Safety
 /// `addr` must be the address `MEM_MAP` returned for a writable mapping of at least `words` words that stays mapped for `'a`, with no other Rust reference to it live.
@@ -356,6 +356,8 @@ pub struct Os {
     switch_checked: u64,
     /// SystemUI asked for the Add user form: the lock screen client opens it at its next step.
     open_form: bool,
+    /// While the data volume is locked (before login): the store's slot, to which the lock screen's passphrase goes (`LOCK_VERIFY`) instead of the session service.
+    volume: u64,
     /// A user who is logged in already was typed at this login screen (their name): their screen comes to the front at the next step.
     busy_user: Option<[u64; 2]>,
 }
@@ -425,7 +427,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -544,7 +546,7 @@ impl Os {
         if !self.service.is_lockscreen(sender) {
             return [E_PERM, 0, 0];
         }
-        if self.cfg.sessions == 0 || n == 0 || n > 128 {
+        if (self.cfg.sessions == 0 && self.volume == 0) || n == 0 || n > 128 {
             return [E_INVAL, 0, 0];
         }
         let now = now_ms();
@@ -561,6 +563,37 @@ impl Os {
             c[..b.len().min(16)].copy_from_slice(&b[..b.len().min(16)]);
             (u64::from_le_bytes(c[..8].try_into().unwrap_or([0; 8])), u64::from_le_bytes(c[8..].try_into().unwrap_or([0; 8])))
         };
+        if self.volume != 0 {
+            // the data volume's passphrase: to the store, in chunks of 16 bytes (0 open, 1 wrong)
+            let mut verdict = u64::MAX;
+            let mut off = 0;
+            while off < n {
+                let end = (off + 16).min(n);
+                let (a, b) = words(&secret[off..end]);
+                match call(self.volume, [LFS_UNLOCK | (n as u64) << 8 | (off as u64) << 24, a, b]) {
+                    (0, r) if r[0] == LFS_MORE && end < n => off = end,
+                    (0, r) => {
+                        verdict = r[0];
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            secret.iter_mut().for_each(|b| *b = 0);
+            if verdict == 0 || verdict == 2 {
+                // (open: by this, or already by someone else)
+                metallium_driver_rt::println!("[window-service] the data volume is open");
+                self.verify_fails = 0;
+                self.verify_after = 0;
+                self.volume = 0;
+                self.service.unlock();
+                return [0, 0, 0];
+            }
+            self.verify_fails += 1;
+            let wait = if self.verify_fails >= 3 { (2_000u64 << (self.verify_fails - 3).min(5)).min(60_000) } else { 0 };
+            self.verify_after = now_ms() + wait;
+            return [if verdict == 1 { E_LOGIN } else { E_INVAL }, wait, 0];
+        }
         // BEGIN names the action (the user is the session's own), then the secret follows in chunks of 16 bytes
         let mut ok = matches!(call(self.cfg.sessions, [1 | ACT_VERIFY << 8, 0, 0]), (0, r) if r[0] == OK);
         let mut verdict = !OK;
@@ -1147,13 +1180,21 @@ fn accounts(sessions: u64) -> u64 {
     }
 }
 
-/// Whether the login screen can log somebody in here: a session service and a data volume that is open (a locked one needs its passphrase first: the greeter
-/// asks for it). With no account yet, it is the setup screen, which makes the first.
-fn can_log_in(cfg: &Config) -> bool {
-    if cfg.sessions == 0 {
-        return false;
+/// How the data volume is (`vol::*`), or `None` with no store to ask.
+fn volume_state(cfg: &Config) -> Option<u64> {
+    if cfg.store == 0 {
+        return None;
     }
-    cfg.store == 0 || matches!(call(cfg.store, [LFS_STATUS, 0, 0]), (0, r) if r[0] == vol::PLAIN || r[0] == vol::UNLOCKED)
+    match call(cfg.store, [LFS_STATUS, 0, 0]) {
+        (0, r) => Some(r[0]),
+        _ => Some(vol::DAMAGED),
+    }
+}
+
+/// Whether the login screen can log somebody in here: a session service and a data volume that is open or locked (its passphrase is asked for first). With no
+/// account yet, it is the setup screen, which makes the first.
+fn can_log_in(cfg: &Config) -> bool {
+    cfg.sessions != 0 && volume_state(cfg) != Some(vol::DAMAGED)
 }
 
 /// The window service started before anybody is logged in: the lock screen is the login screen. Once somebody has logged in, `session` (the screen task's) waits for
@@ -1166,8 +1207,33 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
     cfg.display = 0;
     cfg.manager = None;
     cfg.control = 0;
+    // a locked data volume: its passphrase first. Nothing asks the session service before it is open: the service is a program, started only once the file system
+    // serves (until then a call to it would wait)
+    let locked = volume_state(&cfg) == Some(vol::LOCKED);
+    let sessions = cfg.sessions;
+    if locked {
+        cfg.sessions = 0;
+    }
     let mut os = Os::new(cfg);
     os.logged_in = false;
+    if locked {
+        os.volume = os.cfg.store;
+        os.lock = None;
+        os.service.disconnect(LOCK_CLIENT);
+        if os.service.connect(LOCK_CLIENT, false) {
+            os.service.set_lockscreen(LOCK_CLIENT, true);
+            match metallium_lock::Lock::start_volume(&mut InProc { os: &mut os }, now_ms()) {
+                Ok(l) => os.lock = Some(l),
+                Err(e) => metallium_driver_rt::println!("[window-service] the storage's lock screen did not start: {}", e.0),
+            }
+        }
+        metallium_driver_rt::println!("[window-service] the data volume is locked: its passphrase is asked for");
+        while os.volume != 0 {
+            let busy = os.step();
+            os.pause(busy);
+        }
+        os.cfg.sessions = sessions;
+    }
     // Development builds only (as the greeter's): `METALLIUM_AUTOLOGIN=name:passphrase` logs that account in at once. The pair is in the image: never set it for one that is given to anyone.
     // Only for the boot's first login: the other ttys' login screens are for other users (Switch user).
     let nobody = !matches!(call(os.cfg.sessions, [SS_ACTIVE, 0, 0]), (0, r) if r[0] & 0xFF == 0);
