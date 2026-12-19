@@ -532,7 +532,8 @@ impl Ui {
             }
         };
         let _ = self.win.set_title(ov, "Recents");
-        let _ = self.win.set_rect(ov, 0, 0, w as u32, h as u32);
+        // (from under the status bar: a pull down from the top is the shade's, over recents too)
+        let _ = self.win.set_rect(ov, 0, self.bar_h, w as u32, (h - self.bar_h).max(1) as u32);
         let _ = self.win.draw(ov, &CommandList::new(), false);
         if let Some(r) = self.recents.as_mut() {
             r.follow = None;
@@ -861,7 +862,8 @@ impl Ui {
 
     fn event(&mut self, e: Event) {
         match e {
-            Event::Pointer { window, phase, x, y, .. } if self.recents.as_ref().is_some_and(|r| r.win.is_some_and(|o| o.0 == window)) => self.recents_touch(phase, x, y),
+            // (the overlay is under the status bar: its y is the screen's less the bar)
+            Event::Pointer { window, phase, x, y, .. } if self.recents.as_ref().is_some_and(|r| r.win.is_some_and(|o| o.0 == window)) => self.recents_touch(phase, x, y + self.bar_h),
             Event::Input { on } => self.kb_want(on),
             Event::Pointer { window, id, phase, x, y } if window == self.kb.win.0 => self.kb_touch(id, phase, x, y),
             Event::Pointer { window, phase, x, y, .. } if self.gest.iter().any(|g| g.0 == window) => {
