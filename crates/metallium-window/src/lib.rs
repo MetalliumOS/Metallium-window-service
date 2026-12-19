@@ -230,6 +230,11 @@ impl Connection {
         check(t.call([word0(op::TYPE, 0, 0), code as u64, down as u64 | (mods as u64) << 8])).map(|_| ())
     }
 
+    /// A gesture window of the shell's that shows over the home screen too, or only while an app is in front (see `op::GESTURE_HOME`).
+    pub fn gesture_home(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
+        check(t.call([word0(op::GESTURE_HOME, w.0, on as u64), 0, 0])).map(|_| ())
+    }
+
     /// The system's look (see `op::THEME`).
     pub fn theme(&mut self, t: &mut dyn Transport) -> Result<Theme, Error> {
         let a = check(t.call([word0(op::THEME, 0, 0), 0, 0]))?;

@@ -988,3 +988,45 @@ fn an_app_asks_for_the_keyboard_the_shell_types_into_it_and_the_app_makes_room()
     t.s.disconnect(1);
     assert_eq!(input(&mut t), Some(false));
 }
+
+#[test]
+fn recents_from_the_home_screen_its_handle_strip_and_the_home_card() {
+    let mut t = T::new();
+    t.client(3, true);
+    t.create(3, 0, Kind::Wallpaper, 0, 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x0000FF));
+    t.create(3, 1, Kind::Home, SW as u32, SH as u32);
+    assert_eq!(t.req(3, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32))[0], 0);
+    t.draw(3, 1, &list_fill(SW, SH, 0xFF0000));
+    // the handle's strip: over the home screen only when the shell says so
+    t.create(3, 2, Kind::Gesture, 0, 0);
+    assert_eq!(t.req(3, op::SET_RECT, 2, 0, pos_word(0, SH - 10), size_word(SW as u32, 10))[0], 0);
+    t.compose();
+    let shown = |t: &mut T, win: u8| t.events(3).into_iter().filter_map(|e| if let Event::Configure { window, state, .. } = e { (window == win).then_some(state & 1 != 0) } else { None }).last();
+    t.events(3);
+    t.s.pointer(1, Phase::Down, 5, SH - 5);
+    t.s.pointer(1, Phase::Up, 5, SH - 5);
+    assert!(t.events(3).iter().all(|e| !matches!(e, Event::Pointer { window: 2, .. })), "not there on the home screen yet");
+    assert_eq!(t.req(1, op::GESTURE_HOME, 0, 1, 0, 0)[0], E_PERM);
+    assert_eq!(t.req(3, op::GESTURE_HOME, 1, 1, 0, 0)[0], E_PERM, "gesture windows only");
+    assert_eq!(t.req(3, op::GESTURE_HOME, 2, 1, 0, 0)[0], 0);
+    assert_eq!(shown(&mut t, 2), Some(true));
+    t.s.pointer(1, Phase::Down, 5, SH - 5);
+    assert!(t.events(3).iter().any(|e| matches!(e, Event::Pointer { window: 2, .. })), "the strip takes the touch over the home screen");
+    t.s.pointer(1, Phase::Up, 5, SH - 5);
+    // the home card: the home screen fitted into it, on the system's glass; nowhere else
+    let (cx, cy, cw, ch) = (SW / 4, SH / 4, SW / 2, SH / 2);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 40 << 8 | (op::HOME_CARD as u64) << 16, pos_word(cx, cy), size_word(cw as u32, ch as u32))[0], 0);
+    t.compose();
+    assert_eq!(t.px(cx + cw / 2, cy + ch / 2), 0xFF0000, "the home screen in the card");
+    assert_eq!(t.px(5, 5), 0x0000FF, "only the wallpaper outside it");
+    // touches in recents do not reach the home screen in its card
+    t.events(3);
+    t.s.pointer(1, Phase::Down, cx + cw / 2, cy + ch / 2);
+    t.s.pointer(1, Phase::Up, cx + cw / 2, cy + ch / 2);
+    assert!(t.events(3).iter().all(|e| !matches!(e, Event::Pointer { window: 1, .. })));
+    // recents goes: the home screen is back where it was
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 0, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0xFF0000);
+}

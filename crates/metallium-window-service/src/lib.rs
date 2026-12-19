@@ -133,6 +133,8 @@ struct Win {
     scale: Option<Rect>,
     /// How far its content (text, symbols, images) is faded in its picture (recents' cards: `op::SHOW_APP`), 0 not at all.
     text_fade: u8,
+    /// A gesture window that shows over the home screen too (`op::GESTURE_HOME`).
+    on_home: bool,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
 }
@@ -761,6 +763,14 @@ impl<P: Pages> WindowService<P> {
                 self.relayout();
                 [0, 0, 0]
             }
+            op::GESTURE_HOME => {
+                if !shell || self.wins[wi].kind != Kind::Gesture {
+                    return [E_PERM, 0, 0];
+                }
+                self.wins[wi].on_home = arg & 1 != 0;
+                self.relayout();
+                [0, 0, 0]
+            }
             op::INPUT => {
                 let id = self.wins[wi].id;
                 if arg & 1 != 0 {
@@ -821,6 +831,7 @@ impl<P: Pages> WindowService<P> {
             page_shift: None,
             scale: None,
             text_fade: 0,
+            on_home: false,
             stamp: self.stamp,
             told: None,
             told_focus: false,
@@ -886,6 +897,22 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// Where recents shows the app window `w`, the card's corners and how far its text has faded: only a program's last raised app window has its card.
+    /// The home screen's card in recents (`op::HOME_CARD`): where it is and its corners.
+    pub(crate) fn home_card(&self) -> Option<(Rect, u8)> {
+        self.cards.iter().find(|c| c.0 == op::HOME_CARD).map(|c| (c.1, c.2))
+    }
+
+    /// Where a home screen window shows while the home card does: its place on the screen fitted into the card as the screen is (`at`, `size`: its picture's place).
+    pub(crate) fn in_home_card(&self, w: &Win, at: (i32, i32), size: (i32, i32)) -> Option<Rect> {
+        if w.kind != Kind::Home {
+            return None;
+        }
+        let (h, _) = self.home_card()?;
+        let (sw, sh) = (self.screen.0.max(1), self.screen.1.max(1));
+        let r = w.scale.unwrap_or(Rect::new(at.0, at.1, size.0, size.1));
+        Some(Rect::new(h.x + r.x * h.w / sw, h.y + r.y * h.h / sh, (r.w * h.w / sw).max(1), (r.h * h.h / sh).max(1)))
+    }
+
     fn card_of(&self, w: &Win) -> Option<(Rect, u8, u8)> {
         if w.kind != Kind::App {
             return None;
@@ -925,9 +952,12 @@ impl<P: Pages> WindowService<P> {
                 Some(p) => self.wins.iter().find(|x| x.client == w.client && x.num == p).is_none_or(|x| Some(x.id) == top || x.kind != Kind::App),
                 None => true,
             },
-            // the home screen is under the apps: it is there while no app is; the gesture areas only while one is
-            Kind::Home => top.is_none() && !recents,
-            Kind::Gesture => top.is_some() || recents,
+            // the home screen is under the apps: it is there while no app is, and in its card in recents; the gesture areas only while one is (the handle's strip over
+            // the home screen too, if its client says so)
+            Kind::Home => (top.is_none() && !recents) || (recents && self.home_card().is_some()),
+            Kind::Gesture => top.is_some() || recents || w.on_home,
+            // (the launcher's own overlays, its drawer, are part of the home screen: not over recents)
+            Kind::Overlay if recents && self.clients.iter().any(|c| c.id == w.client && c.launcher) => false,
             Kind::Keyboard => top.is_some() && !recents,
             _ => true,
         }
@@ -1076,7 +1106,8 @@ impl<P: Pages> WindowService<P> {
         if let Some(l) = self.locked() {
             return Some(l);
         }
-        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && w.rect.contains(x, y)).map(|w| w.id)
+        let homed = self.home_card().is_some();
+        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && !(homed && w.kind == Kind::Home) && w.rect.contains(x, y)).map(|w| w.id)
     }
 
     fn deliver_pointer(&mut self, win: u32, id: u8, phase: Phase, x: i32, y: i32) {

@@ -195,6 +195,10 @@ impl Windows {
     pub fn type_key(&self, code: u32, down: bool, mods: u32) -> Result<(), Error> {
         self.with(|c, t| c.type_key(t, code, down, mods))
     }
+    /// A gesture window that shows over the home screen too (shell only).
+    pub fn gesture_home(&self, w: Window, on: bool) -> Result<(), Error> {
+        self.with(|c, t| c.gesture_home(t, w, on))
+    }
     /// The system's look (any client).
     pub fn theme(&self) -> Result<Theme, Error> {
         self.with(|c, t| c.theme(t))

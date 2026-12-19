@@ -101,6 +101,9 @@ pub mod op {
     /// panel shadow. `arg` bit 0 clear: that program's card goes; task 0 and bit 0
     /// clear: every card goes. While any card shows, the app in front shows only as its card (if it has one), the home screen not at all, and no app window gets touches.
     pub const SHOW_APP: u8 = 27;
+    /// `SHOW_APP`'s task for the home screen's card: the home screen's windows (its page shown and the dock, on the system's glass) fitted into the card as the screen
+    /// is; while it shows, they show only there.
+    pub const HOME_CARD: u32 = 0xFF_FFFF;
     /// Any client: the system's look ([`Theme`]), `arg` = which half (0 or 1): the reply's `w1`, `w2` are [`Theme::pack`]'s words `2 * arg` and `2 * arg + 1`.
     pub const THEME: u8 = 28;
     /// From the shell only: a new look. `arg` = which half, `w1`, `w2` its words (as `THEME`); half 1 puts the whole in use: app windows' glass follows at once, and every
@@ -112,6 +115,9 @@ pub mod op {
     /// From the shell only (the on-screen keyboard): a key for the window that wants the keyboard, as a hardware key would be (`Event::Key`): `w1` the key code, `w2` bit 0
     /// down, bits 8.. the modifiers. Refused (E_INVAL) while no window wants the keyboard.
     pub const TYPE: u8 = 31;
+    /// From the shell, for one of its gesture windows: `arg` bit 0 set, it shows over the home screen too (the handle's strip at the bottom: up from it is recents
+    /// from home as well); clear, only while an app is in front (the back strips at the sides).
+    pub const GESTURE_HOME: u8 = 32;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 0 none; `w1` = the client's number.

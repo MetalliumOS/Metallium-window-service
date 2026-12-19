@@ -121,7 +121,17 @@ impl<P: Pages> WindowService<P> {
         let mut ok = true;
         // (the shadows found on the way: where in `entries` each goes (under its pane), the pane, its radius, the shadow, and the window's scale in thousandths)
         let mut shadows: Vec<(usize, Rect, u8, ShadowSpec, i32)> = Vec::new();
+        // the home screen's card in recents: the system's glass with the card's corners and shadow, over the wallpaper and under the home screen's windows
+        let mut home_glass = self.home_card();
         for &i in &order {
+            if self.wins[i].kind != Kind::Wallpaper {
+                if let Some((r, radius)) = home_glass.take() {
+                    let mut spec = self.theme.glass(0);
+                    spec.radius = radius;
+                    shadows.push((entries.len(), r, radius, CARD_SHADOW, 1000));
+                    entries.push(Entry::glass(r, &spec));
+                }
+            }
             let (at, shows, size) = self.scene_place(i);
             if size.0 <= 0 || size.1 <= 0 || self.wins[i].frame.is_none() {
                 continue;
@@ -129,7 +139,7 @@ impl<P: Pages> WindowService<P> {
             ok &= self.scene_picture(i, size, gpu);
             let w = &self.wins[i];
             let card = self.card_of(w);
-            if let Some(d) = card.map(|c| c.0).or(w.scale) {
+            if let Some(d) = card.map(|c| c.0).or_else(|| self.in_home_card(w, at, size)).or(w.scale) {
                 // fitted into `d`: the glass panes and the whole picture, scaled (a recents card: with the card's corners and the panel shadow)
                 let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
                 let (kx, ky) = (|v: i32| v * d.w / size.0, |v: i32| v * d.h / size.1);

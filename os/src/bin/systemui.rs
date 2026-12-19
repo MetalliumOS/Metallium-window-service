@@ -42,11 +42,19 @@ fn status_bar(w: i32, h: i32, t: &Theme) -> CommandList {
 const CARD_RADIUS: i32 = 56;
 const SLOP: i32 = 24;
 
-/// One open app in recents: where its card is now, and what the window service was last told (the card, its text's fade).
+/// One card in recents: an open app, or the home screen (`app` none: the first card, which cannot be closed); where it is now, and what the window service was last
+/// told (the card, its text's fade).
 struct Card {
-    app: RunningApp,
+    app: Option<RunningApp>,
     cur: Rect,
     sent: Option<(Rect, u8)>,
+}
+
+impl Card {
+    /// What the window service knows the card by.
+    fn task(&self) -> u32 {
+        self.app.as_ref().map_or(metallium_window::proto::op::HOME_CARD, |a| a.task as u32)
+    }
 }
 
 /// What recents does once its cards have settled.
@@ -77,6 +85,8 @@ struct Recents {
     win: Option<Window>,
     /// The cards follow the handle's finger: its progress (thousandths of the way to recents).
     follow: Option<i32>,
+    /// The card of what was on the screen when recents came (the app in front, or the home screen's): the one that follows the finger.
+    front: usize,
     /// A card that grows to the whole screen (opening its app), and one pushed up (by this much; past the top: closing).
     open: Option<usize>,
     lift: Option<(usize, i32)>,
@@ -117,6 +127,9 @@ struct Ui {
     gest: [Window; 3],
     gest_h: i32,
     swipe: Option<(usize, i32, i32)>,
+    /// An app is in front (the back strips show only then: the window service says so with their CONFIGURE), as it was when the handle's swipe started.
+    in_app: bool,
+    swipe_in_app: bool,
     /// The handle's finger: its last places on the screen (tick, y), to tell a quick flick (home) from a slide that stops (recents).
     trail: Vec<(u64, i32)>,
     recents: Option<Recents>,
@@ -321,6 +334,8 @@ impl Ui {
         let edge = (w / 24).max(16);
         let side_h = (h - self.bar_h - self.gest_h).max(1) as u32;
         let _ = self.win.set_rect(self.gest[0], 0, h - self.gest_h, w as u32, self.gest_h as u32);
+        // (the handle's strip is there over the home screen too: up from it is recents from home; a swipe from a little higher is home's, the drawer)
+        let _ = self.win.gesture_home(self.gest[0], true);
         let _ = self.win.set_rect(self.gest[1], 0, self.bar_h, edge as u32, side_h);
         let _ = self.win.set_rect(self.gest[2], w - edge, self.bar_h, edge as u32, side_h);
         // (nothing drawn: the strips only catch the swipes)
@@ -336,6 +351,7 @@ impl Ui {
         match phase {
             Phase::Down => {
                 self.swipe = Some((which, x, y));
+                self.swipe_in_app = self.in_app && self.recents.is_none();
                 self.trail.clear();
                 self.trail.push((ticks(), sy));
             }
@@ -345,11 +361,11 @@ impl Ui {
                 if self.trail.len() > 32 {
                     self.trail.remove(0);
                 }
-                // up from the handle in an app: the app becomes a card that follows the finger, the other apps' cards come in from the right
+                // up from the handle: the app in front (or the home screen) becomes a card that follows the finger, the others come in from the sides
                 let up = y0 - y;
                 if g == 0 && up > h / 40 && self.recents.as_ref().is_none_or(|r| r.follow.is_some()) {
                     if self.recents.is_none() {
-                        self.start_recents();
+                        self.start_recents(self.swipe_in_app);
                     }
                     if let Some(r) = self.recents.as_mut() {
                         r.follow = Some((up * 1000 / (h / 2).max(1)).clamp(0, 1000));
@@ -364,24 +380,30 @@ impl Ui {
                 let in_recents = self.recents.is_some() && !following;
                 let back = (g == 1 && x - x0 > w / 10) || (g == 2 && x0 - x > w / 10);
                 if following {
-                    // stopped a quarter of the way up or higher (however high): recents; a flick: home; hardly moved: back to the app
-                    let still = self.trail.iter().rev().find(|t| ticks().saturating_sub(t.0) >= 12).is_none_or(|t| (t.1 - sy).abs() < h / 30);
-                    if up >= h / 4 && still {
-                        println!("[systemui] gesture: recents ({up} px up)");
-                        self.show_recents();
-                    } else if up > h / 20 {
-                        println!("[systemui] gesture: home ({up} px up{})", if still { "" } else { ", a flick" });
+                    // how fast the finger went up at the end: from its oldest place in the last 60 ms (px per tick of 10 ms; a finger that stopped sends no moves, so
+                    // only old places are left: not moving)
+                    let now = ticks();
+                    let speed = self.trail.iter().find(|t| now.saturating_sub(t.0) <= 6).map_or(0, |t| (t.1 - sy) / (now.saturating_sub(t.0).max(1) as i32));
+                    let flick = speed >= 12;
+                    // a flick up: home; otherwise, from a tenth of the screen up to its very top: recents; hardly moved: back to the app
+                    if flick && up > h / 20 {
+                        println!("[systemui] gesture: home ({up} px up, a flick at {speed} px a tick)");
                         self.go_home();
+                    } else if up >= h / 10 {
+                        println!("[systemui] gesture: recents ({up} px up, {speed} px a tick)");
+                        self.show_recents();
                     } else {
                         println!("[systemui] gesture: too short ({up} px)");
-                        self.open_card(0, false);
+                        let front = self.recents.as_ref().map_or(0, |r| r.front);
+                        self.open_card(front, false);
                     }
                 } else if g == 0 && up > h / 20 {
                     println!("[systemui] gesture: home ({up} px up)");
                     self.go_home();
                 } else if back && in_recents {
-                    println!("[systemui] gesture: back to the app from recents");
-                    self.open_card(0, true);
+                    println!("[systemui] gesture: back from recents");
+                    let front = self.recents.as_ref().map_or(0, |r| r.front);
+                    self.open_card(front, true);
                 } else if back {
                     println!("[systemui] gesture: back ({} px in)", (x - x0).abs());
                     let _ = self.win.back();
@@ -391,8 +413,8 @@ impl Ui {
             }
             Phase::Cancel => {
                 self.swipe = None;
-                if self.recents.as_ref().is_some_and(|r| r.follow.is_some()) {
-                    self.open_card(0, false);
+                if let Some(front) = self.recents.as_ref().filter(|r| r.follow.is_some()).map(|r| r.front) {
+                    self.open_card(front, false);
                 }
             }
             _ => {}
@@ -415,11 +437,11 @@ impl Ui {
         w - 2 * (w / 22) + w / 22
     }
 
-    /// The finger starts taking the app in front into recents: the running apps are listed (the one in front first) and become cards.
-    fn start_recents(&mut self) {
+    /// The finger starts taking the app in front (`in_app`), or the home screen, into recents: the home screen's card first, then the running apps (the one in front
+    /// first) as cards.
+    fn start_recents(&mut self, in_app: bool) {
         let apps = match metallium_programs::apps::recent() {
-            Ok(v) if !v.is_empty() => v,
-            Ok(_) => return,
+            Ok(v) => v,
             Err(e) => {
                 println!("[systemui] recents: the program manager did not list the apps ({e:?})");
                 return;
@@ -427,8 +449,11 @@ impl Ui {
         };
         let (w, h) = self.size;
         let full = Rect::new(0, 0, w, h);
-        let cards = apps.into_iter().map(|app| Card { app, cur: full, sent: None }).collect();
-        self.recents = Some(Recents { cards, scroll: 0, scroll_to: 0, win: None, follow: Some(0), open: None, lift: None, after: After::Nothing, touch: None });
+        let front = if in_app && !apps.is_empty() { 1 } else { 0 };
+        let mut cards = Vec::from([Card { app: None, cur: full, sent: None }]);
+        cards.extend(apps.into_iter().map(|app| Card { app: Some(app), cur: full, sent: None }));
+        let scroll = front as i32 * self.card_step();
+        self.recents = Some(Recents { cards, front, scroll, scroll_to: scroll, win: None, follow: Some(0), open: None, lift: None, after: After::Nothing, touch: None });
     }
 
     /// Where each card is going (or, while the handle's finger has them, where they are): told to the window service when it changed.
@@ -437,14 +462,15 @@ impl Ui {
         let (w, h) = self.size;
         let full = Rect::new(0, 0, w, h);
         let lerp = |a: Rect, b: Rect, t: i32| Rect::new(a.x + (b.x - a.x) * t / 1000, a.y + (b.y - a.y) * t / 1000, a.w + (b.w - a.w) * t / 1000, a.h + (b.h - a.h) * t / 1000);
-        let follow = r.follow;
+        let (follow, front) = (r.follow, r.front);
         let rects: Vec<Rect> = (0..r.cards.len())
             .map(|i| {
                 let rest = self.card_rect(i, r.scroll);
                 match follow {
-                    // (the first card shrinks out of the whole screen with the finger; the others come in from the right as it does)
-                    Some(t) if i == 0 => lerp(full, rest, t),
-                    Some(t) => Rect::new(rest.x + w * (1000 - t) / 1000, rest.y, rest.w, rest.h),
+                    // (the front card shrinks out of the whole screen with the finger; the others come in from the sides as it does)
+                    Some(t) if i == front => lerp(full, rest, t),
+                    Some(t) if i > front => Rect::new(rest.x + w * (1000 - t) / 1000, rest.y, rest.w, rest.h),
+                    Some(t) => Rect::new(rest.x - w * (1000 - t) / 1000, rest.y, rest.w, rest.h),
                     None => r.cards[i].cur,
                 }
             })
@@ -460,7 +486,7 @@ impl Ui {
             if c.sent != Some((rect, fade)) {
                 c.sent = Some((rect, fade));
                 let radius = (CARD_RADIUS * k / 1000) as u8;
-                let _ = self.win.show_app(c.app.task as u32, Some((rect.x, rect.y, rect.w.max(1) as u32, rect.h.max(1) as u32)), radius, fade);
+                let _ = self.win.show_app(c.task(), Some((rect.x, rect.y, rect.w.max(1) as u32, rect.h.max(1) as u32)), radius, fade);
             }
         }
     }
@@ -470,7 +496,10 @@ impl Ui {
         let (w, h) = self.size;
         let ov = match self.win.create(Kind::Overlay, (w as u32, h as u32), None) {
             Ok(o) => o,
-            Err(_) => return self.open_card(0, false),
+            Err(_) => {
+                let front = self.recents.as_ref().map_or(0, |r| r.front);
+                return self.open_card(front, false);
+            }
         };
         let _ = self.win.set_title(ov, "Recents");
         let _ = self.win.set_rect(ov, 0, 0, w as u32, h as u32);
@@ -481,19 +510,26 @@ impl Ui {
         }
     }
 
-    /// Card `i` grows to the whole screen and its app is in front (`launch`: it is asked for; the first card's app is in front already).
+    /// Card `i` grows to the whole screen and its app (or the home screen) is in front (`launch`: it is asked for; the front card's is in front already).
     fn open_card(&mut self, i: usize, launch: bool) {
         let Some(r) = self.recents.as_mut() else { return };
         r.follow = None;
         r.lift = None;
         r.open = Some(i);
         r.after = After::Opened;
-        if launch || i > 0 {
-            if let Some(c) = r.cards.get(i) {
-                match metallium_programs::apps::launch(&c.app.id) {
-                    Ok(()) => println!("[systemui] recents: {} in front", c.app.id),
-                    Err(e) => println!("[systemui] recents: {} not brought back ({e:?})", c.app.id),
+        if launch || i != r.front {
+            match r.cards.get(i).map(|c| c.app.as_ref()) {
+                Some(Some(app)) => match metallium_programs::apps::launch(&app.id) {
+                    Ok(()) => println!("[systemui] recents: {} in front", app.id),
+                    Err(e) => println!("[systemui] recents: {} not brought back ({e:?})", app.id),
+                },
+                Some(None) => {
+                    println!("[systemui] recents: home");
+                    if !metallium_programs::ctl::home() {
+                        println!("[systemui] the program manager did not take home");
+                    }
                 }
+                None => {}
             }
         }
         self.drop_overlay();
@@ -546,7 +582,9 @@ impl Ui {
                         r.scroll = (t.scroll0 - dx).clamp(-step / 3, max + step / 3);
                         r.scroll_to = r.scroll;
                     }
-                    Some(Some(i)) => r.lift = Some((i, dy.min(0))),
+                    // (the home screen's card is not closed: it stays where it is)
+                    Some(Some(i)) if r.cards[i].app.is_some() => r.lift = Some((i, dy.min(0))),
+                    Some(Some(_)) => {}
                     None => {}
                 }
             }
@@ -558,7 +596,7 @@ impl Ui {
                         let i = ((r.scroll + step / 2).div_euclid(step.max(1))).clamp(0, (n - 1).max(0));
                         r.scroll_to = i * step;
                     }
-                    Some(Some(i)) => {
+                    Some(Some(i)) if r.cards[i].app.is_some() => {
                         // (pushed up far enough: away; else it falls back)
                         let up = r.lift.map_or(0, |l| -l.1);
                         if up > ch / 4 {
@@ -568,6 +606,7 @@ impl Ui {
                             r.lift = None;
                         }
                     }
+                    Some(Some(_)) => {}
                     None if phase == Phase::Up => {
                         // a tap: on a card opens its app, elsewhere is home
                         let hit = rects.iter().position(|c| c.contains(x, y));
@@ -632,20 +671,25 @@ impl Ui {
                 let Some(r) = self.recents.as_mut() else { return false };
                 r.after = After::Nothing;
                 r.lift = None;
-                if i < r.cards.len() {
+                if i < r.cards.len() && r.cards[i].app.is_some() {
                     let c = r.cards.remove(i);
-                    let _ = self.win.show_app(c.app.task as u32, None, 0, 0);
-                    match metallium_programs::apps::close(&c.app.id) {
-                        Ok(()) => println!("[systemui] recents: {} closed", c.app.id),
-                        Err(e) => println!("[systemui] recents: {} not closed ({e:?})", c.app.id),
+                    if r.front >= i && r.front > 0 {
+                        r.front -= 1;
+                    }
+                    let _ = self.win.show_app(c.task(), None, 0, 0);
+                    if let Some(app) = c.app {
+                        match metallium_programs::apps::close(&app.id) {
+                            Ok(()) => println!("[systemui] recents: {} closed", app.id),
+                            Err(e) => println!("[systemui] recents: {} not closed ({e:?})", app.id),
+                        }
                     }
                 }
                 let step = self.card_step();
                 let Some(r) = self.recents.as_mut() else { return false };
-                if r.cards.is_empty() {
-                    // (the last app is closed: none is in front, the home screen shows by itself)
-                    self.end_recents();
-                    return false;
+                if r.cards.len() <= 1 {
+                    // (the last app is closed: the home screen's card grows back to the screen)
+                    self.open_card(0, true);
+                    return true;
                 }
                 r.scroll_to = r.scroll_to.min((r.cards.len() as i32 - 1) * step);
                 return true;
@@ -787,6 +831,12 @@ impl Ui {
                 let which = self.gest.iter().position(|g| g.0 == window).unwrap_or(0);
                 self.gesture(which, phase, x, y);
             }
+            // (the back strips show only while an app is in front, or in recents: that is how the window service says an app is)
+            Event::Configure { window, state, .. } if window == self.gest[1].0 => {
+                if self.recents.is_none() {
+                    self.in_app = state & 1 != 0;
+                }
+            }
             Event::Configure { window, w, .. } if window == self.bar.0 && w > 0 => {
                 // (a new look comes with a CONFIGURE: everything is drawn again in it)
                 if let Ok(t) = self.win.theme() {
@@ -893,7 +943,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 40).max(24);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, in_app: false, swipe_in_app: false, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
