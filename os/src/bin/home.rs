@@ -417,10 +417,10 @@ fn page_list(w: i32, sh: i32, cells: &[Option<Item>; SLOTS], folders: &[Folder],
     l
 }
 
-/// Where the pages are in the overview: each as wide as the app drawer and from its top down to the buttons, side by side a screen's width apart, the chosen one `sel` in the
+/// Where the pages are in the overview: each as wide as the app drawer and from its top down to the buttons (the whole height: the overview has no dock under it), side by side a screen's width apart, the chosen one `sel` in the
 /// drawer's place and the others off the screen (`off` pixels further right while a finger drags them); and its two buttons, Add page and Delete page, under the page.
 fn overview_rects(n: usize, sel: usize, off: i32, w: i32, h: i32, bar_h: i32) -> (Vec<Rect>, Rect, Rect) {
-    let d = drawer_card(w, h, bar_h);
+    let d = panel_card(w, h, bar_h);
     let gap = d.x;
     let bh = (h / 16).max(110);
     let bw = (d.w - gap) / 2;
@@ -460,12 +460,19 @@ fn card_group(cards: &[Rect]) -> Option<(Rect, Vec<Rect>)> {
     Some((bbox, cards.iter().map(|c| Rect::new(c.x - bbox.x, c.y - bbox.y, c.w, c.h)).collect()))
 }
 
-/// The drawer's card on the screen when it is all the way up: a gap to the sides, the status bar and the bottom.
-fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
+/// A panel over the whole home screen (the overview's): a gap to the sides, the status bar and the bottom.
+fn panel_card(w: i32, h: i32, bar_h: i32) -> Rect {
     // (as wide as a card in recents)
     let g = (w - recents_card_width(w)) / 2;
     let top = bar_h + g;
     Rect::new(g, top, w - 2 * g, h - top - g)
+}
+
+/// The drawer's card on the screen when it is all the way up: as a panel, but ending a gap above the dock, which stays in sight under it.
+fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
+    let p = panel_card(w, h, bar_h);
+    let bottom = dock_grid(w, h).y - p.x;
+    Rect::new(p.x, p.y, p.w, (bottom - p.y).max(1))
 }
 
 /// Where the drawer's apps are (the card's own coordinates), and in how many columns.
