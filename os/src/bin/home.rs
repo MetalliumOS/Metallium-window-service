@@ -224,6 +224,8 @@ const DOCK_SLOTS: usize = 4;
 const DOCK: usize = MAX_PAGES;
 /// How long a finger stays still before it is a long press (ticks of 10 ms).
 const HOLD_TICKS: u64 = 45;
+/// How long an icon in the hand stays over a folder before the folder opens for it (ticks of 10 ms).
+const FOLDER_DWELL_TICKS: u64 = 40;
 /// How long the overview takes to open or close (ticks of 10 ms).
 /// How long a folder takes to open out of its icon or go back into it (ticks of 10 ms).
 const FOLDER_TICKS: u64 = 24;
@@ -609,6 +611,32 @@ fn folder_app_at(r: Rect, n: usize, cell: i32, x: i32, y: i32) -> Option<usize> 
     (i >= 0 && (i as usize) < n).then_some(i as usize)
 }
 
+/// An open folder with room among its apps at `hole` for an icon in the hand (`r` sized for one app more).
+fn folder_hole_list(r: Rect, f: &Folder, cell: i32, hole: usize) -> CommandList {
+    let mut l = CommandList::new();
+    let _ = l.label(cell / 4, 40, FaceId::Display, th().ink, primary(), &f.name);
+    let n = f.apps.len() + 1;
+    let (g, cols, rows) = folder_grid(r, n, cell);
+    let (cw, ch) = (g.w / cols, g.h / rows.max(1));
+    let s = cw.min(ch) * 6 / 10;
+    for (i, &a) in f.apps.iter().enumerate() {
+        let k = if i >= hole { i + 1 } else { i } as i32;
+        let (col, row) = (k % cols, k / cols);
+        let (x, y) = (g.x + col * cw + (cw - s) / 2, g.y + row * ch + (ch - s) / 4);
+        app_square(&mut l, Rect::new(x, y, s, s), a, 255);
+        icon_name(&mut l, g.x + col * cw + cw / 2, y + s + 14, app_name(a), NAME_ALPHA);
+    }
+    l
+}
+
+/// Where among the apps of an open folder (sized for `n` apps and one more) an icon at (x, y) (the panel's own coordinates) would go.
+fn folder_insert_at(r: Rect, n: usize, cell: i32, x: i32, y: i32) -> usize {
+    let (g, cols, rows) = folder_grid(r, n + 1, cell);
+    let col = ((x - g.x) / (g.w / cols).max(1)).clamp(0, cols - 1);
+    let row = ((y - g.y) / (g.h / rows).max(1)).clamp(0, rows - 1);
+    ((row * cols + col) as usize).min(n)
+}
+
 fn folder_list(r: Rect, f: &Folder, cell: i32) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.label(cell / 4, 40, FaceId::Display, th().ink, primary(), &f.name);
@@ -665,6 +693,8 @@ enum Hover {
     Remove,
     /// A place of a page or of the dock: (page or [`DOCK`], place).
     Slot(usize, usize),
+    /// The folder opened under the finger, and the place among its apps where the icon would go.
+    InFolder(usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -786,6 +816,8 @@ struct Ui {
     dhold: Option<(i32, i32, u64)>,
     /// The same on an open folder (the panel's coordinates): a long press on an app takes it out.
     fhold: Option<(i32, i32, u64)>,
+    /// An icon in the hand over a folder's place (page, place) since a tick: the folder opens for it after [`FOLDER_DWELL_TICKS`].
+    fdwell: Option<(usize, usize, u64)>,
     /// The glass cards, each a window of its own that the machine keeps as a picture while the pages slide: (page, number on the page, window, home place on the screen).
     cards: Vec<(usize, Window, Rect)>,
     /// The cards each page shows (see `default_cards`), and the card in the hand.
@@ -1009,8 +1041,9 @@ impl Ui {
     fn marks(&self, p: usize) -> (Option<usize>, Option<usize>, Option<usize>) {
         let pressed = self.pressed.filter(|x| x.0 == p).map(|x| x.1);
         let hidden = self.drag.filter(|d| d.page == p && d.folder.is_none()).map(|d| d.from);
+        // (not on a folder: it opens for the icon instead)
         let target = self.drag.and_then(|d| match d.hover {
-            Hover::Slot(q, t) if q == p => Some(t),
+            Hover::Slot(q, t) if q == p && !matches!(self.slots[q][t], Some(Item::Folder(_))) => Some(t),
             _ => None,
         });
         (pressed, hidden, target)
@@ -1346,6 +1379,29 @@ impl Ui {
         self.show_panel(r, 48, &list, at, Some(f), None);
     }
 
+    /// The folder at place `t` of page `q` opens under the icon in the hand, with room for it where the finger is: it is dropped in the folder as it is in its place.
+    fn open_folder_for_drop(&mut self, q: usize, t: usize) {
+        let Some(mut d) = self.drag else { return };
+        let Some(Item::Folder(f)) = self.slots[q][t] else { return };
+        let f = f as usize;
+        if self.pop != Pop::None || d.hover != Hover::Slot(q, t) {
+            return;
+        }
+        let (w, h) = self.size;
+        let at = self.grid_on_screen(q).map_or(Rect::new(w / 2, h / 2, 0, 0), |g| slot_rect(g, t));
+        let Some(fo) = self.folders.get(f) else { return };
+        let cell = folder_cell(w, h);
+        let r = folder_rect(w, h, self.bar_h, fo.apps.len() + 1, &fo.name, at);
+        let hole = folder_insert_at(r, fo.apps.len(), cell, d.fx - r.x, d.fy - r.y);
+        let list = folder_hole_list(r, fo, cell, hole);
+        self.pop = Pop::Folder(f, r);
+        self.show_panel(r, 48, &list, at, Some(f), None);
+        d.hover = Hover::InFolder(f, hole);
+        self.drag = Some(d);
+        self.draw_page(q);
+        println!("[home] folder {f} opened for the icon in the hand");
+    }
+
     /// The panel `t` thousandths of the way from where it came from (0: the size of `at`, over it, its glass clear) to its place (1000). Closing, the last part of the way
     /// (below `FOLDER_FADE`) is drawn again small for each frame, fading out (a folder's apps as squares, a menu as its glass only).
     fn place_pan(&mut self, t: i32) {
@@ -1597,8 +1653,27 @@ impl Ui {
         let Some(mut d) = self.drag else { return };
         d.fx = fx;
         d.fy = fy;
-        self.edge_update(fx);
         let _ = self.win.set_rect(self.dragw, fx - d.size / 2, fy - d.size / 2, d.size as u32, d.size as u32);
+        // (a folder opened for the icon: in it, the room for it follows the finger; out of it, the folder closes)
+        if let (Hover::InFolder(f, hole), Pop::Folder(pf, r)) = (d.hover, self.pop) {
+            if pf == f && r.inflate(24).contains(fx, fy) {
+                let (w, h) = self.size;
+                let cell = folder_cell(w, h);
+                let n = self.folders.get(f).map_or(0, |fo| fo.apps.len());
+                let at = folder_insert_at(r, n, cell, fx - r.x, fy - r.y);
+                if at != hole {
+                    d.hover = Hover::InFolder(f, at);
+                    if let Some(fo) = self.folders.get(f) {
+                        let _ = self.win.draw(self.menu, &folder_hole_list(r, fo, cell, at), false);
+                    }
+                }
+                self.drag = Some(d);
+                return;
+            }
+            self.close_pop();
+            d.hover = Hover::None;
+        }
+        self.edge_update(fx);
         let rr = remove_rect(self.size.0, self.bar_h);
         let w = self.size.0.max(1);
         let old_cur = d.cur;
@@ -1616,6 +1691,22 @@ impl Ui {
         } else {
             self.slot_hit(d.cur, fx, fy).map_or(Hover::None, |t| over(d.cur, t))
         };
+        // (over a folder that has room for the app: it opens after a moment)
+        let for_folder = match (hover, d.item) {
+            (Hover::Slot(q, t), Item::App(a)) => match self.slots[q][t] {
+                Some(Item::Folder(f)) => self.folders.get(f as usize).is_some_and(|fo| fo.apps.len() < FOLDER_MAX && !fo.apps.contains(&a)),
+                _ => false,
+            },
+            _ => false,
+        };
+        match hover {
+            Hover::Slot(q, t) if for_folder => {
+                if !self.fdwell.is_some_and(|(q0, t0, _)| (q0, t0) == (q, t)) {
+                    self.fdwell = Some((q, t, ticks()));
+                }
+            }
+            _ => self.fdwell = None,
+        }
         if hover != d.hover || d.cur != old_cur {
             let was_remove = d.hover == Hover::Remove;
             let mut redraw: Vec<usize> = Vec::from([d.page, d.cur, old_cur]);
@@ -1646,6 +1737,7 @@ impl Ui {
             return;
         }
         let Some(d) = self.drag.take() else { return };
+        self.fdwell = None;
         let _ = self.win.set_rect(self.dragw, 0, 0, 0, 0);
         let _ = self.win.clear_glass(self.barw, 0);
         let _ = self.win.set_rect(self.barw, 0, 0, 0, 0);
@@ -1688,8 +1780,26 @@ impl Ui {
                         _ => {}
                     }
                 }
+                Hover::InFolder(f, at) => {
+                    stay = d.cur;
+                    if let (Some(fo), Item::App(b)) = (self.folders.get_mut(f), d.item) {
+                        if fo.apps.len() < FOLDER_MAX && !fo.apps.contains(&b) {
+                            fo.apps.insert(at.min(fo.apps.len()), b);
+                            left = true;
+                        }
+                    }
+                    // (the folder stays open, the app in it where it was put)
+                    if let (Pop::Folder(pf, r), Some(fo)) = (self.pop, self.folders.get(f)) {
+                        if pf == f {
+                            let _ = self.win.draw(self.menu, &folder_list(r, fo, folder_cell(self.size.0, self.size.1)), false);
+                        }
+                    }
+                    self.draw_folder_icons(f);
+                }
                 Hover::None => {}
             }
+        } else if matches!(d.hover, Hover::InFolder(..)) {
+            self.close_pop();
         }
         match d.folder {
             None if left => self.slots[src][d.from] = None,
@@ -1929,6 +2039,12 @@ impl Ui {
             if ticks().saturating_sub(t0) >= HOLD_TICKS {
                 self.fhold = None;
                 self.folder_lift(f, r, x, y);
+            }
+        }
+        if let Some((q, t, t0)) = self.fdwell {
+            if ticks().saturating_sub(t0) >= FOLDER_DWELL_TICKS {
+                self.fdwell = None;
+                self.open_folder_for_drop(q, t);
             }
         }
         if let Some((x, y, t0)) = self.dhold {
@@ -3036,6 +3152,7 @@ fn setup() -> Option<(Windows, Ui)> {
         fadew,
         dhold: None,
         fhold: None,
+        fdwell: None,
         cards,
         dock: made[MAX_PAGES],
         drawer,
