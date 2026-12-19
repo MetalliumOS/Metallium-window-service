@@ -131,6 +131,8 @@ struct Win {
     page_shift: Option<i32>,
     /// Shown fitted into this rectangle of the screen (`op::SET_SCALE`).
     scale: Option<Rect>,
+    /// How far its text is faded in its picture (recents' cards: `op::SHOW_APP`), 0 not at all.
+    text_fade: u8,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
 }
@@ -183,8 +185,41 @@ pub struct WindowService<P: Pages> {
     front: Option<Option<u32>>,
     /// What the shell's bars take at the screen's top and bottom while an app is in front (`op::SET_INSETS`).
     insets: (i32, i32),
-    /// Recents' cards (`op::SHOW_APP`): a program (its task), where its app window shows, and the corners.
-    cards: Vec<(u32, Rect, u8)>,
+    /// Recents' cards (`op::SHOW_APP`): a program (its task), where its app window shows, the corners, and how far its text has faded.
+    cards: Vec<(u32, Rect, u8, u8)>,
+}
+
+/// A command that draws text.
+fn is_text(c: &metallium_draw::Cmd) -> bool {
+    matches!(c, metallium_draw::Cmd::Label { .. } | metallium_draw::Cmd::Text { .. } | metallium_draw::Cmd::Mono { .. })
+}
+
+/// `list` with its text `keep` (of 255) as strong as it was, everything else as it is.
+fn fade_text(list: &metallium_draw::CommandList, keep: u32) -> metallium_draw::CommandList {
+    use metallium_draw::Cmd;
+    let mut l = metallium_draw::CommandList::with_limit(usize::MAX, usize::MAX);
+    let k = |a: u32| a * keep / 255;
+    for &c in list.commands() {
+        let _ = match c {
+            Cmd::PushClip(r) => l.push_clip(r),
+            Cmd::PopClip => l.pop_clip(),
+            Cmd::Fill { r, color } => l.fill(r, color),
+            Cmd::FillBlend { r, color, alpha } => l.fill_blend(r, color, alpha),
+            Cmd::GradientV { r, top, bottom } => l.gradient_v(r, top, bottom),
+            Cmd::FillRound { r, radius, color, alpha } => l.fill_round(r, radius, color, alpha),
+            Cmd::Shadow { r, radius, layers, strength, offset_y } => l.shadow(r, radius, layers, strength, offset_y),
+            Cmd::ShadowColor { r, radius, blur, strength, offset_y, color } => l.shadow_color(r, radius, blur, strength, offset_y, color),
+            Cmd::Blit { image, x, y } => l.blit(image, x, y),
+            Cmd::BlitScaled { image, dst, radius, alpha } => l.blit_scaled(image, dst, radius, alpha),
+            Cmd::Text { x, y, scale, color, alpha, text } => l.text(x, y, scale, color, k(alpha), list.text_of(text)),
+            Cmd::Mono { x, y, percent, color, alpha, text } => l.mono(x, y, percent, color, k(alpha), list.text_of(text)),
+            Cmd::Label { x, y, face, color, alpha, text } => l.label(x, y, face, color, k(alpha), list.text_of(text)),
+            Cmd::Poly { pts, color, alpha } => l.poly(list.points_of(pts), color, alpha),
+            Cmd::Line { a, b, width, color, alpha } => l.line(a, b, width, color, alpha),
+            Cmd::Disc { c, r, color, alpha } => l.disc(c, r, color, alpha),
+        };
+    }
+    l
 }
 
 /// The shadow under a recents card (the shell's floating panels').
@@ -418,7 +453,7 @@ impl<P: Pages> WindowService<P> {
                 if task == 0 || cw == 0 || ch == 0 {
                     return [E_INVAL, 0, 0];
                 }
-                let card = (task, rect_of(x, y, cw as i32, ch as i32), (arg >> 8) as u8);
+                let card = (task, rect_of(x, y, cw as i32, ch as i32), (arg >> 8) as u8, (w[2] >> 32) as u8);
                 match self.cards.iter_mut().find(|c| c.0 == task) {
                     Some(c) => *c = card,
                     None => self.cards.push(card),
@@ -426,6 +461,7 @@ impl<P: Pages> WindowService<P> {
             }
             self.dirty = true;
             self.relayout();
+            self.apply_fades();
             return [0, 0, 0];
         }
         if op == op::SET_INSETS {
@@ -713,6 +749,7 @@ impl<P: Pages> WindowService<P> {
             page: None,
             page_shift: None,
             scale: None,
+            text_fade: 0,
             stamp: self.stamp,
             told: None,
             told_focus: false,
@@ -768,14 +805,33 @@ impl<P: Pages> WindowService<P> {
         self.wins.iter().filter(|w| w.kind == Kind::App && front.is_none_or(|f| f == Some(w.client))).max_by_key(|w| w.stamp).map(|w| w.id)
     }
 
-    /// Where recents shows the app window `w` (and the card's corners): only a program's last raised app window has its card.
-    fn card_of(&self, w: &Win) -> Option<(Rect, u8)> {
+    /// Where recents shows the app window `w`, the card's corners and how far its text has faded: only a program's last raised app window has its card.
+    fn card_of(&self, w: &Win) -> Option<(Rect, u8, u8)> {
         if w.kind != Kind::App {
             return None;
         }
-        let &(_, r, radius) = self.cards.iter().find(|c| c.0 == w.client)?;
+        let &(_, r, radius, fade) = self.cards.iter().find(|c| c.0 == w.client)?;
         let last = self.wins.iter().filter(|x| x.kind == Kind::App && x.client == w.client).max_by_key(|x| x.stamp)?;
-        (last.id == w.id).then_some((r, radius))
+        (last.id == w.id).then_some((r, radius, fade))
+    }
+
+    /// Each app window's text as faded as its card says (none without a card): where it changed, the text's places are drawn again.
+    fn apply_fades(&mut self) {
+        for i in 0..self.wins.len() {
+            let want = self.card_of(&self.wins[i]).map_or(0, |c| c.2);
+            if want == self.wins[i].text_fade {
+                continue;
+            }
+            self.wins[i].text_fade = want;
+            let w = &self.wins[i];
+            let Some(f) = &w.frame else { continue };
+            let d = f.list.damage_per_command(&w.pics, &SoftMeasure);
+            let rects: Vec<Rect> = f.list.commands().iter().zip(d).filter(|(c, r)| is_text(c) && !r.is_empty()).map(|(_, r)| Rect::new(r.x, r.y, r.w, r.h)).collect();
+            if let Some(old) = self.wins[i].scene.old.as_mut() {
+                old.extend(rects);
+            }
+            self.dirty = true;
+        }
     }
 
     fn is_shown(&self, w: &Win) -> bool {

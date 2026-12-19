@@ -188,8 +188,8 @@ impl Windows {
         self.with(|c, _| c.is_shown(w))
     }
     /// Recents: show program `task`'s app window as a card (shell only; see [`Connection::show_app`]).
-    pub fn show_app(&self, task: u32, card: Option<(i32, i32, u32, u32)>, radius: u8) -> Result<(), Error> {
-        self.with(|c, t| c.show_app(t, task, card, radius))
+    pub fn show_app(&self, task: u32, card: Option<(i32, i32, u32, u32)>, radius: u8, fade: u8) -> Result<(), Error> {
+        self.with(|c, t| c.show_app(t, task, card, radius, fade))
     }
     /// The shell's bars over an app window (top, bottom).
     pub fn insets(&self, w: Window) -> (u32, u32) {

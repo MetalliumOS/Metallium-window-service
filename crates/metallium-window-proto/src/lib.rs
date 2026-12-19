@@ -97,7 +97,8 @@ pub mod op {
     /// CONFIGURE ([`app_insets`]) and keeps what matters clear of them. The window argument is ignored.
     pub const SET_INSETS: u8 = 26;
     /// From the shell only (recents): show the app window of the program whose task is `arg` bits 16..40 (its last raised) fitted into a card: `w1` a position word, `w2` a
-    /// size word (as `SET_SCALE`), its glass with corners of `arg` bits 8..16 pixels and the panel shadow. `arg` bit 0 clear: that program's card goes; task 0 and bit 0
+    /// size word (as `SET_SCALE`; its bits 32..40: how far the app's text has faded, 0 not at all, 255 gone), its glass with corners of `arg` bits 8..16 pixels and the
+    /// panel shadow. `arg` bit 0 clear: that program's card goes; task 0 and bit 0
     /// clear: every card goes. While any card shows, the app in front shows only as its card (if it has one), the home screen not at all, and no app window gets touches.
     pub const SHOW_APP: u8 = 27;
     /// 96..=99 belong to the program manager.

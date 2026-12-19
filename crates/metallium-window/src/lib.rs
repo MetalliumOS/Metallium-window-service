@@ -218,12 +218,12 @@ impl Connection {
         check(t.call([word0(op::BACK, 0, 0), 0, 0])).map(|_| ())
     }
 
-    /// Recents (shell clients only; see `op::SHOW_APP`): show the app window of the program with task `task` fitted into `card` (corners of `radius`), or (`None`) take its card
-    /// away; `task` 0 and `None` take every card away.
-    pub fn show_app(&mut self, t: &mut dyn Transport, task: u32, card: Option<(i32, i32, u32, u32)>, radius: u8) -> Result<(), Error> {
+    /// Recents (shell clients only; see `op::SHOW_APP`): show the app window of the program with task `task` fitted into `card` (corners of `radius`, its text faded by
+    /// `fade`: 0 not at all, 255 gone), or (`None`) take its card away; `task` 0 and `None` take every card away.
+    pub fn show_app(&mut self, t: &mut dyn Transport, task: u32, card: Option<(i32, i32, u32, u32)>, radius: u8, fade: u8) -> Result<(), Error> {
         let r = card.unwrap_or((0, 0, 0, 0));
         let arg = card.is_some() as u64 | (radius as u64) << 8 | ((task & 0xFF_FFFF) as u64) << 16;
-        check(t.call([word0(op::SHOW_APP, 0, arg), pos_word(r.0, r.1), size_word(r.2, r.3)])).map(|_| ())
+        check(t.call([word0(op::SHOW_APP, 0, arg), pos_word(r.0, r.1), size_word(r.2, r.3) | (fade as u64) << 32])).map(|_| ())
     }
 
     /// What the shell's bars take at the top and bottom of the screen while an app is in front (shell clients only; see `op::SET_INSETS`).

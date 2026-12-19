@@ -837,3 +837,34 @@ fn recents_shows_the_apps_as_cards_and_gives_them_back() {
     t.compose();
     assert_eq!(t.px(5, 5), 0x00AA00);
 }
+
+#[test]
+fn a_recents_card_fades_its_apps_text_only() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    let mut l = list_fill(SW, SH, 0x000040);
+    l.fill(DRect::new(100, 100, 40, 40), 0x00FF00).unwrap();
+    l.label(10, 10, metallium_draw::FaceId::Large, 0xFFFFFF, 255, "HHHH").unwrap();
+    t.draw(1, 0, &l);
+    t.s.set_front(Some(1));
+    t.compose();
+    // (the brightest red in the text's place: white text has full red, the background none)
+    let text = |t: &T| (10..60).flat_map(|x| (10..50).map(move |y| (x, y))).map(|(x, y)| t.px(x, y) >> 16).max().unwrap();
+    assert_eq!(text(&t), 0xFF, "the text shows in the app");
+    // a card the size of the screen (no scaling), the text faded half, then all the way, then back
+    let card = |fade: u64| (1 | 1 << 16, pos_word(0, 0), size_word(SW as u32, SH as u32) | fade << 32);
+    for (fade, lo, hi) in [(0u64, 0xFF, 0xFF), (128, 0x60, 0xA0), (255, 0, 0), (0, 0xFF, 0xFF)] {
+        let (a, w1, w2) = card(fade);
+        assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+        t.compose();
+        let v = text(&t);
+        assert!((lo..=hi).contains(&v), "fade {fade}: text red {v:#x}");
+        assert_eq!(t.px(110, 110), 0x00FF00, "fade {fade}: what is not text stays as it was");
+    }
+    // the card goes: the text is whole again
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 << 16, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!(text(&t), 0xFF);
+}

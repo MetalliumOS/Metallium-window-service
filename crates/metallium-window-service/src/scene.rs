@@ -139,7 +139,7 @@ impl<P: Pages> WindowService<P> {
                         continue;
                     }
                     let mut spec = spec;
-                    if let Some((_, radius)) = card {
+                    if let Some((_, radius, _)) = card {
                         spec.radius = radius;
                         shadows.push((entries.len(), r, radius, CARD_SHADOW, 1000));
                         entries.push(Entry::glass(r, &spec));
@@ -252,6 +252,8 @@ impl<P: Pages> WindowService<P> {
         let cols = tiles_in(pw);
         self.wins[i].scene.old = Some(Vec::new());
         let mut ok = true;
+        // (a recents card's text, faded: drawn from a copy of the list)
+        let faded = (self.wins[i].text_fade > 0).then(|| self.wins[i].frame.as_ref().map(|f| fade_text(&f.list, 255 - self.wins[i].text_fade as u32))).flatten();
         for r in merge_rects(old) {
             // over black and over white: the two together give each pixel's colour and how much of what is under it shows through
             let n = (r.w * r.h) as usize;
@@ -262,7 +264,7 @@ impl<P: Pages> WindowService<P> {
             for buf in [&mut black, &mut white] {
                 let mut canvas = Canvas::new(buf, r.w, r.h, r.w);
                 canvas.set_clip(Rect::new(0, 0, r.w, r.h));
-                render_at(&f.list, &w.pics, &mut canvas, -r.x, -r.y);
+                render_at(faded.as_ref().unwrap_or(&f.list), &w.pics, &mut canvas, -r.x, -r.y);
             }
             for (b, wh) in black.iter_mut().zip(white.iter()) {
                 *b = premultiplied(*b, *wh);

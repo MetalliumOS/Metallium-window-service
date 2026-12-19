@@ -39,11 +39,11 @@ fn status_bar(w: i32, h: i32) -> CommandList {
 const CARD_RADIUS: i32 = 56;
 const SLOP: i32 = 24;
 
-/// One open app in recents: where its card is now, and what the window service was last told.
+/// One open app in recents: where its card is now, and what the window service was last told (the card, its text's fade).
 struct Card {
     app: RunningApp,
     cur: Rect,
-    sent: Option<Rect>,
+    sent: Option<(Rect, u8)>,
 }
 
 /// What recents does once its cards have settled.
@@ -313,11 +313,14 @@ impl Ui {
         let Some(r) = self.recents.as_mut() else { return };
         for (c, rect) in r.cards.iter_mut().zip(rects) {
             c.cur = rect;
-            if c.sent != Some(rect) {
-                c.sent = Some(rect);
-                // (the corners come in as the card shrinks from the whole screen)
-                let radius = (CARD_RADIUS * (w - rect.w) / (w - card_w).max(1)).clamp(0, CARD_RADIUS) as u8;
-                let _ = self.win.show_app(c.app.task as u32, Some((rect.x, rect.y, rect.w.max(1) as u32, rect.h.max(1) as u32)), radius);
+            // how far the card has come from the whole screen (thousandths): the corners come in with it, and the app's text fades out over the first half of the way
+            // (and back in over the last half of the way back), in 8 steps: each is the text drawn again
+            let k = ((w - rect.w) * 1000 / (w - card_w).max(1)).clamp(0, 1000);
+            let fade = ((k * 8 / 500).min(8) * 255 / 8) as u8;
+            if c.sent != Some((rect, fade)) {
+                c.sent = Some((rect, fade));
+                let radius = (CARD_RADIUS * k / 1000) as u8;
+                let _ = self.win.show_app(c.app.task as u32, Some((rect.x, rect.y, rect.w.max(1) as u32, rect.h.max(1) as u32)), radius, fade);
             }
         }
     }
@@ -366,7 +369,7 @@ impl Ui {
     fn end_recents(&mut self) {
         self.drop_overlay();
         if self.recents.take().is_some() {
-            let _ = self.win.show_app(0, None, 0);
+            let _ = self.win.show_app(0, None, 0, 0);
         }
     }
 
@@ -491,7 +494,7 @@ impl Ui {
                 r.lift = None;
                 if i < r.cards.len() {
                     let c = r.cards.remove(i);
-                    let _ = self.win.show_app(c.app.task as u32, None, 0);
+                    let _ = self.win.show_app(c.app.task as u32, None, 0, 0);
                     match metallium_programs::apps::close(&c.app.id) {
                         Ok(()) => println!("[systemui] recents: {} closed", c.app.id),
                         Err(e) => println!("[systemui] recents: {} not closed ({e:?})", c.app.id),
