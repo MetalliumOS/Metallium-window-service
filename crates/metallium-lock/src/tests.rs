@@ -1,0 +1,127 @@
+//! The lock screen against the window service's own core, as the OS side runs it: a transport that calls the service directly, and a stand-in for the session
+//! service that accepts one passphrase.
+extern crate std;
+
+use super::*;
+use alloc::vec;
+use metallium_window::proto::{op, ring, split0, word0, E_LOGIN, VERSION};
+use metallium_window_service::{HeapPages, Pages, WindowService};
+
+const SW: i32 = 1080;
+const SH: i32 = 2340;
+const PASS: &[u8] = b"throwaway-phone";
+
+struct Host {
+    s: WindowService<HeapPages>,
+    id: u32,
+    tries: u32,
+}
+
+impl Transport for Host {
+    fn call(&mut self, w: [u64; 3]) -> [u64; 3] {
+        let (o, _, arg) = split0(w[0]);
+        if o == op::LOCK_VERIFY {
+            // (the OS side's `lock_verify`: the session service checks it; accepted, the window service lets go of the lock)
+            let n = arg as usize;
+            let mut got = vec![0u8; n];
+            let read = self.s.pages().get(self.id).map_or(0, |p| ring::scratch_read(p, n, &mut got));
+            self.tries += 1;
+            if read == n && got == PASS {
+                self.s.unlock();
+                return [0, 0, 0];
+            }
+            return [E_LOGIN, if self.tries >= 3 { 2000 } else { 0 }, 0];
+        }
+        self.s.request(self.id, w)
+    }
+    fn page(&mut self, _slot: u64) -> Option<&mut [u32]> {
+        let id = self.id;
+        self.s.pages().get(id)
+    }
+    fn wait(&mut self, _slot: u64, _word: usize, _value: u32, _ticks: u64) {}
+}
+
+/// A window service with an app on the screen and the lock screen started as client `id`.
+fn host(id: u32) -> (Host, Lock) {
+    let mut s = WindowService::new(SW, SH, HeapPages::default());
+    assert!(s.connect(1, false));
+    assert_eq!(s.request(1, [word0(op::HELLO, 0, VERSION as u64), 0, 0])[0], 0);
+    assert_eq!(s.request(1, [word0(op::CREATE, 0, Kind::App as u64), 0, 0])[0], 0);
+    assert!(s.connect(id, false));
+    s.set_lockscreen(id, true);
+    let mut h = Host { s, id, tries: 0 };
+    let l = Lock::start(&mut h).expect("the lock screen starts");
+    (h, l)
+}
+
+fn type_str(h: &mut Host, l: &mut Lock, s: &[u8], now: u64) {
+    for &c in s {
+        let (code, mods) = keymap::key_of(c as char).unwrap();
+        h.s.key(code, true, mods);
+        h.s.key(code, false, mods);
+        l.step(h, now);
+    }
+    h.s.key(keymap::ENTER, true, 0);
+    l.step(h, now);
+}
+
+#[test]
+fn the_power_key_locks_and_only_the_passphrase_unlocks() {
+    let (mut h, mut l) = host(9);
+    l.step(&mut h, 0);
+    assert!(!l.is_locked() && !h.s.is_locked(), "it starts unlocked (the user has just logged in)");
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 1000);
+    assert!(l.is_locked() && h.s.is_locked());
+    // a wrong one: still locked, and said so
+    type_str(&mut h, &mut l, b"wrong", 2000);
+    assert!(l.is_locked() && h.s.is_locked());
+    assert!(l.note.starts_with("Wrong passphrase"));
+    assert!(l.text.is_empty(), "what was typed is gone");
+    // the right one
+    type_str(&mut h, &mut l, PASS, 3000);
+    assert!(!l.is_locked() && !h.s.is_locked());
+}
+
+#[test]
+fn a_lock_screen_started_again_while_locked_locks_at_once() {
+    let (mut h, mut l) = host(9);
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 0);
+    assert!(h.s.is_locked());
+    // it goes (the service lost its client: as after a crash)
+    drop(l);
+    h.s.disconnect(9);
+    assert!(h.s.is_locked(), "the lock is the service's");
+    // it comes back as a new client: told the session is locked, it locks
+    assert!(h.s.connect(10, false));
+    h.s.set_lockscreen(10, true);
+    h.id = 10;
+    let mut l = Lock::start(&mut h).unwrap();
+    l.step(&mut h, 100);
+    assert!(l.is_locked());
+    type_str(&mut h, &mut l, PASS, 200);
+    assert!(!h.s.is_locked());
+}
+
+#[test]
+fn the_keys_on_the_screen_type_and_shift_makes_one_capital() {
+    let (mut h, mut l) = host(9);
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 0);
+    let tap = |h: &mut Host, l: &mut Lock, want: Key| {
+        let (r, _) = l.keys().into_iter().find(|k| k.1 == want).unwrap();
+        let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+        h.s.pointer(1, Phase::Down, x, y);
+        h.s.pointer(1, Phase::Up, x, y);
+        l.step(h, 10);
+    };
+    tap(&mut h, &mut l, Key::Shift);
+    tap(&mut h, &mut l, Key::Char('h'));
+    tap(&mut h, &mut l, Key::Char('i'));
+    tap(&mut h, &mut l, Key::Symbols(true));
+    tap(&mut h, &mut l, Key::Char('-'));
+    assert_eq!(l.text, b"Hi-");
+    tap(&mut h, &mut l, Key::Backspace);
+    assert_eq!(l.text, b"Hi");
+}

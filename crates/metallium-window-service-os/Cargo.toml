@@ -8,6 +8,8 @@ description = "The window service on MetalliumOS: session pages in shared memory
 [dependencies]
 metallium-window-service = { path = "../metallium-window-service" }
 metallium-window-proto = { path = "../metallium-window-proto" }
+metallium-window = { path = "../metallium-window" }
+metallium-lock = { path = "../metallium-lock" }
 metallium-gfx.workspace = true
 metallium-surface = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
 metallium-driver-rt = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "145692e" }

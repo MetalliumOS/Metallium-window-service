@@ -20,6 +20,9 @@ use metallium_window_proto::{op, ring, session, Phase, E_INVAL, E_LOGIN, E_NOSPC
 use metallium_window_service::{Pages, SceneGpu, SoftFrame, SoftScene, WindowService};
 
 const SHM_CREATE: u64 = 37;
+/// The lock screen's client id: the window service's own client (`metallium-lock`), run in this task. No task has this id, so no program can be it; it alone has
+/// the lock-screen role.
+const LOCK_CLIENT: u32 = 0xFFFF_FF00;
 const FENCE_CREATE: u64 = 50;
 const FENCE_WAIT: u64 = 52;
 const GPU_HELLO: u64 = 38;
@@ -115,6 +118,10 @@ impl Pages for OsPages {
 
     fn slot(&mut self, client: u32) -> u64 {
         let Some(o) = self.objs.iter_mut().find(|o| o.client == client) else { return E_NOSPC };
+        // (the lock screen is in this task: it reads the page where it is mapped, nothing is granted)
+        if client == LOCK_CLIENT {
+            return 0;
+        }
         if o.given.is_none() {
             let r = svc(CAP_GRANT, o.slot, client as u64, R_MAP_WRITE, 0, 0)[0] as i64;
             if r < 0 {
@@ -294,6 +301,23 @@ pub struct Os {
     /// Whether the host's fingers are recorded (toggled by its finger at 40,0).
     rec_enabled: bool,
     rec_end: u64,
+    /// The lock screen (`metallium-lock`), this task's own client `LOCK_CLIENT`: stepped after the programs' requests and the input of each step.
+    lock: Option<metallium_lock::Lock>,
+}
+
+/// The lock screen's way to the service: its requests are handled here directly, as a program's would be, with `LOCK_CLIENT` as the sender.
+struct InProc<'a> {
+    os: &'a mut Os,
+}
+
+impl metallium_window::Transport for InProc<'_> {
+    fn call(&mut self, w: [u64; 3]) -> [u64; 3] {
+        self.os.handle(LOCK_CLIENT, w)
+    }
+    fn page(&mut self, _slot: u64) -> Option<&mut [u32]> {
+        self.os.service.pages().get(LOCK_CLIENT)
+    }
+    fn wait(&mut self, _slot: u64, _word: usize, _value: u32, _ticks: u64) {}
 }
 
 /// The screen's buffers are write-combining memory (nothing of them in the caches; the display driver does no cache maintenance on them): what this CPU wrote may
@@ -346,7 +370,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0 };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -358,7 +382,26 @@ impl Os {
             os.to_cpu();
         }
         metallium_driver_rt::println!("[window-service] frames: scenes drawn by the {} from window pictures", if gpu { "GPU" } else { "CPU (the display driver keeps no pictures)" });
+        // the lock screen: this task's own client, the only one with the role
+        if os.service.connect(LOCK_CLIENT, false) {
+            os.service.set_lockscreen(LOCK_CLIENT, true);
+            match metallium_lock::Lock::start(&mut InProc { os: &mut os }) {
+                Ok(l) => {
+                    os.lock = Some(l);
+                    metallium_driver_rt::println!("[window-service] the lock screen is up (in the window service)");
+                }
+                Err(e) => metallium_driver_rt::println!("[window-service] the lock screen did not start: {}", e.0),
+            }
+        }
         os
+    }
+
+    /// The lock screen takes what the service sent it and draws.
+    fn step_lock(&mut self) {
+        if let Some(mut l) = self.lock.take() {
+            l.step(&mut InProc { os: self }, now_ms());
+            self.lock = Some(l);
+        }
     }
 
     /// The CPU draws the scenes from now on (the GPU keeps no pictures, or refused a scene): the windows' pictures are made again for it.
@@ -442,7 +485,11 @@ impl Os {
                 self.service.connect(w[1] as u32, arg == 1);
                 self.service.set_shell(w[1] as u32, arg == 1);
                 self.service.set_launcher(w[1] as u32, arg == 2);
-                self.service.set_lockscreen(w[1] as u32, arg == 3);
+                // (the lock screen is the window service's own, `LOCK_CLIENT`: a program is never given the role)
+                self.service.set_lockscreen(w[1] as u32, false);
+                if arg == 3 {
+                    metallium_driver_rt::println!("[window-service] task {}: the lock-screen role is the window service's own, not given", w[1]);
+                }
                 [0, 0, 0]
             } else {
                 [E_PERM, 0, 0]
@@ -609,12 +656,13 @@ impl Os {
         if now.saturating_sub(self.last_tick) >= 20 {
             self.last_tick = now;
             for c in self.service.client_ids() {
-                if !task_alive(c) {
+                if c != LOCK_CLIENT && !task_alive(c) {
                     self.service.disconnect(c);
                     busy = true;
                 }
             }
         }
+        self.step_lock();
         // the brightness a shell client set (the display driver's `GPU_BACKLIGHT`: it obeys the screen task, which this is), the latest of a step's only
         if let Some(p) = self.service.take_brightness() {
             let _ = call(self.cfg.gpu, [GPU_BACKLIGHT, p as u64, 0]);
