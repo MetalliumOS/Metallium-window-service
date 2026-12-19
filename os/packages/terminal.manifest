@@ -1,0 +1,8 @@
+id = terminal
+name = Terminal
+version = 0.1.0
+heap_pages = 256
+class = interactive
+permission = display
+permission = files
+ability = main ui bin/terminal
