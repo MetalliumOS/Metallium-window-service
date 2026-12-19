@@ -94,7 +94,14 @@ struct Recents {
     touch: Option<RTouch>,
 }
 
-const TILES: [&str; 4] = ["Wi-Fi", "Bluetooth", "Airplane", "Lock"];
+const TILES: [&str; 5] = ["Wi-Fi", "Bluetooth", "Airplane", "Lock", "Add user"];
+/// The tiles that act once when touched instead of toggling: Lock and Add user.
+const LOCK_TILE: usize = 3;
+const ADD_USER_TILE: usize = 4;
+/// Tiles a row.
+const ROW: usize = 4;
+/// The rows of tiles, and how far down one row is from the last (the side, its label and a gap).
+const TILE_ROWS: i32 = TILES.len().div_ceil(ROW) as i32;
 
 /// Where the screen's brightness is kept between boots: the percentage as text (when the data volume is there).
 const BRIGHTNESS_PATH: &str = "/data/systemui-brightness";
@@ -111,7 +118,7 @@ struct Ui {
     shade_h: i32,
     target: i32,
     pull: Option<(i32, i32)>,
-    tiles: [bool; 4],
+    tiles: [bool; TILES.len()],
     notes: Vec<Entry>,
     board: Option<Shade>,
     seen: u32,
@@ -773,14 +780,15 @@ impl Ui {
         let _ = l.fill_round(r, radius, t.control, 255);
         let _ = l.fill_round(Rect::new(r.x, r.y, fw, r.h), radius, t.accent, 255);
         let ty = self.tiles_y();
+        let row_h = side + 80;
         for (i, name) in TILES.iter().enumerate() {
-            let x = gap + i as i32 * (side + gap);
+            let (x, ty) = (gap + (i % ROW) as i32 * (side + gap), ty + (i / ROW) as i32 * row_h);
             // (solid colours: a blended fill costs much more per pixel than a plain one, and the shade is drawn again with every frame of its pull)
             let (c, a) = if self.tiles[i] { (t.accent, 255) } else { (t.control, 255) };
             let _ = l.fill_round(Rect::new(x, ty, side, side), side / 3, c, a);
             let _ = l.label(x + side / 2 - name.len() as i32 * 7, ty + side + 18, FaceId::Title, t.ink, 230, name);
         }
-        let y0 = ty + side + 70;
+        let y0 = ty + (TILE_ROWS - 1) * row_h + side + 70;
         let _ = l.label(gap, y0, FaceId::Display, t.ink, Ink::Primary.alpha(&t), "Notifications");
         if self.notes.is_empty() {
             let _ = l.label(gap, y0 + 90, FaceId::Large, t.ink, Ink::Dim.alpha(&t), "Nothing new");
@@ -878,24 +886,28 @@ impl Ui {
                                 let side = w / 5;
                                 let gap = (w - 4 * side) / 5;
                                 let ty = self.tiles_y();
-                                if (ty..ty + side).contains(&y) {
-                                    for i in 0..4 {
-                                        let tx = gap + i as i32 * (side + gap);
-                                        if (tx..tx + side).contains(&x) {
-                                            if i == 3 {
-                                                // Lock: the lock screen comes up over everything, and the shade is closed behind it
-                                                let bar = self.bar;
-                                                self.pull = None;
-                                                self.shade_h = 0;
-                                                self.target = 0;
-                                                self.place_shade();
-                                                let _ = self.win.lock(bar);
-                                                return;
-                                            }
-                                            self.tiles[i] = !self.tiles[i];
-                                            self.dirty = true;
+                                let row_h = side + 80;
+                                let hit = (0..TILES.len()).find(|&i| {
+                                    let (tx, tyi) = (gap + (i % ROW) as i32 * (side + gap), ty + (i / ROW) as i32 * row_h);
+                                    (tx..tx + side).contains(&x) && (tyi..tyi + side).contains(&y)
+                                });
+                                if let Some(i) = hit {
+                                    if i == LOCK_TILE || i == ADD_USER_TILE {
+                                        // Lock: the lock screen comes up over everything; Add user: the window service's own form does (the new user's passphrase is
+                                        // typed there, not here). The shade is closed behind either
+                                        let bar = self.bar;
+                                        self.pull = None;
+                                        self.shade_h = 0;
+                                        self.target = 0;
+                                        self.place_shade();
+                                        let r = if i == LOCK_TILE { self.win.lock(bar) } else { self.win.add_user(bar) };
+                                        if let Err(e) = r {
+                                            println!("[systemui] {} refused: {}", TILES[i], e.0);
                                         }
+                                        return;
                                     }
+                                    self.tiles[i] = !self.tiles[i];
+                                    self.dirty = true;
                                 }
                             }
                         }
@@ -947,7 +959,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 40).max(24);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, in_app: false, swipe_in_app: false, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, in_app: false, swipe_in_app: false, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {

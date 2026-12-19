@@ -93,6 +93,14 @@ pub mod op {
     /// passphrase (bits 8..16 bytes, at most 128). `[0, 0, 0]` logged in (the desktop starts), `E_LOGIN` no (`w1` the ms to wait before the next try), `E_PERM` not the lock
     /// screen, `E_INVAL` no session service here or somebody is logged in already.
     pub const LOGIN: u8 = 33;
+    /// From a shell client (SystemUI's Add user): the window service shows its Add user form (drawn by its own lock screen client: the new user's passphrase never passes
+    /// through a program). `[0, 0, 0]`, `E_PERM` not a shell client, `E_INVAL` there is no session service here.
+    pub const ADD_USER: u8 = 34;
+    /// From the lock screen client only (its Add user form): make an account. The scratch area holds the name (`arg` bits 0..8 bytes, at most 16) and then the passphrase
+    /// (bits 8..16 bytes, at most 128). `[0, w1, w2]` made: `w1 w2` the 16 bytes of its recovery key (little-endian words), shown once; `E_EXIST` the name is taken,
+    /// `E_PERM` not the lock screen, or the logged-in user is not an administrator; `E_INVAL` a name that is not allowed (lower-case letters, digits, `-` and `_`, a letter
+    /// first) or no session service; `E_NOSPC` it could not be made.
+    pub const CREATE_USER: u8 = 35;
     /// From a shell client (the gesture bar's back swipe): the app in front gets a CLOSE for its window, as Android's back; it decides what that means (the SDK's default: the app goes
     /// to the background). `E_NOENT` when no app is in front. The window argument is ignored.
     pub const BACK: u8 = 25;
@@ -195,7 +203,8 @@ impl Kind {
             Kind::Wallpaper | Kind::Home => shell || launcher,
             Kind::Popup | Kind::Gesture | Kind::Keyboard => shell,
             // (the launcher's own drawer is an overlay)
-            Kind::Overlay => shell || launcher,
+            // (and the window service's own lock screen client: its Add user form)
+            Kind::Overlay => shell || launcher || lockscreen,
         }
     }
 }

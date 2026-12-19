@@ -85,6 +85,10 @@ const SS_ACT_LOGIN: u64 = 2;
 const SS_OK: u64 = 0;
 const SS_MORE: u64 = 4;
 const SS_BUSY: u64 = 8;
+const SS_ACT_CREATE: u64 = 1;
+const SS_BAD: u64 = 1;
+const SS_EXISTS: u64 = 2;
+const SS_DENIED: u64 = 5;
 use metallium_driver_rt::proto::volume::{state as vol, LFS_STATUS};
 
 /// # Safety
@@ -331,6 +335,8 @@ pub struct Os {
     logged_in: bool,
     /// When (ms) the lock screen last asked whether there is a session to switch to.
     switch_checked: u64,
+    /// SystemUI asked for the Add user form: the lock screen client opens it at its next step.
+    open_form: bool,
 }
 
 /// The lock screen's way to the service: its requests are handled here directly, as a program's would be, with `LOCK_CLIENT` as the sender.
@@ -398,7 +404,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0 };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -434,6 +440,9 @@ impl Os {
             self.switch_checked = now;
             let someone = self.cfg.sessions != 0 && matches!(call(self.cfg.sessions, [SS_ACTIVE, 0, 0]), (0, r) if r[0] & 0xFF == 0);
             l.set_switch(someone && self.cfg.input != 0);
+        }
+        if core::mem::take(&mut self.open_form) {
+            l.open_add_user(&mut InProc { os: self });
         }
         l.step(&mut InProc { os: self }, now);
         if l.take_switch() {
@@ -553,6 +562,33 @@ impl Os {
         [E_LOGIN, wait, 0]
     }
 
+    /// `CREATE_USER`: the Add user form's name and passphrase go to the session service, which makes the account if this task's session is an administrator's.
+    fn create_user(&mut self, sender: u32, nl: usize, pl: usize) -> [u64; 3] {
+        if !self.service.is_lockscreen(sender) {
+            return [E_PERM, 0, 0];
+        }
+        if self.cfg.sessions == 0 || !self.logged_in || nl == 0 || nl > 16 || pl == 0 || pl > 128 {
+            return [E_INVAL, 0, 0];
+        }
+        let mut both = [0u8; 144];
+        let got = self.service.pages().get(sender).map_or(0, |p| ring::scratch_read(p, nl + pl, &mut both[..nl + pl]));
+        if got != nl + pl {
+            return [E_INVAL, 0, 0];
+        }
+        let r = session_call(self.cfg.sessions, SS_ACT_CREATE, &both[..nl], &both[nl..nl + pl]);
+        both.iter_mut().for_each(|b| *b = 0);
+        match r[0] & 0xFF {
+            SS_OK => {
+                metallium_driver_rt::println!("[window-service] a user was added (uid {})", (r[0] >> 8) & 0xFFFF);
+                [0, r[1], r[2]]
+            }
+            SS_EXISTS => [E_EXIST, 0, 0],
+            SS_DENIED => [E_PERM, 0, 0],
+            SS_BAD => [E_INVAL, 0, 0],
+            _ => [E_NOSPC, 0, 0],
+        }
+    }
+
     fn handle(&mut self, sender: u32, w: [u64; 3]) -> [u64; 3] {
         let (o, _, arg) = metallium_window_proto::split0(w[0]);
         if o >= op::MGR_FIRST {
@@ -584,6 +620,20 @@ impl Os {
         }
         if o == op::LOGIN {
             return self.login(sender, (arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
+        }
+        if o == op::ADD_USER {
+            // (SystemUI's Add user: the form is the lock screen client's, opened at its next step)
+            if !self.service.is_shell(sender) {
+                return [E_PERM, 0, 0];
+            }
+            if self.cfg.sessions == 0 || !self.logged_in || self.lock.is_none() {
+                return [E_INVAL, 0, 0];
+            }
+            self.open_form = true;
+            return [0, 0, 0];
+        }
+        if o == op::CREATE_USER {
+            return self.create_user(sender, (arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
         }
         self.service.request(sender, w)
     }
@@ -971,16 +1021,21 @@ impl Os {
     }
 }
 
-/// The session service logs `name` in with `pass` (BEGIN with the login action and the name, then the passphrase in chunks of 16 bytes): its answer (`SS_OK` logged in,
-/// `SS_BUSY` that user has a session already), `u64::MAX` if it could not be asked.
+/// The session service logs `name` in with `pass`: its answer (`SS_OK` logged in, `SS_BUSY` that user has a session already), `u64::MAX` if it could not be asked.
 fn session_login(sessions: u64, name: &[u8], pass: &[u8]) -> u64 {
+    session_call(sessions, SS_ACT_LOGIN, name, pass)[0]
+}
+
+/// An action of the session service on user `name` with secret `pass` (BEGIN with the action and the name, the acting session left 0: the one this task logged in; then
+/// the secret in chunks of 16 bytes): the last reply, `[u64::MAX, 0, 0]` if it could not be asked.
+fn session_call(sessions: u64, action: u64, name: &[u8], pass: &[u8]) -> [u64; 3] {
     let mut raw = [0u8; 16];
     raw[..name.len().min(16)].copy_from_slice(&name[..name.len().min(16)]);
     let w = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
-    match call(sessions, [SS_BEGIN | SS_ACT_LOGIN << 8, w(&raw[..8]), w(&raw[8..])]) {
+    match call(sessions, [SS_BEGIN | action << 8, w(&raw[..8]), w(&raw[8..])]) {
         (0, r) if r[0] == SS_OK => {}
-        (0, r) => return r[0],
-        _ => return u64::MAX,
+        (0, r) => return r,
+        _ => return [u64::MAX, 0, 0],
     }
     for off in (0..pass.len()).step_by(16) {
         let mut chunk = [0u8; 16];
@@ -990,11 +1045,11 @@ fn session_login(sessions: u64, name: &[u8], pass: &[u8]) -> u64 {
         chunk.iter_mut().for_each(|b| *b = 0);
         match r {
             (0, r) if r[0] == SS_MORE && off + n < pass.len() => {}
-            (0, r) => return r[0],
-            _ => return u64::MAX,
+            (0, r) => return r,
+            _ => return [u64::MAX, 0, 0],
         }
     }
-    u64::MAX
+    [u64::MAX, 0, 0]
 }
 
 /// Whether the login screen can log somebody in here: a session service, a data volume that is open (a locked one needs its passphrase first: the greeter asks for it)

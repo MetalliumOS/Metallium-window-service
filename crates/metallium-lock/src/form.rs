@@ -1,0 +1,268 @@
+//! The Add user form: SystemUI asks for it (`op::ADD_USER`), the window service opens it here ([`Lock::open_add_user`]). It is drawn by this client, in a window of its
+//! own (an overlay over everything but the lock), with the system keyboard: the new user's passphrase is typed here and goes to the window service only
+//! (`op::CREATE_USER`), never through a program. Made, the account's recovery key is shown once, as the greeter shows it (`recovery`).
+
+use super::*;
+
+/// The form's state: what was typed in its three fields, which one is typed in, what it says under them, and, once the account is made, its name and recovery key.
+#[derive(Default)]
+pub(crate) struct AddUser {
+    pub(crate) name: Vec<u8>,
+    pub(crate) pass: Vec<u8>,
+    pub(crate) again: Vec<u8>,
+    pub(crate) field: usize,
+    pub(crate) note: String,
+    pub(crate) made: Option<(String, String)>,
+}
+
+impl AddUser {
+    fn forget(&mut self) {
+        self.pass.iter_mut().chain(self.again.iter_mut()).for_each(|b| *b = 0);
+        self.pass.clear();
+        self.again.clear();
+    }
+}
+
+/// A name the session service takes: lower-case letters, digits, `-` and `_`, a letter first, at most 16.
+pub(crate) fn valid_name(n: &[u8]) -> bool {
+    !n.is_empty() && n.len() <= MAX_NAME && n[0].is_ascii_lowercase() && n.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+}
+
+impl Lock {
+    /// SystemUI's Add user: show the form (not while locked: the lock is in front then).
+    pub fn open_add_user(&mut self, t: &mut dyn Transport) {
+        if self.locked || self.adding.is_some() {
+            return;
+        }
+        let (w, h) = self.size;
+        let form = match self.form {
+            Some(f) => f,
+            None => match self.conn.create(t, Kind::Overlay, (w as u32, h as u32), None) {
+                Ok(f) => {
+                    let _ = self.conn.set_title(t, f, "Add user");
+                    self.form = Some(f);
+                    f
+                }
+                Err(_) => return,
+            },
+        };
+        self.adding = Some(AddUser::default());
+        self.layer = Layer::default();
+        self.pressed = None;
+        self.theme = self.conn.theme(t).unwrap_or(self.theme);
+        let mut g = self.theme.glass(0);
+        g.blur = g.blur.max(36);
+        g.tint_alpha = g.tint_alpha.max(150);
+        let _ = self.conn.set_glass(t, form, 0, (0, 0, w, h), g);
+        self.keyboard_glass(t, form);
+        self.draw_form(t);
+        let _ = self.conn.set_rect(t, form, 0, 0, w as u32, h as u32);
+    }
+
+    /// Whether the Add user form shows.
+    pub fn adding_user(&self) -> bool {
+        self.adding.is_some()
+    }
+
+    /// The form goes (Cancel, Done, or the screen locks): what was typed is cleared first.
+    pub(crate) fn close_form(&mut self, t: &mut dyn Transport) {
+        let Some(mut a) = self.adding.take() else { return };
+        a.forget();
+        self.pressed = None;
+        if let Some(f) = self.form {
+            let _ = self.conn.set_rect(t, f, 0, 0, 0, 0);
+            let _ = self.conn.clear_glass(t, f, 0);
+            let _ = self.conn.clear_glass(t, f, 1);
+            let _ = self.conn.draw(t, f, &CommandList::new(), false);
+        }
+    }
+
+    /// The form's fields (name, passphrase, the passphrase again).
+    pub(crate) fn form_fields(&self) -> [Rect; 3] {
+        let (w, h) = self.size;
+        let portrait = h > w;
+        let (fw, fh) = (if portrait { w * 8 / 10 } else { w / 2 }, if portrait { 120 } else { 80 });
+        let y0 = if portrait { h / 12 + 150 } else { h / 12 + 90 };
+        let step = fh + if portrait { 40 } else { 24 };
+        core::array::from_fn(|i| Rect::new(w / 2 - fw / 2, y0 + i as i32 * step, fw, fh))
+    }
+
+    /// The buttons under the fields: Cancel and Add (once the account is made, one: Done).
+    pub(crate) fn form_buttons(&self) -> (Rect, Rect) {
+        let f = self.form_fields();
+        let (x, fw) = (f[0].x, f[0].w);
+        let made = self.adding.as_ref().is_some_and(|a| a.made.is_some());
+        let y = if made { self.size.1 / 2 } else { (f[2].bottom() + 110).min(self.kb_rect().y - 140) };
+        let bw = (fw - 40) / 2;
+        (Rect::new(x, y, bw, 110), Rect::new(x + fw - bw, y, bw, 110))
+    }
+
+    pub(crate) fn draw_form(&mut self, t: &mut dyn Transport) {
+        let (Some(a), Some(form)) = (self.adding.as_ref(), self.form) else { return };
+        let th = self.theme;
+        let mut l = CommandList::new();
+        let f = self.form_fields();
+        let x = f[0].x;
+        let ty = self.size.1 / 12;
+        let (cancel, add) = self.form_buttons();
+        let button = |l: &mut CommandList, r: Rect, label: &str, main: bool| {
+            let _ = l.fill_round(r, r.h / 2, if main { th.accent } else { th.control }, 255);
+            let _ = l.label(r.x + r.w / 2 - label.len() as i32 * 10, r.y + r.h / 2 - 18, FaceId::Large, th.ink, Ink::Primary.alpha(&th), label);
+        };
+        if let Some((name, key)) = &a.made {
+            // made: the recovery key, once
+            let _ = l.label(x, ty, FaceId::Display, th.ink, Ink::Primary.alpha(&th), "User added");
+            let _ = l.label(x, ty + 110, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), &alloc::format!("{name} can log in now. Their recovery key:"));
+            // (26 characters in groups of four: two lines)
+            let (one, two) = key.split_at(key.len().min(19));
+            let _ = l.label(x, ty + 200, FaceId::Display, th.accent, 255, one);
+            let _ = l.label(x, ty + 290, FaceId::Display, th.accent, 255, two.trim_start_matches('-'));
+            let _ = l.label(x, ty + 400, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), "Write it down: it is shown only now. It replaces");
+            let _ = l.label(x, ty + 450, FaceId::Large, th.ink, Ink::Secondary.alpha(&th), "a forgotten passphrase.");
+            button(&mut l, add, "Done", true);
+            let _ = self.conn.draw(t, form, &l, false);
+            self.dirty = false;
+            return;
+        }
+        let _ = l.label(x, ty, FaceId::Display, th.ink, Ink::Primary.alpha(&th), "Add user");
+        for (i, r) in f.iter().enumerate() {
+            if a.field == i {
+                let _ = l.fill_round(r.inflate(4), r.h / 2 + 4, th.accent, 255);
+            }
+            let _ = l.fill_round(*r, r.h / 2, th.control, 255);
+            let text = [&a.name, &a.pass, &a.again][i];
+            if text.is_empty() {
+                let hint = ["User name", "Passphrase", "Passphrase again"][i];
+                let _ = l.label(r.x + 40, r.y + r.h / 2 - 18, FaceId::Large, th.ink, Ink::Dim.alpha(&th), hint);
+            } else if i == 0 {
+                let _ = l.label(r.x + 40, r.y + r.h / 2 - 18, FaceId::Large, th.ink, Ink::Primary.alpha(&th), core::str::from_utf8(text).unwrap_or("?"));
+            } else {
+                for j in 0..text.len().min(22) as i32 {
+                    let d = Rect::new(r.x + 40 + j * 44, r.y + r.h / 2 - 13, 26, 26);
+                    let _ = l.fill_round(d, 13, th.ink, Ink::Primary.alpha(&th));
+                }
+            }
+        }
+        if !a.note.is_empty() {
+            let _ = l.label(x, f[2].bottom() + 30, FaceId::Large, 0xFF9A90, 255, &a.note);
+        }
+        button(&mut l, cancel, "Cancel", false);
+        button(&mut l, add, "Add", true);
+        let keys = self.keys();
+        let pressed: Vec<usize> = self.pressed.into_iter().collect();
+        kbd::draw_into(&mut l, &th, self.layer, &keys, &pressed);
+        let _ = self.conn.draw(t, form, &l, false);
+        self.dirty = false;
+    }
+
+    /// A finger on the form: the keys, the fields and the buttons.
+    pub(crate) fn form_pointer(&mut self, t: &mut dyn Transport, phase: Phase, x: i32, y: i32) {
+        let made = self.adding.as_ref().is_some_and(|a| a.made.is_some());
+        let (cancel, add) = self.form_buttons();
+        if phase == Phase::Up && self.pressed.is_none() {
+            if made {
+                if add.contains(x, y) {
+                    self.close_form(t);
+                }
+                return;
+            }
+            if cancel.contains(x, y) {
+                return self.close_form(t);
+            }
+            if add.contains(x, y) {
+                return self.submit_form(t);
+            }
+            if let (Some(i), Some(a)) = (self.form_fields().iter().position(|r| r.contains(x, y)), self.adding.as_mut()) {
+                a.field = i;
+                self.dirty = true;
+            }
+            return;
+        }
+        if made {
+            return;
+        }
+        if let Some(k) = self.key_pointer(phase, x, y) {
+            self.form_key(t, k);
+        }
+    }
+
+    /// A key on the form.
+    pub(crate) fn form_key(&mut self, t: &mut dyn Transport, k: Key) {
+        let shift = self.layer.shift && !self.layer.symbols;
+        let Some(a) = self.adding.as_mut() else { return };
+        a.note.clear();
+        let field = a.field;
+        let buf = match field {
+            0 => &mut a.name,
+            1 => &mut a.pass,
+            _ => &mut a.again,
+        };
+        match k {
+            Key::Char(c) if c.is_ascii() => {
+                // (a user name is lower case)
+                let c = if field == 0 { c.to_ascii_lowercase() } else if shift { c.to_ascii_uppercase() } else { c };
+                if buf.len() < if field == 0 { MAX_NAME } else { MAX } {
+                    buf.push(c as u8);
+                }
+            }
+            Key::Space if field > 0 && buf.len() < MAX => buf.push(b' '),
+            Key::Backspace => {
+                if let Some(b) = buf.last_mut() {
+                    *b = 0;
+                }
+                buf.pop();
+            }
+            Key::Enter => {
+                if field < 2 {
+                    a.field += 1;
+                } else {
+                    return self.submit_form(t);
+                }
+            }
+            _ => {}
+        }
+        self.layer = kbd::press(self.layer, k).1;
+        self.dirty = true;
+    }
+
+    fn submit_form(&mut self, t: &mut dyn Transport) {
+        let Some(form) = self.form else { return };
+        let Some(a) = self.adding.as_mut() else { return };
+        let problem = if !valid_name(&a.name) {
+            Some("Name: small letters, digits, - or _")
+        } else if a.pass.is_empty() {
+            Some("Choose a passphrase")
+        } else if a.pass != a.again {
+            Some("The passphrases differ")
+        } else {
+            None
+        };
+        if let Some(p) = problem {
+            a.note = String::from(p);
+            a.field = if !valid_name(&a.name) { 0 } else if a.pass.is_empty() { 1 } else { 2 };
+            self.dirty = true;
+            return;
+        }
+        let (name, pass) = (a.name.clone(), a.pass.clone());
+        let r = self.conn.create_user(t, form, &name, &pass);
+        let mut pass = pass;
+        pass.iter_mut().for_each(|b| *b = 0);
+        let Some(a) = self.adding.as_mut() else { return };
+        match r {
+            Ok(key) => {
+                a.forget();
+                a.made = Some((String::from(core::str::from_utf8(&name).unwrap_or("?")), crate::recovery::encode(&key)));
+            }
+            Err(e) => {
+                a.note = String::from(match e {
+                    x if x == metallium_window::proto::E_EXIST => "That name is taken",
+                    x if x == metallium_window::proto::E_PERM => "Only an administrator can add users",
+                    x if x == metallium_window::proto::E_INVAL => "That name is not allowed",
+                    _ => "The user could not be added",
+                });
+                a.field = 0;
+            }
+        }
+        self.dirty = true;
+    }
+}

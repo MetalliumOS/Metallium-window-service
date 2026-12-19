@@ -25,6 +25,8 @@ use metallium_window::proto::{Event, Kind, Phase};
 use metallium_window::ui::{keymap, Ink, Theme};
 use metallium_window::{Connection, Error, Transport, Verdict, Window};
 
+mod form;
+mod recovery;
 #[cfg(test)]
 mod tests;
 
@@ -63,6 +65,9 @@ pub struct Lock {
     /// The Switch user button shows, and it was tapped (not yet taken by the caller).
     switch_shown: bool,
     switch_asked: bool,
+    /// The Add user form, while it shows, and its window (made the first time).
+    adding: Option<form::AddUser>,
+    form: Option<Window>,
 }
 
 impl Lock {
@@ -89,6 +94,8 @@ impl Lock {
             login: None,
             switch_shown: false,
             switch_asked: false,
+            adding: None,
+            form: None,
         })
     }
 
@@ -164,6 +171,12 @@ impl Lock {
     pub fn step(&mut self, t: &mut dyn Transport, now: u64) {
         while let Some(e) = self.conn.next_event(t) {
             self.event(t, e, now);
+        }
+        if self.adding.is_some() {
+            if self.dirty {
+                self.draw_form(t);
+            }
+            return;
         }
         if !self.locked {
             return;
@@ -269,6 +282,8 @@ impl Lock {
         if self.locked {
             return;
         }
+        // (the Add user form goes, with what was typed in it)
+        self.close_form(t);
         self.locked = true;
         self.clear_input();
         self.note.clear();
@@ -280,12 +295,46 @@ impl Lock {
         g.blur = g.blur.max(36);
         g.tint_alpha = g.tint_alpha.max(150);
         let _ = self.conn.set_glass(t, self.w, 0, (0, 0, w, h), g);
-        // the keyboard on its own glass, as SystemUI's is
-        let k = self.kb_rect();
-        let pad = (k.w / 90).max(4);
-        let _ = self.conn.set_glass(t, self.w, 1, (k.x - pad, k.y - pad, k.w + 2 * pad, k.h + 2 * pad), self.theme.glass(self.theme.card_radius as i32));
+        let lw = self.w;
+        self.keyboard_glass(t, lw);
         self.draw(t, now);
         let _ = self.conn.set_rect(t, self.w, 0, 0, w as u32, h as u32);
+    }
+
+    /// The keyboard on its own glass in window `w`, as SystemUI's is.
+    fn keyboard_glass(&mut self, t: &mut dyn Transport, w: Window) {
+        let k = self.kb_rect();
+        let pad = (k.w / 90).max(4);
+        let _ = self.conn.set_glass(t, w, 1, (k.x - pad, k.y - pad, k.w + 2 * pad, k.h + 2 * pad), self.theme.glass(self.theme.card_radius as i32));
+    }
+
+    /// A finger on the keyboard: the key it lifted from (where it went down), if any.
+    fn key_pointer(&mut self, phase: Phase, x: i32, y: i32) -> Option<Key> {
+        let k = self.kb_rect();
+        let hit = kbd::key_at(&kbd::keys(self.layer, k.w), x - k.x, y - k.y);
+        match phase {
+            Phase::Down | Phase::Move => {
+                if self.pressed != hit {
+                    self.pressed = hit;
+                    self.dirty = true;
+                }
+                None
+            }
+            Phase::Up => {
+                let was = self.pressed.take();
+                self.dirty = true;
+                match (was, hit) {
+                    (Some(i), Some(j)) if i == j => Some(self.keys()[i].1),
+                    _ => None,
+                }
+            }
+            Phase::Cancel => {
+                self.pressed = None;
+                self.dirty = true;
+                None
+            }
+            Phase::Hover => None,
+        }
     }
 
     fn unlock(&mut self, t: &mut dyn Transport) {
@@ -432,7 +481,19 @@ impl Lock {
     }
 
     fn event(&mut self, t: &mut dyn Transport, e: Event, now: u64) {
+        let form = self.form.map(|f| f.0);
         match e {
+            // the Add user form's window
+            Event::Pointer { window, phase, x, y, .. } if self.adding.is_some() && Some(window) == form => self.form_pointer(t, phase, x, y),
+            Event::Key { window, code, down: true, mods } if self.adding.is_some() && Some(window) == form => match code {
+                keymap::ENTER => self.form_key(t, Key::Enter),
+                keymap::BACKSPACE => self.form_key(t, Key::Backspace),
+                c => {
+                    if let Some(ch) = keymap::char_of(c, mods).filter(|ch| ch.is_ascii() && !ch.is_ascii_control()) {
+                        self.form_key(t, Key::Char(ch));
+                    }
+                }
+            },
             Event::Key { code, down: true, .. } if code == KEY_POWER && !self.locked => self.lock(t, now),
             // (the session is locked but this lock is not: the window service kept the lock while the lock screen was gone, and tells it so)
             Event::Configure { state, .. } if state & 8 != 0 && !self.locked => self.lock(t, now),
@@ -468,30 +529,8 @@ impl Lock {
                 }
             }
             Event::Pointer { phase, x, y, .. } if self.locked => {
-                let k = self.kb_rect();
-                let hit = kbd::key_at(&kbd::keys(self.layer, k.w), x - k.x, y - k.y);
-                match phase {
-                    Phase::Down | Phase::Move => {
-                        if self.pressed != hit {
-                            self.pressed = hit;
-                            self.dirty = true;
-                        }
-                    }
-                    Phase::Up => {
-                        let was = self.pressed.take();
-                        self.dirty = true;
-                        if let (Some(i), Some(j)) = (was, hit) {
-                            if i == j {
-                                let key = self.keys()[i].1;
-                                self.key(t, key, now);
-                            }
-                        }
-                    }
-                    Phase::Cancel => {
-                        self.pressed = None;
-                        self.dirty = true;
-                    }
-                    Phase::Hover => {}
+                if let Some(key) = self.key_pointer(phase, x, y) {
+                    self.key(t, key, now);
                 }
             }
             _ => {}

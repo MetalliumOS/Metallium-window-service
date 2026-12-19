@@ -4,7 +4,7 @@ extern crate std;
 
 use super::*;
 use alloc::vec;
-use metallium_window::proto::{op, ring, split0, word0, E_LOGIN, VERSION};
+use metallium_window::proto::{op, ring, split0, word0, E_EXIST, E_INVAL, E_LOGIN, VERSION};
 use metallium_window_service::{HeapPages, Pages, WindowService};
 
 const SW: i32 = 1080;
@@ -42,6 +42,20 @@ impl Transport for Host {
                 return [0, 0, 0];
             }
             return [E_LOGIN, 0, 0];
+        }
+        if o == op::CREATE_USER {
+            // (the OS side's `create_user`: "phone" is taken, anyone else is made, with a recovery key of 1..=16)
+            let (nl, pl) = ((arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
+            let mut got = vec![0u8; nl + pl];
+            let read = self.s.pages().get(self.id).map_or(0, |p| ring::scratch_read(p, nl + pl, &mut got));
+            if read != nl + pl {
+                return [E_INVAL, 0, 0];
+            }
+            if &got[..nl] == b"phone" {
+                return [E_EXIST, 0, 0];
+            }
+            let key: [u8; 16] = core::array::from_fn(|i| i as u8 + 1);
+            return [0, u64::from_le_bytes(key[..8].try_into().unwrap()), u64::from_le_bytes(key[8..].try_into().unwrap())];
         }
         self.s.request(self.id, w)
     }
@@ -197,4 +211,63 @@ fn switch_user_shows_only_when_asked_for_and_takes_what_was_typed_with_it() {
     l.step(&mut h, 20);
     assert!(l.take_switch() && !l.take_switch(), "asked once");
     assert!(l.text.is_empty() && l.is_locked() && h.s.is_locked(), "still locked, nothing typed left");
+}
+
+#[test]
+fn add_user_takes_a_name_and_the_passphrase_twice_then_shows_the_recovery_key_once() {
+    let (mut h, mut l) = host(9);
+    l.step(&mut h, 0);
+    l.open_add_user(&mut h);
+    assert!(l.adding_user());
+    let tap = |h: &mut Host, l: &mut Lock, x: i32, y: i32| {
+        h.s.pointer(1, Phase::Down, x, y);
+        h.s.pointer(1, Phase::Up, x, y);
+        l.step(h, 10);
+    };
+    let tap_key = |h: &mut Host, l: &mut Lock, want: Key| {
+        let (r, _) = l.keys().into_iter().find(|k| k.1 == want).unwrap();
+        tap(h, l, r.x + r.w / 2, r.y + r.h / 2);
+    };
+    let type_in = |h: &mut Host, l: &mut Lock, s: &str| {
+        for c in s.chars() {
+            tap_key(h, l, Key::Char(c));
+        }
+        tap_key(h, l, Key::Enter);
+    };
+    // (the form has the touches: every key below is a tap on it, over the app)
+    // a name that is taken, then the passphrases that differ
+    type_in(&mut h, &mut l, "phone");
+    type_in(&mut h, &mut l, "abc");
+    type_in(&mut h, &mut l, "abd");
+    assert_eq!(l.adding.as_ref().unwrap().note, "The passphrases differ");
+    let a = l.adding.as_mut().unwrap();
+    a.field = 2;
+    a.again.clear();
+    type_in(&mut h, &mut l, "abc");
+    assert_eq!(l.adding.as_ref().unwrap().note, "That name is taken");
+    // another name: made, and the key shown as the greeter writes it
+    let a = l.adding.as_mut().unwrap();
+    a.name = b"guest".to_vec();
+    a.field = 2;
+    let (_, add) = l.form_buttons();
+    tap(&mut h, &mut l, add.x + 10, add.y + 10);
+    let a = l.adding.as_ref().unwrap();
+    let (name, key) = a.made.clone().expect("made");
+    assert_eq!(name, "guest");
+    assert_eq!(key.len(), 26 + 6);
+    assert!(a.pass.is_empty() && a.again.is_empty(), "the passphrases are gone");
+    // Done: the form goes
+    let (_, done) = l.form_buttons();
+    tap(&mut h, &mut l, done.x + 10, done.y + 10);
+    assert!(!l.adding_user());
+}
+
+#[test]
+fn locking_closes_the_add_user_form_and_forgets_what_was_typed() {
+    let (mut h, mut l) = host(9);
+    l.open_add_user(&mut h);
+    l.adding.as_mut().unwrap().pass = b"secret".to_vec();
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 10);
+    assert!(l.is_locked() && !l.adding_user());
 }

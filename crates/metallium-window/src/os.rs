@@ -175,6 +175,9 @@ impl Windows {
     pub fn lock(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.lock(t, w))
     }
+    pub fn add_user(&self, w: Window) -> Result<(), Error> {
+        self.with(|c, t| c.add_user(t, w))
+    }
     pub fn lock_verify(&self, w: Window, passphrase: &[u8]) -> Result<(), crate::Verdict> {
         self.with(|c, t| c.lock_verify(t, w, passphrase))
     }

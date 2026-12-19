@@ -383,6 +383,11 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// Whether `client` is the lock screen (the machine checks this before it checks a passphrase for it).
+    /// Whether `client` is a shell client (SystemUI).
+    pub fn is_shell(&self, client: u32) -> bool {
+        self.clients.iter().any(|c| c.id == client && c.shell)
+    }
+
     pub fn is_lockscreen(&self, client: u32) -> bool {
         self.clients.iter().any(|c| c.id == client && c.lockscreen)
     }
@@ -718,7 +723,7 @@ impl<P: Pages> WindowService<P> {
                 [0, 0, 0]
             }
             // (checked by the machine, which has the session service: here there is none)
-            op::LOCK_VERIFY | op::LOGIN => [E_INVAL, 0, 0],
+            op::LOCK_VERIFY | op::LOGIN | op::ADD_USER | op::CREATE_USER => [E_INVAL, 0, 0],
             op::SET_LAYER => {
                 if self.wins[wi].kind != Kind::Overlay {
                     return [E_INVAL, 0, 0];

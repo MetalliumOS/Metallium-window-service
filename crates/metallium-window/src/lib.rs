@@ -314,6 +314,34 @@ impl Connection {
         }
     }
 
+    /// Ask the window service to show its Add user form (shell clients only: SystemUI; `w` is any window of the caller).
+    pub fn add_user(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
+        check(t.call([word0(op::ADD_USER, w.0, 0), 0, 0])).map(|_| ())
+    }
+
+    /// The lock screen's Add user form makes an account (`op::CREATE_USER`): `Ok(recovery key)`, or the error the service answered (`E_EXIST` the name is taken,
+    /// `E_PERM` not allowed, `E_INVAL` a name that is not allowed). The bytes are cleared from the shared page afterwards.
+    pub fn create_user(&mut self, t: &mut dyn Transport, w: Window, name: &[u8], passphrase: &[u8]) -> Result<[u8; 16], u64> {
+        if name.is_empty() || name.len() > 16 || passphrase.is_empty() || passphrase.len() > 128 {
+            return Err(metallium_window_proto::E_INVAL);
+        }
+        let mut both = [0u8; 144];
+        both[..name.len()].copy_from_slice(name);
+        both[name.len()..name.len() + passphrase.len()].copy_from_slice(passphrase);
+        let n = name.len() + passphrase.len();
+        t.page(self.page).map(|p| ring::scratch_write(p, &both[..n]));
+        both.iter_mut().for_each(|b| *b = 0);
+        let r = t.call([word0(op::CREATE_USER, w.0, name.len() as u64 | (passphrase.len() as u64) << 8), 0, 0]);
+        t.page(self.page).map(|p| ring::scratch_write(p, &[0u8; 144][..n]));
+        if r[0] != 0 {
+            return Err(r[0]);
+        }
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&r[1].to_le_bytes());
+        key[8..].copy_from_slice(&r[2].to_le_bytes());
+        Ok(key)
+    }
+
     /// Ask for the window to be in front and have the keys.
     pub fn focus(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::FOCUS, w.0, 0), 0, 0])).map(|_| ())
