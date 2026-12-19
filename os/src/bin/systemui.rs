@@ -364,9 +364,9 @@ impl Ui {
                 let in_recents = self.recents.is_some() && !following;
                 let back = (g == 1 && x - x0 > w / 10) || (g == 2 && x0 - x > w / 10);
                 if following {
-                    // stopped about the middle: recents; a flick or all the way up: home; hardly moved: back to the app
+                    // stopped a quarter of the way up or higher (however high): recents; a flick: home; hardly moved: back to the app
                     let still = self.trail.iter().rev().find(|t| ticks().saturating_sub(t.0) >= 12).is_none_or(|t| (t.1 - sy).abs() < h / 30);
-                    if (h / 4..=h * 3 / 4).contains(&up) && still {
+                    if up >= h / 4 && still {
                         println!("[systemui] gesture: recents ({up} px up)");
                         self.show_recents();
                     } else if up > h / 20 {

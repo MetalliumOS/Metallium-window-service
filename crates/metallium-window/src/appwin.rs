@@ -59,6 +59,10 @@ pub trait View {
     fn menu_chosen(&mut self, _tag: u32, _item: usize) -> bool {
         false
     }
+    /// Something of the view moves on its own at tick `now` (a list scrolling after a flick: [`ui::Scroll::moving`]): it is drawn again every tick while it does.
+    fn animating(&self, _now: u64) -> bool {
+        false
+    }
 }
 
 /// The app's handle on its main window (cheap to clone, for the ability's callbacks).
@@ -150,7 +154,8 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
-        let wait = if s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
+        let moving = s.h.shown.get() && s.view.animating(ticks());
+        let wait = if moving || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
         if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
             let mut configured = matches!(e, Event::Configure { .. });
             s.handle(e);
@@ -188,10 +193,13 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             }
         }
         s.step_menu();
+        if moving {
+            s.h.dirty.set(true);
+        }
         let size = s.win.size(s.w);
         if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 {
             s.h.dirty.set(false);
-            let mut frame = Frame::new(size, s.win.insets(s.w), s.theme);
+            let mut frame = Frame::new(size, s.win.insets(s.w), s.theme).at(ticks());
             s.view.draw(&mut frame);
             // (the keyboard is up while a text field drawn is being typed in)
             let input = frame.wants_input();

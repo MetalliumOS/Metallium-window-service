@@ -13,7 +13,7 @@ use metallium_programs::app::*;
 use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{keymap, Edit, Frame, Ink, TextField, Theme};
+use metallium_window::ui::{keymap, Edit, Frame, Ink, Scroll, TextField, Theme, Touch};
 
 /// How large the output's monospace text is (percent of the face), and how many lines and commands are kept.
 const MONO: i32 = 260;
@@ -50,6 +50,9 @@ struct Term {
     cols: usize,
     /// The system's look, as the last frame was drawn in.
     theme: Theme,
+    /// The output: where it is, and how far it is scrolled (it stays at the newest line unless the user scrolls back).
+    out_at: Rect,
+    scroll: Scroll,
 }
 
 impl Term {
@@ -189,20 +192,42 @@ impl View for Term {
         f.text_field(self.field_at, &field, if self.keys { "Press keys (Escape ends)" } else { "Type a command" });
         let t = *f.theme();
         self.theme = t;
-        let rows = ((self.field_at.y - c.y - f.margin() / 2) / lh).max(0) as usize;
-        let first = self.lines.len().saturating_sub(rows);
-        let mut y = self.field_at.y - f.margin() / 2 - (self.lines.len() - first) as i32 * lh;
-        // (the commands typed in the accent, their output in the ink)
-        for l in &self.lines[first..] {
-            let typed = l.starts_with("$ ");
-            let (color, ink) = if typed { (t.accent, Ink::Primary) } else { (t.ink, Ink::Secondary) };
-            let _ = f.list().mono(c.x, y, MONO, color, ink.alpha(&t), l);
-            y += lh;
-        }
+        // the output above it, in a part that scrolls (from the top of the safe part), the newest line at its bottom
+        let safe = f.safe();
+        self.out_at = Rect::new(c.x, safe.y, c.w, (self.field_at.y - f.margin() / 2 - safe.y).max(0));
+        let out_at = self.out_at;
+        let n = self.lines.len() as i32;
+        // (short output sits at the bottom, by the line, as a terminal's does)
+        let pad = (out_at.h - n * lh).max(0);
+        let mut scroll = self.scroll;
+        let lines = &self.lines;
+        f.scrolled(out_at, &mut scroll, pad + n * lh, |f, top| {
+            let first = ((out_at.y - top - pad) / lh).max(0) as usize;
+            for (k, l) in lines.iter().enumerate().skip(first) {
+                let y = top + pad + k as i32 * lh;
+                if y > out_at.bottom() {
+                    break;
+                }
+                // (the commands typed in the accent, their output in the ink)
+                let typed = l.starts_with("$ ");
+                let (color, ink) = if typed { (t.accent, Ink::Primary) } else { (t.ink, Ink::Secondary) };
+                let _ = f.list().mono(out_at.x, y, MONO, color, ink.alpha(&t), l);
+            }
+        });
+        self.scroll = scroll;
     }
 
-    fn pointer(&mut self, _id: u8, phase: Phase, x: i32, y: i32) -> bool {
-        // (a tap anywhere types: the line is the only thing to type in)
+    fn animating(&self, now: u64) -> bool {
+        self.scroll.moving(now)
+    }
+
+    fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
+        // the output scrolls back; a tap on it (or anywhere) types: the line is the only thing to type in
+        match self.scroll.pointer(self.out_at, id, phase, x, y, ticks()) {
+            Touch::Scrolling => return true,
+            Touch::Down(..) | Touch::None if phase != Phase::Up => return false,
+            _ => {}
+        }
         if phase == Phase::Up {
             let r = self.field_at;
             let (x, y) = if r.contains(x, y) { (x, y) } else { (r.x + r.w - 1, r.y + r.h / 2) };
@@ -252,6 +277,8 @@ impl View for Term {
                 self.field.clear();
                 self.back = None;
                 self.run(&cmd);
+                // (what it printed shows: back to the newest line)
+                self.scroll = Scroll::at_end();
                 true
             }
             Edit::Done => {
@@ -274,7 +301,7 @@ impl UIAbility for Terminal {
         let mut field = TextField::with_max(300);
         // (it opens ready to type: the keyboard comes up with it)
         field.focus();
-        let mut t = Term { field, lines: Vec::new(), history: Vec::new(), back: None, keys: false, field_at: Rect::default(), cols: 40, theme: Theme::default() };
+        let mut t = Term { field, lines: Vec::new(), history: Vec::new(), back: None, keys: false, field_at: Rect::default(), cols: 40, theme: Theme::default(), out_at: Rect::default(), scroll: Scroll::at_end() };
         t.out("MetalliumOS terminal. Type help for the commands.");
         self.win = Some(app::open(ctx, "Terminal", t));
     }

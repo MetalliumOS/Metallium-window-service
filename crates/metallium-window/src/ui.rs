@@ -7,6 +7,7 @@
 //! [`Frame::content`] that less the screens' side margin.
 use metallium_draw::{CommandList, FaceId, Measure, Rect};
 use metallium_draw_soft::SoftMeasure;
+pub use crate::scroll::{Scroll, Touch};
 pub use metallium_window_proto::Theme;
 use metallium_window_proto::{GlassSpec, ShadowSpec};
 use alloc::string::String;
@@ -117,12 +118,40 @@ pub struct Frame {
     theme: Theme,
     /// A text field drawn into this frame is being typed in (the app wants the keyboard).
     input: bool,
+    /// The tick it is drawn at (10 ms; what scrolling moves by).
+    now: u64,
 }
 
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0 }
+    }
+
+    /// The same frame, drawn at tick `now` (`os::app` gives the clock's).
+    pub fn at(mut self, now: u64) -> Frame {
+        self.now = now;
+        self
+    }
+
+    /// The tick this frame is drawn at.
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
+    /// A scrolling part at `r`, its content `content_h` high: `draw` draws the content with its top at the `y` it is given (`r.y` less how far it is scrolled), clipped
+    /// to `r`; the bar shows at the right while it moves. Draw only what is between `r.y` and `r.bottom()` (the rest is cut off anyway).
+    pub fn scrolled(&mut self, r: Rect, s: &mut Scroll, content_h: i32, draw: impl FnOnce(&mut Frame, i32)) {
+        s.set_bounds(r.h, content_h);
+        s.update(self.now);
+        let _ = self.list.push_clip(r);
+        draw(self, r.y - s.offset());
+        let a = s.bar_alpha(self.now);
+        if a > 0 {
+            let b = s.bar(r);
+            let _ = self.list.fill_round(b, 3, self.theme.ink, a * Ink::Dim.alpha(&self.theme) / 255);
+        }
+        let _ = self.list.pop_clip();
     }
 
     /// The system's look this frame is drawn in: for colours of shapes the toolkit has no call for (`ink`, `accent`, ...).

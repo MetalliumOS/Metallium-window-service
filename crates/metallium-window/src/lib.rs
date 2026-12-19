@@ -22,6 +22,7 @@ use metallium_window_proto::*;
 #[cfg(feature = "os")]
 pub mod os;
 pub mod keyboard;
+pub mod scroll;
 pub mod ui;
 
 /// What a program needs from its system.

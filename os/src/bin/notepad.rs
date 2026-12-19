@@ -10,7 +10,7 @@ use metallium_programs::app::*;
 use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{self, Edit, Frame, Ink, Menu, TextField};
+use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Touch};
 
 /// The blob the notes are kept in (one per line, newest first), and how many are kept.
 const FILE: &str = "notes.txt";
@@ -23,6 +23,9 @@ struct NotesView {
     /// Where the field and each note shown were drawn last (to find what a finger is on).
     field_at: Rect,
     rows: Vec<(Rect, usize)>,
+    /// The list under the field: where it is, and how far it is scrolled.
+    list_at: Rect,
+    scroll: Scroll,
 }
 
 impl NotesView {
@@ -47,6 +50,22 @@ impl NotesView {
     }
 }
 
+/// A note's card, its text (a long note shows its start).
+fn draw_note(f: &mut Frame, r: Rect, n: &str, m: i32) {
+    f.card(r);
+    let mut shown = String::new();
+    for ch in n.chars() {
+        shown.push(ch);
+        if ui::measure(FaceId::Large, &shown).0 > r.w - 2 * m - 40 {
+            shown.pop();
+            shown.push_str("...");
+            break;
+        }
+    }
+    let (_, th) = ui::measure(FaceId::Large, "Ag");
+    f.text(r.x + m, r.y + (r.h - th) / 2, FaceId::Large, Ink::Primary, &shown);
+}
+
 impl View for NotesView {
     fn draw(&mut self, f: &mut Frame) {
         let c = f.content();
@@ -56,39 +75,51 @@ impl View for NotesView {
         self.field_at = Rect::new(c.x, top, c.w, fh);
         let field = self.field.clone();
         f.text_field(self.field_at, &field, "Write a note");
-        // the notes, newest first, as many as fit above the bottom of the safe part (it is above the keyboard while it shows)
+        // the notes, newest first, in a list that scrolls, down to the bottom of the safe part (it is above the keyboard while it shows)
         self.rows.clear();
-        let mut y = top + fh + m;
-        let bottom = c.y + c.h;
+        self.list_at = Rect::default();
+        let y0 = top + fh + m;
         if self.notes.is_empty() {
-            f.text(c.x, y, FaceId::Title, Ink::Dim, "No notes yet");
+            f.text(c.x, y0, FaceId::Title, Ink::Dim, "No notes yet");
             return;
         }
         let rh = 110;
-        for (i, n) in self.notes.iter().enumerate() {
-            if y + rh > bottom {
-                break;
-            }
-            let r = Rect::new(c.x, y, c.w, rh);
-            f.card(r);
-            // (a long note shows its start)
-            let mut shown = String::new();
-            for ch in n.chars() {
-                shown.push(ch);
-                if ui::measure(FaceId::Large, &shown).0 > r.w - 2 * m - 40 {
-                    shown.pop();
-                    shown.push_str("...");
-                    break;
+        let step = rh + m / 2;
+        // (down to the safe part's very bottom: the cards slide out under its edge as they scroll)
+        let safe = f.safe();
+        self.list_at = Rect::new(c.x, y0, c.w, (safe.y + safe.h - y0).max(0));
+        let list_at = self.list_at;
+        let notes = core::mem::take(&mut self.notes);
+        let mut rows = core::mem::take(&mut self.rows);
+        let mut scroll = self.scroll;
+        f.scrolled(list_at, &mut scroll, notes.len() as i32 * step - m / 2 + m, |f, top| {
+            for (i, n) in notes.iter().enumerate() {
+                let y = top + i as i32 * step;
+                if y + rh < list_at.y || y > list_at.bottom() {
+                    continue;
                 }
+                draw_note(f, Rect::new(list_at.x, y, list_at.w, rh), n, m);
+                // (only the part of a card inside the list can be pressed)
+                rows.push((Rect::new(list_at.x, y, list_at.w, rh).intersect(&list_at), i));
             }
-            let (_, th) = ui::measure(FaceId::Large, "Ag");
-            f.text(r.x + m, r.y + (rh - th) / 2, FaceId::Large, Ink::Primary, &shown);
-            self.rows.push((r, i));
-            y += rh + m / 2;
-        }
+        });
+        self.scroll = scroll;
+        self.rows = rows;
+        self.notes = notes;
     }
 
-    fn pointer(&mut self, _id: u8, phase: Phase, x: i32, y: i32) -> bool {
+    fn animating(&self, now: u64) -> bool {
+        self.scroll.moving(now)
+    }
+
+    fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
+        // the list: scrolls (a tap there stops typing)
+        match self.scroll.pointer(self.list_at, id, phase, x, y, ticks()) {
+            Touch::Scrolling => return true,
+            Touch::Tap(..) => return self.field.tap(self.field_at, x, y),
+            Touch::Down(..) => return false,
+            Touch::None => {}
+        }
         // (a tap: on the field typing starts, anywhere else it stops)
         if phase == Phase::Up {
             return self.field.tap(self.field_at, x, y);
@@ -134,7 +165,7 @@ impl UIAbility for Notepad {
             _ => Vec::new(),
         };
         println!("[notepad] started ({} notes)", notes.len());
-        self.win = Some(app::open(ctx, "Notes", NotesView { storage, field: TextField::with_max(200), notes, field_at: Rect::default(), rows: Vec::new() }));
+        self.win = Some(app::open(ctx, "Notes", NotesView { storage, field: TextField::with_max(200), notes, field_at: Rect::default(), rows: Vec::new(), list_at: Rect::default(), scroll: Scroll::new() }));
     }
     fn on_foreground(&mut self, _ctx: &AppContext) {
         println!("[notepad] in front");
