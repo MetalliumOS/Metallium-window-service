@@ -126,6 +126,8 @@ struct Ui {
     shade_h: i32,
     target: i32,
     pull: Option<(i32, i32)>,
+    /// A finger went down on the open shade at a side edge (where it is): a swipe inward is back, which closes the shade (the shade lies over the gesture bar's side strips).
+    back_from: Option<i32>,
     tiles: [bool; TILES.len()],
     notes: Vec<Entry>,
     board: Option<Shade>,
@@ -145,6 +147,8 @@ struct Ui {
     /// An app is in front (the back strips show only then: the window service says so with their CONFIGURE), as it was when the handle's swipe started.
     in_app: bool,
     swipe_in_app: bool,
+    /// The gesture bar's finger went down with the shade open: the swipe closes the shade (up from the handle, or inward from a side) and does nothing else.
+    swipe_over_shade: bool,
     /// The handle's finger: its last places on the screen (tick, y), to tell a quick flick (home) from a slide that stops (recents).
     trail: Vec<(u64, i32)>,
     recents: Option<Recents>,
@@ -367,6 +371,7 @@ impl Ui {
             Phase::Down => {
                 self.swipe = Some((which, x, y));
                 self.swipe_in_app = self.in_app && self.recents.is_none();
+                self.swipe_over_shade = self.shade.is_some();
                 self.trail.clear();
                 self.trail.push((ticks(), sy));
             }
@@ -378,7 +383,7 @@ impl Ui {
                 }
                 // up from the handle: the app in front (or the home screen) becomes a card that follows the finger, the others come in from the sides
                 let up = y0 - y;
-                if g == 0 && up > h / 40 && self.recents.as_ref().is_none_or(|r| r.follow.is_some()) {
+                if g == 0 && up > h / 40 && !self.swipe_over_shade && self.recents.as_ref().is_none_or(|r| r.follow.is_some()) {
                     if self.recents.is_none() {
                         self.start_recents(self.swipe_in_app);
                     }
@@ -394,7 +399,14 @@ impl Ui {
                 let following = self.recents.as_ref().is_some_and(|r| r.follow.is_some());
                 let in_recents = self.recents.is_some() && !following;
                 let back = (g == 1 && x - x0 > w / 10) || (g == 2 && x0 - x > w / 10);
-                if following {
+                if self.swipe_over_shade {
+                    // (with the shade open, as on Android and iOS: the handle and back close the shade, and nothing under it is touched)
+                    if (g == 0 && up > h / 40) || back {
+                        println!("[systemui] gesture: the shade closes");
+                        self.pull = None;
+                        self.target = 0;
+                    }
+                } else if following {
                     // how fast the finger went up at the end: from its oldest place in the last 60 ms (px per tick of 10 ms; a finger that stopped sends no moves, so
                     // only old places are left: not moving)
                     let now = ticks();
@@ -891,6 +903,14 @@ impl Ui {
                             self.slide_to(x);
                             return;
                         }
+                        // (at a side edge of the open shade: back, as from the gesture bar's side strips under it)
+                        let (w, _) = self.size;
+                        let edge = (w / 24).max(16);
+                        if self.shade.is_some_and(|s| s.0 == window) && (x < edge || x >= w - edge) {
+                            self.back_from = Some(x);
+                            self.pull = None;
+                            return;
+                        }
                         self.pull = Some((sy, self.shade_h));
                         if let Some(s) = self.shade {
                             if window == s.0 {
@@ -926,6 +946,15 @@ impl Ui {
                         }
                     }
                     Phase::Move if self.sliding => self.slide_to(x),
+                    Phase::Move if self.back_from.is_some() => {}
+                    Phase::Up | Phase::Cancel if self.back_from.is_some() => {
+                        let (w, _) = self.size;
+                        let x0 = self.back_from.take().unwrap_or(x);
+                        if phase == Phase::Up && (x - x0).abs() > w / 10 && (x0 < w / 2) == (x > x0) {
+                            println!("[systemui] gesture: back, the shade closes");
+                            self.target = 0;
+                        }
+                    }
                     Phase::Up | Phase::Cancel if self.sliding => {
                         self.sliding = false;
                         let saved = fs::write(BRIGHTNESS_PATH, format!("{}\n", self.bright).as_bytes()).is_ok();
@@ -972,7 +1001,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 40).max(24);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, in_app: false, swipe_in_app: false, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, in_app: false, swipe_in_app: false, swipe_over_shade: false, back_from: None, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
