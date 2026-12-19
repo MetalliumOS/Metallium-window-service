@@ -229,18 +229,15 @@ const MENU_ITEMS: [&str; 2] = ["New folder", "Reset layout"];
 /// The menu of a long press on an app in the drawer.
 const APP_MENU_ITEMS: [&str; 1] = ["Add to home screen"];
 
-/// The cards of each page, in order from the top (card 0 is the clock, 1 to 3 are the ones of the second page); a removed card is left out. The layout menu's reset brings them back.
+/// The cards of each page, in order from the top: none. (The built-in demo cards (a clock, weather, calendar, now playing) are gone; the cards' places, moving and saving
+/// stay for the apps' widgets to come.)
 fn default_cards() -> Vec<Vec<u8>> {
-    let mut v = Vec::from([Vec::from([0u8]), Vec::from([1u8, 2, 3])]);
-    v.resize(MAX_PAGES, Vec::new());
-    v
+    alloc::vec![Vec::new(); MAX_PAGES]
 }
 
-/// Which pages have an icon grid: all but the second at first (it has the cards); a page that is added has one.
+/// Which pages have an icon grid: every page (a page without one was only for the demo cards).
 fn default_grids() -> [bool; MAX_PAGES] {
-    let mut g = [true; MAX_PAGES];
-    g[1] = false;
-    g
+    [true; MAX_PAGES]
 }
 
 /// The places of each page, then the dock's ([`DOCK`]).
@@ -441,24 +438,9 @@ fn button_glass(r: Rect) -> GlassSpec {
 }
 
 /// What the card window of page `p` shows, in its own coordinates: the cards of the page are `panes` (also in its coordinates).
-fn card_list(ids: &[u8], panes: &[Rect], hidden: Option<u8>) -> CommandList {
-    let mut l = CommandList::new();
-    let texts = [("Weather", "21 C  Clear", "Light wind from the north"), ("Calendar", "Nothing today", "Next: Saturday"), ("Now playing", "Nothing playing", "Open Music to start")];
-    for (r, id) in panes.iter().zip(ids) {
-        if Some(*id) == hidden {
-            continue;
-        }
-        if *id == 0 {
-            let (hh, mm) = clock();
-            let _ = l.text(r.x + r.w / 12, r.y + r.h / 7, 7, th().ink, primary(), &format!("{hh:02}:{mm:02}"));
-            let _ = l.label(r.x + r.w / 12, r.y + r.h * 6 / 10, FaceId::Large, th().ink, 220, "Metallium-OS");
-        } else if let Some((title, big, small)) = texts.get(*id as usize - 1) {
-            let _ = l.label(r.x + r.w / 14, r.y + r.h / 9, FaceId::Title, th().ink, 190, title);
-            let _ = l.label(r.x + r.w / 14, r.y + r.h * 3 / 10, FaceId::Display, th().ink, primary(), big);
-            let _ = l.label(r.x + r.w / 14, r.y + r.h * 7 / 10, FaceId::Title, th().ink, 190, small);
-        }
-    }
-    l
+fn card_list(_ids: &[u8], _panes: &[Rect], _hidden: Option<u8>) -> CommandList {
+    // (no card has a picture of its own now: the demo cards are gone, the apps' widgets will draw here)
+    CommandList::new()
 }
 
 /// The box round some cards (in the page's coordinates), and the cards in the box's own; `None` for no cards.
@@ -1828,6 +1810,13 @@ impl Ui {
                 }
             }
         }
+        // (cards saved before are the demo cards, which are gone: none is kept, and a page that was only for them gets an icon grid)
+        if cards.iter().any(|c| !c.is_empty()) {
+            println!("[home] the demo cards are gone: the saved ones are left out");
+        }
+        cards = default_cards();
+        ys = [None; 4];
+        grids = default_grids();
         // (nothing is on a page that is not there)
         for p in npages..MAX_PAGES {
             slots[p] = [None; SLOTS];
