@@ -385,8 +385,9 @@ impl Ui {
                     let now = ticks();
                     let speed = self.trail.iter().find(|t| now.saturating_sub(t.0) <= 6).map_or(0, |t| (t.1 - sy) / (now.saturating_sub(t.0).max(1) as i32));
                     let flick = speed >= 12;
-                    // a flick up: home; otherwise, from a tenth of the screen up to its very top: recents; hardly moved: back to the app
-                    if flick && up > h / 20 {
+                    // a short quick flick up (under a quarter of the screen): home; any longer swipe, fast or slow, or a short slow one past a tenth of the screen:
+                    // recents; hardly moved: back to the app
+                    if flick && up > h / 20 && up < h / 4 {
                         println!("[systemui] gesture: home ({up} px up, a flick at {speed} px a tick)");
                         self.go_home();
                     } else if up >= h / 10 {
