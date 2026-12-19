@@ -143,6 +143,8 @@ struct State<V: View> {
 /// A part that scrolls, as its window was last given it: what it shows (encoded, to send it again only when it changes), its layer's rectangle and where it shows.
 struct Part {
     win: Window,
+    /// Which piece of which part it shows (`ui::Scrolled::key`).
+    key: u32,
     sent: Vec<u8>,
     layer: (i32, i32, u32, u32),
     at: Rect,
@@ -229,28 +231,46 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
 }
 
 impl<V: View> State<V> {
-    /// The view's parts that scroll into their windows: a part's picture is sent only when what it shows changed (its band of the content), and otherwise only its
-    /// layer moves (as far as it is scrolled), which the window service shows without drawing anything again.
+    /// The pieces of the view's parts that scroll into their windows: a piece's picture is sent only when it changed (a window that had another piece is given
+    /// this one), and otherwise only its layer moves (as far as the content is scrolled), which the window service shows without drawing anything again.
     fn place_parts(&mut self, sw: u32, parts: Vec<ui::Scrolled>) {
-        while self.parts.len() > parts.len() {
-            if let Some(p) = self.parts.pop() {
-                self.win.destroy(p.win);
+        // (windows whose piece is gone: given to the new pieces, the rest closed)
+        let mut free: Vec<Part> = Vec::new();
+        let mut kept: Vec<Part> = Vec::new();
+        for p in self.parts.drain(..) {
+            if parts.iter().any(|q| q.key == p.key) {
+                kept.push(p);
+            } else {
+                free.push(p);
             }
         }
-        for (i, p) in parts.into_iter().enumerate() {
-            let h = (p.at.y + p.band).max(1) as u32;
-            if i >= self.parts.len() {
-                let Ok(win) = self.win.create(Kind::Popup, (sw, h), Some(self.w)) else { return };
-                self.parts.push(Part { win, sent: Vec::new(), layer: (0, 0, 0, 0), at: Rect::default() });
-            }
-            let part = &mut self.parts[i];
+        for p in parts {
+            let i = match kept.iter().position(|k| k.key == p.key) {
+                Some(i) => i,
+                None => {
+                    let part = match free.pop() {
+                        Some(mut f) => {
+                            f.key = p.key;
+                            f.sent.clear();
+                            f
+                        }
+                        None => {
+                            let Ok(win) = self.win.create(Kind::Popup, (sw, ui::PIECE as u32), Some(self.w)) else { continue };
+                            Part { win, key: p.key, sent: Vec::new(), layer: (0, 0, 0, 0), at: Rect::default() }
+                        }
+                    };
+                    kept.push(part);
+                    kept.len() - 1
+                }
+            };
+            let part = &mut kept[i];
             let bytes = metallium_draw::wire::encode(&p.list).unwrap_or_default();
             if bytes != part.sent {
                 let _ = self.win.draw(part.win, &p.list, false);
                 part.sent = bytes;
             }
-            // (the picture's top left, in the app window's coordinates: the band drawn as if scrolled to its start, moved up by how far past it the content is)
-            let layer = (0, p.shift, sw, h);
+            // (the picture's top left, in the app window's coordinates)
+            let layer = (0, p.top, sw, ui::PIECE as u32);
             if layer != part.layer {
                 let _ = self.win.set_layer_rect(part.win, layer);
                 part.layer = layer;
@@ -260,6 +280,10 @@ impl<V: View> State<V> {
                 part.at = p.at;
             }
         }
+        for f in free {
+            self.win.destroy(f.win);
+        }
+        self.parts = kept;
     }
 
     fn handle(&mut self, e: Event) {

@@ -64,8 +64,6 @@ pub struct Scroll {
     moved_at: u64,
     /// Kept at the end while content is added (a log, a chat): the end is where it starts, and where it stays while the user is there.
     pub stick_to_end: bool,
-    /// Where the band of the content drawn apart starts (`Frame::scrolled` in a layered frame).
-    pub(crate) band0: i32,
 }
 
 impl Scroll {

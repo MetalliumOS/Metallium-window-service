@@ -929,10 +929,13 @@ fn a_recents_card_fades_its_apps_text_symbols_and_images_only() {
     assert_eq!(text(&t), 0xFF, "the text shows in the app");
     // a card the size of the screen (no scaling), the text faded half, then all the way, then back
     let card = |fade: u64| (1 | 1 << 16, pos_word(0, 0), size_word(SW as u32, SH as u32) | fade << 32);
-    for (fade, lo, hi) in [(0u64, 0xFF, 0xFF), (128, 0x60, 0xA0), (255, 0, 0), (0, 0xFF, 0xFF)] {
+    for (step, (fade, lo, hi)) in [(0u64, 0xFF, 0xFF), (128, 0x60, 0xA0), (255, 0, 0), (0, 0xFF, 0xFF)].into_iter().enumerate() {
         let (a, w1, w2) = card(fade);
         assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+        let uploads = t.soft.uploads;
         t.compose();
+        // (the content is a picture of its own, faded where it is drawn: nothing of the app's is drawn again; the first card makes its shadow's picture)
+        assert!(step == 0 || t.soft.uploads == uploads, "fade {fade}: no picture sent again");
         let v = text(&t);
         assert!((lo..=hi).contains(&v), "fade {fade}: text red {v:#x}");
         assert_eq!(t.px(110, 110), 0x00FF00, "fade {fade}: what is not text stays as it was");
@@ -1202,6 +1205,45 @@ fn an_apps_menu_goes_into_its_card_and_is_told_how_far_the_card_has_come() {
     // no touches for it there
     t.s.pointer(1, Phase::Down, cx + cw / 2, cy + ch / 2);
     assert!(!t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })));
+}
+
+#[test]
+fn an_apps_scrolling_pieces_go_into_its_card_each_where_it_is() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.s.set_front(Some(1));
+    // three pieces of a part from py to py + 128, 64 rows each, the content scrolled by 32: their tops at py - 32, py + 32, py + 96; each a colour with a white
+    // square (content) at its left
+    let py = SH / 4;
+    let colors = [0xAA0000u32, 0x00AA00, 0x0000AA];
+    for k in 0..3u8 {
+        assert_eq!(t.req(1, op::CREATE, 1 + k, Kind::Popup as u64, size_word(SW as u32, 64), 1)[0], 0);
+        let mut l = CommandList::new();
+        l.fill(DRect::new(0, 0, SW, 64), colors[k as usize]).unwrap();
+        l.label(4, 4, metallium_draw::FaceId::Large, 0xFFFFFF, 255, "H").unwrap();
+        t.draw(1, 1 + k, &l);
+        let top = py - 32 + 64 * k as i32;
+        assert_eq!(t.req(1, op::SET_LAYER, 1 + k, 1, pos_word(0, top), size_word(SW as u32, 64))[0], 0);
+        assert_eq!(t.req(1, op::SET_RECT, 1 + k, 0, pos_word(0, py), size_word(SW as u32, 128))[0], 0);
+    }
+    t.compose();
+    let at = |t: &T, y: i32| t.px(SW - 5, y);
+    assert_eq!((at(&t, py + 5), at(&t, py + 40), at(&t, py + 100), at(&t, py - 5), at(&t, py + 130)), (0xAA0000, 0x00AA00, 0x0000AA, 0x111111, 0x111111));
+    // in a card half the screen's size at its top left: each piece where it was, halved, and nothing of a piece outside the part
+    for fade in [0u64, 128] {
+        let w2 = size_word(SW as u32 / 2, SH as u32 / 2) | fade << 32;
+        assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 1 << 16, pos_word(0, 0), w2)[0], 0);
+        t.compose();
+        let c = |t: &T, y: i32| t.px(SW / 2 - 4, y / 2);
+        assert_eq!((c(&t, py + 6), c(&t, py + 40), c(&t, py + 100)), (0xAA0000, 0x00AA00, 0x0000AA), "fade {fade}: the pieces in the card");
+        assert!(c(&t, py - 8) != 0xAA0000 && c(&t, py + 136) != 0x0000AA, "fade {fade}: nothing outside the part");
+        // (nothing of what a new picture's memory held: every pixel of the card is one of the colours drawn, the white text, or blends of them)
+        let junk = (0..SW / 2).flat_map(|x| (0..SH / 2).map(move |y| (x, y))).filter(|&(x, y)| { let p = t.px(x, y); p >> 16 > 0xC0 && p & 0xFF > 0xC0 && (p >> 8) & 0xFF < 0x40 }).count();
+        assert_eq!(junk, 0, "fade {fade}: magenta from undrawn picture memory");
+    }
 }
 
 #[test]

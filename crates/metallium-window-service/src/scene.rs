@@ -42,6 +42,12 @@ impl Entry {
     }
 
     /// [`Entry::picture`] drawn scaled (filtered) onto `dest`, which may be partly off the screen.
+    /// `e` faded by `fade` (out of 255, 0 not at all; the first word's top byte): the GPU scales the picture's pixels by what is left.
+    pub fn faded(mut e: [u32; 8], fade: u8) -> [u32; 8] {
+        e[0] = e[0] & 0x00FF_FFFF | (fade as u32) << 24;
+        e
+    }
+
     pub fn scaled(id: u8, src: Rect, dest: Rect, blend: bool) -> [u32; 8] {
         let mut e = Self::picture(id, (src.x, src.y), (dest.x, dest.y), (src.w, src.h), blend);
         e[0] |= 1 << 16;
@@ -63,6 +69,10 @@ pub const SCENE_PICS: usize = 63;
 pub const TILE: i32 = 64;
 /// The most rows of a picture drawn again at once (a whole number of tiles).
 const STRIP: i32 = 8 * TILE;
+/// Picture ids kept free for the windows' own pictures: a content picture is made only while more than these are left.
+const SPARE_IDS: usize = 16;
+/// Pixels a frame draws of pictures that do not show yet (about 6 ms on the phone).
+const AHEAD_PX: i64 = 96_000;
 /// A tile with nothing in it, one with see-through pixels, one whose pixels are all opaque.
 const EMPTY: u8 = 0;
 /// How many tiles `v` pixels take.
@@ -79,6 +89,37 @@ pub(crate) struct ScenePic {
     pub(crate) old: Option<Vec<Rect>>,
     /// Per [`TILE`] square of the picture, row after row: [`EMPTY`], [`MIXED`] or [`OPAQUE`] (empty until the whole picture was drawn once).
     pub(crate) tiles: Vec<u8>,
+    /// The content's own picture (text, symbols, images: what fades in a recents card), the same size, drawn over the other one and faded by the GPU; and its tiles.
+    pub(crate) content: Option<(u8, i32, i32)>,
+    pub(crate) ctiles: Vec<u8>,
+    /// No content picture could be made (no id or no room): the content is in the base picture.
+    pub(crate) no_content: bool,
+}
+
+/// Whether every tile of `r` (in a picture `cols` tiles wide) is empty.
+fn tiles_empty(tiles: &[u8], r: Rect, cols: i32) -> bool {
+    ((r.y / TILE)..(r.bottom() + TILE - 1) / TILE).all(|ty| ((r.x / TILE)..(r.right() + TILE - 1) / TILE).all(|tx| tiles.get((ty * cols + tx) as usize).is_none_or(|&v| v == EMPTY)))
+}
+
+/// Each tile of `r` (whole tiles of a picture `cols` tiles wide, or reaching its edge) in `tiles`: empty, opaque or neither, from its premultiplied pixels `px`.
+fn classify(px: &[u32], r: Rect, tiles: &mut [u8], cols: i32) {
+    for ty in (r.y / TILE)..(r.bottom() + TILE - 1) / TILE {
+        for tx in (r.x / TILE)..(r.right() + TILE - 1) / TILE {
+            let t = Rect::new(tx * TILE, ty * TILE, TILE, TILE).intersect(&r);
+            let (mut any, mut all) = (false, true);
+            for y in t.y..t.bottom() {
+                let row = ((y - r.y) * r.w + (t.x - r.x)) as usize;
+                for &p in &px[row..row + t.w as usize] {
+                    let a = p >> 24;
+                    any |= a != 0;
+                    all &= a == 0xFF;
+                }
+            }
+            if let Some(v) = tiles.get_mut((ty * cols + tx) as usize) {
+                *v = if !any { EMPTY } else if all { OPAQUE } else { MIXED };
+            }
+        }
+    }
 }
 
 impl<P: Pages> WindowService<P> {
@@ -121,6 +162,8 @@ impl<P: Pages> WindowService<P> {
         let mut entries: Vec<[u32; 8]> = alloc::vec![Entry::clear(0)];
         let mut rects: Vec<[u32; 2]> = Vec::new();
         let mut ok = true;
+        // (pixels this frame may still draw of pictures that do not show yet: a piece of a scrolling part near the screen is drawn a little each frame)
+        let mut ahead = AHEAD_PX;
         // (the shadows found on the way: where in `entries` each goes (under its pane), the pane, its radius, the shadow, and the window's scale in thousandths)
         let mut shadows: Vec<(usize, Rect, u8, ShadowSpec, i32)> = Vec::new();
         // the home screen's card in recents: the system's glass with the card's corners and shadow, over the wallpaper and under the home screen's windows
@@ -138,7 +181,9 @@ impl<P: Pages> WindowService<P> {
             if size.0 <= 0 || size.1 <= 0 || self.wins[i].frame.is_none() {
                 continue;
             }
-            ok &= self.scene_picture(i, size, gpu);
+            // (a picture none of which shows (a layer moved off the screen) is drawn only as far as `ahead` goes; what is left waits for the next frames)
+            let hidden = self.wins[i].layer_rect.is_some() && Rect::new(at.0, at.1, size.0, size.1).intersect(&shows).is_empty();
+            ok &= self.scene_picture(i, size, gpu, hidden.then_some(&mut ahead));
             let w = &self.wins[i];
             let card = self.card_of(w);
             // a home screen window in recents' home card: only what of it is on the screen (`shows`; a closed drawer keeps its picture but shows nothing, a sliding one
@@ -167,6 +212,9 @@ impl<P: Pages> WindowService<P> {
                     if !src.is_empty() {
                         let d = map(Rect::new(src.x + at.0, src.y + at.1, src.w, src.h));
                         entries.push(Entry::scaled(id, src, d, w.kind != Kind::Wallpaper));
+                        if let Some((cid, _, _)) = w.scene.content {
+                            entries.push(Entry::faded(Entry::scaled(cid, src, d, true), w.text_fade));
+                        }
                     }
                 }
                 continue;
@@ -178,6 +226,9 @@ impl<P: Pages> WindowService<P> {
                     if !src.is_empty() {
                         let d = Self::fit_in_card(Rect::new(src.x + at.0, src.y + at.1, src.w, src.h), card, pr);
                         entries.push(Entry::scaled(id, src, d, true));
+                        if let Some((cid, _, _)) = w.scene.content {
+                            entries.push(Entry::faded(Entry::scaled(cid, src, d, true), w.text_fade));
+                        }
                     }
                 }
                 continue;
@@ -207,6 +258,9 @@ impl<P: Pages> WindowService<P> {
                 }
                 if let (Some((id, pw, ph)), false) = (w.scene.pic, d.intersect(&screen).is_empty()) {
                     entries.push(Entry::scaled(id, Rect::new(0, 0, pw, ph), d, w.kind != Kind::Wallpaper));
+                    if let Some((cid, _, _)) = w.scene.content {
+                        entries.push(Entry::faded(Entry::scaled(cid, Rect::new(0, 0, pw, ph), d, true), w.text_fade));
+                    }
                 }
                 continue;
             }
@@ -254,6 +308,19 @@ impl<P: Pages> WindowService<P> {
                 } else {
                     entries.push(Entry::picture(id, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), blend));
                 }
+                // its content over it: only the tiles with something in them, or (faded) the whole part, which the GPU fades
+                if let (Some((cid, _, _)), false) = (w.scene.content, src.is_empty()) {
+                    if w.text_fade == 0 && w.scene.ctiles.len() == (tiles_in(pw) * tiles_in(ph)) as usize {
+                        let first = rects.len() as u32;
+                        let o = tile_rects(&w.scene.ctiles, pw, ph, src, OPAQUE, &mut rects);
+                        let m = tile_rects(&w.scene.ctiles, pw, ph, src, MIXED, &mut rects);
+                        if o + m > 0 {
+                            entries.push(Entry::tiles(cid, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), first, o, m));
+                        }
+                    } else {
+                        entries.push(Entry::faded(Entry::picture(cid, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), true), w.text_fade));
+                    }
+                }
             }
         }
         // the shadows put in under their panes, the last first so that the places found stay right
@@ -275,23 +342,47 @@ impl<P: Pages> WindowService<P> {
         ok
     }
 
-    /// Window `i`'s picture made (or made again at a new size) and what is old of it drawn and sent.
-    fn scene_picture(&mut self, i: usize, size: (i32, i32), gpu: &mut dyn SceneGpu) -> bool {
+    /// Window `i`'s picture made (or made again at a new size) and what is old of it drawn and sent; for a window whose content may fade (see
+    /// [`fades_on_gpu`](Self::fades_on_gpu)) its content's picture too, which the GPU fades.
+    fn scene_picture(&mut self, i: usize, size: (i32, i32), gpu: &mut dyn SceneGpu, mut ahead: Option<&mut i64>) -> bool {
         let fits = self.wins[i].scene.pic.is_some_and(|(_, w, h)| (w, h) == size);
         if !fits {
-            if let Some((id, _, _)) = self.wins[i].scene.pic.take() {
+            let old = core::mem::take(&mut self.wins[i].scene);
+            for (id, _, _) in [old.pic, old.content].into_iter().flatten() {
                 gpu.free(id);
                 self.scene_ids[id as usize] = false;
             }
-            let Some(id) = self.scene_ids.iter().position(|u| !u) else { return false };
-            if !gpu.make(id as u8, size.0, size.1) {
-                return false;
+            // (no id or no room: the content pictures give theirs back first, those windows' content going back into their own pictures)
+            let mut made = self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, size.0, size.1));
+            if made.is_none() && self.drop_content_pictures(gpu) {
+                made = self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, size.0, size.1));
             }
+            let Some(id) = made else { return false };
             self.scene_ids[id] = true;
             let (tx, ty) = (tiles_in(size.0), tiles_in(size.1));
-            self.wins[i].scene = ScenePic { pic: Some((id as u8, size.0, size.1)), old: None, tiles: alloc::vec![EMPTY; (tx * ty) as usize] };
+            self.wins[i].scene = ScenePic { pic: Some((id as u8, size.0, size.1)), tiles: alloc::vec![EMPTY; (tx * ty) as usize], ..ScenePic::default() };
+        }
+        // the content's own picture: made when the base's is (a window drawn whole again); none to be had (no id, no room on the GPU) is no failure: the content is
+        // then in the base picture, faded by drawing it again (`text_fade`)
+        if self.wins[i].scene.content.is_none() && !self.wins[i].scene.no_content && self.fades_on_gpu(&self.wins[i]) {
+            // (only while ids are to spare: the windows' own pictures come first)
+            let spare = self.scene_ids.iter().filter(|u| !**u).count() > SPARE_IDS;
+            let made = self.scene_ids.iter().position(|u| !u).filter(|&id| spare && gpu.make(id as u8, size.0, size.1));
+            match made {
+                Some(id) => {
+                    self.scene_ids[id] = true;
+                    let n = self.wins[i].scene.tiles.len();
+                    let sp = &mut self.wins[i].scene;
+                    sp.content = Some((id as u8, size.0, size.1));
+                    sp.ctiles = alloc::vec![EMPTY; n];
+                }
+                None => self.wins[i].scene.no_content = true,
+            }
+            // (all of it again: what the base holds changes)
+            self.wins[i].scene.old = None;
         }
         let Some((id, pw, ph)) = self.wins[i].scene.pic else { return false };
+        let content = self.wins[i].scene.content.map(|c| c.0);
         let whole = Rect::new(0, 0, pw, ph);
         // (what is drawn again is whole tiles, so that each one's emptiness is known again)
         let to_tiles = |r: Rect| {
@@ -299,57 +390,111 @@ impl<P: Pages> WindowService<P> {
             let (x1, y1) = ((r.right() + TILE - 1).div_euclid(TILE) * TILE, (r.bottom() + TILE - 1).div_euclid(TILE) * TILE);
             Rect::new(x0, y0, x1 - x0, y1 - y0).intersect(&whole)
         };
+        // (drawn whole: a new picture, whose memory holds whatever was there before, so nothing of it may be left out)
+        let fresh = self.wins[i].scene.old.is_none();
         let old: Vec<Rect> = match self.wins[i].scene.old.take() {
             None => alloc::vec![whole],
             Some(v) => v.into_iter().map(|r| to_tiles(r.intersect(&whole))).filter(|r| !r.is_empty()).collect(),
         };
         let cols = tiles_in(pw);
         self.wins[i].scene.old = Some(Vec::new());
+        if old.is_empty() {
+            return true;
+        }
         let mut ok = true;
-        // (a recents card's content, faded: drawn from a copy of the list)
-        let faded = (self.wins[i].text_fade > 0).then(|| self.wins[i].frame.as_ref().map(|f| fade_content(&f.list, &self.wins[i].pics, 255 - self.wins[i].text_fade as u32))).flatten();
-        // (in strips of at most `STRIP` rows: a tall picture (a part that scrolls) drawn whole would need two buffers of its size at once)
-        let strips = merge_rects(old).into_iter().flat_map(|r| {
-            (0..(r.h + STRIP - 1) / STRIP).map(move |k| Rect::new(r.x, r.y + k * STRIP, r.w, (r.h - k * STRIP).min(STRIP)))
-        });
-        for r in strips {
-            // over black and over white: the two together give each pixel's colour and how much of what is under it shows through
-            let n = (r.w * r.h) as usize;
-            let mut black = alloc::vec![0u32; n];
-            let mut white = alloc::vec![0x00FF_FFFFu32; n];
+        // what goes in each picture: with a content picture, the base without the content and the content alone; without, all of it (a recents card's content
+        // faded: drawn from a copy of the list)
+        let lists: Vec<(metallium_draw::CommandList, Option<u8>)> = {
             let w = &self.wins[i];
             let Some(f) = &w.frame else { return ok };
-            for buf in [&mut black, &mut white] {
-                let mut canvas = Canvas::new(buf, r.w, r.h, r.w);
-                canvas.set_clip(Rect::new(0, 0, r.w, r.h));
-                render_at(faded.as_ref().unwrap_or(&f.list), &w.pics, &mut canvas, -r.x, -r.y);
+            match content {
+                Some(cid) => alloc::vec![(split_part(&f.list, false), Some(id)), (split_part(&f.list, true), Some(cid))],
+                None if w.text_fade > 0 => alloc::vec![(fade_content(&f.list, &w.pics, 255 - w.text_fade as u32), Some(id))],
+                None => alloc::vec![(f.list.clone(), Some(id))],
             }
-            for (b, wh) in black.iter_mut().zip(white.iter()) {
-                *b = premultiplied(*b, *wh);
+        };
+        // (where the content is: a strip it does not reach, whose content tiles are empty already, leaves the content's picture as it is)
+        let reach: Vec<Rect> = match (content, &self.wins[i].frame) {
+            (Some(_), Some(f)) => {
+                let d = f.list.damage_per_command(&self.wins[i].pics, &SoftMeasure);
+                f.list.commands().iter().zip(d).filter(|(c, r)| crate::is_content(c) && !r.is_empty()).map(|(_, r)| Rect::new(r.x, r.y, r.w, r.h)).collect()
             }
-            // each tile of `r` (it is made of whole tiles, or reaches the picture's edge): empty, opaque or neither
-            let tiles = &mut self.wins[i].scene.tiles;
-            for ty in (r.y / TILE)..(r.bottom() + TILE - 1) / TILE {
-                for tx in (r.x / TILE)..(r.right() + TILE - 1) / TILE {
-                    let t = Rect::new(tx * TILE, ty * TILE, TILE, TILE).intersect(&r);
-                    let (mut any, mut all) = (false, true);
-                    for y in t.y..t.bottom() {
-                        let row = ((y - r.y) * r.w + (t.x - r.x)) as usize;
-                        for &p in &black[row..row + t.w as usize] {
-                            let a = p >> 24;
-                            any |= a != 0;
-                            all &= a == 0xFF;
-                        }
+            _ => Vec::new(),
+        };
+        // (in strips of at most `STRIP` rows: a tall picture (a part that scrolls) drawn whole would need two buffers of its size at once; a row of tiles at a time
+        // for one that does not show yet)
+        let step = if ahead.is_some() { TILE } else { STRIP };
+        let strips = merge_rects(old).into_iter().flat_map(|r| (0..(r.h + step - 1) / step).map(move |k| Rect::new(r.x, r.y + k * step, r.w, (r.h - k * step).min(step))));
+        for r in strips {
+            if let Some(left) = ahead.as_deref_mut() {
+                if *left <= 0 {
+                    // (not this frame: kept for the next, which comes)
+                    if let Some(o) = self.wins[i].scene.old.as_mut() {
+                        o.push(r);
                     }
-                    if let Some(v) = tiles.get_mut((ty * cols + tx) as usize) {
-                        *v = if !any { EMPTY } else if all { OPAQUE } else { MIXED };
-                    }
+                    self.dirty = true;
+                    continue;
                 }
+                *left -= (r.w * r.h) as i64 * lists.len() as i64;
             }
-            self.stats.redrawn_px += n as u64;
-            ok &= gpu.upload(id, (r.x, r.y), r.w, r.h, &black);
+            for (k, (list, pid)) in lists.iter().enumerate() {
+                let Some(pid) = *pid else { continue };
+                if k == 1 && !fresh && !reach.iter().any(|c| !c.intersect(&r).is_empty()) && tiles_empty(&self.wins[i].scene.ctiles, r, cols) {
+                    continue;
+                }
+                let px = self.draw_part(i, list, r);
+                let tiles = if k == 0 { &mut self.wins[i].scene.tiles } else { &mut self.wins[i].scene.ctiles };
+                classify(&px, r, tiles, cols);
+                self.stats.redrawn_px += px.len() as u64;
+                ok &= gpu.upload(pid, (r.x, r.y), r.w, r.h, &px);
+            }
         }
         ok
+    }
+
+    /// Every content picture given back (a window's own picture could not be made): those windows' content is drawn into their own pictures again, and they
+    /// make no content picture until the GPU's pictures are lost. Whether there was any.
+    fn drop_content_pictures(&mut self, gpu: &mut dyn SceneGpu) -> bool {
+        let mut any = false;
+        for w in &mut self.wins {
+            w.scene.no_content = true;
+            if let Some((id, _, _)) = w.scene.content.take() {
+                gpu.free(id);
+                self.scene_ids[id as usize] = false;
+                w.scene.ctiles.clear();
+                w.scene.old = None;
+                // (drawn whole again, as faded as it is now)
+                w.off_fade = w.text_fade;
+                any = true;
+            }
+        }
+        if any {
+            self.dirty = true;
+        }
+        any
+    }
+
+    /// `list` (window `i`'s, or a part of it) drawn into `r` of its picture: premultiplied pixels, from drawing it over black and over white (the two together give
+    /// each pixel's colour and how much of what is under it shows through).
+    fn draw_part(&self, i: usize, list: &metallium_draw::CommandList, r: Rect) -> Vec<u32> {
+        let n = (r.w * r.h) as usize;
+        let mut black = alloc::vec![0u32; n];
+        let mut white = alloc::vec![0x00FF_FFFFu32; n];
+        for buf in [&mut black, &mut white] {
+            let mut canvas = Canvas::new(buf, r.w, r.h, r.w);
+            canvas.set_clip(Rect::new(0, 0, r.w, r.h));
+            render_at(list, &self.wins[i].pics, &mut canvas, -r.x, -r.y);
+        }
+        for (b, wh) in black.iter_mut().zip(white.iter()) {
+            *b = premultiplied(*b, *wh);
+        }
+        black
+    }
+
+    /// Whether window `w`'s content (text, symbols, images) has a picture of its own that the GPU fades (an app's windows: their content fades in recents' cards), so
+    /// that a fade draws nothing again. (Not the home screen's: its full-screen windows' second pictures do not fit in the GPU's picture memory.)
+    pub(crate) fn fades_on_gpu(&self, w: &Win) -> bool {
+        w.kind == Kind::App || (w.kind == Kind::Popup && w.parent.is_some() && w.layer_rect.is_some())
     }
 
     /// The entries that draw a soft shadow `sh` round pane `r` (corner radius `radius` at the window's own size, the window scaled by `k` thousandths): one picture of the shadow
@@ -373,9 +518,14 @@ impl<P: Pages> WindowService<P> {
                     gpu.free(id);
                     self.scene_ids[id as usize] = false;
                 }
-                let Some(id) = self.scene_ids.iter().position(|u| !u) else { return false };
                 let (t, c, b, px) = shadow_picture(radius as i32, sh);
-                if !gpu.make(id as u8, t, t) || !gpu.upload(id as u8, (0, 0), t, t, &px) {
+                // (no id or no room: the content pictures give theirs back first, as for a window's own picture)
+                let mut made = self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, t, t));
+                if made.is_none() && self.drop_content_pictures(gpu) {
+                    made = self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, t, t));
+                }
+                let Some(id) = made else { return false };
+                if !gpu.upload(id as u8, (0, 0), t, t, &px) {
                     return false;
                 }
                 self.scene_ids[id] = true;

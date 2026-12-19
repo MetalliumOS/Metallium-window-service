@@ -43,6 +43,12 @@ fn place(v: u32) -> (i32, i32) {
     ((v & 0xFFFF) as u16 as i16 as i32, (v >> 16) as u16 as i16 as i32)
 }
 
+/// A premultiplied pixel `keep` (of 255) as strong: every channel, alpha too, scaled.
+fn scale_px(p: u32, keep: u32) -> u32 {
+    let c = |s: u32| ((p >> s & 0xFF) * keep / 255) << s;
+    c(0) | c(8) | c(16) | c(24)
+}
+
 fn size(v: u32) -> (i32, i32) {
     ((v & 0xFFFF) as i32, (v >> 16) as i32)
 }
@@ -103,7 +109,9 @@ impl SceneGpu for SoftFrame<'_> {
         if w <= 0 || h <= 0 {
             return false;
         }
-        *slot = Some((w, h, alloc::vec![0; (w * h) as usize]));
+        // (a new picture's contents are undefined on the GPU; in the tests it is opaque magenta, so that a part left undrawn shows)
+        let junk = if cfg!(test) { 0xFFFF_00FF } else { 0 };
+        *slot = Some((w, h, alloc::vec![junk; (w * h) as usize]));
         true
     }
 
@@ -150,6 +158,13 @@ impl SceneGpu for SoftFrame<'_> {
                     let (sx, sy) = size(e[2]);
                     let (x, y) = place(e[3]);
                     let (w, h) = size(e[4]);
+                    // (a faded picture: its pixels scaled by what is left of it, as the GPU does)
+                    let keep = 255 - (e[0] >> 24);
+                    let faded: Option<Vec<u32>> = (keep < 255).then(|| p.iter().map(|&q| scale_px(q, keep)).collect());
+                    let p = faded.as_ref().unwrap_or(p);
+                    if keep == 0 {
+                        continue;
+                    }
                     if e[0] & 0xFF == 1 && (e[0] >> 16) & 1 == 1 {
                         let (dw, dh) = size(e[5]);
                         self.scaled(p, *pw, *ph, (sx, sy, w, h), (x, y, dw, dh), (e[0] >> 8) & 1 == 1);

@@ -140,24 +140,30 @@ pub struct Frame {
     /// Parts that scroll are drawn apart, each as a layer the window service moves ([`scrolled`](Self::scrolled)), and what they are.
     layered: bool,
     subs: Vec<Scrolled>,
+    /// Parts that scroll drawn so far in this frame.
+    parts_seen: u32,
     /// While a part that scrolls is drawn: what of the frame is drawn ([`visible`](Self::visible)).
     visible: Option<Rect>,
 }
 
-/// A part that scrolls, drawn apart from the frame (see [`Frame::scrolled`]): `list` is drawn in the window's coordinates as if it were scrolled `band0` (the content
-/// from `band0` down, `band` high, starting at `at.y`); it shows at `at`, moved up by how far it is scrolled past `band0` (`shift`, negative: up).
+/// A piece of a part that scrolls, drawn apart from the frame (see [`Frame::scrolled`]): `list` is the content from `piece * PIECE` down, `PIECE` rows, drawn with that
+/// row at the picture's top (x as in the window); the picture's top is at `top` in the window's coordinates, and only what is inside `at` (the part) shows.
+/// `key` tells the pieces apart from frame to frame: the same key is the same rows of the same part, so a piece whose list did not change is not sent again.
 #[derive(Clone, Debug)]
 pub struct Scrolled {
     pub at: Rect,
-    pub shift: i32,
-    pub band: i32,
+    pub top: i32,
+    pub key: u32,
     pub list: CommandList,
 }
+
+/// How many rows of a part's content one piece holds (a picture the window service keeps: a piece coming into view is the only drawing scrolling costs).
+pub const PIECE: i32 = 512;
 
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), visible: None }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None }
     }
 
     /// The same frame, its parts that scroll drawn apart ([`into_parts`](Self::into_parts)) for the window to show as layers that move without being drawn again
@@ -178,30 +184,31 @@ impl Frame {
         self.now
     }
 
-    /// A scrolling part at `r`, its content `content_h` high: `draw` draws the content with its top at the `y` it is given, clipped to `r`; the bar shows at the right
-    /// while it moves. Draw only what is inside [`visible`](Self::visible) (the rest is cut off anyway), and keep where things are in the content's own coordinates
+    /// A scrolling part at `r`, its content `content_h` high: `draw` draws the content with its top at the `y` it is given, clipped to `r` (no scroll bar is drawn).
+    /// Draw only what is inside [`visible`](Self::visible) (the rest is cut off anyway), and keep where things are in the content's own coordinates
     /// (what `Scroll::pointer` gives back): where the content is on the screen is not the `y` given.
     ///
-    /// In a [`layered`](Self::layered) frame (an app's, from `os::app`) the content is drawn apart, a band of it up to about twice the screen high, as if scrolled to
-    /// where that band starts; the window service keeps its picture and only moves it while it scrolls, so scrolling costs no drawing until the band runs out.
-    pub fn scrolled(&mut self, r: Rect, s: &mut Scroll, content_h: i32, draw: impl FnOnce(&mut Frame, i32)) {
+    /// In a [`layered`](Self::layered) frame (an app's, from `os::app`) the content is drawn apart, in pieces of [`PIECE`] rows: those that show and those within
+    /// two pieces of them. The window service keeps each piece's picture and only moves it while the content scrolls, so scrolling costs drawing only for a
+    /// piece that comes near (`draw` is called once for each piece).
+    pub fn scrolled(&mut self, r: Rect, s: &mut Scroll, content_h: i32, mut draw: impl FnMut(&mut Frame, i32)) {
         s.set_bounds(r.h, content_h);
         s.update(self.now);
         if self.layered {
-            // (the band: as much of the content as a picture may hold (twice the screen, and no more than the GPU takes, from the window's top), started so that what
-            // shows is in it, with room either way)
-            let band = ((2 * self.size.1).min(metallium_window_proto::MAX_PICTURE) - r.y).min(content_h.max(r.h)).max(r.h);
             let off = s.offset();
-            let most = (content_h - band).max(0);
-            if off < s.band0 || off + r.h > s.band0 + band || s.band0 > most {
-                s.band0 = (off - (band - r.h) / 2).clamp(0, most);
+            let last = (content_h.max(r.h) - 1) / PIECE;
+            let first = ((off / PIECE) - 2).max(0);
+            let end = (((off + r.h - 1) / PIECE) + 2).min(last);
+            // (the part's number in this frame, for the keys)
+            let part = self.parts_seen;
+            self.parts_seen += 1;
+            for k in first..=end {
+                let mut sub = Frame::new((self.size.0 as u32, self.size.1 as u32), (self.insets.0 as u32, self.insets.1 as u32), self.theme).at(self.now);
+                sub.visible = Some(Rect::new(r.x, 0, r.w, PIECE));
+                draw(&mut sub, -k * PIECE);
+                self.input |= sub.input;
+                self.subs.push(Scrolled { at: r, top: r.y + k * PIECE - off, key: part << 16 | k as u32, list: sub.list });
             }
-            let b0 = s.band0;
-            let mut sub = Frame::new((self.size.0 as u32, self.size.1 as u32), (self.insets.0 as u32, self.insets.1 as u32), self.theme).at(self.now);
-            sub.visible = Some(Rect::new(r.x, r.y, r.w, band));
-            draw(&mut sub, r.y - b0);
-            self.input |= sub.input;
-            self.subs.push(Scrolled { at: r, shift: b0 - off, band, list: sub.list });
             let _ = self.list.push_clip(r);
         } else {
             let _ = self.list.push_clip(r);
@@ -209,11 +216,7 @@ impl Frame {
             draw(self, r.y - s.offset());
             self.visible = was;
         }
-        let a = s.bar_alpha(self.now);
-        if a > 0 {
-            let b = s.bar(r);
-            let _ = self.list.fill_round(b, 3, self.theme.ink, a * Ink::Dim.alpha(&self.theme) / 255);
-        }
+        // (no scroll bar: apps show none)
         let _ = self.list.pop_clip();
     }
 
@@ -780,7 +783,7 @@ mod tests {
         let g = t.glass(0);
         assert_eq!((g.blur, g.tint, g.tint_alpha, g.edge, g.radius), (28, 0x0B1020, 70, 1, 0));
         assert_eq!(t.glass(999).radius, 255);
-        assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (0x3B4660, 0x2EC4B6, 0x2E3850));
+        assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (0x3B4660, 0x52307C, 0x2E3850));
         assert_eq!(mix(0x000000, 0xFFFFFF, 255), 0xFFFFFF);
         assert_eq!(mix(0x3B4660, 0xFFFFFF, 0), 0x3B4660);
         assert!(Ink::Primary.alpha(&t) > Ink::Secondary.alpha(&t) && Ink::Secondary.alpha(&t) > Ink::Dim.alpha(&t) && Ink::Dim.alpha(&t) > Ink::Disabled.alpha(&t));

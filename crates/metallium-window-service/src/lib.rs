@@ -133,6 +133,9 @@ struct Win {
     scale: Option<Rect>,
     /// How far its content (text, symbols, images) is faded in its picture (recents' cards: `op::SHOW_APP`), 0 not at all.
     text_fade: u8,
+    /// How faded the content is in the part of a layer's picture that does not show (a part that scrolls: the fade draws only what shows; the rest is drawn
+    /// again only if it comes into view, or the picture changes, while the fade is not this one).
+    off_fade: u8,
     /// A gesture window that shows over the home screen too (`op::GESTURE_HOME`).
     on_home: bool,
     /// Its picture on the GPU, for the scene path.
@@ -211,10 +214,25 @@ fn is_content(c: &metallium_draw::Cmd) -> bool {
 /// `list` with its content (see [`is_content`]) `keep` (of 255) as strong as it was, everything else as it is. An image copied as it is (`Blit`, which has no
 /// strength) is drawn as the same image scaled to its own size, which does.
 fn fade_content(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Images, keep: u32) -> metallium_draw::CommandList {
+    part_of(list, images, keep, true, true)
+}
+
+/// What of `list` a window's two pictures each hold, when its content has a picture of its own (see `scene::ScenePic::content`): `content` false, all but the
+/// content; `base` false, only the content (the clips kept in both).
+fn split_part(list: &metallium_draw::CommandList, content: bool) -> metallium_draw::CommandList {
+    // (nothing faded: the images are not looked at)
+    part_of(list, &metallium_draw::NoImages, 255, !content, content)
+}
+
+/// `list`'s commands, the content `keep` (of 255) as strong as it was: only those that are content (`content`), the others (`base`), or both.
+fn part_of(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Images, keep: u32, base: bool, content: bool) -> metallium_draw::CommandList {
     use metallium_draw::Cmd;
     let mut l = metallium_draw::CommandList::with_limit(usize::MAX, usize::MAX);
     let k = |a: u32| a * keep / 255;
     for &c in list.commands() {
+        if !matches!(c, Cmd::PushClip(_) | Cmd::PopClip) && !(if is_content(&c) { content } else { base }) {
+            continue;
+        }
         let _ = match c {
             Cmd::PushClip(r) => l.push_clip(r),
             Cmd::PopClip => l.pop_clip(),
@@ -734,7 +752,13 @@ impl<P: Pages> WindowService<P> {
                 self.wins[wi].layer_slide = arg >> 16 & 1 != 0;
                 let (x, y) = split_pos(w[1]);
                 let (lw, lh) = split_size(w[2]);
-                self.wins[wi].layer_rect = if lw > 0 && lh > 0 { Some(rect_of(x, y, lw as i32, lh as i32)) } else { None };
+                let lr = if lw > 0 && lh > 0 { Some(rect_of(x, y, lw as i32, lh as i32)) } else { None };
+                // (what shows of the picture moves: if its hidden part was left at another fade, all of it again)
+                if lr != self.wins[wi].layer_rect && self.wins[wi].text_fade != self.wins[wi].off_fade {
+                    self.wins[wi].off_fade = self.wins[wi].text_fade;
+                    self.scene_old(wi, None);
+                }
+                self.wins[wi].layer_rect = lr;
                 self.dirty = true;
                 [0, 0, 0]
             }
@@ -854,6 +878,7 @@ impl<P: Pages> WindowService<P> {
             page_shift: None,
             scale: None,
             text_fade: 0,
+            off_fade: 0,
             on_home: false,
             stamp: self.stamp,
             told: None,
@@ -890,6 +915,11 @@ impl<P: Pages> WindowService<P> {
                 self.dirty = true;
                 win.scene.old = None
             }
+        }
+        // (a picture whose hidden part was left at another fade: all of it again, as faded as it is now)
+        if win.text_fade != win.off_fade {
+            win.off_fade = win.text_fade;
+            win.scene.old = None;
         }
         win.frame = Some(new);
         win.frame_wanted |= frame;
@@ -990,10 +1020,35 @@ impl<P: Pages> WindowService<P> {
                 continue;
             }
             self.wins[i].text_fade = want;
+            // (its content in a picture of its own: the GPU fades it, nothing is drawn again)
+            if self.wins[i].scene.content.is_some() {
+                self.wins[i].off_fade = want;
+                self.dirty = true;
+                continue;
+            }
             let w = &self.wins[i];
             let Some(f) = &w.frame else { continue };
             let d = f.list.damage_per_command(&w.pics, &SoftMeasure);
-            let rects: Vec<Rect> = f.list.commands().iter().zip(d).filter(|(c, r)| is_content(c) && !r.is_empty()).map(|(_, r)| Rect::new(r.x, r.y, r.w, r.h)).collect();
+            // (a layer's picture: only the part that shows, in the picture's coordinates; what is hidden keeps the fade it was drawn at, `off_fade`)
+            let view = w.layer_rect.map(|lr| Rect::new(w.rect.x - lr.x, w.rect.y - lr.y, w.rect.w, w.rect.h));
+            let mut hidden = false;
+            let rects: Vec<Rect> = f
+                .list
+                .commands()
+                .iter()
+                .zip(d)
+                .filter(|(c, r)| is_content(c) && !r.is_empty())
+                .filter_map(|(_, r)| {
+                    let r = Rect::new(r.x, r.y, r.w, r.h);
+                    let Some(v) = view else { return Some(r) };
+                    let s = r.intersect(&v);
+                    hidden |= s != r;
+                    (!s.is_empty()).then_some(s)
+                })
+                .collect();
+            if !hidden {
+                self.wins[i].off_fade = want;
+            }
             if let Some(old) = self.wins[i].scene.old.as_mut() {
                 old.extend(rects);
             }
@@ -1043,7 +1098,7 @@ impl<P: Pages> WindowService<P> {
         }
         if let Some(i) = self.wins.iter().position(|w| w.id == id) {
             let w = self.wins.remove(i);
-            if let Some((id, _, _)) = w.scene.pic {
+            for (id, _, _) in [w.scene.pic, w.scene.content].into_iter().flatten() {
                 self.scene_frees.push(id);
                 self.scene_ids[id as usize] = false;
             }

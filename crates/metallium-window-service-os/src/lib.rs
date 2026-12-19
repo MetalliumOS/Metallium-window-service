@@ -226,22 +226,12 @@ struct GpuScene<'a> {
     buffer: u64,
     screen: (i32, i32),
     sent_px: u64,
+    /// Time spent handing pictures to the display driver (ns).
+    upload_ns: u64,
 }
 
-impl SceneGpu for GpuScene<'_> {
-    fn make(&mut self, id: u8, w: i32, h: i32) -> bool {
-        let w0 = GPU_PICTURE | self.buffer << BUFFER_SHIFT | (id as u64) << 24;
-        let ok = matches!(call(self.gpu, [w0, w as u64 | (h as u64) << 16, 0]), (0, r) if r[0] == 0);
-        if !ok {
-            metallium_driver_rt::println!("[window-service] the display driver did not make picture {id} ({w}x{h})");
-        }
-        ok
-    }
-    fn free(&mut self, id: u8) {
-        let w0 = GPU_PICTURE | self.buffer << BUFFER_SHIFT | 1 << 16 | (id as u64) << 24;
-        let _ = call(self.gpu, [w0, 0, 0]);
-    }
-    fn upload(&mut self, id: u8, at: (i32, i32), w: i32, h: i32, px: &[u32]) -> bool {
+impl GpuScene<'_> {
+    fn upload_rows(&mut self, id: u8, at: (i32, i32), w: i32, h: i32, px: &[u32]) -> bool {
         let (sw, sh) = self.screen;
         // (in pieces that fit the buffer: a picture is at most the screen's width)
         let mut y0 = 0;
@@ -264,6 +254,27 @@ impl SceneGpu for GpuScene<'_> {
             y0 += rows;
         }
         true
+    }
+}
+
+impl SceneGpu for GpuScene<'_> {
+    fn make(&mut self, id: u8, w: i32, h: i32) -> bool {
+        let w0 = GPU_PICTURE | self.buffer << BUFFER_SHIFT | (id as u64) << 24;
+        let ok = matches!(call(self.gpu, [w0, w as u64 | (h as u64) << 16, 0]), (0, r) if r[0] == 0);
+        if !ok {
+            metallium_driver_rt::println!("[window-service] the display driver did not make picture {id} ({w}x{h})");
+        }
+        ok
+    }
+    fn free(&mut self, id: u8) {
+        let w0 = GPU_PICTURE | self.buffer << BUFFER_SHIFT | 1 << 16 | (id as u64) << 24;
+        let _ = call(self.gpu, [w0, 0, 0]);
+    }
+    fn upload(&mut self, id: u8, at: (i32, i32), w: i32, h: i32, px: &[u32]) -> bool {
+        let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+        let ok = self.upload_rows(id, at, w, h, px);
+        self.upload_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0);
+        ok
     }
     fn scene(&mut self, entries: &[[u32; 8]], rects: &[[u32; 2]]) -> bool {
         let (sw, sh) = self.screen;
@@ -325,6 +336,9 @@ pub struct Os {
     verify_after: u64,
     /// Time spent drawing scenes (ns) since the last report: the pictures brought up to date and the scene drawn (and, by the CPU, copied to the screen).
     copy_ns: u64,
+    /// Of `copy_ns`, handing pictures to the display driver; and the slowest frame's drawing (ns).
+    upload_ns: u64,
+    slowest_ns: u64,
     /// Screenshots (a debugging aid): the buffer on the screen, and whether the volume keys are down.
     front: usize,
     vol: u8,
@@ -411,7 +425,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -880,10 +894,12 @@ impl Os {
             if s.frames > 0 {
                 let ms = |ns: u64| ns / 1_000_000;
                 metallium_driver_rt::println!(
-                    "[window-service] {} frames by the {}: drawing {} ms ({} kpx of pictures drawn again, {} kpx sent), presenting {} ms",
+                    "[window-service] {} frames by the {}: drawing {} ms (slowest {} ms; {} ms handing pictures over; {} kpx of pictures drawn again, {} kpx sent), presenting {} ms",
                     s.frames,
                     if self.soft.is_some() { "CPU" } else { "GPU" },
                     ms(self.copy_ns),
+                    ms(self.slowest_ns),
+                    ms(self.upload_ns),
                     s.redrawn_px / 1000,
                     self.scene_px / 1000,
                     ms(self.present_ns)
@@ -891,6 +907,8 @@ impl Os {
             }
             self.present_ns = 0;
             self.copy_ns = 0;
+            self.upload_ns = 0;
+            self.slowest_ns = 0;
             self.scene_px = 0;
         }
         busy
@@ -1008,9 +1026,10 @@ impl Os {
                 None => {
                     // (the GPU draws the scene straight into the buffer being drawn)
                     let buffer = if f.draw == 1 { GPU_BACK_ID } else { 0 };
-                    let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer, screen: (w, h), sent_px: 0 };
+                    let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer, screen: (w, h), sent_px: 0, upload_ns: 0 };
                     let ok = self.service.compose_scene(&mut g);
                     self.scene_px += g.sent_px;
+                    self.upload_ns += g.upload_ns;
                     ok
                 }
                 Some(soft) => {
@@ -1020,7 +1039,9 @@ impl Os {
                     ok
                 }
             };
-            self.copy_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
+            let took = svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(c0);
+            self.copy_ns += took;
+            self.slowest_ns = self.slowest_ns.max(took);
             if !ok {
                 if self.soft.is_some() {
                     metallium_driver_rt::println!("[window-service] the CPU could not draw a scene");
