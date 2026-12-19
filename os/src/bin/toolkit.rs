@@ -1,0 +1,373 @@
+#![no_std]
+#![no_main]
+// Toolkit: every part of the system's UI toolkit (`metallium_window::ui`) on one page that scrolls, each drawn by the toolkit itself and working as it does in an app: the
+// text field (the keyboard comes up), buttons (pressed while the finger is on them), the menu (from a button, and a long press on the card), a card, the tones, the ink
+// strengths, the typefaces, the glyph shapes and the look's own values. What a developer sees here is what their app gets.
+extern crate alloc;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use metallium_draw::{FaceId, Rect};
+use metallium_programs::app::*;
+use metallium_programs::*;
+use metallium_window::os::app::{self, AppWindow, View};
+use metallium_window::proto::Phase;
+use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Tone, Touch};
+
+/// What can be touched on the page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    Field,
+    /// A button of the Buttons section: 0 Control, 1 Accent, 2 Card, 3 the large one.
+    Button(u8),
+    /// The button that opens a menu.
+    MenuButton,
+    /// The card (a long press: its menu).
+    Card,
+}
+
+const BUTTONS: [(&str, Tone); 4] = [("Control", Tone::Control), ("Accent", Tone::Accent), ("Card", Tone::Card), ("Large button", Tone::Accent)];
+
+/// The menus' tags.
+const MENU_BUTTON: u32 = 1;
+const MENU_CARD: u32 = 2;
+
+struct ToolkitView {
+    /// The window (given once it is open: the menu button opens a menu through it).
+    win: Rc<RefCell<Option<AppWindow>>>,
+    field: TextField,
+    /// What happened last (a button tapped, an item chosen, text sent), shown under the section it came from.
+    said: [String; 3],
+    /// What a finger is on now (lit while it stays there).
+    pressed: Option<Target>,
+    /// Where each thing was drawn last, in the content's own coordinates (as `Scroll` gives taps).
+    hits: Vec<(Rect, Target)>,
+    /// The scrolling page: where it is and how far it is scrolled.
+    page: Rect,
+    scroll: Scroll,
+    /// How high the page's content is (from the last drawing).
+    end: i32,
+}
+
+impl ToolkitView {
+    /// What is at (x, y) of the content (as `Scroll` gives touches: from the page's left edge and the content's top).
+    fn hit(&self, x: i32, y: i32) -> Option<Target> {
+        self.hits.iter().find(|(r, _)| r.contains(x + self.page.x, y)).map(|&(_, t)| t)
+    }
+
+    /// A place of the page (x the window's, y the content's) on the screen (the window's coordinates).
+    fn on_screen(&self, r: Rect) -> Rect {
+        Rect::new(r.x, r.y + self.page.y - self.scroll.offset(), r.w, r.h)
+    }
+
+    fn field_at(&self) -> Rect {
+        self.hits.iter().find(|(_, t)| *t == Target::Field).map_or(Rect::default(), |&(r, _)| self.on_screen(r))
+    }
+}
+
+/// How high a line of `face` is.
+fn line_h(face: FaceId) -> i32 {
+    ui::measure(face, "Ag").1
+}
+
+/// A section's heading at `y` (content coordinates, `top` the content's top on the screen); returns where the section's body starts.
+fn heading(f: &mut Frame, x: i32, top: i32, y: i32, s: &str, m: i32) -> i32 {
+    f.text(x, top + y, FaceId::Title, Ink::Dim, s);
+    y + line_h(FaceId::Title) + m / 2
+}
+
+/// A line about what happened (dim), if anything did; returns where the next thing goes.
+fn said(f: &mut Frame, x: i32, top: i32, y: i32, s: &str) -> i32 {
+    if s.is_empty() {
+        return y;
+    }
+    f.text(x, top + y + 12, FaceId::Body, Ink::Secondary, s);
+    y + 12 + line_h(FaceId::Body)
+}
+
+/// The glyph shapes a typeface lacks, as the calculator draws them: −, +, ×, ÷ in a box `s` wide at (x, y).
+fn glyph(f: &mut Frame, which: usize, x: i32, y: i32, s: i32) {
+    let (ink, a) = (f.theme().ink, Ink::Primary.alpha(f.theme()));
+    let (cx, cy, len, t) = (x + s / 2, y + s / 2, s * 5 / 10, (s / 14).max(4));
+    let l = f.list();
+    match which {
+        0 => ui::glyph_bar(l, Rect::new(cx - len / 2, cy - t / 2, len, t), ink, a),
+        1 => {
+            ui::glyph_bar(l, Rect::new(cx - len / 2, cy - t / 2, len, t), ink, a);
+            ui::glyph_bar(l, Rect::new(cx - t / 2, cy - len / 2, t, len), ink, a);
+        }
+        2 => {
+            // (two bars crossing at 45 degrees: polygons)
+            let (d, e) = (len * 707 / 2000, t * 707 / 2000);
+            ui::polygon(l, &[(cx - d - e, cy - d + e), (cx - d + e, cy - d - e), (cx + d + e, cy + d - e), (cx + d - e, cy + d + e)], ink, a);
+            ui::polygon(l, &[(cx + d - e, cy - d - e), (cx + d + e, cy - d + e), (cx - d + e, cy + d + e), (cx - d - e, cy + d - e)], ink, a);
+        }
+        _ => {
+            ui::glyph_bar(l, Rect::new(cx - len / 2, cy - t / 2, len, t), ink, a);
+            ui::glyph_dot(l, cx, cy - len / 3, t * 2 / 3 + 1, ink, a);
+            ui::glyph_dot(l, cx, cy + len / 3, t * 2 / 3 + 1, ink, a);
+        }
+    }
+}
+
+impl View for ToolkitView {
+    fn draw(&mut self, f: &mut Frame) {
+        let c = f.content();
+        let top = f.title("Toolkit");
+        let m = f.margin();
+        // the page, down to the bottom of the safe part (above the keyboard while it shows)
+        let safe = f.safe();
+        self.page = Rect::new(c.x, top, c.w, (safe.y + safe.h - top).max(0));
+        let page = self.page;
+        let (w, gap) = (page.w, m / 2);
+        let pressed = self.pressed;
+        let field = self.field.clone();
+        let said_now = self.said.clone();
+        let mut hits = Vec::new();
+        let mut scroll = self.scroll;
+        // (the page's height is the last drawing's: it is drawn the same way each time)
+        let mut end = 0;
+        f.scrolled(page, &mut scroll, self.end.max(1), |f, top| {
+            let x = page.x;
+            let th = *f.theme();
+            let mut y = 0;
+            // (the page's places are kept in the content's coordinates, with x the window's: drawn at `top` down)
+            let at = |r: Rect| Rect::new(r.x, top + r.y, r.w, r.h);
+
+            // Text field
+            y = heading(f, x, top, y, "Text field", m);
+            let r = Rect::new(x, y, w, 130);
+            f.text_field(at(r), &field, "Type here: the keyboard comes up");
+            hits.push((r, Target::Field));
+            y = said(f, x, top, y + r.h, &said_now[0]) + m * 2;
+
+            // Buttons
+            y = heading(f, x, top, y, "Buttons", m);
+            let bw = (w - 2 * gap) / 3;
+            for (i, (name, tone)) in BUTTONS.iter().take(3).enumerate() {
+                let r = Rect::new(x + i as i32 * (bw + gap), y, bw, 110);
+                f.button(at(r), *tone, name, pressed == Some(Target::Button(i as u8)));
+                hits.push((r, Target::Button(i as u8)));
+            }
+            y += 110 + gap;
+            let r = Rect::new(x, y, w, 140);
+            f.button(at(r), BUTTONS[3].1, BUTTONS[3].0, pressed == Some(Target::Button(3)));
+            hits.push((r, Target::Button(3)));
+            y += r.h;
+            f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "A button 120 px or taller labels itself in Large, a smaller one in Title");
+            y += 12 + line_h(FaceId::Caption);
+            y = said(f, x, top, y, &said_now[1]) + m * 2;
+
+            // Menu
+            y = heading(f, x, top, y, "Menu", m);
+            let r = Rect::new(x, y, w, 110);
+            f.button(at(r), Tone::Control, "Open a menu", pressed == Some(Target::MenuButton));
+            hits.push((r, Target::MenuButton));
+            y += r.h;
+            f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "Or hold a finger on the card below");
+            y += 12 + line_h(FaceId::Caption);
+            y = said(f, x, top, y, &said_now[2]) + m * 2;
+
+            // Card
+            y = heading(f, x, top, y, "Card", m);
+            let r = Rect::new(x, y, w, 220);
+            f.card(at(r));
+            hits.push((r, Target::Card));
+            let p = 32;
+            f.text(x + p, top + y + p, FaceId::Title, Ink::Primary, "A card");
+            f.text(x + p, top + y + p + line_h(FaceId::Title) + 14, FaceId::Body, Ink::Secondary, "Groups things together, as a notification does");
+            f.text(x + p, top + y + r.h - p - line_h(FaceId::Caption), FaceId::Caption, Ink::Dim, "Hold a finger here: its menu");
+            y += r.h + m * 2;
+
+            // Tones
+            y = heading(f, x, top, y, "Tones", m);
+            for (row, press) in [false, true].iter().enumerate() {
+                for (i, (name, tone)) in [("Control", Tone::Control), ("Accent", Tone::Accent), ("Card", Tone::Card)].iter().enumerate() {
+                    let r = Rect::new(x + i as i32 * (bw + gap), y, bw, 120);
+                    f.tile(at(r), *tone, *press);
+                    let label = if *press { format!("{name}, pressed") } else { String::from(*name) };
+                    let (lw, _) = ui::measure(FaceId::Caption, &label);
+                    f.text(r.x + (r.w - lw) / 2, top + y + r.h + 10, FaceId::Caption, Ink::Secondary, &label);
+                }
+                y += 120 + 10 + line_h(FaceId::Caption) + if row == 0 { gap } else { 0 };
+            }
+            y += m * 2;
+
+            // Ink
+            y = heading(f, x, top, y, "Ink", m);
+            for (name, ink) in [("Primary", Ink::Primary), ("Secondary", Ink::Secondary), ("Dim", Ink::Dim), ("Disabled", Ink::Disabled)] {
+                f.text(x, top + y, FaceId::Large, ink, name);
+                let note = match ink {
+                    Ink::Primary => "titles, values",
+                    Ink::Secondary => "text under a title",
+                    Ink::Dim => "hints, labels",
+                    Ink::Disabled => "what cannot be used now",
+                };
+                f.text_right(x + w, top + y + (line_h(FaceId::Large) - line_h(FaceId::Caption)) / 2, FaceId::Caption, Ink::Dim, &format!("{note}, {}", ink.alpha(&th)));
+                y += line_h(FaceId::Large) + 18;
+            }
+            y += m * 2;
+
+            // Typefaces
+            y = heading(f, x, top, y, "Typefaces", m);
+            for (name, face) in [("Display", FaceId::Display), ("Large", FaceId::Large), ("Title", FaceId::Title), ("Body", FaceId::Body), ("Caption", FaceId::Caption), ("Mono", FaceId::Mono)] {
+                f.text(x, top + y, face, Ink::Primary, name);
+                let hint = match face {
+                    FaceId::Display => "a screen's title",
+                    FaceId::Large => "text fields, big values",
+                    FaceId::Title => "headings, buttons",
+                    FaceId::Body => "running text",
+                    FaceId::Caption => "small print",
+                    _ => "the terminal",
+                };
+                f.text_right(x + w, top + y + (line_h(face) - line_h(FaceId::Caption)) / 2, FaceId::Caption, Ink::Dim, hint);
+                y += line_h(face) + 18;
+            }
+            y += m * 2;
+
+            // Glyphs
+            y = heading(f, x, top, y, "Glyph shapes", m);
+            let gw = (w - 3 * gap) / 4;
+            for i in 0..4 {
+                let r = Rect::new(x + i as i32 * (gw + gap), y, gw, gw);
+                f.tile(at(r), Tone::Card, false);
+                glyph(f, i, r.x, top + r.y, gw);
+            }
+            y += gw;
+            f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "Bars, dots and polygons: faded with text in a recents card");
+            y += 12 + line_h(FaceId::Caption) + m * 2;
+
+            // The look
+            y = heading(f, x, top, y, "The look", m);
+            for (name, color) in [("Ink", th.ink), ("Accent", th.accent), ("Control", th.control), ("Card", th.card), ("Glass tint", th.tint)] {
+                let s = line_h(FaceId::Title) + 16;
+                let _ = f.list().fill_round(Rect::new(x, top + y, s, s), s / 4, color, 255);
+                f.text(x + s + 24, top + y + 8, FaceId::Title, Ink::Primary, name);
+                f.text_right(x + w, top + y + 8, FaceId::Title, Ink::Secondary, &format!("#{:06X}", color & 0xFF_FFFF));
+                y += s + 16;
+            }
+            for (name, v) in [("Glass blur", th.blur as u32), ("Glass tint strength", th.tint_alpha as u32), ("Pressed highlight", th.pressed as u32), ("Card corners", th.card_radius as u32)] {
+                f.text(x, top + y, FaceId::Body, Ink::Secondary, name);
+                f.text_right(x + w, top + y, FaceId::Body, Ink::Secondary, &format!("{v}"));
+                y += line_h(FaceId::Body) + 14;
+            }
+            y += m;
+            f.text(x, top + y, FaceId::Caption, Ink::Dim, "This page is a ui::Scroll: flick it");
+            y += line_h(FaceId::Caption) + m;
+            end = y;
+        });
+        self.scroll = scroll;
+        self.hits = hits;
+        // (the first drawing, or the page's height changed (a line about what happened came): drawn again at once with the right height)
+        if self.end != end {
+            self.end = end;
+            if let Some(w) = self.win.borrow().as_ref() {
+                w.invalidate();
+            }
+        }
+    }
+
+    fn animating(&self, now: u64) -> bool {
+        self.scroll.moving(now)
+    }
+
+    fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
+        match self.scroll.pointer(self.page, id, phase, x, y, ticks()) {
+            Touch::Down(cx, cy) => {
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton));
+                self.pressed.is_some()
+            }
+            Touch::Scrolling => {
+                self.pressed = None;
+                true
+            }
+            Touch::Tap(cx, cy) => {
+                self.pressed = None;
+                let what = self.hit(cx, cy);
+                // (a tap on the field starts typing there; anywhere else it stops)
+                let fr = self.field_at();
+                self.field.tap(fr, x, y);
+                match what {
+                    Some(Target::Button(i)) => self.said[1] = format!("Tapped: {}", BUTTONS[i as usize].0),
+                    Some(Target::MenuButton) => {
+                        let r = self.hits.iter().find(|(_, t)| *t == Target::MenuButton).map(|&(r, _)| self.on_screen(r)).unwrap_or_default();
+                        if let Some(w) = self.win.borrow().as_ref() {
+                            w.show_menu((r.x + r.w / 2, r.y + r.h / 2), Menu::new(MENU_BUTTON).item("First item").item("Second item").item_if("Not now (disabled)", false));
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Touch::None => {
+                if matches!(phase, Phase::Up | Phase::Cancel) && self.pressed.take().is_some() {
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    fn key(&mut self, code: u32, down: bool, mods: u32) -> bool {
+        match self.field.key(code, down, mods) {
+            Edit::Ignored => false,
+            Edit::Submit => {
+                let t = String::from(self.field.text().trim());
+                self.said[0] = if t.is_empty() { String::from("Enter with nothing typed") } else { format!("Enter: \"{t}\"") };
+                self.field.clear();
+                true
+            }
+            Edit::Changed | Edit::Done => true,
+        }
+    }
+
+    fn context_menu(&mut self, x: i32, y: i32) -> Option<Menu> {
+        if !self.page.contains(x, y) {
+            return None;
+        }
+        let (cx, cy) = (x - self.page.x, y - self.page.y + self.scroll.offset());
+        match self.hit(cx, cy) {
+            Some(Target::Card) => Some(Menu::new(MENU_CARD).item("Pin").item("Share").item("Delete")),
+            _ => None,
+        }
+    }
+
+    fn menu_chosen(&mut self, tag: u32, item: usize) -> bool {
+        let names: &[&str] = if tag == MENU_CARD { &["Pin", "Share", "Delete"] } else { &["First item", "Second item", "Not now"] };
+        let from = if tag == MENU_CARD { "the card's menu" } else { "the menu" };
+        self.said[2] = format!("Chose \"{}\" from {from}", names.get(item).copied().unwrap_or("?"));
+        true
+    }
+}
+
+#[derive(Default)]
+struct Toolkit {
+    win: Option<AppWindow>,
+}
+
+impl UIAbility for Toolkit {
+    fn on_create(&mut self, ctx: &AppContext) {
+        println!("[toolkit] started");
+        let slot = Rc::new(RefCell::new(None));
+        let view = ToolkitView {
+            win: slot.clone(),
+            field: TextField::with_max(80),
+            said: [String::new(), String::new(), String::new()],
+            pressed: None,
+            hits: Vec::new(),
+            page: Rect::default(),
+            scroll: Scroll::new(),
+            end: 0,
+        };
+        let w = app::open(ctx, "Toolkit", view);
+        *slot.borrow_mut() = Some(w.clone());
+        self.win = Some(w);
+    }
+    fn on_foreground(&mut self, _ctx: &AppContext) {
+        println!("[toolkit] in front");
+    }
+}
+
+metallium_app!(Toolkit);
