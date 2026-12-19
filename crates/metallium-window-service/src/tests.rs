@@ -427,10 +427,68 @@ fn the_lock_window_is_the_lock_screens_and_takes_all_input_while_it_has_a_size()
     assert_eq!(t.px(10, 10), 0x112233, "the lock window covers the overlay too");
     // the passphrase check is the machine's: the service alone refuses
     assert_eq!(t.req(3, op::LOCK_VERIFY, 0, 4, 0, 0)[0], E_INVAL);
-    // when it loses the role the window goes
+    // when it loses the role the window goes, but the session stays locked: the app is not reachable
     t.s.set_lockscreen(3, false);
     t.s.pointer(1, Phase::Down, 60, 60);
+    t.s.pointer(1, Phase::Up, 60, 60);
+    assert!(!t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })), "still locked");
+    // until a passphrase is accepted
+    t.s.unlock();
+    t.s.pointer(1, Phase::Down, 60, 60);
     assert!(t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })), "the app is reachable again");
+}
+
+#[test]
+fn a_lock_screen_that_stops_while_locked_does_not_unlock_the_session() {
+    let mut t = T::new();
+    t.client(1, false); // an app
+    t.client(2, true); // the shell
+    t.client(3, false); // the lock screen
+    t.s.set_lockscreen(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xFF0000));
+    assert_eq!(t.create(3, 0, Kind::Lock, 0, 0), 0);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0xFF0000);
+    assert!(!t.s.is_locked());
+    // it locks
+    assert_eq!(t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32))[0], 0);
+    assert!(t.s.is_locked());
+    // it may not put its window away by itself
+    assert_eq!(t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(0, 0))[0], E_PERM);
+    // it stops (a crash, an update): nothing of the app shows, and nothing reaches it
+    t.s.disconnect(3);
+    t.compose();
+    assert_ne!(t.px(10, 10), 0xFF0000, "the app is not on the screen");
+    t.events(1);
+    t.events(2);
+    t.s.pointer(1, Phase::Down, 50, 50);
+    t.s.pointer(1, Phase::Up, 50, 50);
+    t.s.key(30, true, 0);
+    t.s.close_focused();
+    let input = |e: &Event| matches!(e, Event::Pointer { .. } | Event::Key { .. } | Event::Close { .. });
+    assert!(!t.events(1).iter().any(input) && !t.events(2).iter().any(input), "no touch, key or back reaches anything");
+    // it comes back: its new lock window is told the session is locked (Configure bit 3)
+    t.client(4, false);
+    t.s.set_lockscreen(4, true);
+    assert_eq!(t.create(4, 0, Kind::Lock, 0, 0), 0);
+    t.compose();
+    let told = t.events(4).into_iter().any(|e| matches!(e, Event::Configure { window: 0, state, .. } if state & 8 != 0));
+    assert!(told, "the new lock screen is told to lock");
+    assert_eq!(t.req(4, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32))[0], 0);
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, 0, SW, SH), 0x112233).unwrap();
+    t.draw(4, 0, &l);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0x112233);
+    // the passphrase accepted: the lock goes and the app is back
+    t.s.unlock();
+    assert_eq!(t.req(4, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(0, 0))[0], 0);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0xFF0000);
+    t.events(4);
+    t.compose();
+    assert!(!t.events(4).into_iter().any(|e| matches!(e, Event::Configure { state, .. } if state & 8 != 0)), "not told to lock any more");
 }
 
 /// A machine that keeps a picture in each slot.

@@ -420,6 +420,7 @@ impl Os {
         if ok && verdict == OK {
             self.verify_fails = 0;
             self.verify_after = 0;
+            self.service.unlock();
             return [0, 0, 0];
         }
         self.verify_fails += 1;

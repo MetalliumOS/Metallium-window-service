@@ -1,5 +1,7 @@
 //! lockscreen: the lock screen (`role = lockscreen`). A window above everything that takes all input while it is shown: the time, a passphrase field and an on-screen keyboard, in glass over a blur of whatever is behind.
-//! It starts unlocked (the greeter has just asked for the passphrase) with the lock window empty; the power key, or the system UI's Lock tile, locks it. The passphrase is checked by the compositor against the session
+//! It starts unlocked (the greeter has just asked for the passphrase) with the lock window empty; the power key, or the system UI's Lock tile, locks it. The lock is the
+//! window service's, not this program's: started again while the session is locked (a crash, an update), it is told so and locks at once, and its window cannot be put
+//! away until the passphrase has been accepted. The passphrase is checked by the compositor against the session
 //! service (`LOCK_VERIFY`): this program never holds anything that could open the user's files, only what the user typed, and clears it as soon as it is sent.
 //! The keyboard is the system's (`metallium_window::keyboard`), drawn in this window rather than shown by SystemUI: the passphrase never passes through another program.
 #![no_std]
@@ -199,6 +201,12 @@ impl Lock {
     fn event(&mut self, e: Event) {
         match e {
             Event::Key { code, down: true, .. } if code == KEY_POWER && !self.locked => self.lock(),
+            // (the session is locked and this lock screen has just started: it was started again while locked, after a crash or an update. The window service
+            // kept the lock and shows nothing but the wallpaper until the lock is back)
+            Event::Configure { state, .. } if state & 8 != 0 && !self.locked => {
+                println!("[lockscreen] the session is locked: locking again");
+                self.lock();
+            }
             Event::Key { code, down: true, mods, .. } if self.locked => match code {
                 keymap::ENTER => self.submit(),
                 keymap::BACKSPACE => self.key(Key::Backspace),

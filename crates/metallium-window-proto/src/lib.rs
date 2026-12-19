@@ -413,7 +413,8 @@ pub enum Phase {
 /// What the compositor tells a client. Coordinates are in the window's own pixels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
-    /// The size to draw for (and what the window is doing: bit 0 shown, bit 1 focused, bit 2 (a home screen window) shown in recents' home card ([`op::HOME_CARD`]);
+    /// The size to draw for (and what the window is doing: bit 0 shown, bit 1 focused, bit 2 (a home screen window) shown in recents' home card ([`op::HOME_CARD`]),
+    /// bit 3 (the lock window) the session is locked: show the lock now (a lock screen started again while it is locked);
     /// for an app window, bits 8..20 and 20..32 the shell's bars at the top and the bottom, [`app_insets`]).
     Configure { window: u8, w: u32, h: u32, state: u32 },
     /// A finger or the mouse: `id` 0 is the mouse, fingers are 1..

@@ -195,6 +195,10 @@ pub struct WindowService<P: Pages> {
     /// The system's look (`op::THEME`), and the first half of a new one the shell is sending (`op::SET_THEME`).
     theme: Theme,
     theme_half: Option<[u64; 2]>,
+    /// The session is locked: set when the lock screen locks (its window given a size), cleared only by a passphrase the session service accepted ([`Self::unlock`]).
+    /// Kept here, not by the lock screen: a lock screen that stops (a crash, an update) does not unlock the session. While it is locked and no lock window shows,
+    /// nothing but the wallpaper is on the screen and nothing gets a touch or a key; a lock screen that comes back is told to lock (Configure state bit 3).
+    session_locked: bool,
 }
 
 /// A command that draws an app's content, which fades in a recents card: text (label, text, mono), a symbol (a polygon: the toolkit draws the symbols the typeface
@@ -269,6 +273,7 @@ impl<P: Pages> WindowService<P> {
             cards: Vec::new(),
             theme: Theme::default(),
             theme_half: None,
+            session_locked: false,
         }
     }
 
@@ -574,7 +579,18 @@ impl<P: Pages> WindowService<P> {
                 }
                 let (x, y) = split_pos(w[1]);
                 let (ww, hh) = split_size(w[2]);
-                self.wins[wi].asked = Some(rect_of(x, y, ww as i32, hh as i32));
+                let r = rect_of(x, y, ww as i32, hh as i32);
+                // (the lock window: shown is locking the session; it goes only after the passphrase was accepted)
+                if self.wins[wi].kind == Kind::Lock {
+                    if r.intersect(&Rect::new(0, 0, self.screen.0, self.screen.1)).is_empty() {
+                        if self.session_locked {
+                            return [E_PERM, 0, 0];
+                        }
+                    } else {
+                        self.session_locked = true;
+                    }
+                }
+                self.wins[wi].asked = Some(r);
                 self.relayout();
                 [0, 0, 0]
             }
@@ -954,6 +970,10 @@ impl<P: Pages> WindowService<P> {
     }
 
     fn is_shown(&self, w: &Win) -> bool {
+        // (locked, with the lock screen gone: the wallpaper only, until it is back)
+        if self.session_locked && self.locked().is_none() {
+            return matches!(w.kind, Kind::Wallpaper | Kind::Lock);
+        }
         let top = self.top_app();
         let recents = !self.cards.is_empty();
         match w.kind {
@@ -1054,6 +1074,10 @@ impl<P: Pages> WindowService<P> {
             if shown && self.home_card().is_some() && self.of_home(w) {
                 state |= 4;
             }
+            // (the lock window of a locked session: a lock screen that has just started locks at once)
+            if w.kind == Kind::Lock && self.session_locked {
+                state |= 8;
+            }
             if w.kind == Kind::App {
                 state = with_insets(state, app_insets.0 as u32, app_insets.1 as u32);
             }
@@ -1113,6 +1137,17 @@ impl<P: Pages> WindowService<P> {
         v
     }
 
+    /// The passphrase was accepted (`LOCK_VERIFY`): the session is not locked any more, and the lock screen may put its window away.
+    pub fn unlock(&mut self) {
+        self.session_locked = false;
+        self.relayout();
+    }
+
+    /// Whether the session is locked (see `session_locked`).
+    pub fn is_locked(&self) -> bool {
+        self.session_locked
+    }
+
     /// The lock window, while it has a size: everything else is out of reach.
     fn locked(&self) -> Option<u32> {
         self.wins.iter().find(|w| w.kind == Kind::Lock && !w.rect.is_empty()).map(|w| w.id)
@@ -1121,6 +1156,9 @@ impl<P: Pages> WindowService<P> {
     fn hit(&self, x: i32, y: i32) -> Option<u32> {
         if let Some(l) = self.locked() {
             return Some(l);
+        }
+        if self.session_locked {
+            return None;
         }
         let homed = self.home_card().is_some();
         self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && !(homed && self.of_home(w)) && w.rect.contains(x, y)).map(|w| w.id)
@@ -1176,7 +1214,9 @@ impl<P: Pages> WindowService<P> {
     pub fn key(&mut self, code: u32, down: bool, mods: u32) {
         // (the lock screen has every key while it is shown, and the power key when it is not: that is how it is asked to lock)
         let lock = self.locked().or_else(|| if code == KEY_POWER { self.wins.iter().find(|w| w.kind == Kind::Lock).map(|w| w.id) } else { None });
-        let Some(f) = lock.or(self.focus).or_else(|| self.top_app()) else { return };
+        // (locked: the keys are the lock screen's or nobody's)
+        let other = if self.session_locked { None } else { self.focus.or_else(|| self.top_app()) };
+        let Some(f) = lock.or(other) else { return };
         if let Some(w) = self.wins.iter().find(|w| w.id == f) {
             let (client, num) = (w.client, w.num);
             self.push_event(client, Event::Key { window: num, code, down, mods });
@@ -1185,7 +1225,7 @@ impl<P: Pages> WindowService<P> {
 
     /// The user asked the focused window to close (the back gesture on the last page): the client decides what that means.
     pub fn close_focused(&mut self) {
-        if self.locked().is_some() {
+        if self.locked().is_some() || self.session_locked {
             return;
         }
         if let Some(w) = self.focus.and_then(|f| self.wins.iter().find(|w| w.id == f)) {
