@@ -145,6 +145,17 @@ impl Lock {
         }
     }
 
+    /// The login screen starts again (empty, on the name): its user was sent to the screen they are logged in at.
+    pub fn clear_login(&mut self) {
+        self.clear_input();
+        self.note.clear();
+        if let Some(lg) = self.login.as_mut().filter(|l| !l.done) {
+            lg.name.clear();
+            lg.on_name = true;
+        }
+        self.dirty = true;
+    }
+
     /// Switch user was tapped (once: taking it clears it). What was typed is gone already.
     pub fn take_switch(&mut self) -> bool {
         core::mem::take(&mut self.switch_asked)

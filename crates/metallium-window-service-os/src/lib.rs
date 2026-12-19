@@ -13,7 +13,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use metallium_driver_rt::proto::gpu::{GPU_FLUSH2, GPU_INFO};
-use metallium_driver_rt::proto::input::{ev, INPUT_POLL, INPUT_SWITCH, INPUT_WAIT};
+use metallium_driver_rt::proto::input::{ev, INPUT_ACTIVE, INPUT_POLL, INPUT_SWITCH, INPUT_WAIT};
+/// The input driver's `INPUT_TTYS` and `INPUT_SWITCH`'s "back" (Metallium-kernel `proto.rs`; newer than the pinned copy of that crate).
+const INPUT_TTYS: u64 = 79;
+const SWITCH_BACK: u64 = 0x100;
 use metallium_driver_rt::{call, mem_map, svc, va, CAP_GRANT, CAP_REVOKE, CLOCK, IPC_RECV, IPC_REPLY, MEM_MAP, SLEEP, SLEEP_US, SYSINFO};
 use metallium_surface::{copy_rect, BufferDesc, Format, Note, Outcome, Presenter, Proto, Rect as SwRect, Transport};
 use metallium_window_proto::{op, ring, session, Phase, E_EXIST, E_INVAL, E_LOGIN, E_NOSPC, E_PERM};
@@ -81,6 +84,8 @@ const SS_SECRET: u64 = 2;
 const SS_STATUS: u64 = 4;
 /// `ACTIVE`: the newest session, `r[0] & 0xFF` 0 if there is one.
 const SS_ACTIVE: u64 = 5;
+/// `FROM`: the session a task logged in (`w1` the task): as `ACTIVE`.
+const SS_FROM: u64 = 6;
 const SS_ACT_LOGIN: u64 = 2;
 const SS_OK: u64 = 0;
 const SS_MORE: u64 = 4;
@@ -337,6 +342,8 @@ pub struct Os {
     switch_checked: u64,
     /// SystemUI asked for the Add user form: the lock screen client opens it at its next step.
     open_form: bool,
+    /// A user who is logged in already was typed at this login screen (their name): their screen comes to the front at the next step.
+    busy_user: Option<[u64; 2]>,
 }
 
 /// The lock screen's way to the service: its requests are handled here directly, as a program's would be, with `LOCK_CLIENT` as the sender.
@@ -404,7 +411,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -446,14 +453,64 @@ impl Os {
         }
         l.step(&mut InProc { os: self }, now);
         if l.take_switch() {
-            let (st, r) = call(self.cfg.input, [INPUT_SWITCH, 0, 0]);
-            if st == 0 && r[0] == 0 {
-                metallium_driver_rt::println!("[window-service] switch user: tty {} is in front", r[1]);
-            } else {
-                metallium_driver_rt::println!("[window-service] switch user: no other screen to go to");
+            // from a session's lock screen: to a login screen nobody is logged in at (another user logs in there); from a login screen: back where the user came from
+            let to = if self.logged_in { self.free_tty().map_or(0, |t| 1 + t as u64) } else { SWITCH_BACK };
+            self.switch_tty(to);
+        }
+        // a user who is logged in already, typed at this login screen: their own screen comes to the front (its lock screen), this one is cleared
+        if let Some(name) = self.busy_user.take() {
+            if let Some(t) = self.tty_of_user(name) {
+                l.clear_login();
+                self.switch_tty(1 + t as u64);
             }
         }
         self.lock = Some(l);
+    }
+
+    /// Bring tty `to` to the front (`INPUT_SWITCH`'s `w1`: 0 the next, 1 + n tty n, `SWITCH_BACK` the one before).
+    fn switch_tty(&mut self, to: u64) {
+        let (st, r) = call(self.cfg.input, [INPUT_SWITCH, to, 0]);
+        if st == 0 && r[0] == 0 {
+            metallium_driver_rt::println!("[window-service] switch user: tty {} is in front", r[1]);
+        } else if to != 0 {
+            // (that one has no screen: the next one, as before)
+            self.switch_tty(0);
+        } else {
+            metallium_driver_rt::println!("[window-service] switch user: no other screen to go to");
+        }
+    }
+
+    /// Each tty's task (the input driver's `INPUT_TTYS`), `None` where there is none.
+    fn tty_tasks(&self) -> [Option<u64>; 12] {
+        let (st, r) = call(self.cfg.input, [INPUT_TTYS, 0, 0]);
+        core::array::from_fn(|t| {
+            let task = (r[t / 4] >> (16 * (t % 4))) & 0xFFFF;
+            (st == 0 && task != 0 && task != 0xFFFF).then_some(task)
+        })
+    }
+
+    /// The name (two words, as the session service gives it) of whoever logged in at `task`'s screen, if somebody did.
+    fn session_at(&self, task: u64) -> Option<[u64; 2]> {
+        match call(self.cfg.sessions, [SS_FROM, task, 0]) {
+            (0, r) if r[0] & 0xFF == 0 => Some([r[1], r[2]]),
+            _ => None,
+        }
+    }
+
+    /// A tty with a screen nobody has logged in at, other than the one in front: the first after it.
+    fn free_tty(&self) -> Option<usize> {
+        let tasks = self.tty_tasks();
+        let me = match call(self.cfg.input, [INPUT_ACTIVE, 0, 0]) {
+            (0, r) => r[0] as usize % 12,
+            _ => 0,
+        };
+        (1..12).map(|d| (me + d) % 12).find(|&t| tasks[t].is_some_and(|task| self.session_at(task).is_none()))
+    }
+
+    /// The tty whose screen `name` (two words) is logged in at.
+    fn tty_of_user(&self, name: [u64; 2]) -> Option<usize> {
+        let tasks = self.tty_tasks();
+        (0..12).find(|&t| tasks[t].is_some_and(|task| self.session_at(task) == Some(name)))
     }
 
     /// The CPU draws the scenes from now on (the GPU keeps no pictures, or refused a scene): the windows' pictures are made again for it.
@@ -542,10 +599,15 @@ impl Os {
         if got != nl + pl {
             return [E_INVAL, 0, 0];
         }
+        let mut raw = [0u8; 16];
+        raw[..nl].copy_from_slice(&both[..nl]);
+        let name = [u64::from_le_bytes(raw[..8].try_into().unwrap_or([0; 8])), u64::from_le_bytes(raw[8..].try_into().unwrap_or([0; 8]))];
         let answer = session_login(self.cfg.sessions, &both[..nl], &both[nl..nl + pl]);
         both.iter_mut().for_each(|b| *b = 0);
         if answer == SS_BUSY {
-            // (that user is logged in already, on another tty: the session service says so before it looks at the passphrase. Not counted as a wrong try)
+            // (that user is logged in already, on another tty: the session service says so before it looks at the passphrase. Not counted as a wrong try.
+            // That user's screen comes to the front at the next step)
+            self.busy_user = Some(name);
             return [E_EXIST, 0, 0];
         }
         if answer == SS_OK {
