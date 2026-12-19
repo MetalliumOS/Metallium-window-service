@@ -1167,3 +1167,39 @@ fn a_closed_or_sliding_drawer_leaves_no_ghost_in_the_home_card() {
     assert_ne!(t.px(cx + cw / 2, cy + ch / 2), 0x00FF00, "only the part on the screen");
     assert!((cy + ch + 2..SH).all(|y| t.px(cx + cw / 2, y) != 0x00FF00), "nothing below the card");
 }
+
+#[test]
+fn an_apps_menu_goes_into_its_card_and_is_told_how_far_the_card_has_come() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    // the app's menu: a popup over its window, at the middle of the screen
+    let (mx, my, mw, mh) = (SW / 4, SH / 4, SW / 2, SH / 2);
+    assert_eq!(t.req(1, op::CREATE, 1, Kind::Popup as u64, size_word(mw as u32, mh as u32), 1)[0], 0);
+    assert_eq!(t.req(1, op::SET_RECT, 1, 0, pos_word(mx, my), size_word(mw as u32, mh as u32))[0], 0);
+    t.draw(1, 1, &list_fill(mw, mh, 0xFF00FF));
+    t.s.set_front(Some(1));
+    t.compose();
+    assert_eq!(t.px(SW / 2, SH / 2), 0xFF00FF);
+    t.events(1);
+    let told = |t: &mut T| t.events(1).into_iter().filter_map(|e| if let Event::Configure { window: 1, state, .. } = e { Some(state) } else { None }).last();
+    // the app's card halfway to its size in recents: the menu with it, in the card's middle, told it is in a card about half of the way
+    let rw = recents_card_width(SW);
+    let (cw, ch) = ((SW + rw) / 2, SH * 9 / 10);
+    let (cx, cy) = ((SW - cw) / 2, (SH - ch) / 2);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 1 << 16, pos_word(cx, cy), size_word(cw as u32, ch as u32))[0], 0);
+    t.compose();
+    assert_eq!(t.px(cx + cw / 2, cy + ch / 2), 0xFF00FF, "the menu in the middle of the card");
+    assert_eq!(t.px(cx + 4, cy + 4), 0x111111, "the app round it, in its card");
+    let k = told(&mut t).and_then(card_progress).expect("in a card");
+    assert!((400..=600).contains(&k), "about half of the way: {k}");
+    // the card at its size in recents: the whole way
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 1 << 16, pos_word(10, 10), size_word(rw as u32, ch as u32))[0], 0);
+    t.compose();
+    assert_eq!(told(&mut t).and_then(card_progress), Some(1000));
+    // no touches for it there
+    t.s.pointer(1, Phase::Down, cx + cw / 2, cy + ch / 2);
+    assert!(!t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })));
+}

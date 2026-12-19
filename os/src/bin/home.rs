@@ -15,7 +15,7 @@ use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::*;
 use metallium_window::os::Windows;
-use metallium_window::proto::{Event, GlassSpec, Kind, Phase, ShadowSpec, MAX_GLASS};
+use metallium_window::proto::{card_progress, recents_card_width, Event, GlassSpec, Kind, Phase, ShadowSpec, MAX_GLASS};
 use metallium_window::ui::{Ink, Theme};
 use metallium_window::Window;
 
@@ -177,8 +177,9 @@ fn icon_name(l: &mut CommandList, cx: i32, y: i32, name: &str, alpha: u32) {
     let _ = l.label(cx - name.chars().count() as i32 * 8, y, FaceId::Large, th().ink, alpha, name);
 }
 
-/// Icons in a grid inside `r` (a rectangle of the list's own coordinates): a rounded square and its name under it. `pressed` is drawn smaller.
-fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[u8], pressed: Option<usize>) {
+/// Icons in a grid inside `r` (a rectangle of the list's own coordinates): a rounded square and its name under it. `pressed` is drawn smaller; `left` is how much of
+/// them shows, thousandths (1000: all; less while the drawer fades into recents).
+fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[u8], pressed: Option<usize>, left: u32) {
     let rows = (apps.len() as i32 + cols - 1) / cols;
     let (cw, ch) = (r.w / cols, r.h / rows.max(1));
     // (the icon leaves room for its name under it, in a cell of any shape)
@@ -187,8 +188,8 @@ fn icons(l: &mut CommandList, r: Rect, cols: i32, apps: &[u8], pressed: Option<u
         let (col, row) = (i as i32 % cols, i as i32 / cols);
         let size = if pressed == Some(i) { s - 10 } else { s };
         let (x, y) = (r.x + col * cw + (cw - size) / 2, r.y + row * ch + (ch - s) / 4 + (s - size) / 2);
-        app_square(l, Rect::new(x, y, size, size), a, 255);
-        icon_name(l, r.x + col * cw + cw / 2, y + s + 14 + (s - size) / 2, app_name(a), NAME_ALPHA);
+        app_square(l, Rect::new(x, y, size, size), a, 255 * left / 1000);
+        icon_name(l, r.x + col * cw + cw / 2, y + s + 14 + (s - size) / 2, app_name(a), NAME_ALPHA * left / 1000);
     }
 }
 
@@ -221,6 +222,8 @@ const HOLD_TICKS: u64 = 45;
 const FOLDER_TICKS: u64 = 24;
 /// Closing, below this (thousandths of the way from the icon) the folder fades out instead of only shrinking.
 const FOLDER_FADE: i32 = 500;
+/// How long a menu takes to close: as an app's menu does (the toolkit's), its text and glass fading the whole way.
+const MENU_CLOSE_TICKS: u64 = 18;
 const OV_TICKS: u64 = 28;
 /// How far a finger may wander before the touch is a swipe and not a press (pixels: a finger that stays is never quite still).
 const SLOP: i32 = 24;
@@ -452,7 +455,8 @@ fn card_group(cards: &[Rect]) -> Option<(Rect, Vec<Rect>)> {
 
 /// The drawer's card on the screen when it is all the way up: a gap to the sides, the status bar and the bottom.
 fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
-    let g = w / 22;
+    // (as wide as a card in recents)
+    let g = (w - recents_card_width(w)) / 2;
     let top = bar_h + g;
     Rect::new(g, top, w - 2 * g, h - top - g)
 }
@@ -479,15 +483,19 @@ fn drawer_app_at(cw: i32, ch: i32, x: i32, y: i32) -> Option<u8> {
 }
 
 /// The drawer's picture (the card's own coordinates): the title and every app.
-fn drawer_list(cw: i32, ch: i32) -> CommandList {
+/// The drawer's picture; `left` as for [`icons`].
+fn drawer_list(cw: i32, ch: i32, left: u32) -> CommandList {
     let mut l = CommandList::new();
-    let _ = l.label(cw / 12, 56, FaceId::Display, th().ink, primary(), "Apps");
+    if left == 0 {
+        return l;
+    }
+    let _ = l.label(cw / 12, 56, FaceId::Display, th().ink, primary() * left / 1000, "Apps");
     let (g, cols) = drawer_grid(cw, ch);
     let apps = present_apps();
     if apps.is_empty() {
         let _ = l.label(cw / 12, g.y + 20, FaceId::Title, th().ink, dim(), "No apps installed");
     }
-    icons(&mut l, g, cols, &apps, None);
+    icons(&mut l, g, cols, &apps, None, left);
     l
 }
 
@@ -499,11 +507,13 @@ fn menu_rect(w: i32, h: i32, bar_h: i32, fx: i32, fy: i32, items: usize) -> Rect
     Rect::new(x, y, mw, mh)
 }
 
-fn menu_list(r: Rect, labels: &[&str], enabled: &[bool]) -> CommandList {
+/// A menu's picture; `left`: how much of its text shows, thousandths (less as it fades closing).
+fn menu_list(r: Rect, labels: &[&str], enabled: &[bool], left: u32) -> CommandList {
     let mut l = CommandList::new();
     for (i, t) in labels.iter().enumerate() {
         let on = enabled.get(i).copied().unwrap_or(true);
-        let _ = l.label(r.w / 12, 12 + i as i32 * MENU_ITEM_H + MENU_ITEM_H / 2 - 18, FaceId::Title, th().ink, if on { primary() } else { disabled() }, t);
+        let ink = if on { primary() } else { disabled() };
+        let _ = l.label(r.w / 12, 12 + i as i32 * MENU_ITEM_H + MENU_ITEM_H / 2 - 18, FaceId::Title, th().ink, ink * left / 1000, t);
     }
     l
 }
@@ -586,7 +596,7 @@ fn folder_list(r: Rect, f: &Folder, cell: i32) -> CommandList {
     let _ = l.label(cell / 4, 50, FaceId::Display, th().ink, primary(), &f.name);
     if !f.apps.is_empty() {
         let (g, cols, _) = folder_grid(r, f.apps.len(), cell);
-        icons(&mut l, g, cols, &f.apps, None);
+        icons(&mut l, g, cols, &f.apps, None, 1000);
     }
     l
 }
@@ -608,8 +618,17 @@ struct PopAnim {
     radius: i32,
     /// The folder shown (its apps are drawn in the fade), or a menu.
     folder: Option<usize>,
+    /// A menu's items and which can be chosen (its text is drawn again, fading, as it closes).
+    items: Option<(&'static [&'static str], [bool; 2])>,
     /// Closing, once it fades: the size its fading picture is drawn at (in its own window, scaled from there).
     fade: Option<Rect>,
+}
+
+impl PopAnim {
+    /// How long this step of it takes: a menu closes as quickly as an app's does.
+    fn ticks(&self) -> u64 {
+        if self.phase == PanPhase::Closing && self.items.is_some() { MENU_CLOSE_TICKS } else { FOLDER_TICKS }
+    }
 }
 
 /// What the long press is on and what the finger took.
@@ -727,6 +746,14 @@ struct Ui {
     ov_snap: Option<(u64, i32)>,
     /// The overview opening (`true`) or closing, since this tick.
     ov_anim: Option<(u64, bool)>,
+    /// The overview fading out as recents' home card shrinks with the finger (thousandths of the way, as last drawn): it is gone, and the home screen as it was,
+    /// once the card is a card.
+    ov_fade: Option<i32>,
+    /// The drawer fading out in the same way (it was open when recents came up).
+    dr_fade: Option<i32>,
+    /// A menu or folder closing in the same way, and how far open it was when the card took it.
+    pop_fade: Option<i32>,
+    pop_from: i32,
     /// The alpha of the names under the pages' icons: `NAME_ALPHA` at rest, none in the overview, in between while it opens or closes (`place_overview`).
     name_alpha: u32,
     /// A folder opening out of its icon (true) or going back into it (false), since then; and where that icon is on the screen.
@@ -1051,8 +1078,8 @@ impl Ui {
                 Some(mut a) if back && a.phase != PanPhase::Closing => {
                     // (closed while still opening: it goes back from where it got to)
                     let done = if a.phase == PanPhase::Opening { (ticks().saturating_sub(a.t0) * 1000 / FOLDER_TICKS).min(1000) } else { 1000 };
-                    a.t0 = ticks().saturating_sub((1000 - done) * FOLDER_TICKS / 1000);
                     a.phase = PanPhase::Closing;
+                    a.t0 = ticks().saturating_sub((1000 - done) * a.ticks() / 1000);
                     self.pan = Some(a);
                 }
                 Some(_) => {}
@@ -1087,12 +1114,12 @@ impl Ui {
     }
 
     /// A panel at `r` with the picture `list`, growing out of `at` (on the screen).
-    fn show_panel(&mut self, r: Rect, radius: i32, list: &CommandList, at: Rect, folder: Option<usize>) {
+    fn show_panel(&mut self, r: Rect, radius: i32, list: &CommandList, at: Rect, folder: Option<usize>, items: Option<(&'static [&'static str], [bool; 2])>) {
         self.hide_menu();
         self.set_menu_rect(r);
         let _ = self.win.draw(self.menu, list, false);
         // (it grows out of `at`: the panel's picture, drawn once, made smaller by the compositor, as the overview's pages are; see `step`)
-        self.pan = Some(PopAnim { t0: ticks(), phase: PanPhase::Opening, at, r, radius, folder, fade: None });
+        self.pan = Some(PopAnim { t0: ticks(), phase: PanPhase::Opening, at, r, radius, folder, items, fade: None });
         self.place_pan(0);
     }
 
@@ -1102,7 +1129,8 @@ impl Ui {
         let r = menu_rect(w, h, self.bar_h, fx, fy, MENU_ITEMS.len());
         let enabled = self.menu_enabled(page);
         self.pop = Pop::Menu(page, r);
-        self.show_panel(r, 40, &menu_list(r, &MENU_ITEMS, &enabled), Rect::new(fx - r.w / 10, fy - r.h / 10, r.w / 5, r.h / 5), None);
+        let on = [enabled.first().copied().unwrap_or(true), enabled.get(1).copied().unwrap_or(true)];
+        self.show_panel(r, 40, &menu_list(r, &MENU_ITEMS, &enabled, 1000), Rect::new(fx - r.w / 10, fy - r.h / 10, r.w / 5, r.h / 5), None, Some((&MENU_ITEMS, on)));
     }
 
     /// Which entries of the open menu can be chosen.
@@ -1216,7 +1244,7 @@ impl Ui {
         let enabled = [self.free_place(self.page_now()).is_some()];
         self.pop = Pop::AppMenu(app, r);
         let (fx, fy) = (c.x + x, c.y + y);
-        self.show_panel(r, 40, &menu_list(r, &APP_MENU_ITEMS, &enabled), Rect::new(fx - r.w / 10, fy - r.h / 10, r.w / 5, r.h / 5), None);
+        self.show_panel(r, 40, &menu_list(r, &APP_MENU_ITEMS, &enabled, 1000), Rect::new(fx - r.w / 10, fy - r.h / 10, r.w / 5, r.h / 5), None, Some((&APP_MENU_ITEMS, [enabled[0], true])));
         println!("[home] long press on {} in the drawer", app_id(app));
     }
 
@@ -1297,7 +1325,7 @@ impl Ui {
         let r = folder_rect(w, h, self.bar_h, fo.apps.len(), &fo.name, at);
         let list = folder_list(r, fo, folder_cell(w, h));
         self.pop = Pop::Folder(f, r);
-        self.show_panel(r, 48, &list, at, Some(f));
+        self.show_panel(r, 48, &list, at, Some(f), None);
     }
 
     /// The panel `t` thousandths of the way from where it came from (0: the size of `at`, over it, its glass clear) to its place (1000). Closing, the last part of the way
@@ -1307,6 +1335,17 @@ impl Ui {
         let (at, r) = (a.at, a.r);
         let lerp = |x: i32, y: i32| x + (y - x) * t / 1000;
         let s = Rect::new(lerp(at.x, r.x), lerp(at.y, r.y), lerp(at.w, r.w).max(1), lerp(at.h, r.h).max(1));
+        if let (PanPhase::Closing, Some((labels, on))) = (a.phase, a.items) {
+            // (a menu fades in its own window, the whole way as an app's does: it keeps its size (it is only scaled), so its text is drawn again, fainter, with its
+            // glass thinning to nothing)
+            let fade = t.clamp(0, 1000);
+            let _ = self.win.set_scale(self.menu, Some((s.x, s.y, s.w as u32, s.h as u32)));
+            let g = { let th = th(); GlassSpec { blur: lerp(0, th.blur as i32) as u8, tint_alpha: (lerp(20 * th.tint_alpha as i32 / 70, th.tint_alpha as i32) * fade / 1000) as u8, ..th.glass(a.radius) } };
+            let _ = self.win.set_glass(self.menu, 0, (0, 0, r.w, r.h), g);
+            let _ = self.win.set_shadow(self.menu, 0, panel_shadow(t * fade / 1000));
+            let _ = self.win.draw(self.menu, &menu_list(r, labels, &on, fade as u32), false);
+            return;
+        }
         if a.phase == PanPhase::Closing && t < FOLDER_FADE {
             // (the fade: all there where it starts, nothing at the end; in its own window, so that no frame shows the panel's window half changed (its size and its picture
             // come in separate requests): the fading picture is drawn at the size where the fade starts, and scaled into place from then on. While it has no size it
@@ -1862,7 +1901,7 @@ impl Ui {
         }
         self.draw_dock();
         let c = drawer_card(w, h, self.bar_h);
-        let _ = self.win.draw(self.drawer, &drawer_list(c.w, c.h), false);
+        let _ = self.win.draw(self.drawer, &drawer_list(c.w, c.h, 1000), false);
     }
 
     /// One animation step: the pages and the drawer ease towards where they are going.
@@ -1881,8 +1920,8 @@ impl Ui {
             }
         }
         // (the overview opening or closing: eased, quick at first)
-        if let Some(a) = self.pan.filter(|a| a.phase != PanPhase::Open) {
-            let k = (ticks().saturating_sub(a.t0) * 1000 / FOLDER_TICKS).min(1000) as i64;
+        if let Some(a) = self.pan.filter(|a| a.phase != PanPhase::Open && self.pop_fade.is_none()) {
+            let k = (ticks().saturating_sub(a.t0) * 1000 / a.ticks()).min(1000) as i64;
             let u = 1000 - k;
             let e = (1000 - u * u * u / 1_000_000) as i32;
             let opening = a.phase == PanPhase::Opening;
@@ -2099,17 +2138,18 @@ impl Ui {
             }
         }
         match e {
-            // (recents came up from the handle at the bottom while the drawer was open: the drawer is in the home screen's card then (bit 2), and slides down in it as
-            // it does when it is closed by hand; hidden altogether, it goes at once)
-            Event::Configure { window, state, .. } if window == self.drawer.0 && (self.open_to > 0 && state & 4 != 0 || state & 1 == 0 && self.open > 0) => {
-                println!("[home] recents: the drawer closes");
-                self.open_to = 0;
-                if matches!(self.touch, Touch::Drawer { .. }) {
-                    self.touch = Touch::None;
+            // (recents came up from the handle at the bottom: the home screen is in recents' home card (bit 2), and what was open over it (the overview, the
+            // drawer, a menu or a folder) fades out as the card comes with the finger; hidden altogether, it goes at once)
+            Event::Configure { window, state, .. } if window == self.drawer.0 && (state & 4 != 0 || state & 1 == 0 || self.ov_fade.is_some() || self.dr_fade.is_some() || self.pop_fade.is_some()) => {
+                let (card, hidden) = (card_progress(state), state & 1 == 0);
+                if matches!(self.pop, Pop::Overview(_)) {
+                    self.overview_in_card(card, hidden);
                 }
-                if state & 1 == 0 {
-                    self.open = 0;
-                    self.place_drawer();
+                if self.open > 0 || self.dr_fade.is_some() {
+                    self.drawer_in_card(card, hidden);
+                }
+                if self.pan.is_some() || self.pop_fade.is_some() {
+                    self.pop_in_card(card, hidden);
                 }
             }
             Event::Configure { window, w: cw, h: ch, .. } if window == self.wall.0 => {
@@ -2532,6 +2572,203 @@ impl Ui {
         }
     }
 
+    /// How far recents' home card has come (`card_progress`, thousandths) in steps of 25: each step redraws what fades.
+    fn card_step(&self, card: i32) -> i32 {
+        card.clamp(0, 1000) / 25 * 25
+    }
+
+    /// The drawer's glass `left` thousandths of its full strength (1000: as it is at rest).
+    fn drawer_glass(&mut self, left: i32) {
+        let (w, h) = self.size;
+        let c = drawer_card(w, h, self.bar_h);
+        let t = th();
+        let g = GlassSpec { blur: (t.blur as i32 * left / 1000) as u8, tint_alpha: (t.tint_alpha as i32 * left / 1000) as u8, ..t.glass(56) };
+        let _ = self.win.set_glass(self.drawer, 0, (0, 0, c.w, c.h), g);
+        // (and what is in it: the icons' squares are fills, which the home card's fade leaves as they are)
+        let _ = self.win.draw(self.drawer, &drawer_list(c.w, c.h, left.clamp(0, 1000) as u32), false);
+    }
+
+    /// Recents' home card while the drawer is open (as `overview_in_card`): the drawer stays where it is and fades as the card shrinks, back in if it grows again;
+    /// gone, it is closed (and its glass whole again for the next time).
+    fn drawer_in_card(&mut self, card: Option<i32>, at_once: bool) {
+        let close = |s: &mut Self| {
+            s.dr_fade = None;
+            s.open = 0;
+            s.open_to = 0;
+            s.place_drawer();
+            s.drawer_glass(1000);
+        };
+        if at_once {
+            return close(self);
+        }
+        let Some(card) = card else {
+            // (out of the card: the drawer is whole again, open as it was)
+            if self.dr_fade.take().is_some() {
+                self.drawer_glass(1000);
+            }
+            return;
+        };
+        let k = self.card_step(card);
+        if self.dr_fade.is_none() {
+            println!("[home] recents: the drawer fades out with the slide");
+            // (it stays where it is: a finger that had it lets go of it)
+            self.open_to = self.open;
+            if matches!(self.touch, Touch::Drawer { .. }) {
+                self.touch = Touch::None;
+            }
+        }
+        if self.dr_fade == Some(k) {
+            return;
+        }
+        if k >= 1000 {
+            close(self);
+            println!("[home] recents: the drawer is closed");
+        } else {
+            self.dr_fade = Some(k);
+            self.drawer_glass(1000 - k);
+        }
+    }
+
+    /// Recents' home card while a menu or folder is open (as `overview_in_card`): it closes as it does by hand (back into where it came from, fading), with the card
+    /// instead of the clock; gone, it is put away. Out of the card again, it closes by the clock from where it got to.
+    fn pop_in_card(&mut self, card: Option<i32>, at_once: bool) {
+        if at_once {
+            if self.pan.is_some() || self.pop_fade.is_some() {
+                self.pop_fade = None;
+                self.pop = Pop::None;
+                self.hide_menu();
+            }
+            return;
+        }
+        let Some(card) = card else {
+            if let (Some(k), Some(mut a)) = (self.pop_fade.take(), self.pan) {
+                a.t0 = ticks().saturating_sub(k as u64 * a.ticks() / 1000);
+                self.pan = Some(a);
+            }
+            return;
+        };
+        if self.pop_fade.is_none() {
+            if !matches!(self.pop, Pop::Menu(..) | Pop::AppMenu(..) | Pop::Folder(..)) && !self.pan.is_some_and(|a| a.phase == PanPhase::Closing) {
+                return;
+            }
+            println!("[home] recents: the menu fades out with the slide");
+            // (closing: the same as by hand, from as far open as it is; the clock is left out while the card has it)
+            self.close_pop();
+        }
+        let Some(a) = self.pan else {
+            self.pop_fade = None;
+            return;
+        };
+        // (where its closing had got to when the card took it: from there to the end with the card)
+        let from = match self.pop_fade {
+            Some(_) => self.pop_from,
+            None => 1000 - (ticks().saturating_sub(a.t0) * 1000 / a.ticks()).min(1000) as i32,
+        };
+        self.pop_from = from;
+        let k = self.card_step(card);
+        if self.pop_fade == Some(k) {
+            return;
+        }
+        if k >= 1000 {
+            self.pop_fade = None;
+            self.hide_menu();
+            println!("[home] recents: the menu is gone");
+        } else {
+            self.pop_fade = Some(k);
+            self.place_pan(from * (1000 - k) / 1000);
+        }
+    }
+
+    /// Recents' home card while the overview is open: `card` is its width (thousandths of the screen's), `None` once the home screen is out of the card again (the
+    /// slide went back down) or hidden (`at_once`). The overview fades as the card shrinks to its size in recents (the drawer's), back in if it grows again; gone, the home
+    /// screen is put back as it was.
+    fn overview_in_card(&mut self, card: Option<i32>, at_once: bool) {
+        if !matches!(self.pop, Pop::Overview(_)) {
+            return;
+        }
+        if at_once {
+            self.ov_fade = None;
+            self.finish_close();
+            self.fade_overview_buttons(1000);
+            return;
+        }
+        let Some(card) = card else {
+            // (out of the card: the overview is whole again)
+            if self.ov_fade.take().is_some() {
+                self.fade_overview(0);
+            }
+            return;
+        };
+        // (in 40 steps: each redraws the buttons' band)
+        let k = self.card_step(card);
+        if self.ov_fade.is_none() {
+            println!("[home] recents: the overview fades out with the slide");
+            self.ov_anim = None;
+            self.ov_down = None;
+            self.ov_drag = false;
+            self.ov_snap = None;
+            self.place_overview(1000);
+        }
+        if self.ov_fade == Some(k) {
+            return;
+        }
+        if k >= 1000 {
+            self.ov_fade = None;
+            self.finish_close();
+            self.fade_overview_buttons(1000);
+            println!("[home] recents: the overview is gone");
+        } else {
+            self.ov_fade = Some(k);
+            self.fade_overview(k);
+        }
+    }
+
+    /// The overview `k` thousandths faded out: the pages' panes (their glass and shadow) and the buttons' band. What is in the pages fades with the home card already.
+    fn fade_overview(&mut self, k: i32) {
+        let (w, h) = self.size;
+        let left = 1000 - k;
+        let Pop::Overview(sel) = self.pop else { return };
+        let (thumbs, _, _) = overview_rects(self.npages, sel, 0, w, h, self.bar_h);
+        let (by, _) = page_band(w, h);
+        let radius = (56 * w / thumbs.first().map_or(w, |t| t.w).max(1)).min(255);
+        for (p, end) in thumbs.iter().enumerate() {
+            let pane_h = end.h * w / end.w.max(1);
+            let t = th();
+            let pane = GlassSpec { blur: (t.blur as i32 * left / 1000) as u8, tint_alpha: (t.tint_alpha as i32 * left / 1000) as u8, ..t.glass(radius) };
+            let _ = self.win.set_glass(self.pages[p], 0, (0, -(self.bar_h + by), w, pane_h), pane);
+            let _ = self.win.set_shadow(self.pages[p], 0, panel_shadow(left));
+        }
+        self.fade_overview_buttons(k);
+    }
+
+    /// The overview's buttons `k` thousandths faded out (all of the way: put away).
+    fn fade_overview_buttons(&mut self, k: i32) {
+        let (w, h) = self.size;
+        let (_, add, del) = overview_rects(self.npages, 0, 0, w, h, self.bar_h);
+        if k >= 1000 {
+            let _ = self.win.clear_glass(self.menu, 0);
+            let _ = self.win.clear_glass(self.menu, 1);
+            let _ = self.win.set_shadow(self.menu, 0, None);
+            let _ = self.win.set_rect(self.menu, 0, 0, 0, 0);
+            return;
+        }
+        let left = 1000 - k;
+        let mut l = CommandList::new();
+        for (r, text, on) in [(add, "Add page", self.npages < MAX_PAGES), (del, "Delete page", self.npages > 1)] {
+            let r = Rect::new(r.x, 0, r.w, r.h);
+            let a = |x: u32| (x as i32 * left / 1000) as u32;
+            let _ = l.fill_round(r, r.h / 3, th().ink, a(if on { 34 } else { 14 }));
+            let _ = l.label(r.x + r.w / 2 - text.len() as i32 * 7, r.h / 2 - 18, FaceId::Title, th().ink, a(if on { primary() } else { disabled() }), text);
+        }
+        for (i, r) in [add, del].into_iter().enumerate() {
+            let g = button_glass(r);
+            let g = GlassSpec { blur: (g.blur as i32 * left / 1000) as u8, tint_alpha: (g.tint_alpha as i32 * left / 1000) as u8, ..g };
+            let _ = self.win.set_glass(self.menu, i, (r.x, 0, r.w, r.h), g);
+        }
+        let _ = self.win.set_shadow(self.menu, 0, panel_shadow(left));
+        let _ = self.win.draw(self.menu, &l, false);
+    }
+
     fn draw_overview(&mut self) {
         self.place_overview(1000);
     }
@@ -2770,6 +3007,10 @@ fn setup() -> Option<(Windows, Ui)> {
         fpanes: [MAX_GLASS; MAX_PAGES],
         ov_snap: None,
         ov_anim: None,
+        ov_fade: None,
+        dr_fade: None,
+        pop_fade: None,
+        pop_from: 1000,
         name_alpha: NAME_ALPHA,
         pan: None,
         menu_at: (0, 0),

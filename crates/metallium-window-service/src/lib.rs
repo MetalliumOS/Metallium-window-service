@@ -943,6 +943,23 @@ impl<P: Pages> WindowService<P> {
         Some(Rect::new(h.x + r.x * h.w / sw, h.y + r.y * h.h / sh, (r.w * h.w / sw).max(1), (r.h * h.h / sh).max(1)))
     }
 
+    /// The card of the app window an app's popup (its menu) is over, while it has one in recents.
+    fn popup_card(&self, w: &Win) -> Option<Rect> {
+        let p = w.parent.filter(|_| w.kind == Kind::Popup)?;
+        let parent = self.wins.iter().find(|x| x.client == w.client && x.num == p && x.kind == Kind::App)?;
+        self.card_of(parent).map(|c| c.0)
+    }
+
+    /// Where an app's popup shows while its app is in a recents card: its place over the app window fitted into the card as the window is (`at`, `size`: its picture's place).
+    pub(crate) fn popup_in_card(&self, w: &Win, at: (i32, i32), size: (i32, i32)) -> Option<Rect> {
+        let card = self.popup_card(w)?;
+        let p = w.parent?;
+        let pr = self.wins.iter().find(|x| x.client == w.client && x.num == p)?.rect;
+        let r = w.scale.unwrap_or(Rect::new(at.0, at.1, size.0, size.1));
+        let (pw, ph) = (pr.w.max(1), pr.h.max(1));
+        Some(Rect::new(card.x + (r.x - pr.x) * card.w / pw, card.y + (r.y - pr.y) * card.h / ph, (r.w * card.w / pw).max(1), (r.h * card.h / ph).max(1)))
+    }
+
     fn card_of(&self, w: &Win) -> Option<(Rect, u8, u8)> {
         if w.kind != Kind::App {
             return None;
@@ -985,7 +1002,8 @@ impl<P: Pages> WindowService<P> {
             Kind::App if recents => self.card_of(w).is_some(),
             Kind::App => Some(w.id) == top,
             Kind::Popup => match w.parent {
-                Some(_) if recents => false,
+                // (an app's menu stays over its app in the app's card, where the app fades it out as the card comes)
+                Some(_) if recents => self.popup_card(w).is_some(),
                 Some(p) => self.wins.iter().find(|x| x.client == w.client && x.num == p).is_none_or(|x| Some(x.id) == top || x.kind != Kind::App),
                 None => true,
             },
@@ -1076,8 +1094,16 @@ impl<P: Pages> WindowService<P> {
             let focused = focus == Some(w.id);
             let mut state = shown as u32 | (focused as u32) << 1;
             // (a home screen window in recents' home card is told so: the launcher closes what it had open, its drawer sliding down in the card)
-            if shown && self.home_card().is_some() && self.of_home(w) {
+            // (and how far the card has come to its size in recents (`card_progress`), for the launcher's overlays and an app's popups: what they show can follow it)
+            let progress = |card: Rect| (((sw - card.w) * 1000 / (sw - recents_card_width(sw)).max(1)).clamp(0, 1000) as u32) << 16;
+            if let Some((card, _)) = self.home_card().filter(|_| shown && self.of_home(w)) {
                 state |= 4;
+                if w.kind == Kind::Overlay {
+                    state |= progress(card);
+                }
+            }
+            if let Some(card) = self.popup_card(w).filter(|_| shown) {
+                state |= 4 | progress(card);
             }
             // (the lock window of a locked session: a lock screen that has just started locks at once)
             if w.kind == Kind::Lock && self.session_locked {
@@ -1171,7 +1197,7 @@ impl<P: Pages> WindowService<P> {
             return None;
         }
         let homed = self.home_card().is_some();
-        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && !(homed && self.of_home(w)) && w.rect.contains(x, y)).map(|w| w.id)
+        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && self.popup_card(w).is_none() && !(homed && self.of_home(w)) && w.rect.contains(x, y)).map(|w| w.id)
     }
 
     fn deliver_pointer(&mut self, win: u32, id: u8, phase: Phase, x: i32, y: i32) {

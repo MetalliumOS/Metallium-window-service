@@ -117,6 +117,9 @@ struct OpenMenu {
     pressed: Option<usize>,
     /// The last step drawn (of 1000; -1: none yet).
     drawn: i32,
+    /// Recents took the app into its card while the menu was open: how far the card has come (thousandths, `proto::card_progress`) and how far open the menu was
+    /// then. It closes with the card instead of the clock, and is gone when the card is a card.
+    card: Option<(i32, i32)>,
 }
 
 struct State<V: View> {
@@ -218,6 +221,7 @@ impl<V: View> State<V> {
         let menu_win = self.menu.as_ref().map(|m| m.win.0);
         match e {
             Event::Configure { window, .. } if window == w.0 => h.dirty.set(true),
+            Event::Configure { window, state, .. } if Some(window) == menu_win => self.menu_in_card(crate::proto::card_progress(state)),
             Event::Pointer { window, id, phase, x, y } if Some(window) == menu_win => self.menu_pointer(id, phase, x, y),
             Event::Pointer { window, id, phase, x, y } if window == w.0 => {
                 if self.swallow == Some(id) {
@@ -308,7 +312,7 @@ impl<V: View> State<V> {
             (i.0 as i32, i.1 as i32)
         }, at, &menu);
         let Ok(win) = self.win.create(Kind::Popup, (r.w as u32, r.h as u32), Some(self.w)) else { return };
-        self.menu = Some(OpenMenu { menu, win, r, at, t0: ticks(), closing: None, pressed: None, drawn: -1 });
+        self.menu = Some(OpenMenu { menu, win, r, at, t0: ticks(), closing: None, pressed: None, drawn: -1, card: None });
         // (its first step is given whole before it has a place, so that it never shows half set up)
         self.step_menu();
         let _ = self.win.set_rect(win, r.x, r.y, r.w as u32, r.h as u32);
@@ -361,19 +365,45 @@ impl<V: View> State<V> {
         }
     }
 
+    /// Recents' card has the app (`card`: how far it has come), or not any more: the menu closes with the card; back out of it, it closes by the clock from there.
+    fn menu_in_card(&mut self, card: Option<i32>) {
+        let Some(m) = self.menu.as_mut() else { return };
+        match (card, m.card) {
+            (Some(k), Some((_, from))) => m.card = Some((k, from)),
+            (Some(k), None) => {
+                m.card = Some((k, m.drawn.max(0)));
+                m.closing = Some(m.drawn.max(0));
+            }
+            (None, Some((k, from))) => {
+                m.card = None;
+                m.closing = Some(from * (1000 - k) / 1000);
+                m.t0 = ticks();
+            }
+            (None, None) => {}
+        }
+    }
+
     /// The menu's next step: its place, glass, shadow and picture for how far open it is now.
     fn step_menu(&mut self) {
         let Some(m) = self.menu.as_mut() else { return };
         let dt = ticks().saturating_sub(m.t0);
-        let t = match m.closing {
-            None => ui::ease_out((dt * 1000 / OPEN_TICKS).min(1000) as i32),
-            Some(from) => {
-                let k = (dt * 1000 / CLOSE_TICKS).min(1000) as i32;
-                if k >= 1000 {
-                    self.drop_menu();
-                    return;
+        let t = if let Some((k, from)) = m.card {
+            if k >= 1000 {
+                self.drop_menu();
+                return;
+            }
+            from * (1000 - k) / 1000
+        } else {
+            match m.closing {
+                None => ui::ease_out((dt * 1000 / OPEN_TICKS).min(1000) as i32),
+                Some(from) => {
+                    let k = (dt * 1000 / CLOSE_TICKS).min(1000) as i32;
+                    if k >= 1000 {
+                        self.drop_menu();
+                        return;
+                    }
+                    from * (1000 - ui::ease_out(k)) / 1000
                 }
-                from * (1000 - ui::ease_out(k)) / 1000
             }
         };
         if t == m.drawn {

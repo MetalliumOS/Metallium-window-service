@@ -309,6 +309,17 @@ impl Theme {
     }
 }
 
+/// How wide a card in recents is on a screen `sw` wide (the app drawer's card is too): the screen less a margin of a 22nd of it on each side.
+pub fn recents_card_width(sw: i32) -> i32 {
+    sw - 2 * (sw / 22)
+}
+
+/// From a CONFIGURE's `state` of a window that is in a recents card while the card moves (bit 2: the launcher's overlays in the home card, an app's popups in its
+/// app's card): how far the card has come from the whole screen to its size in recents, thousandths (`None` if it is not in a card). What it shows can fade with it.
+pub fn card_progress(state: u32) -> Option<i32> {
+    (state & 4 != 0).then_some(((state >> 16) & 0x3FF) as i32)
+}
+
 /// The shell's bars over an app window (top, bottom, in pixels), from its CONFIGURE's `state`.
 pub fn app_insets(state: u32) -> (u32, u32) {
     ((state >> 8) & 0xFFF, state >> 20)

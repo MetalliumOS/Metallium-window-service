@@ -435,7 +435,8 @@ impl Ui {
     /// home screen's top bar), the cards side by side a margin apart, the first in the middle.
     fn card_rect(&self, i: usize, scroll: i32) -> Rect {
         let (w, h) = self.size;
-        let g = w / 22;
+        // (the cards' width is the system's: the window service tells the windows in them how far a card has come by it)
+        let g = (w - metallium_window::proto::recents_card_width(w)) / 2;
         let top = (h / 28).max(40) + g;
         Rect::new(g + i as i32 * self.card_step() - scroll, top, w - 2 * g, h - top - g)
     }
@@ -488,9 +489,10 @@ impl Ui {
         for (c, rect) in r.cards.iter_mut().zip(rects) {
             c.cur = rect;
             // how far the card has come from the whole screen (thousandths): the corners come in with it, and the app's text fades out over the first half of the way
-            // (and back in over the last half of the way back), in 8 steps: each is the text drawn again
+            // (and back in over the last half of the way back), in 8 steps: each is the text drawn again (the home screen's: below)
             let k = ((w - rect.w) * 1000 / (w - card_w).max(1)).clamp(0, 1000);
-            let fade = ((k * 8 / 500).min(8) * 255 / 8) as u8;
+            // (the home screen's card: over the whole way, in 20 steps, as its drawer's and overview's glass fades with it)
+            let fade = if c.app.is_none() { ((k * 20 / 1000) * 255 / 20) as u8 } else { ((k * 8 / 500).min(8) * 255 / 8) as u8 };
             if c.sent != Some((rect, fade)) {
                 c.sent = Some((rect, fade));
                 let radius = (CARD_RADIUS * k / 1000) as u8;

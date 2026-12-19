@@ -170,7 +170,7 @@ impl<P: Pages> WindowService<P> {
                 continue;
             }
             // (one the launcher scales itself, the overview's pages: its scaled place fitted into the home card)
-            if let Some(d) = card.map(|c| c.0).or_else(|| self.in_home_card(w, at, size)).or(w.scale) {
+            if let Some(d) = card.map(|c| c.0).or_else(|| self.in_home_card(w, at, size)).or_else(|| self.popup_in_card(w, at, size)).or(w.scale) {
                 // fitted into `d`: the glass panes and the whole picture, scaled (a recents card: with the card's corners and the panel shadow)
                 let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
                 let (kx, ky) = (|v: i32| v * d.w / size.0, |v: i32| v * d.h / size.1);
