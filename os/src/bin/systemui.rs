@@ -27,11 +27,15 @@ fn clock() -> (i64, i64) {
     ((s / 3600) % 24, (s / 60) % 60)
 }
 
-fn status_bar(w: i32, h: i32) -> CommandList {
+/// The status bar's text, `alpha` strong (it fades out on the way into recents).
+fn status_bar(w: i32, h: i32, alpha: u32) -> CommandList {
     let mut l = CommandList::new();
+    if alpha == 0 {
+        return l;
+    }
     let (hh, mm) = clock();
-    let _ = l.label(w / 12, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, &format!("{hh:02}:{mm:02}"));
-    let _ = l.label(w - w / 4, (h - 37) / 2, FaceId::Large, 0xFFFFFF, 255, "5G  100%");
+    let _ = l.label(w / 12, (h - 37) / 2, FaceId::Large, 0xFFFFFF, alpha, &format!("{hh:02}:{mm:02}"));
+    let _ = l.label(w - w / 4, (h - 37) / 2, FaceId::Large, 0xFFFFFF, alpha, "5G  100%");
     l
 }
 
@@ -117,6 +121,8 @@ struct Ui {
     /// The handle's finger: its last places on the screen (tick, y), to tell a quick flick (home) from a slide that stops (recents).
     trail: Vec<(u64, i32)>,
     recents: Option<Recents>,
+    /// How strong the status bar's text is (255 at rest; less, in 16 steps, while an app is on its way into recents or back).
+    bar_alpha: u32,
 }
 
 impl Ui {
@@ -169,7 +175,7 @@ impl Ui {
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
         // the bar is see-through: only its text is drawn, over whatever is under it
         let _ = self.win.clear_glass(self.bar, 0);
-        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h), false);
+        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, self.bar_alpha), false);
         self.layout_gestures();
     }
 
@@ -320,6 +326,22 @@ impl Ui {
                 let _ = self.win.show_app(c.app.task as u32, Some((rect.x, rect.y, rect.w.max(1) as u32, rect.h.max(1) as u32)), radius);
             }
         }
+        // the status bar's text: out in the first half of the way from the app to its card, back in the last half of the way back (as the home screen's names in its overview)
+        let main = r.open.unwrap_or(0);
+        let k = r.cards.get(main).map_or(1000, |c| ((w - c.cur.w) * 1000 / (w - card_w).max(1)).clamp(0, 1000));
+        self.fade_bar((255 * (500 - k).max(0) / 500) as u32);
+    }
+
+    /// The status bar's text at `alpha` (in 16 steps: each is the bar drawn again).
+    fn fade_bar(&mut self, alpha: u32) {
+        let a = alpha.min(255) * 16 / 255 * 255 / 16;
+        if a != self.bar_alpha {
+            self.bar_alpha = a;
+            if self.shade.is_none() {
+                let w = self.size.0;
+                let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, a), false);
+            }
+        }
     }
 
     /// The finger let go about the middle: recents stays, the cards settle in their row, and its overlay (for the touches) comes.
@@ -368,6 +390,7 @@ impl Ui {
         if self.recents.take().is_some() {
             let _ = self.win.show_app(0, None, 0);
         }
+        self.fade_bar(255);
     }
 
     /// Home: the app in front goes to the background, and recents, if it showed, goes.
@@ -729,7 +752,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let bar = win.create(Kind::Overlay, (sw, 40), None).ok()?;
     let _ = win.set_title(bar, "Status bar");
     let gest = [win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?];
-    let mut ui = Ui { gest, gest_h: 0, swipe: None, trail: Vec::new(), recents: None, win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { gest, gest_h: 0, swipe: None, trail: Vec::new(), recents: None, bar_alpha: 255, win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -773,7 +796,7 @@ impl UIAbility for SystemUi {
                 // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
                 if n % 50 == 0 && ui.shade.is_none() {
                     let (w, _) = ui.size;
-                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h), false);
+                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, ui.bar_alpha), false);
                 }
             }
         });
