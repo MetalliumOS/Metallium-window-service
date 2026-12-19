@@ -60,6 +60,8 @@ pub enum Verdict {
     Wrong(u64),
     /// The check could not be done.
     Failed,
+    /// (`LOGIN`) That user is logged in already, on another screen: Switch user goes there.
+    LoggedIn,
 }
 
 /// A window of this program (the number the service knows it by).
@@ -289,7 +291,8 @@ impl Connection {
         }
     }
 
-    /// The lock screen logs `name` in with `passphrase` (`op::LOGIN`): `Ok(())` logged in, `Err(Verdict::Wrong(wait_ms))` not, `Err(Verdict::Failed)` it could not be done.
+    /// The lock screen logs `name` in with `passphrase` (`op::LOGIN`): `Ok(())` logged in, `Err(Verdict::Wrong(wait_ms))` not, `Err(Verdict::LoggedIn)` that user has a session
+    /// already (`E_EXIST`), `Err(Verdict::Failed)` it could not be done.
     /// The bytes are cleared from the shared page afterwards.
     pub fn login(&mut self, t: &mut dyn Transport, w: Window, name: &[u8], passphrase: &[u8]) -> Result<(), Verdict> {
         if name.is_empty() || name.len() > 16 || passphrase.is_empty() || passphrase.len() > 128 {
@@ -306,6 +309,7 @@ impl Connection {
         match r[0] {
             0 => Ok(()),
             x if x == metallium_window_proto::E_LOGIN => Err(Verdict::Wrong(r[1])),
+            x if x == metallium_window_proto::E_EXIST => Err(Verdict::LoggedIn),
             _ => Err(Verdict::Failed),
         }
     }

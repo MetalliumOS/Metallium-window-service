@@ -13,10 +13,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use metallium_driver_rt::proto::gpu::{GPU_FLUSH2, GPU_INFO};
-use metallium_driver_rt::proto::input::{ev, INPUT_POLL, INPUT_WAIT};
+use metallium_driver_rt::proto::input::{ev, INPUT_POLL, INPUT_SWITCH, INPUT_WAIT};
 use metallium_driver_rt::{call, mem_map, svc, va, CAP_GRANT, CAP_REVOKE, CLOCK, IPC_RECV, IPC_REPLY, MEM_MAP, SLEEP, SLEEP_US, SYSINFO};
 use metallium_surface::{copy_rect, BufferDesc, Format, Note, Outcome, Presenter, Proto, Rect as SwRect, Transport};
-use metallium_window_proto::{op, ring, session, Phase, E_INVAL, E_LOGIN, E_NOSPC, E_PERM};
+use metallium_window_proto::{op, ring, session, Phase, E_EXIST, E_INVAL, E_LOGIN, E_NOSPC, E_PERM};
 use metallium_window_service::{Pages, SceneGpu, SoftFrame, SoftScene, WindowService};
 
 const SHM_CREATE: u64 = 37;
@@ -79,9 +79,12 @@ pub struct Session {
 const SS_BEGIN: u64 = 1;
 const SS_SECRET: u64 = 2;
 const SS_STATUS: u64 = 4;
+/// `ACTIVE`: the newest session, `r[0] & 0xFF` 0 if there is one.
+const SS_ACTIVE: u64 = 5;
 const SS_ACT_LOGIN: u64 = 2;
 const SS_OK: u64 = 0;
 const SS_MORE: u64 = 4;
+const SS_BUSY: u64 = 8;
 use metallium_driver_rt::proto::volume::{state as vol, LFS_STATUS};
 
 /// # Safety
@@ -326,6 +329,8 @@ pub struct Os {
     lock: Option<metallium_lock::Lock>,
     /// Started before anybody was logged in (`login_then_run`): whether somebody has logged in since (the session is then asked of the screen task).
     logged_in: bool,
+    /// When (ms) the lock screen last asked whether there is a session to switch to.
+    switch_checked: u64,
 }
 
 /// The lock screen's way to the service: its requests are handled here directly, as a program's would be, with `LOCK_CLIENT` as the sender.
@@ -393,7 +398,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -421,10 +426,25 @@ impl Os {
 
     /// The lock screen takes what the service sent it and draws.
     fn step_lock(&mut self) {
-        if let Some(mut l) = self.lock.take() {
-            l.step(&mut InProc { os: self }, now_ms());
-            self.lock = Some(l);
+        let Some(mut l) = self.lock.take() else { return };
+        let now = now_ms();
+        // Switch user: shown while locked where somebody has a session (each session has a tty of its own, with this same screen: the next one comes to the
+        // front). Not on the first login screen of the boot: the other ttys have no screen yet, and there would be no way back.
+        if l.is_locked() && now >= self.switch_checked + 1000 {
+            self.switch_checked = now;
+            let someone = self.cfg.sessions != 0 && matches!(call(self.cfg.sessions, [SS_ACTIVE, 0, 0]), (0, r) if r[0] & 0xFF == 0);
+            l.set_switch(someone && self.cfg.input != 0);
         }
+        l.step(&mut InProc { os: self }, now);
+        if l.take_switch() {
+            let (st, r) = call(self.cfg.input, [INPUT_SWITCH, 0, 0]);
+            if st == 0 && r[0] == 0 {
+                metallium_driver_rt::println!("[window-service] switch user: tty {} is in front", r[1]);
+            } else {
+                metallium_driver_rt::println!("[window-service] switch user: no other screen to go to");
+            }
+        }
+        self.lock = Some(l);
     }
 
     /// The CPU draws the scenes from now on (the GPU keeps no pictures, or refused a scene): the windows' pictures are made again for it.
@@ -513,9 +533,13 @@ impl Os {
         if got != nl + pl {
             return [E_INVAL, 0, 0];
         }
-        let ok = session_login(self.cfg.sessions, &both[..nl], &both[nl..nl + pl]);
+        let answer = session_login(self.cfg.sessions, &both[..nl], &both[nl..nl + pl]);
         both.iter_mut().for_each(|b| *b = 0);
-        if ok {
+        if answer == SS_BUSY {
+            // (that user is logged in already, on another tty: the session service says so before it looks at the passphrase. Not counted as a wrong try)
+            return [E_EXIST, 0, 0];
+        }
+        if answer == SS_OK {
             self.verify_fails = 0;
             self.verify_after = 0;
             self.logged_in = true;
@@ -940,20 +964,23 @@ impl Os {
             if st == 0 && rep[0] & 0xFF != 0 {
                 self.waiting = rep;
             } else if svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0) < 2_000_000 {
-                svc(SLEEP, 1, 0, 0, 0, 0);
+                // (the driver did not wait: this tty is not in front, another user's is. Nothing to see or touch here: look again a little later)
+                svc(SLEEP, 5, 0, 0, 0, 0); // (ticks of 10 ms)
             }
         }
     }
 }
 
-/// The session service logs `name` in with `pass` (BEGIN with the login action and the name, then the passphrase in chunks of 16 bytes): true if it did.
-fn session_login(sessions: u64, name: &[u8], pass: &[u8]) -> bool {
+/// The session service logs `name` in with `pass` (BEGIN with the login action and the name, then the passphrase in chunks of 16 bytes): its answer (`SS_OK` logged in,
+/// `SS_BUSY` that user has a session already), `u64::MAX` if it could not be asked.
+fn session_login(sessions: u64, name: &[u8], pass: &[u8]) -> u64 {
     let mut raw = [0u8; 16];
     raw[..name.len().min(16)].copy_from_slice(&name[..name.len().min(16)]);
     let w = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
     match call(sessions, [SS_BEGIN | SS_ACT_LOGIN << 8, w(&raw[..8]), w(&raw[8..])]) {
         (0, r) if r[0] == SS_OK => {}
-        _ => return false,
+        (0, r) => return r[0],
+        _ => return u64::MAX,
     }
     for off in (0..pass.len()).step_by(16) {
         let mut chunk = [0u8; 16];
@@ -963,11 +990,11 @@ fn session_login(sessions: u64, name: &[u8], pass: &[u8]) -> bool {
         chunk.iter_mut().for_each(|b| *b = 0);
         match r {
             (0, r) if r[0] == SS_MORE && off + n < pass.len() => {}
-            (0, r) if off + n >= pass.len() => return r[0] == SS_OK,
-            _ => return false,
+            (0, r) => return r[0],
+            _ => return u64::MAX,
         }
     }
-    false
+    u64::MAX
 }
 
 /// Whether the login screen can log somebody in here: a session service, a data volume that is open (a locked one needs its passphrase first: the greeter asks for it)
@@ -994,8 +1021,10 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
     let mut os = Os::new(cfg);
     os.logged_in = false;
     // Development builds only (as the greeter's): `METALLIUM_AUTOLOGIN=name:passphrase` logs that account in at once. The pair is in the image: never set it for one that is given to anyone.
-    if let Some((name, pass)) = option_env!("METALLIUM_AUTOLOGIN").and_then(|s| s.split_once(':')) {
-        if session_login(os.cfg.sessions, name.as_bytes(), pass.as_bytes()) {
+    // Only for the boot's first login: the other ttys' login screens are for other users (Switch user).
+    let nobody = !matches!(call(os.cfg.sessions, [SS_ACTIVE, 0, 0]), (0, r) if r[0] & 0xFF == 0);
+    if let Some((name, pass)) = option_env!("METALLIUM_AUTOLOGIN").and_then(|s| s.split_once(':')).filter(|_| nobody) {
+        if session_login(os.cfg.sessions, name.as_bytes(), pass.as_bytes()) == SS_OK {
             metallium_driver_rt::println!("[window-service] automatic login as {name} (METALLIUM_AUTOLOGIN)");
             os.logged_in = true;
         }

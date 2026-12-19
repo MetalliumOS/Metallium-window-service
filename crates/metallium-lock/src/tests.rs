@@ -178,3 +178,23 @@ fn the_login_screen_takes_a_name_and_a_passphrase_then_becomes_the_lock_screen()
     type_str(&mut h, &mut l, PASS, 200);
     assert!(!h.s.is_locked());
 }
+
+#[test]
+fn switch_user_shows_only_when_asked_for_and_takes_what_was_typed_with_it() {
+    let (mut h, mut l) = host(9);
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 0);
+    assert!(l.switch_rect().is_none(), "no button unless the caller knows somebody to switch to");
+    l.set_switch(true);
+    l.step(&mut h, 10);
+    let b = l.switch_rect().expect("the button shows");
+    let (_, field) = l.fields();
+    assert!(b.y > field.y + field.h && b.y + b.h <= l.kb_rect().y, "between the field and the keyboard");
+    l.push(b'x');
+    let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
+    h.s.pointer(1, Phase::Down, x, y);
+    h.s.pointer(1, Phase::Up, x, y);
+    l.step(&mut h, 20);
+    assert!(l.take_switch() && !l.take_switch(), "asked once");
+    assert!(l.text.is_empty() && l.is_locked() && h.s.is_locked(), "still locked, nothing typed left");
+}

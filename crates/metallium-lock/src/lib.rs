@@ -10,6 +10,9 @@
 //! It is the login screen too ([`Lock::start_login`]): before anybody is logged in it asks for the user's name and passphrase (`op::LOGIN`), and once the session has
 //! started it says welcome and goes when the desktop is there ([`Lock::desktop_ready`]).
 //!
+//! Switch user: where the caller says there is somebody to switch to ([`Lock::set_switch`]), a button under the field asks for it; the caller takes the request
+//! ([`Lock::take_switch`]) and brings the next user's screen to the front (each user's session has a tty of its own, with this same screen).
+//!
 //! No system calls: the caller gives it the time (`now`, milliseconds since boot) and steps it ([`Lock::step`]); `tests.rs` runs it against the window service's core.
 #![no_std]
 extern crate alloc;
@@ -57,6 +60,9 @@ pub struct Lock {
     minute: u64,
     /// Before anybody is logged in: the login screen.
     login: Option<Login>,
+    /// The Switch user button shows, and it was tapped (not yet taken by the caller).
+    switch_shown: bool,
+    switch_asked: bool,
 }
 
 impl Lock {
@@ -81,6 +87,8 @@ impl Lock {
             dirty: false,
             minute: u64::MAX,
             login: None,
+            switch_shown: false,
+            switch_asked: false,
         })
     }
 
@@ -120,6 +128,32 @@ impl Lock {
             return (Some(pass(fy - fh - 30)), pass(fy));
         }
         (None, pass(fy))
+    }
+
+    /// Whether the Switch user button shows (the caller knows whether there is another user's screen to go to).
+    pub fn set_switch(&mut self, on: bool) {
+        if self.switch_shown != on {
+            self.switch_shown = on;
+            self.dirty = true;
+        }
+    }
+
+    /// Switch user was tapped (once: taking it clears it). What was typed is gone already.
+    pub fn take_switch(&mut self) -> bool {
+        core::mem::take(&mut self.switch_asked)
+    }
+
+    /// The Switch user button, if it shows: under the field (and the line under that), over the keyboard.
+    fn switch_rect(&self) -> Option<Rect> {
+        if !self.switch_shown || self.logged_in() {
+            return None;
+        }
+        let (w, _) = self.size;
+        let (_, field) = self.fields();
+        let k = self.kb_rect();
+        let (bw, bh) = ((w * 4 / 10).max(300), 100);
+        let y = (field.y + field.h + 110).min(k.y - bh - 30);
+        (y > field.y + field.h).then(|| Rect::new(w / 2 - bw / 2, y, bw, bh))
     }
 
     pub fn is_locked(&self) -> bool {
@@ -218,6 +252,11 @@ impl Lock {
         if !self.note.is_empty() {
             let _ = l.label(cx - self.note.len() as i32 * 10, fy + fh + 30, FaceId::Large, 0xFF9A90, 255, &self.note);
         }
+        if let Some(b) = self.switch_rect() {
+            let _ = l.fill_round(b, b.h / 2, th.control, 200);
+            let label = "Switch user";
+            let _ = l.label(b.x + b.w / 2 - label.len() as i32 * 10, b.y + b.h / 2 - 18, FaceId::Large, th.ink, Ink::Primary.alpha(&th), label);
+        }
         // the keys: the system's keyboard
         let keys = self.keys();
         let pressed: Vec<usize> = self.pressed.into_iter().collect();
@@ -284,7 +323,7 @@ impl Lock {
                 self.note = if wait_ms > 0 { alloc::format!("Wrong passphrase. Wait {} s", wait_ms / 1000 + 1) } else { String::from("Wrong passphrase") };
                 self.dirty = true;
             }
-            Err(Verdict::Failed) => {
+            Err(_) => {
                 self.note = String::from("Cannot check the passphrase");
                 self.dirty = true;
             }
@@ -361,6 +400,13 @@ impl Lock {
                 self.wait_until = now + wait_ms;
                 self.note = if wait_ms > 0 { alloc::format!("Wrong passphrase. Wait {} s", wait_ms / 1000 + 1) } else { String::from("Wrong name or passphrase") };
             }
+            Err(Verdict::LoggedIn) => {
+                let who = core::str::from_utf8(&name).unwrap_or("That user");
+                self.note = alloc::format!("{who} is logged in already");
+                if let Some(lg) = self.login.as_mut() {
+                    lg.on_name = true;
+                }
+            }
             Err(Verdict::Failed) => self.note = String::from("Cannot log in"),
         }
         self.dirty = true;
@@ -401,6 +447,17 @@ impl Lock {
                     }
                 }
             },
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
+                // Switch user: what was typed goes, and the caller brings the next user's screen to the front (this one stays locked behind it)
+                self.clear_input();
+                if let Some(lg) = self.login.as_mut() {
+                    lg.name.clear();
+                    lg.on_name = true;
+                }
+                self.note.clear();
+                self.switch_asked = true;
+                self.dirty = true;
+            }
             Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.login.as_ref().is_some_and(|l| !l.done) => {
                 // (a tap on a field of the login screen: type in it)
                 let (name, pass) = self.fields();
