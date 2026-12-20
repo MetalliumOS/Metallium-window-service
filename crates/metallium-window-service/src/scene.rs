@@ -171,7 +171,10 @@ impl<P: Pages> WindowService<P> {
         // the home screen's card in recents: the system's glass with the card's corners and shadow, over the wallpaper and under the home screen's windows
         let mut home_glass = self.home_card();
         for &i in &order {
-            veils.push((entries.len(), if animated(self.wins[i].kind) { self.wins[i].veil } else { 0 }));
+            // (the opening and closing fade and the client's own, together: what is left of one, scaled by what is left of the other)
+            let anim = if animated(self.wins[i].kind) { self.wins[i].veil as u32 } else { 0 };
+            let own = self.wins[i].fade as u32;
+            veils.push((entries.len(), (255 - (255 - anim) * (255 - own) / 255) as u8));
             if self.wins[i].kind != Kind::Wallpaper {
                 if let Some((r, radius)) = home_glass.take() {
                     let mut spec = self.theme.glass(0);

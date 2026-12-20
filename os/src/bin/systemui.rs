@@ -236,6 +236,8 @@ impl Ui {
             if self.kb.shown == 0 {
                 let _ = self.win.set_rect(self.kb.win, 0, 0, 0, 0);
             } else {
+                // (it fades in as it slides up from the bottom, and out as it slides back down)
+                let _ = self.win.set_fade(self.kb.win, (255 - 255 * self.kb.shown.clamp(0, full) / full.max(1)) as u8);
                 let _ = self.win.set_rect(self.kb.win, 0, h - self.kb.shown, w as u32, full as u32);
             }
         }

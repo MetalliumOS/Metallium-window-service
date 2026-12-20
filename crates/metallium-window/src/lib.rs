@@ -214,6 +214,11 @@ impl Connection {
         check(t.call([word0(op::SET_PAGE, w.0, slot as u64 | 1 << 8), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
     }
 
+    /// Fade window `w`: 0 not at all, 255 gone (see `op::SET_FADE`).
+    pub fn set_fade(&mut self, t: &mut dyn Transport, w: Window, fade: u8) -> Result<(), Error> {
+        check(t.call([word0(op::SET_FADE, w.0, fade as u64), 0, 0])).map(|_| ())
+    }
+
     /// Show window `w` fitted into `rect` of the screen (`None`: unscaled again; see `op::SET_SCALE`).
     pub fn set_scale(&mut self, t: &mut dyn Transport, w: Window, rect: Option<(i32, i32, u32, u32)>) -> Result<(), Error> {
         let r = rect.unwrap_or((0, 0, 0, 0));

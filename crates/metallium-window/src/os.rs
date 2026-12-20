@@ -154,6 +154,9 @@ impl Windows {
     pub fn set_page(&self, w: Window, slot: u8, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
         self.with(|c, t| c.set_page(t, w, slot, rect))
     }
+    pub fn set_fade(&self, w: Window, fade: u8) -> Result<(), Error> {
+        self.with(|c, t| c.set_fade(t, w, fade))
+    }
     pub fn set_scale(&self, w: Window, rect: Option<(i32, i32, u32, u32)>) -> Result<(), Error> {
         self.with(|c, t| c.set_scale(t, w, rect))
     }

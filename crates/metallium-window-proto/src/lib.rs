@@ -78,6 +78,9 @@ pub mod op {
     /// Show a window scaled (an animation that makes a window smaller or larger without drawing it again): `arg` bit 0 = on, `w1` = a position word and `w2` = a size word naming the
     /// rectangle of the screen its picture (what it shows when not scaled) is fitted into; its glass panes are scaled with it. A scaled window gets no touches. Bit 0 clear: as before.
     pub const SET_SCALE: u8 = 22;
+    /// Fade a window (its picture, glass and shadows alike): `arg & 0xFF` = how far, 0 not at all, 255 gone (as a window out of sight it still takes its touches).
+    /// For a window that comes and goes with an animation of its own (the shell's keyboard sliding up from the bottom).
+    pub const SET_FADE: u8 = 38;
     /// Give glass pane `arg & 0xFF` of the window a soft shadow (or take it away): `arg` bit 8 = on, `w1` = [`ShadowSpec::pack`]. The shadow is drawn under the pane, outside it only,
     /// with the pane's corners, wherever the pane shows (scaled with a scaled window); it stays with the index while the pane is cleared and set again.
     pub const SET_SHADOW: u8 = 23;

@@ -142,6 +142,8 @@ struct Win {
     /// Opening and closing: how far an app's or the home screen's window has faded out (0 not at all, 255 gone), and what it was last doing (0 hidden, 1 shown, 2 a recents card).
     veil: u8,
     vstate: u8,
+    /// How far its client has faded it (`op::SET_FADE`; 0 not at all, 255 gone).
+    fade: u8,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
 }
@@ -878,6 +880,14 @@ impl<P: Pages> WindowService<P> {
                 self.dirty = true;
                 [0, 0, 0]
             }
+            op::SET_FADE => {
+                let f = (arg & 0xFF) as u8;
+                if self.wins[wi].fade != f {
+                    self.wins[wi].fade = f;
+                    self.dirty = true;
+                }
+                [0, 0, 0]
+            }
             op::SET_SCALE => {
                 self.wins[wi].scale = if arg & 1 != 0 {
                     let (x, y) = split_pos(w[1]);
@@ -970,6 +980,7 @@ impl<P: Pages> WindowService<P> {
             // (once the animation runs, an app's or the home screen's window starts out of sight and fades in; any other window (the wallpaper, an overlay, the
             // lock screen) is never faded, and must not start faded: nothing would ever bring it back)
             veil: if self.anim_at != 0 && animated(kind) { 255 } else { 0 },
+            fade: 0,
             vstate: 0,
             stamp: self.stamp,
             told: None,

@@ -865,6 +865,30 @@ fn windows_made_while_the_fades_run_show_and_only_apps_and_the_home_screen_fade(
 }
 
 #[test]
+fn a_client_fades_its_own_window() {
+    let mut t = T::new();
+    t.client(1, true);
+    t.create(1, 0, Kind::Wallpaper, SW as u32, SH as u32);
+    t.req(1, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(1, 0, &list_fill(SW, SH, 0x000000));
+    t.create(1, 1, Kind::Overlay, SW as u32, 100);
+    t.req(1, op::SET_RECT, 1, 0, pos_word(0, SH as i32 - 100), size_word(SW as u32, 100));
+    t.draw(1, 1, &list_fill(SW, 100, 0xFFFFFF));
+    t.compose();
+    assert_eq!(t.px(5, SH - 5), 0xFFFFFF);
+    assert_eq!(t.req(1, op::SET_FADE, 1, 128, 0, 0)[0], 0);
+    t.compose();
+    let p = t.px(5, SH - 5);
+    assert!((0x60..0xA0).contains(&(p & 0xFF)), "half faded: {p:06x}");
+    t.req(1, op::SET_FADE, 1, 255, 0, 0);
+    t.compose();
+    assert_eq!(t.px(5, SH - 5), 0x000000, "gone");
+    t.req(1, op::SET_FADE, 1, 0, 0, 0);
+    t.compose();
+    assert_eq!(t.px(5, SH - 5), 0xFFFFFF, "back");
+}
+
+#[test]
 fn a_fade_ends_however_often_it_is_asked_to_move() {
     // (the screen task asks many times a millisecond while it is busy: each ask that comes too soon must not swallow the time gone)
     let mut t = T::new();
