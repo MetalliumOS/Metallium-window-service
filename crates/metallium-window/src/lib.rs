@@ -351,6 +351,11 @@ impl Connection {
         Ok(Some(User { uid: (r[0] >> 8 & 0xFF) as u32, name: String::from_utf8_lossy(&raw[..n]).into_owned(), admin: flags & 1 != 0, logged_in: flags & 2 != 0, you: flags & 4 != 0 }))
     }
 
+    /// The Wi-Fi driver's pages for the Settings app (see `op::WIFI`): the slots of its status page and its command page.
+    pub fn wifi(&mut self, t: &mut dyn Transport) -> Result<(u64, u64), Error> {
+        check(t.call([word0(op::WIFI, 0, 0), 0, 0])).map(|r| (r[1], r[2]))
+    }
+
     /// Ask the window service to show its Add user form (shell clients and the Settings app; `w` is any window of the caller).
     pub fn add_user(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::ADD_USER, w.0, 0), 0, 0])).map(|_| ())

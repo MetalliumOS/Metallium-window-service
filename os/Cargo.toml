@@ -14,6 +14,8 @@ metallium-programs = { git = "https://github.com/MetalliumOS/Metallium-kernel", 
 metallium-window = { path = "../crates/metallium-window", features = ["os"] }
 metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
 metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
+# the Wi-Fi pages' layout (Metallium-networking: the stacks live in their own repositories)
+metallium-wifi = { git = "https://github.com/MetalliumOS/Metallium-networking", rev = "82fc0b5" }
 
 [profile.release]
 panic = "abort"

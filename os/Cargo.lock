@@ -25,9 +25,23 @@ version = "0.1.0"
 source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=a9ef9fd#a9ef9fd6117423343d273a76e4980fcc8f388a8a"
 
 [[package]]
+name = "metallium-draw-soft"
+version = "0.1.0"
+source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=a9ef9fd#a9ef9fd6117423343d273a76e4980fcc8f388a8a"
+dependencies = [
+ "metallium-draw",
+ "metallium-gfx",
+]
+
+[[package]]
 name = "metallium-ed25519"
 version = "0.1.0"
 source = "git+https://github.com/MetalliumOS/Metallium-kernel?rev=d6a78df#d6a78df1fac156bdf54015e480c156fb4d856fc9"
+
+[[package]]
+name = "metallium-gfx"
+version = "0.1.0"
+source = "git+https://github.com/MetalliumOS/Metallium-kernel?rev=a1fab94#a1fab948e6238811b68b25578af4bcb3d6d2583c"
 
 [[package]]
 name = "metallium-loader"
@@ -58,10 +72,16 @@ version = "0.1.0"
 source = "git+https://github.com/MetalliumOS/Metallium-kernel?rev=d6a78df#d6a78df1fac156bdf54015e480c156fb4d856fc9"
 
 [[package]]
+name = "metallium-wifi"
+version = "0.1.0"
+source = "git+https://github.com/MetalliumOS/Metallium-networking?rev=82fc0b5#82fc0b5803a99777de131d7be4ed9c7fc63bbe4c"
+
+[[package]]
 name = "metallium-window"
 version = "0.1.0"
 dependencies = [
  "metallium-draw",
+ "metallium-draw-soft",
  "metallium-programs",
  "metallium-window-proto",
 ]
@@ -75,6 +95,8 @@ name = "window-service-programs"
 version = "0.1.0"
 dependencies = [
  "metallium-draw",
+ "metallium-draw-soft",
  "metallium-programs",
+ "metallium-wifi",
  "metallium-window",
 ]

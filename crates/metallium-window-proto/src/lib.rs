@@ -106,6 +106,9 @@ pub mod op {
     /// NUL padded, little-endian words); flags: bit 0 an administrator, bit 1 logged in now, bit 2 the user whose session this is. `E_NOENT` past the last, `E_PERM` not allowed,
     /// `E_INVAL` no session service here.
     pub const USERS: u8 = 36;
+    /// From the Settings app: the Wi-Fi driver's status page (to map, read only) and command page (to map and write; Metallium-networking `metallium_wifi::page`)
+    /// are given to it: `[0, the status page's slot, the command page's slot]` in its capability table. `E_NOENT` where the machine has no Wi-Fi, `E_PERM` not Settings.
+    pub const WIFI: u8 = 37;
     /// From a shell client (the gesture bar's back swipe): the app in front gets a CLOSE for its window, as Android's back; it decides what that means (the SDK's default: the app goes
     /// to the background). `E_NOENT` when no app is in front. The window argument is ignored.
     pub const BACK: u8 = 25;

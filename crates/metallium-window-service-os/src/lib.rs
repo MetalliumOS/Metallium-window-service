@@ -88,6 +88,11 @@ const SS_ACTIVE: u64 = 5;
 const SS_FROM: u64 = 6;
 /// `USERS`: the account at an index (`w0` bits 8..16): `[OK | uid << 8 | flags << 16, the name]`.
 const SS_USERS: u64 = 13;
+/// The screen task's slots for the Wi-Fi driver's pages (the board's platform grants them where there is Wi-Fi; Metallium-fajita): its status page and its command
+/// page, both with the right to give them on, to the Settings app only.
+const SL_WIFI_STATUS: u64 = 27;
+const SL_WIFI_CMD: u64 = 28;
+const R_MAP_ONLY: u64 = 1 << 3;
 const SS_ACT_LOGIN: u64 = 2;
 const SS_OK: u64 = 0;
 const SS_MORE: u64 = 4;
@@ -750,6 +755,21 @@ impl Os {
         }
         if o == op::CREATE_USER {
             return self.create_user(sender, (arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
+        }
+        if o == op::WIFI {
+            // (the Settings app's Wi-Fi page: the pages it reads and writes; this task never touches them)
+            if !self.service.may_set(sender) || self.service.is_shell(sender) {
+                return [E_PERM, 0, 0];
+            }
+            let st = svc(CAP_GRANT, SL_WIFI_STATUS, sender as u64, R_MAP_ONLY, 0, 0)[0] as i64;
+            if st < 0 {
+                return [E_NOENT, 0, 0];
+            }
+            let cmd = svc(CAP_GRANT, SL_WIFI_CMD, sender as u64, R_MAP_WRITE, 0, 0)[0] as i64;
+            if cmd < 0 {
+                return [E_NOENT, 0, 0];
+            }
+            return [0, st as u64, cmd as u64];
         }
         if o == op::USERS {
             // (the accounts for Settings: names and roles only, asked of the session service as the task that logged this tty's session in)

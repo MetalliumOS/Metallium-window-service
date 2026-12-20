@@ -182,6 +182,10 @@ impl Windows {
     pub fn add_user(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.add_user(t, w))
     }
+    /// The Wi-Fi driver's status and command pages, for the Settings app: their slots (see `op::WIFI`).
+    pub fn wifi(&self) -> Result<(u64, u64), Error> {
+        self.with(|c, t| c.wifi(t))
+    }
     /// The accounts (shell clients and the Settings app), in the order they were made.
     pub fn users(&self) -> Result<alloc::vec::Vec<crate::User>, Error> {
         let mut v = alloc::vec::Vec::new();

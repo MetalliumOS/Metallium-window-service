@@ -17,8 +17,9 @@ use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::os::{connect, Windows};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{self, Frame, Ink, Scroll, Theme, Tone, Touch};
+use metallium_window::ui::{self, Edit, Frame, Ink, Scroll, TextField, Theme, Tone, Touch};
 use metallium_window::User;
+use metallium_wifi::page::{self as wp, Failure, State as WState};
 
 /// The note under what has nothing behind it yet.
 const NOT_YET: &str = "Not implemented yet";
@@ -35,6 +36,8 @@ enum Page {
     Users,
     Time,
     About,
+    /// A secured network's passphrase (the network is `SettingsView::join`).
+    WifiJoin,
 }
 
 impl Page {
@@ -50,6 +53,7 @@ impl Page {
             Page::Users => "Users",
             Page::Time => "Date & time",
             Page::About => "About",
+            Page::WifiJoin => "Join",
         }
     }
 }
@@ -67,6 +71,122 @@ enum Target {
     Brightness,
     Accent(usize),
     AddUser,
+    /// A network of the Wi-Fi page's list (its index on the status page).
+    Network(u8),
+    Scan,
+    Disconnect,
+    Field,
+    Connect,
+}
+
+/// The Wi-Fi driver's two pages, mapped (`metallium_wifi::page`): what it says, read every 300 ms by a task of the app, and the page commands are written to.
+struct WifiLink {
+    status: usize,
+    cmd: usize,
+    /// The status page's sequence word as last read, and what it said then.
+    seq: u32,
+    now: wp::Status,
+    /// The last command's number.
+    next: u32,
+}
+
+impl WifiLink {
+    /// The pages from the window service (`None`: no Wi-Fi here, or not yet allowed).
+    fn open(sys: Windows) -> Result<WifiLink, bool> {
+        let (st, cmd) = sys.wifi().map_err(|e| e.0 == metallium_window::proto::E_NOENT as i64)?;
+        let (sv, cv) = (map_anywhere(st, false), map_anywhere(cmd, true));
+        if sv <= 0 || cv <= 0 {
+            println!("[settings] the Wi-Fi pages could not be mapped ({sv}, {cv})");
+            return Err(true);
+        }
+        let mut l = WifiLink { status: sv as usize, cmd: cv as usize, seq: u32::MAX, now: wp::Status::default(), next: 0 };
+        // (the next command's number follows the one on the page: Settings may have been started before)
+        // SAFETY: the command page is mapped at `cmd`; its first word is the last command's number
+        l.next = unsafe { core::ptr::read_volatile(l.cmd as *const u32) };
+        l.read();
+        Ok(l)
+    }
+
+    /// Read the status page again (whole, between two equal even sequence words); true if it changed.
+    fn read(&mut self) -> bool {
+        let mut buf = alloc::vec![0u8; wp::PAGE];
+        for _ in 0..16 {
+            // SAFETY: the status page is mapped at `status`, `wp::PAGE` bytes, read only
+            let seq = |at: usize| unsafe { core::ptr::read_volatile((at + wp::SEQ_AT) as *const u32) };
+            let a = seq(self.status);
+            if a & 1 != 0 {
+                continue;
+            }
+            if a == self.seq {
+                return false;
+            }
+            for (i, chunk) in buf.chunks_exact_mut(8).enumerate() {
+                // SAFETY: as above
+                let v = unsafe { core::ptr::read_volatile((self.status + 8 * i) as *const u64) };
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            if seq(self.status) == a {
+                self.seq = a;
+                if let Some(s) = wp::decode_status(&buf) {
+                    self.now = s;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Write a command (its number last: the driver takes a new number as a new command). The page's copy of a passphrase is the driver's to wipe.
+    fn send(&mut self, mut c: wp::Command) {
+        self.next = self.next.wrapping_add(1);
+        c.seq = self.next;
+        let mut page = alloc::vec![0u8; wp::PAGE];
+        wp::encode_command(&c, &mut page);
+        for i in (4..wp::NETS_AT + wp::MAX_PASS + 48).rev() {
+            // SAFETY: the command page is mapped writable at `cmd`, `wp::PAGE` bytes
+            unsafe { core::ptr::write_volatile((self.cmd + i) as *mut u8, page[i]) };
+        }
+        // SAFETY: as above; the number last
+        unsafe { core::ptr::write_volatile(self.cmd as *mut u32, c.seq) };
+        page.fill(0);
+        c.wipe();
+    }
+}
+
+/// What the Wi-Fi page says the radio is doing.
+fn wifi_line(s: &wp::Status) -> String {
+    let joined = s.joined.and_then(|i| s.nets().get(i as usize)).map(|n| ssid_text(n.ssid())).unwrap_or_default();
+    match s.state {
+        WState::Off => String::from("Off"),
+        WState::Starting => String::from("Starting the radio"),
+        WState::Idle => String::from("Not connected"),
+        WState::Scanning => String::from("Looking for networks"),
+        WState::Connecting => format!("Connecting to {joined}"),
+        WState::Connected => format!("Connected to {joined}"),
+        WState::Broken => String::from("The radio could not be started"),
+    }
+}
+
+/// Why the last connection failed, as a person reads it.
+fn failure_line(f: Failure) -> &'static str {
+    match f {
+        Failure::None => "",
+        Failure::NotFound => "Could not connect: the network was not found",
+        Failure::Refused => "Could not connect: the network refused the phone",
+        Failure::Handshake => "Could not connect: check the passphrase",
+        Failure::Timeout => "Could not connect: no answer from the network",
+        Failure::Unsupported => "Could not connect: the driver cannot join networks yet",
+        Failure::BadPassphrase => "A passphrase has 8 to 63 characters",
+        Failure::Driver => "Could not connect: the Wi-Fi driver failed",
+    }
+}
+
+/// A network's name for the screen (a hidden or unreadable one says so).
+fn ssid_text(b: &[u8]) -> String {
+    match core::str::from_utf8(b) {
+        Ok(t) if !t.is_empty() && t.bytes().all(|c| c >= 0x20) => String::from(t),
+        _ => String::from("(hidden network)"),
+    }
 }
 
 struct SettingsView {
@@ -90,6 +210,11 @@ struct SettingsView {
     /// What the pages show is to be read again (the app came to the front); and how often the users were asked for without an answer.
     stale: Rc<core::cell::Cell<bool>>,
     tries: u32,
+    /// The Wi-Fi driver's pages (shared with the task that reads them), whether this machine has none, and the network being joined with its passphrase field.
+    wifi: Rc<RefCell<Option<WifiLink>>>,
+    no_wifi: bool,
+    join: Option<wp::Net>,
+    field: TextField,
 }
 
 impl SettingsView {
@@ -124,6 +249,15 @@ impl SettingsView {
         if let Some(s) = self.sys {
             if let Ok(b) = s.brightness(None) {
                 self.bright = b;
+            }
+            if self.wifi.borrow().is_none() && !self.no_wifi {
+                match WifiLink::open(s) {
+                    Ok(l) => {
+                        println!("[settings] the Wi-Fi driver's pages are mapped");
+                        *self.wifi.borrow_mut() = Some(l);
+                    }
+                    Err(absent) => self.no_wifi = absent,
+                }
             }
             match s.users() {
                 Ok(u) => self.users = u,
@@ -169,10 +303,42 @@ impl SettingsView {
         }
     }
 
+    fn wifi_send(&mut self, c: wp::Command) {
+        match self.wifi.borrow_mut().as_mut() {
+            Some(l) => l.send(c),
+            None => self.said = String::from("No Wi-Fi on this device"),
+        }
+    }
+
+    /// Join the network of the Join page with the passphrase typed (the field is emptied at once: the passphrase goes to the driver's page only).
+    fn connect(&mut self) {
+        let Some(n) = self.join else { return };
+        let pass = String::from(self.field.text());
+        self.field.clear();
+        self.field.blur();
+        if n.protected && !(8..=64).contains(&pass.len()) {
+            self.said = String::from("A passphrase has 8 to 63 characters");
+            return;
+        }
+        match wp::Command::connect(0, n.ssid(), n.bssid, pass.as_bytes()) {
+            Some(c) => {
+                println!("[settings] Wi-Fi: connecting to a network on channel {}", n.channel);
+                self.wifi_send(c);
+                self.join = None;
+                self.open(Page::Wifi);
+            }
+            None => self.said = String::from("That network cannot be joined"),
+        }
+    }
+
     /// The summary under a section on the main page.
     fn summary(&self, p: Page) -> String {
         match p {
-            Page::Wifi => String::from("No Wi-Fi service on this device"),
+            Page::Wifi => match self.wifi.borrow().as_ref() {
+                Some(l) => wifi_line(&l.now),
+                None if self.no_wifi => String::from("No Wi-Fi on this device"),
+                None => String::from("Not available"),
+            },
             Page::Display => {
                 let accent = self.sys.and_then(|s| s.theme().ok()).and_then(|t| ACCENTS.iter().find(|a| a.0 == t.accent)).map_or(String::from("own"), |a| a.1.to_lowercase());
                 format!("Brightness {} %, {accent} accent", self.bright)
@@ -186,7 +352,7 @@ impl SettingsView {
             },
             Page::Time => clock().map_or(String::from("Not set"), |(d, t)| format!("{t}, {d}")),
             Page::About => String::from("MetalliumOS"),
-            Page::Main => String::new(),
+            Page::Main | Page::WifiJoin => String::new(),
         }
     }
 }
@@ -234,7 +400,11 @@ fn line_h(face: FaceId) -> i32 {
 impl View for SettingsView {
     fn draw(&mut self, f: &mut Frame) {
         let c = f.content();
-        let top = f.title(self.page.title());
+        let title = match (self.page, self.join) {
+            (Page::WifiJoin, Some(n)) => ssid_text(n.ssid()),
+            _ => String::from(self.page.title()),
+        };
+        let top = f.title(&title);
         let m = f.margin();
         let safe = f.safe();
         self.area = Rect::new(c.x, top, c.w, (safe.y + safe.h - top).max(0));
@@ -244,7 +414,7 @@ impl View for SettingsView {
         // (where a row's text starts: headings and notes line up with it)
         let pad = (row_h / 5).max(12);
         // (the role is given a moment after the app starts, and the users may have changed meanwhile: read again until there is an answer, and when asked)
-        if self.stale.replace(false) || (self.users.is_empty() && self.tries < 300) {
+        if self.stale.replace(false) || ((self.users.is_empty() || (self.wifi.borrow().is_none() && !self.no_wifi)) && self.tries < 300) {
             self.tries += 1;
             self.refresh();
         }
@@ -255,12 +425,16 @@ impl View for SettingsView {
         let page = self.page;
         let summaries: Vec<String> = SECTIONS.iter().map(|&p| self.summary(p)).collect();
         let (bright, users, space, said) = (self.bright, self.users.clone(), self.space, self.said.clone());
+        let wifi = self.wifi.borrow().as_ref().map(|l| l.now);
+        let no_wifi = self.no_wifi;
+        let field = self.field.clone();
+        let join = self.join;
         f.scrolled(area, &mut scroll, self.end.max(1), |f, top| {
             let x = area.x;
             let mut y = 0;
             let at = |r: Rect| Rect::new(r.x, top + r.y, r.w, r.h);
             // a row that does nothing (a value, or a note)
-            let mut info = |f: &mut Frame, y: &mut i32, title: &str, summary: &str, value: &str| {
+            let info = |f: &mut Frame, y: &mut i32, title: &str, summary: &str, value: &str| {
                 f.row(at(Rect::new(x, *y, w, row_h)), title, summary, value, false, false);
                 *y += row_h;
             };
@@ -273,9 +447,76 @@ impl View for SettingsView {
                         y += row_h;
                     }
                 }
-                Page::Wifi => {
-                    f.switch_row(at(Rect::new(x, y, w, row_h)), "Use Wi-Fi", "No Wi-Fi service on this device", false, false, false);
-                    y += row_h;
+                Page::Wifi => match wifi {
+                    None => {
+                        let why = if no_wifi { "No Wi-Fi on this device" } else { "Not available" };
+                        f.switch_row(at(Rect::new(x, y, w, row_h)), "Use Wi-Fi", why, false, false, false);
+                        y += row_h;
+                    }
+                    Some(st) => {
+                        let on = !matches!(st.state, WState::Off | WState::Broken);
+                        f.switch_row(at(Rect::new(x, y, w, row_h)), "Use Wi-Fi", &wifi_line(&st), on, false, false);
+                        y += row_h;
+                        let failed = failure_line(st.failure);
+                        if !failed.is_empty() && st.state == WState::Idle {
+                            f.text(x + pad, top + y, FaceId::Body, Ink::Secondary, failed);
+                            y += line_h(FaceId::Body) + m / 2;
+                        }
+                        let bh = row_h * 2 / 3;
+                        let bw = (w - m / 2) / 2;
+                        let r = Rect::new(x, y, bw, bh);
+                        f.button(at(r), Tone::Control, "Scan again", pressed == Some(Target::Scan));
+                        hits.push((r, Target::Scan));
+                        if matches!(st.state, WState::Connected | WState::Connecting) {
+                            let r = Rect::new(x + bw + m / 2, y, bw, bh);
+                            f.button(at(r), Tone::Control, "Disconnect", pressed == Some(Target::Disconnect));
+                            hits.push((r, Target::Disconnect));
+                        }
+                        y += bh + m;
+                        y += f.section(x + pad, top + y, "NETWORKS") + m / 2;
+                        // (the strongest first; the one joined at the top)
+                        let mut order: Vec<usize> = (0..st.nets().len()).collect();
+                        order.sort_by_key(|&i| (st.joined != Some(i as u8), -(st.nets()[i].signal as i32)));
+                        for i in order {
+                            let n = st.nets()[i];
+                            let r = Rect::new(x, y, w, row_h);
+                            let kind = if n.protected { "Secured" } else { "Open" };
+                            let what = if st.joined == Some(i as u8) {
+                                match st.state {
+                                    WState::Connected => String::from("Connected"),
+                                    WState::Connecting => String::from("Connecting"),
+                                    _ => format!("{kind}, channel {}", n.channel),
+                                }
+                            } else {
+                                format!("{kind}, channel {}", n.channel)
+                            };
+                            f.row(at(r), &ssid_text(n.ssid()), &what, &format!("{} dBm", n.signal), false, pressed == Some(Target::Network(i as u8)));
+                            hits.push((r, Target::Network(i as u8)));
+                            y += row_h;
+                        }
+                        if st.nets().is_empty() {
+                            let none = if st.state == WState::Scanning || st.state == WState::Starting { "Looking" } else { "No networks heard" };
+                            f.text(x + pad, top + y, FaceId::Body, Ink::Dim, none);
+                            y += line_h(FaceId::Body);
+                        }
+                    }
+                },
+                Page::WifiJoin => {
+                    let secured = join.is_some_and(|n| n.protected);
+                    if secured {
+                        let r = Rect::new(x, y, w, row_h * 3 / 4);
+                        f.text_field(at(r), &field, "Passphrase");
+                        hits.push((r, Target::Field));
+                        y += r.h + m / 2;
+                    }
+                    let r = Rect::new(x, y, w, row_h * 3 / 4);
+                    f.button(at(r), Tone::Accent, "Connect", pressed == Some(Target::Connect));
+                    hits.push((r, Target::Connect));
+                    y += r.h + m / 2;
+                    if let Some(n) = join {
+                        f.text(x + pad, top + y, FaceId::Caption, Ink::Dim, &format!("Channel {}, {} dBm{}", n.channel, n.signal, if secured { ", WPA2" } else { ", open" }));
+                        y += line_h(FaceId::Caption) + m / 2;
+                    }
                 }
                 Page::Display => {
                     y += f.section(x + pad, top + y, "BRIGHTNESS") + m / 2;
@@ -390,7 +631,7 @@ impl View for SettingsView {
 
     fn animating(&self, now: u64) -> bool {
         // (also while the users have not been read yet: the role comes a moment after the start)
-        self.scroll.moving(now) || (self.users.is_empty() && self.tries < 300)
+        self.scroll.moving(now) || ((self.users.is_empty() || (self.wifi.borrow().is_none() && !self.no_wifi)) && self.tries < 300)
     }
 
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
@@ -416,14 +657,34 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::Network(_) | Target::Scan | Target::Disconnect | Target::Connect));
                 self.pressed.is_some()
             }
             Touch::Scrolling => self.pressed.take().is_some(),
             Touch::Tap(cx, cy) => {
                 self.pressed = None;
-                match self.hit(cx, cy) {
+                let what = self.hit(cx, cy);
+                // (a tap on the passphrase field types there; anywhere else it stops)
+                if self.page == Page::WifiJoin {
+                    let fr = self.hits.iter().find(|(_, t)| *t == Target::Field).map(|&(r, _)| Rect::new(r.x, r.y + self.area.y - self.scroll.offset(), r.w, r.h)).unwrap_or_default();
+                    self.field.tap(fr, x, y);
+                }
+                match what {
                     Some(Target::Open(p)) => self.open(p),
+                    Some(Target::Scan) => self.wifi_send(wp::Command::new(0, wp::Op::Scan)),
+                    Some(Target::Disconnect) => self.wifi_send(wp::Command::new(0, wp::Op::Disconnect)),
+                    Some(Target::Network(i)) => {
+                        let n = self.wifi.borrow().as_ref().and_then(|l| l.now.nets().get(i as usize).copied());
+                        if let Some(n) = n {
+                            self.join = Some(n);
+                            self.field.clear();
+                            self.open(Page::WifiJoin);
+                            if n.protected {
+                                self.field.focus();
+                            }
+                        }
+                    }
+                    Some(Target::Connect) => self.connect(),
                     Some(Target::Accent(i)) => {
                         let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
                         self.set_accent(i, &t);
@@ -437,17 +698,35 @@ impl View for SettingsView {
         }
     }
 
-    fn key(&mut self, code: u32, down: bool, _mods: u32) -> bool {
+    fn key(&mut self, code: u32, down: bool, mods: u32) -> bool {
+        if self.page == Page::WifiJoin {
+            match self.field.key(code, down, mods) {
+                Edit::Ignored => {}
+                Edit::Submit => {
+                    self.connect();
+                    return true;
+                }
+                Edit::Changed | Edit::Done => return true,
+            }
+        }
         // (Escape on a keyboard: back to the list)
         down && code == ui::keymap::ESC && self.back()
     }
 
     fn back(&mut self) -> bool {
-        if self.page == Page::Main {
-            return false;
+        match self.page {
+            Page::Main => false,
+            Page::WifiJoin => {
+                self.field.clear();
+                self.field.blur();
+                self.open(Page::Wifi);
+                true
+            }
+            _ => {
+                self.open(Page::Main);
+                true
+            }
         }
-        self.open(Page::Main);
-        true
     }
 }
 
@@ -477,8 +756,25 @@ impl UIAbility for Settings {
             said: String::new(),
             stale: self.stale.clone(),
             tries: 0,
+            wifi: Rc::new(RefCell::new(None)),
+            no_wifi: false,
+            join: None,
+            field: TextField::with_max(64),
         };
         view.refresh();
+        // the Wi-Fi driver's status page, read every 300 ms: the window is drawn again when it says something new
+        let (link, w2) = (view.wifi.clone(), slot.clone());
+        ctx.spawn(async move {
+            loop {
+                async_rt::sleep(30).await;
+                let changed = link.borrow_mut().as_mut().is_some_and(|l| l.read());
+                if changed {
+                    if let Some(w) = w2.borrow().as_ref() {
+                        w.invalidate();
+                    }
+                }
+            }
+        });
         let w = app::open(ctx, "Settings", view);
         *slot.borrow_mut() = Some(w.clone());
         self.win = Some(w);
