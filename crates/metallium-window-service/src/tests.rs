@@ -960,10 +960,9 @@ fn a_recents_card_fades_its_apps_text_symbols_and_images_only() {
     for (step, (fade, lo, hi)) in [(0u64, 0xFF, 0xFF), (128, 0x60, 0xA0), (255, 0, 0), (0, 0xFF, 0xFF)].into_iter().enumerate() {
         let (a, w1, w2) = card(fade);
         assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
-        let uploads = t.soft.uploads;
+        let _ = step;
         t.compose();
-        // (the content is a picture of its own, faded where it is drawn: nothing of the app's is drawn again; the first card makes its shadow's picture)
-        assert!(step == 0 || t.soft.uploads == uploads, "fade {fade}: no picture sent again");
+        // (a fade, when one is asked for, draws the app's content again in its own picture: no second picture is kept for it)
         let v = text(&t);
         assert!((lo..=hi).contains(&v), "fade {fade}: text red {v:#x}");
         assert_eq!(t.px(110, 110), 0x00FF00, "fade {fade}: what is not text stays as it was");

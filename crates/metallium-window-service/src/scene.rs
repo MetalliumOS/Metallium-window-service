@@ -493,10 +493,11 @@ impl<P: Pages> WindowService<P> {
         black
     }
 
-    /// Whether window `w`'s content (text, symbols, images) has a picture of its own that the GPU fades (an app's windows: their content fades in recents' cards), so
-    /// that a fade draws nothing again. (Not the home screen's: its full-screen windows' second pictures do not fit in the GPU's picture memory.)
-    pub(crate) fn fades_on_gpu(&self, w: &Win) -> bool {
-        w.kind == Kind::App || (w.kind == Kind::Popup && w.parent.is_some() && w.layer_rect.is_some())
+    /// Whether window `w`'s content (text, symbols, images) has a picture of its own that the GPU fades, so that a fade draws nothing again. None has: recents' cards
+    /// no longer fade what they show (SystemUI always asks for a fade of 0), and a second full-screen picture per app window used up the GPU's picture memory (with
+    /// four apps open it ran out, and the scenes fell back to the CPU). A fade someone does ask for is drawn again in the window's own picture (`text_fade`).
+    pub(crate) fn fades_on_gpu(&self, _w: &Win) -> bool {
+        false
     }
 
     /// The entries that draw a soft shadow `sh` round pane `r` (corner radius `radius` at the window's own size, the window scaled by `k` thousandths): one picture of the shadow
