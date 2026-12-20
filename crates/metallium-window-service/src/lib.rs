@@ -13,6 +13,8 @@
 #![no_std]
 extern crate alloc;
 
+pub mod hibernate;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use metallium_draw::{wire, Frame, ImageId, ImageRef, Images};
@@ -137,6 +139,9 @@ struct Win {
     text_fade: u8,
     /// A gesture window that shows over the home screen too (`op::GESTURE_HOME`).
     on_home: bool,
+    /// Opening and closing: how far an app's or the home screen's window has faded out (0 not at all, 255 gone), and what it was last doing (0 hidden, 1 shown, 2 a recents card).
+    veil: u8,
+    vstate: u8,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
 }
@@ -171,6 +176,8 @@ pub struct WindowService<P: Pages> {
     wins: Vec<Win>,
     next_id: u32,
     stamp: u64,
+    /// When `animate` last ran (0: never, as in the tests: windows then show and hide at once).
+    anim_at: u64,
     focus: Option<u32>,
     /// Which window each finger (or the mouse) went down on: its moves and its end go there.
     capture: Vec<(u8, u32)>,
@@ -258,6 +265,14 @@ fn part_of(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Imag
 }
 
 /// The shadow under a recents card (the shell's floating panels').
+/// How long an app (or the home screen) takes to fade in or out as it opens or closes.
+const FADE_MS: u64 = 220;
+
+/// The windows that open and close with a fade.
+fn animated(kind: Kind) -> bool {
+    matches!(kind, Kind::App | Kind::Home)
+}
+
 const CARD_SHADOW: ShadowSpec = ShadowSpec { spread: 34, alpha: 56, dx: 22, dy: 28 };
 
 fn rect_of(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -274,6 +289,7 @@ impl<P: Pages> WindowService<P> {
             wins: Vec::new(),
             next_id: 1,
             stamp: 0,
+            anim_at: 0,
             focus: None,
             capture: Vec::new(),
             hover: None,
@@ -305,6 +321,64 @@ impl<P: Pages> WindowService<P> {
     /// Every connected client (the system checks that their programs still exist and disconnects those that do not).
     pub fn client_ids(&self) -> Vec<u32> {
         self.clients.iter().map(|c| c.id).collect()
+    }
+
+    /// Apps and the home screen open and close with a fade: call this about every frame with the time in milliseconds. A window that comes into sight fades in over
+    /// [`FADE_MS`], one that goes out of sight fades out (still drawn, not touchable); one that goes into or comes out of a recents card does not fade (the cards move).
+    /// Whether something is still fading (the next frame is wanted).
+    pub fn animate(&mut self, now_ms: u64) -> bool {
+        let first = self.anim_at == 0;
+        let dt = if first { 0 } else { now_ms.saturating_sub(self.anim_at).min(100) };
+        let step = (dt * 255 / FADE_MS) as u8;
+        // (the time is taken as gone only once it is enough for a step: called again within the same millisecond, or a few, nothing moves and the time keeps
+        // counting from where it did; taking it each time, a caller that asks often never got a step at all)
+        if first || step > 0 {
+            self.anim_at = now_ms.max(1);
+        }
+        let mut moving = false;
+        for i in 0..self.wins.len() {
+            let w = &self.wins[i];
+            if !animated(w.kind) {
+                continue;
+            }
+            let cur = if self.card_of(w).is_some() || (w.kind == Kind::Home && self.home_card().is_some()) {
+                2
+            } else if self.is_shown(w) {
+                1
+            } else {
+                0
+            };
+            let (prev, v) = (w.vstate, w.veil);
+            let nv = match (cur, prev) {
+                // (windows there from the start, and any move to or from a card: at once)
+                _ if first => if cur == 0 { 255 } else { 0 },
+                (2, _) | (1, 2) => 0,
+                (0, 2) => 255,
+                (1, _) => v.saturating_sub(step),
+                _ => v.saturating_add(step),
+            };
+            let w = &mut self.wins[i];
+            w.vstate = cur;
+            if nv != v {
+                w.veil = nv;
+                self.dirty = true;
+            }
+            moving |= nv != if cur == 0 { 255 } else { 0 };
+        }
+        moving
+    }
+
+    /// Every client that has an app window, and whether any of them is on the screen (in front, or a card in recents): what `hibernate` decides on.
+    pub fn app_visibility(&self) -> Vec<(u32, bool)> {
+        let mut v: Vec<(u32, bool)> = Vec::new();
+        for w in self.wins.iter().filter(|w| w.kind == Kind::App) {
+            let shown = self.is_shown(w);
+            match v.iter_mut().find(|e| e.0 == w.client) {
+                Some(e) => e.1 |= shown,
+                None => v.push((w.client, shown)),
+            }
+        }
+        v
     }
 
     pub fn is_connected(&self, client: u32) -> bool {
@@ -893,6 +967,10 @@ impl<P: Pages> WindowService<P> {
             scale: None,
             text_fade: 0,
             on_home: false,
+            // (once the animation runs, an app's or the home screen's window starts out of sight and fades in; any other window (the wallpaper, an overlay, the
+            // lock screen) is never faded, and must not start faded: nothing would ever bring it back)
+            veil: if self.anim_at != 0 && animated(kind) { 255 } else { 0 },
+            vstate: 0,
             stamp: self.stamp,
             told: None,
             told_focus: false,
@@ -1211,7 +1289,16 @@ impl<P: Pages> WindowService<P> {
     // ---- input ----
 
     fn visible_order(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = (0..self.wins.len()).filter(|&i| self.is_shown(&self.wins[i])).collect();
+        self.order(false)
+    }
+
+    /// The windows to draw, bottom to top: the shown ones, and (`fading`) those an app or the home screen is still fading out.
+    fn draw_order(&self) -> Vec<usize> {
+        self.order(true)
+    }
+
+    fn order(&self, fading: bool) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.wins.len()).filter(|&i| self.is_shown(&self.wins[i]) || (fading && self.anim_at != 0 && animated(self.wins[i].kind) && self.wins[i].veil < 255)).collect();
         let rank = |k: Kind| match k {
             Kind::Wallpaper => 0,
             Kind::Home => 1,

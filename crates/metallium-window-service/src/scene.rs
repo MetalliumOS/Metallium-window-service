@@ -158,7 +158,9 @@ impl<P: Pages> WindowService<P> {
         for id in core::mem::take(&mut self.scene_frees) {
             gpu.free(id);
         }
-        let order = self.visible_order();
+        let order = self.draw_order();
+        // (where in `entries` each window's go, and how far it has faded out as it opens or closes: applied to its entries below)
+        let mut veils: Vec<(usize, u8)> = Vec::new();
         let mut entries: Vec<[u32; 8]> = alloc::vec![Entry::clear(0)];
         let mut rects: Vec<[u32; 2]> = Vec::new();
         let mut ok = true;
@@ -169,6 +171,7 @@ impl<P: Pages> WindowService<P> {
         // the home screen's card in recents: the system's glass with the card's corners and shadow, over the wallpaper and under the home screen's windows
         let mut home_glass = self.home_card();
         for &i in &order {
+            veils.push((entries.len(), if animated(self.wins[i].kind) { self.wins[i].veil } else { 0 }));
             if self.wins[i].kind != Kind::Wallpaper {
                 if let Some((r, radius)) = home_glass.take() {
                     let mut spec = self.theme.glass(0);
@@ -327,10 +330,46 @@ impl<P: Pages> WindowService<P> {
                 }
             }
         }
+        // windows opening or closing: their pictures and glass faded by how far they have (a picture's pixels scaled, a pane's tint, blur and rim)
+        let veil_at = |idx: usize| veils.iter().rev().find(|v| v.0 <= idx).map_or(0, |v| v.1);
+        for (idx, e) in entries.iter_mut().enumerate() {
+            let v = veil_at(idx) as u32;
+            if v == 0 {
+                continue;
+            }
+            match e[0] & 0xFF {
+                1 | 3 => {
+                    if e[0] & 0xFF == 3 {
+                        // (only its tiles: the whole picture instead, which the GPU can fade)
+                        e[0] = e[0] & !0xFF | 1;
+                        e[5] = 0;
+                        e[6] = 0;
+                        e[7] = 0;
+                    }
+                    let keep = (255 - (e[0] >> 24)) * (255 - v) / 255;
+                    *e = Entry::faded(*e, (255 - keep) as u8);
+                }
+                2 => {
+                    let keep = 255 - v;
+                    let (blur, radius, edge, refract) = (e[1] & 0xFF, (e[1] >> 8) & 0xFF, (e[1] >> 16) & 0xFF, (e[1] >> 24) as u8 as i8 as i32);
+                    let blur = (blur * keep / 255).max(3);
+                    e[1] = blur | radius << 8 | (edge * keep / 255) << 16 | ((refract * keep as i32 / 255) as i8 as u8 as u32) << 24;
+                    e[2] = e[2] & 0xFF_FFFF | ((e[2] >> 24) * keep / 255) << 24;
+                }
+                _ => {}
+            }
+        }
         // the shadows put in under their panes, the last first so that the places found stay right
         for &(at, r, radius, sh, k) in shadows.iter().rev() {
             let mut pieces = Vec::new();
             ok &= self.shadow_pieces(gpu, r, radius, sh, k, &mut pieces);
+            let v = veil_at(at) as u32;
+            if v > 0 {
+                for p in pieces.iter_mut() {
+                    let keep = (255 - (p[0] >> 24)) * (255 - v) / 255;
+                    *p = Entry::faded(*p, (255 - keep) as u8);
+                }
+            }
             entries.splice(at..at, pieces);
         }
         ok &= gpu.scene(&entries, &rects);

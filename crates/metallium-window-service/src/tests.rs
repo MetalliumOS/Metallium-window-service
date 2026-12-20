@@ -791,6 +791,154 @@ fn a_shell_client_sets_the_brightness_and_the_machine_is_told_the_latest_once() 
 }
 
 #[test]
+fn an_app_flicked_home_through_recents_leaves_nothing_behind() {
+    // (what the phone did: the home screen, an app opened from it, then a flick up: SystemUI shows the app and the home screen as cards that follow the finger,
+    // takes the app out of the front, then takes the cards away)
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(3, 0, Kind::Home, SW as u32, SH as u32);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 0, &list_fill(SW, SH, 0x00AA00));
+    t.s.set_front(None);
+    let mut now = 1000u64;
+    t.s.animate(now);
+    let mut run = |t: &mut T, ms: u64| {
+        let end = now + ms;
+        while now < end {
+            now += 1;
+            t.s.animate(now);
+        }
+    };
+    run(&mut t, 300);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xAA0000));
+    t.s.set_front(Some(1));
+    run(&mut t, 300);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0xAA0000, "the app is open");
+    let card = |task: u64, r: (i32, i32, u32, u32)| (1 | 20 << 8 | task << 16, pos_word(r.0, r.1), size_word(r.2, r.3));
+    for k in 0..10 {
+        let (a, w1, w2) = card(1, (k, k, (SW - 2 * k) as u32, (SH - 2 * k) as u32));
+        t.req(3, op::SHOW_APP, 0, a, w1, w2);
+        let (a, w1, w2) = card(op::HOME_CARD as u64, (-SW + k, k, (SW - 2 * k) as u32, (SH - 2 * k) as u32));
+        t.req(3, op::SHOW_APP, 0, a, w1, w2);
+        run(&mut t, 16);
+        t.compose();
+    }
+    t.s.set_front(None);
+    run(&mut t, 5);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 0, 0, 0)[0], 0);
+    run(&mut t, 400);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x00AA00, "the home screen, whole");
+    assert_eq!(t.px(SW / 2, SH / 2), 0x00AA00, "no trace of the app");
+    assert!(!t.s.animate(now + 1), "nothing is still fading");
+}
+
+#[test]
+fn windows_made_while_the_fades_run_show_and_only_apps_and_the_home_screen_fade() {
+    // (what the phone showed: the wallpaper made after the first `animate` started faded out, and nothing ever faded it back in: the screen was black)
+    let mut t = T::new();
+    t.client(3, true);
+    t.s.animate(1000);
+    t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 0, &list_fill(SW, SH, 0x3344AA));
+    t.s.animate(1020);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x3344AA, "the wallpaper shows at once");
+    t.create(3, 1, Kind::Home, SW as u32, SH as u32);
+    t.req(3, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32 / 2));
+    t.draw(3, 1, &list_fill(SW, SH / 2, 0x00AA00));
+    t.s.set_front(None);
+    let mut now = 1020;
+    t.s.animate(now);
+    t.compose();
+    assert_ne!(t.px(5, 5), 0x00AA00, "the home screen fades in");
+    while t.s.animate(now) {
+        now += 16;
+        assert!(now < 2000, "it must end");
+    }
+    t.compose();
+    assert_eq!((t.px(5, 5), t.px(5, SH - 5)), (0x00AA00, 0x3344AA), "the home screen over the wallpaper");
+}
+
+#[test]
+fn a_fade_ends_however_often_it_is_asked_to_move() {
+    // (the screen task asks many times a millisecond while it is busy: each ask that comes too soon must not swallow the time gone)
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xAA0000));
+    t.s.set_front(None);
+    t.s.animate(1000);
+    t.s.set_front(Some(1));
+    let mut us = 1_000_000u64;
+    let mut done = false;
+    while us < 1_400_000 {
+        us += 200; // five asks a millisecond
+        if !t.s.animate(us / 1000) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "the fade must end within 400 ms");
+    t.compose();
+    assert_eq!(t.px(5, 5), 0xAA0000);
+}
+
+#[test]
+fn an_app_fades_in_as_it_opens_and_out_as_it_closes_over_the_home_screen() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(3, 0, Kind::Home, SW as u32, SH as u32);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 0, &list_fill(SW, SH, 0x00AA00));
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xAA0000));
+    t.s.set_front(None);
+    t.s.animate(1000); // (the first time: what is there is there)
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x00AA00, "the home screen");
+    // the app opens: over 220 ms the red takes the place of the green, through the colours between, and nothing is touchable that is going
+    t.s.set_front(Some(1));
+    assert!(t.s.animate(1010), "fading");
+    t.compose();
+    let early = t.px(5, 5);
+    assert!(early >> 16 < 0x40 && early >> 8 & 0xFF > 0x80, "a little of the app over the home screen: {early:#x}");
+    let mut now = 1010;
+    while now < 1120 {
+        now += 20;
+        t.s.animate(now);
+    }
+    t.compose();
+    let mid = t.px(5, 5);
+    assert!(mid >> 16 > 0x20 && mid >> 16 < 0x90, "half way: {mid:#x}");
+    while t.s.animate(now) {
+        now += 20;
+        assert!(now < 1600, "it must end");
+    }
+    t.compose();
+    assert_eq!(t.px(5, 5), 0xAA0000, "the app");
+    // and closes: the home screen comes back through it
+    t.s.set_front(None);
+    now += 20;
+    t.s.animate(now);
+    t.compose();
+    let start = t.px(5, 5);
+    assert!(start >> 16 > 0x90, "still mostly the app: {start:#x}");
+    let end = now + 400;
+    while now < end {
+        now += 20;
+        t.s.animate(now);
+    }
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x00AA00, "the home screen again");
+}
+
+#[test]
 fn the_manager_says_which_app_is_in_front_and_the_home_screen_shows_when_none_is() {
     let mut t = T::new();
     t.client(1, false); // an app

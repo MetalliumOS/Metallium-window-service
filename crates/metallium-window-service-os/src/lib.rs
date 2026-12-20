@@ -93,6 +93,16 @@ const SS_USERS: u64 = 13;
 const SL_WIFI_STATUS: u64 = 27;
 const SL_WIFI_CMD: u64 = 28;
 const R_MAP_ONLY: u64 = 1 << 3;
+/// The screen task's memory-control slot (the kernel gives it statistics and the right to push pages into the compressed swap store): used to compress the memory of apps
+/// that have been out of sight for a while (`metallium_window_service::hibernate`).
+const SL_MEMCTL: u64 = 31;
+const MEMCTL: u64 = 18;
+const MC_SWAP_OUT: u64 = 4;
+/// `MC_SWAP_OUT` flags: evict without waiting for the pages to age; bits 8..: only pages of the task (value - 1).
+const MCS_FORCE: u64 = 1;
+/// Pages asked for in one call (about a millisecond of compressing), one call at most in each 20 ms step, and only in a step that drew nothing: the frames are not
+/// held up by it.
+const SQUEEZE_PAGES: u64 = 32;
 const SS_ACT_LOGIN: u64 = 2;
 const SS_OK: u64 = 0;
 const SS_MORE: u64 = 4;
@@ -325,6 +335,10 @@ pub struct Os {
     presenter: Presenter<GpuLink>,
     idle_since: u64,
     last_tick: u64,
+    last_squeeze: u64,
+    /// Apps out of sight for a while, whose memory is to be compressed (`hibernate`), and the ones being compressed now with the pages pushed out so far.
+    hib: metallium_window_service::hibernate::Hibernate,
+    squeeze: Vec<(u32, u64)>,
     waiting: [u64; 3],
     /// Where the mouse is and whether its button is down (the driver reports them separately).
     mouse: (i32, i32, bool),
@@ -434,7 +448,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -461,6 +475,33 @@ impl Os {
     }
 
     /// The lock screen takes what the service sent it and draws.
+    /// Compress the memory of the apps that have been out of sight (see `hibernate`): new ones are queued, and one call of a few pages goes to the one being worked on.
+    fn hibernate_step(&mut self, now: u64) {
+        for c in self.hib.step(now, &self.service.app_visibility()) {
+            if !self.squeeze.iter().any(|s| s.0 == c) {
+                self.squeeze.push((c, 0));
+            }
+        }
+        let Some(&(task, done)) = self.squeeze.first() else { return };
+        // (a program that is shown again meanwhile is left alone: what it touches comes back by itself, and it must not lose pages it is using)
+        let visible = self.service.app_visibility().iter().any(|&(c, shown)| c == task && shown);
+        if visible || !task_alive(task) {
+            self.squeeze.remove(0);
+            return;
+        }
+        let r = svc(MEMCTL, SL_MEMCTL, MC_SWAP_OUT, SQUEEZE_PAGES, MCS_FORCE | (task as u64 + 1) << 8, 0);
+        let n = r[0] as i64;
+        if n > 0 {
+            self.squeeze[0].1 += n as u64;
+        } else {
+            // (nothing more to push out, the store is full, or there is no memory control here: this app is done)
+            if done > 0 {
+                metallium_driver_rt::println!("[window-service] app task {task} out of sight: {done} pages compressed");
+            }
+            self.squeeze.remove(0);
+        }
+    }
+
     fn step_lock(&mut self) {
         let Some(mut l) = self.lock.take() else { return };
         let now = now_ms();
@@ -951,9 +992,20 @@ impl Os {
         if let Some(p) = self.service.take_brightness() {
             let _ = call(self.cfg.gpu, [GPU_BACKLIGHT, p as u64, 0]);
         }
+        // (apps and the home screen opening and closing with a fade, `WindowService::animate`: off for now. On the phone the fades of the home screen's windows
+        // stopped part of the way, which left them half drawn, the wallpaper black and the apps' ghosts on the screen; not seen in the tests, still to be found)
+        const OPEN_CLOSE_FADE: bool = false;
+        if OPEN_CLOSE_FADE && self.service.animate(now_ms()) {
+            busy = true;
+        }
         if self.service.needs_frame() {
             self.render_frame();
             busy = true;
+        }
+        // apps out of sight for a while: their memory is compressed, a call of a few pages in a step that had nothing else to do, until none is left
+        if !busy && now.saturating_sub(self.last_squeeze) >= 20 {
+            self.last_squeeze = now;
+            self.hibernate_step(now);
         }
         if self.rec_on && self.rec_end != 0 && now_ms() >= self.rec_end {
             self.rec_on = false;
