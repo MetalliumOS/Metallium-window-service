@@ -300,7 +300,7 @@ impl UIAbility for Terminal {
     fn on_create(&mut self, ctx: &AppContext) {
         println!("[terminal] started");
         let mut field = TextField::with_max(300);
-        // (it opens ready to type: the keyboard comes up with it)
+        // (it opens ready to type in: a hardware keyboard types at once; the system keyboard comes up when the line is tapped)
         field.focus();
         let mut t = Term { field, lines: Vec::new(), history: Vec::new(), back: None, keys: false, field_at: Rect::default(), cols: 40, theme: Theme::default(), out_at: Rect::default(), scroll: Scroll::at_end() };
         t.out("MetalliumOS terminal. Type help for the commands.");

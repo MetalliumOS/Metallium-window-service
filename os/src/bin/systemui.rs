@@ -178,6 +178,8 @@ struct Keyboard {
     keys: Vec<(Rect, Key)>,
     /// Fingers on keys: (finger, key).
     down: Vec<(u8, usize)>,
+    /// Where each finger on the keyboard went down (finger, x, y), and whether it has turned into a swipe down (its key no longer types).
+    starts: Vec<(u8, i32, i32, bool)>,
     /// When backspace, held, deletes again.
     repeat: Option<u64>,
     /// The glass and the picture are to be set again.
@@ -188,6 +190,9 @@ struct Keyboard {
 const KB_TICKS: u64 = 16;
 const KB_REPEAT_AFTER: u64 = 40;
 const KB_REPEAT_EVERY: u64 = 6;
+/// A finger moved this far down the keyboard (more down than sideways) is a swipe, not a key: lifted past `KB_SWIPE_HIDE` down, the keyboard goes.
+const KB_SWIPE_START: i32 = 40;
+const KB_SWIPE_HIDE: i32 = 120;
 
 impl Ui {
     /// How high the keyboard's window is: its keys, and the handle's strip under them.
@@ -204,6 +209,7 @@ impl Ui {
         self.kb.from = self.kb.shown;
         self.kb.t0 = ticks();
         self.kb.down.clear();
+        self.kb.starts.clear();
         self.kb.repeat = None;
         if on {
             self.kb.layer = Layer::default();
@@ -258,8 +264,45 @@ impl Ui {
         }
     }
 
-    /// A finger on the keyboard. A key types when its finger lifts on it (backspace at once, and again while held).
+    /// The user swiped the keyboard down: it goes, and the app is sent Escape, which ends the typing in its field (so a tap on the field brings the keyboard
+    /// back, as it would after Escape on a hardware keyboard).
+    fn kb_dismiss(&mut self) {
+        let _ = self.win.type_key(ui::keymap::ESC, true, 0);
+        let _ = self.win.type_key(ui::keymap::ESC, false, 0);
+        self.kb_want(false);
+    }
+
+    /// A finger on the keyboard. A key types when its finger lifts on it (backspace at once, and again while held); a finger that slides down the keyboard is a
+    /// swipe instead, which hides it when it goes far enough.
     fn kb_touch(&mut self, id: u8, phase: Phase, x: i32, y: i32) {
+        if phase == Phase::Down {
+            self.kb.starts.retain(|s| s.0 != id);
+            self.kb.starts.push((id, x, y, false));
+        }
+        let start = self.kb.starts.iter().position(|s| s.0 == id);
+        if let Some(k) = start {
+            let (_, x0, y0, swiping) = self.kb.starts[k];
+            let (dx, dy) = (x - x0, y - y0);
+            if !swiping && phase == Phase::Move && dy > KB_SWIPE_START && dy > dx.abs() {
+                // (the key under it no longer types)
+                self.kb.starts[k].3 = true;
+                self.kb.down.retain(|d| d.0 != id);
+                self.kb.repeat = None;
+                self.kb.dirty = true;
+            }
+            if self.kb.starts[k].3 {
+                if phase != Phase::Move {
+                    self.kb.starts.remove(k);
+                    if phase == Phase::Up && dy > KB_SWIPE_HIDE {
+                        self.kb_dismiss();
+                    }
+                }
+                return;
+            }
+            if phase != Phase::Move && phase != Phase::Down {
+                self.kb.starts.remove(k);
+            }
+        }
         let at = kbd::key_at(&self.kb.keys, x, y);
         match phase {
             Phase::Down => {
@@ -1032,7 +1075,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let gest = [win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?];
     // (the keyboard's height as it is made is what the apps are told it takes: its keys and the handle's strip, as `layout_gestures` reckons it)
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 40).max(24);
-    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), repeat: None, dirty: true };
+    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
     let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, in_app: false, swipe_in_app: false, swipe_over_shade: false, back_from: None, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's

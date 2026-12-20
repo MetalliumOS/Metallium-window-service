@@ -417,7 +417,7 @@ impl Frame {
         let t = self.theme;
         let radius = (r.h / 3).min(t.card_radius as i32 + 8);
         if field.focused {
-            self.input = true;
+            self.input |= field.keyboard;
             let _ = self.list.fill_round(r, radius, t.accent, 255);
             let _ = self.list.fill_round(r.inflate(-3), radius - 3, t.control, 255);
         } else {
@@ -531,6 +531,9 @@ pub struct TextField {
     /// Where the cursor is (in characters).
     cursor: usize,
     focused: bool,
+    /// The system's keyboard is up for it: only after the user tapped the field ([`TextField::tap`]), never because an app [`focus`](TextField::focus)ed it (an
+    /// app opening with a field ready to type in does not cover half the screen with the keyboard: the user asks for it by tapping the field).
+    keyboard: bool,
     /// At most this many characters (0: no limit).
     pub max: usize,
 }
@@ -560,7 +563,8 @@ impl TextField {
     pub fn is_focused(&self) -> bool {
         self.focused
     }
-    /// Start typing in it (the keyboard comes up), the cursor at the end.
+    /// Make it the field typed in, the cursor at the end: a hardware keyboard's keys go to it, but the system's keyboard does not come up (only a tap on the
+    /// field brings that, [`TextField::tap`]).
     pub fn focus(&mut self) {
         self.focused = true;
         self.cursor = self.text.chars().count();
@@ -568,6 +572,11 @@ impl TextField {
     /// Stop typing in it (the keyboard goes, unless another field is typed in).
     pub fn blur(&mut self) {
         self.focused = false;
+        self.keyboard = false;
+    }
+    /// Whether the system's keyboard is up for it (it was tapped and is still typed in).
+    pub fn wants_keyboard(&self) -> bool {
+        self.focused && self.keyboard
     }
 
     fn byte_at(&self, chars: usize) -> usize {
@@ -580,6 +589,7 @@ impl TextField {
         if !r.contains(x, y) {
             let was = self.focused;
             self.focused = false;
+            self.keyboard = false;
             return was;
         }
         let pad = (r.h / 3).max(12);
@@ -595,6 +605,7 @@ impl TextField {
             }
         }
         self.focused = true;
+        self.keyboard = true;
         self.cursor = best.0;
         true
     }
@@ -609,6 +620,7 @@ impl TextField {
         match code {
             ESC => {
                 self.focused = false;
+                self.keyboard = false;
                 Edit::Done
             }
             ENTER => Edit::Submit,
@@ -850,10 +862,14 @@ mod tests {
             g.key(30, true, 0);
         }
         assert_eq!(g.text(), "aa");
-        // the frame asks for the keyboard only while a field is typed in
+        // the frame asks for the keyboard only while a field the user tapped is typed in: an app focusing it is not enough
         let mut fr = Frame::new((1080, 2340), (0, 0), Theme::default());
         fr.text_field(r, &g, "Name");
-        assert!(fr.wants_input());
+        assert!(g.is_focused() && !fr.wants_input(), "focused by the app: no keyboard");
+        assert!(g.tap(r, r.x + 10, r.y + 10));
+        let mut fr = Frame::new((1080, 2340), (0, 0), Theme::default());
+        fr.text_field(r, &g, "Name");
+        assert!(fr.wants_input(), "tapped: the keyboard comes up");
         g.blur();
         let mut fr = Frame::new((1080, 2340), (0, 0), Theme::default());
         fr.text_field(r, &g, "Name");

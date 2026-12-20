@@ -992,10 +992,8 @@ impl Os {
         if let Some(p) = self.service.take_brightness() {
             let _ = call(self.cfg.gpu, [GPU_BACKLIGHT, p as u64, 0]);
         }
-        // (apps and the home screen opening and closing with a fade, `WindowService::animate`: off for now. On the phone the fades of the home screen's windows
-        // stopped part of the way, which left them half drawn, the wallpaper black and the apps' ghosts on the screen; not seen in the tests, still to be found)
-        const OPEN_CLOSE_FADE: bool = false;
-        if OPEN_CLOSE_FADE && self.service.animate(now_ms()) {
+        // apps and the home screen opening and closing fade (`WindowService::animate`): the next frame is wanted while one does
+        if self.service.animate(now_ms()) {
             busy = true;
         }
         if self.service.needs_frame() {
