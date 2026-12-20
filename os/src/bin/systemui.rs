@@ -517,11 +517,10 @@ impl Ui {
         let Some(r) = self.recents.as_mut() else { return };
         for (c, rect) in r.cards.iter_mut().zip(rects) {
             c.cur = rect;
-            // how far the card has come from the whole screen (thousandths): the corners come in with it, and the app's text fades out over the first half of the way
-            // (and back in over the last half of the way back), in 8 steps: each is the text drawn again (the home screen's: below)
+            // how far the card has come from the whole screen (thousandths): the corners come in with it. What the card shows (text, symbols, images) stays as it
+            // is: it does not fade (the home screen's drawer, overview and menus still close as the card shrinks: `home.rs`, `*_in_card`)
             let k = ((w - rect.w) * 1000 / (w - card_w).max(1)).clamp(0, 1000);
-            // (the home screen's card: over the whole way, in 20 steps, as its drawer's and overview's glass fades with it)
-            let fade = if c.app.is_none() { ((k * 20 / 1000) * 255 / 20) as u8 } else { ((k * 8 / 500).min(8) * 255 / 8) as u8 };
+            let fade = 0u8;
             if c.sent != Some((rect, fade)) {
                 c.sent = Some((rect, fade));
                 let radius = (CARD_RADIUS * k / 1000) as u8;

@@ -671,7 +671,11 @@ impl View for SettingsView {
                 self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::Network(_) | Target::Scan | Target::Disconnect | Target::Connect));
                 self.pressed.is_some()
             }
-            Touch::Scrolling => self.pressed.take().is_some(),
+            // (the page follows the finger: drawn again on every move, a lit row going dark)
+            Touch::Scrolling => {
+                self.pressed = None;
+                true
+            }
             Touch::Tap(cx, cy) => {
                 self.pressed = None;
                 let what = self.hit(cx, cy);

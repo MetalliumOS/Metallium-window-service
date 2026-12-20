@@ -107,9 +107,10 @@ impl Scroll {
         }
     }
 
-    /// Whether it moves without a finger (a flick, springing back): draw again next tick.
+    /// Whether it moves (a finger dragging it, a flick, springing back): draw again next tick. While a finger drags it the content follows it every tick
+    /// whatever `View::pointer` answered, so a view cannot forget to redraw.
     pub fn moving(&self, now: u64) -> bool {
-        self.v != 0 || self.spring.is_some() || (self.drag.is_none() && now < self.moved_at + BAR_TICKS && self.moved_at > 0)
+        self.drag.is_some_and(|d| d.moved) || self.v != 0 || self.spring.is_some() || (self.drag.is_none() && now < self.moved_at + BAR_TICKS && self.moved_at > 0)
     }
 
     /// How far the bar at the side shows (0 to 255): while it moves, then fading.
@@ -258,6 +259,16 @@ mod tests {
         let mut s = Scroll::new();
         s.set_bounds(1000, 5000);
         s
+    }
+
+    #[test]
+    fn it_moves_while_a_finger_drags_it_so_the_view_is_drawn_without_asking() {
+        let mut s = list();
+        assert!(!s.moving(10));
+        let _ = s.pointer(R, 1, Phase::Down, 50, 500, 10);
+        assert!(!s.moving(11), "a finger that has not moved is a tap in the making");
+        let _ = s.pointer(R, 1, Phase::Move, 50, 450, 12);
+        assert!(s.moving(13));
     }
 
     #[test]
