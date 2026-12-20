@@ -492,6 +492,8 @@ impl Ui {
         cards.extend(apps.into_iter().map(|app| Card { app: Some(app), cur: full, sent: None }));
         let scroll = front as i32 * self.card_step();
         self.recents = Some(Recents { cards, front, scroll, scroll_to: scroll, win: None, follow: Some(0), open: None, lift: None, after: After::Nothing, touch: None });
+        // (a swipe from a side edge in recents moves the cards: the back strips are not there meanwhile)
+        self.side_strips(false);
     }
 
     /// Where each card is going (or, while the handle's finger has them, where they are): told to the window service when it changed.
@@ -587,7 +589,17 @@ impl Ui {
         self.drop_overlay();
         if self.recents.take().is_some() {
             let _ = self.win.show_app(0, None, 0, 0);
+            self.side_strips(true);
         }
+    }
+
+    /// The back strips along the sides: where they catch swipes, or (`on` false) nowhere (recents: its cards take the swipes from the edges).
+    fn side_strips(&mut self, on: bool) {
+        let (w, h) = self.size;
+        let edge = if on { (w / 24).max(16) } else { 0 };
+        let side_h = (h - self.bar_h - self.gest_h).max(1) as u32;
+        let _ = self.win.set_rect(self.gest[1], 0, self.bar_h, edge as u32, side_h);
+        let _ = self.win.set_rect(self.gest[2], w - edge, self.bar_h, edge as u32, side_h);
     }
 
     /// Home: the app in front goes to the background, and recents, if it showed, goes.
