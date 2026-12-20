@@ -113,6 +113,15 @@ const TILE_ROWS: i32 = TILES.len().div_ceil(ROW) as i32;
 
 /// Where the screen's brightness is kept between boots: the percentage as text (when the data volume is there).
 const BRIGHTNESS_PATH: &str = "/data/systemui-brightness";
+/// Where the system's look is kept between boots (Settings changes it): `Theme::pack`'s four words in hex, one line.
+const THEME_PATH: &str = "/data/systemui-theme";
+
+/// The look kept from before, if there is one that reads.
+fn kept_theme() -> Option<Theme> {
+    let t = fs::read_to_string(THEME_PATH).ok()?;
+    let w: Vec<u64> = t.split_whitespace().filter_map(|x| u64::from_str_radix(x, 16).ok()).collect();
+    (w.len() == 4).then(|| Theme::unpack([w[0], w[1], w[2], w[3]]))
+}
 
 struct Ui {
     win: Windows,
@@ -877,10 +886,21 @@ impl Ui {
                 }
             }
             Event::Configure { window, w, .. } if window == self.bar.0 && w > 0 => {
-                // (a new look comes with a CONFIGURE: everything is drawn again in it)
+                // (Settings changed the brightness: the window service says so with a CONFIGURE; the shade's slider follows, and it is kept for the next boot here)
+                if let Ok(b) = self.win.brightness(None) {
+                    if b != self.bright && !self.sliding {
+                        self.bright = b;
+                        self.dirty = true;
+                        let saved = fs::write(BRIGHTNESS_PATH, format!("{b}\n").as_bytes()).is_ok();
+                        println!("[systemui] brightness {b} % (from Settings){}", if saved { ", saved" } else { " (not saved)" });
+                    }
+                }
+                // (a new look comes with a CONFIGURE: everything is drawn again in it, and it is kept for the next boot)
                 if let Ok(t) = self.win.theme() {
                     if t != self.theme {
-                        println!("[systemui] a new look");
+                        let w = t.pack();
+                        let saved = fs::write(THEME_PATH, format!("{:x} {:x} {:x} {:x}\n", w[0], w[1], w[2], w[3]).as_bytes()).is_ok();
+                        println!("[systemui] a new look{}", if saved { ", saved" } else { " (not saved)" });
                         self.theme = t;
                         self.glass_h = 0;
                         self.dirty = true;
@@ -1013,6 +1033,12 @@ fn setup() -> Option<(Windows, Ui)> {
         }
         None => ui.win.brightness(None).unwrap_or(100),
     };
+    // the look kept from before (Settings changed it), or the system's
+    if let Some(t) = kept_theme() {
+        if ui.win.set_theme(&t).is_ok() {
+            println!("[systemui] the look kept from before");
+        }
+    }
     ui.theme = ui.win.theme().unwrap_or_default();
     ui.layout();
     Some((win, ui))

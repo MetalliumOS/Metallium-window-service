@@ -72,9 +72,14 @@ pub struct AppWindow {
     dirty: Rc<Cell<bool>>,
     shown: Rc<Cell<bool>>,
     menu: Rc<RefCell<Option<((i32, i32), Menu)>>>,
+    win: Rc<Cell<Option<Window>>>,
 }
 
 impl AppWindow {
+    /// The window itself, once it is made (for a request that names one of the caller's windows, as `Windows::add_user` does).
+    pub fn window(&self) -> Option<Window> {
+        self.win.get()
+    }
     /// Draw the view again (soon: at the next turn of the window's loop, and only while it shows).
     pub fn invalidate(&self) {
         self.dirty.set(true);
@@ -92,7 +97,7 @@ impl AppWindow {
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
@@ -164,6 +169,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         }
     };
     let _ = win.set_title(w, &title);
+    h.win.set(Some(w));
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();

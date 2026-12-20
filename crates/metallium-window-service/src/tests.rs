@@ -747,6 +747,34 @@ fn a_pane_with_a_shadow_darkens_only_round_it_and_the_shadow_scales_with_its_win
 }
 
 #[test]
+fn the_settings_app_may_set_the_brightness_and_the_look_and_other_apps_may_not() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.client(3, true);
+    t.s.set_settings(2, true);
+    t.create(2, 0, Kind::App, 0, 0);
+    t.create(3, 0, Kind::Overlay, 1080, 40);
+    t.events(3);
+    assert!(t.s.may_set(2) && !t.s.may_set(1) && !t.s.is_shell(2), "Settings uses the settings requests and is no shell client");
+    assert_eq!(t.req(1, op::BRIGHTNESS, 0, 1 << 8 | 40, 0, 0)[0], E_PERM, "an app may not");
+    assert_eq!(t.req(2, op::BRIGHTNESS, 0, 1 << 8 | 40, 0, 0), [0, 40, 0]);
+    assert_eq!(t.s.take_brightness(), Some(40));
+    assert!(t.events(3).iter().any(|e| matches!(e, Event::Configure { .. })), "the shell is told, so that its slider follows and it keeps the brightness");
+    assert_eq!(t.req(2, op::BRIGHTNESS, 0, 3 << 8 | 45, 0, 0), [0, 45, 0], "a step of a finger on the slider");
+    assert_eq!(t.s.take_brightness(), Some(45), "the screen follows at once");
+    assert!(!t.events(3).iter().any(|e| matches!(e, Event::Configure { .. })), "but the shell is not told of every step");
+    let w = Theme { accent: 0x2266FF, ..Theme::default() }.pack();
+    assert_eq!(t.req(1, op::SET_THEME, 0, 0, w[0], w[1])[0], E_PERM);
+    assert_eq!(t.req(2, op::SET_THEME, 0, 0, w[0], w[1])[0], 0);
+    assert_eq!(t.req(2, op::SET_THEME, 0, 1, w[2], w[3])[0], 0);
+    assert_eq!(t.req(1, op::THEME, 0, 0, 0, 0)[1..], w[..2], "every app reads the new look");
+    t.s.set_settings(2, false);
+    assert_eq!(t.req(2, op::BRIGHTNESS, 0, 1 << 8 | 50, 0, 0)[0], E_PERM, "taken away, it may not any more");
+    assert!(t.s.wins.iter().any(|x| x.client == 2 && x.kind == Kind::App), "it keeps its app window: Settings is an app");
+}
+
+#[test]
 fn a_shell_client_sets_the_brightness_and_the_machine_is_told_the_latest_once() {
     let mut t = T::new();
     t.client(1, false);

@@ -14,6 +14,7 @@
 #![no_std]
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use metallium_draw::{wire, CommandList};
 pub use metallium_window_proto as proto;
@@ -51,6 +52,18 @@ fn check(r: [u64; 3]) -> Result<[u64; 3], Error> {
     } else {
         Err(Error(r[0] as i64))
     }
+}
+
+/// An account, as `op::USERS` gives it (for Settings' list of users).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    pub uid: u32,
+    pub name: String,
+    pub admin: bool,
+    /// Logged in now (on some tty).
+    pub logged_in: bool,
+    /// The user whose session asked.
+    pub you: bool,
 }
 
 /// What the lock screen's passphrase check said when it did not say yes.
@@ -270,6 +283,12 @@ impl Connection {
         check(t.call([word0(op::BRIGHTNESS, 0, arg), 0, 0])).map(|r| r[1] as u8)
     }
 
+    /// The Settings app's brightness: `done` false while a finger is still on its slider (the shell is told only of the value it ends at; see `op::BRIGHTNESS`).
+    pub fn set_brightness(&mut self, t: &mut dyn Transport, p: u8, done: bool) -> Result<u8, Error> {
+        let arg = p.min(100) as u64 | 1 << 8 | (!done as u64) << 9;
+        check(t.call([word0(op::BRIGHTNESS, 0, arg), 0, 0])).map(|r| r[1] as u8)
+    }
+
     /// Ask the lock screen to lock now (shell clients only; `w` is any window of the caller).
     pub fn lock(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::LOCK, w.0, 0), 0, 0])).map(|_| ())
@@ -314,7 +333,25 @@ impl Connection {
         }
     }
 
-    /// Ask the window service to show its Add user form (shell clients only: SystemUI; `w` is any window of the caller).
+    /// The account at `index` (see `op::USERS`; shell clients and the Settings app): `Ok(None)` past the last.
+    pub fn user(&mut self, t: &mut dyn Transport, index: u8) -> Result<Option<User>, Error> {
+        let r = t.call([word0(op::USERS, 0, index as u64), 0, 0]);
+        if r[0] == metallium_window_proto::E_NOENT {
+            return Ok(None);
+        }
+        // (the first word carries the uid and the flags over a status of 0 in its low byte: not `check`'s plain 0)
+        if r[0] & 0xFF != 0 {
+            return Err(Error(r[0] as i64));
+        }
+        let mut raw = [0u8; 16];
+        raw[..8].copy_from_slice(&r[1].to_le_bytes());
+        raw[8..].copy_from_slice(&r[2].to_le_bytes());
+        let n = raw.iter().position(|&b| b == 0).unwrap_or(16);
+        let flags = r[0] >> 16;
+        Ok(Some(User { uid: (r[0] >> 8 & 0xFF) as u32, name: String::from_utf8_lossy(&raw[..n]).into_owned(), admin: flags & 1 != 0, logged_in: flags & 2 != 0, you: flags & 4 != 0 }))
+    }
+
+    /// Ask the window service to show its Add user form (shell clients and the Settings app; `w` is any window of the caller).
     pub fn add_user(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::ADD_USER, w.0, 0), 0, 0])).map(|_| ())
     }

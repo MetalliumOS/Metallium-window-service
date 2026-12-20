@@ -1,0 +1,8 @@
+id = settings
+name = Settings
+version = 0.1.0
+heap_pages = 256
+class = interactive
+role = settings
+permission = files
+ability = main ui bin/settings

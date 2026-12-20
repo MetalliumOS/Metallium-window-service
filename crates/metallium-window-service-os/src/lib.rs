@@ -19,7 +19,7 @@ const INPUT_TTYS: u64 = 79;
 const SWITCH_BACK: u64 = 0x100;
 use metallium_driver_rt::{call, mem_map, svc, va, CAP_GRANT, CAP_REVOKE, CLOCK, IPC_RECV, IPC_REPLY, MEM_MAP, SLEEP, SLEEP_US, SYSINFO};
 use metallium_surface::{copy_rect, BufferDesc, Format, Note, Outcome, Presenter, Proto, Rect as SwRect, Transport};
-use metallium_window_proto::{op, ring, session, Phase, E_EXIST, E_INVAL, E_LOGIN, E_NOSPC, E_PERM};
+use metallium_window_proto::{op, ring, session, Phase, E_EXIST, E_INVAL, E_LOGIN, E_NOENT, E_NOSPC, E_PERM};
 use metallium_window_service::{Pages, SceneGpu, SoftFrame, SoftScene, WindowService};
 
 const SHM_CREATE: u64 = 37;
@@ -86,6 +86,8 @@ const SS_STATUS: u64 = 4;
 const SS_ACTIVE: u64 = 5;
 /// `FROM`: the session a task logged in (`w1` the task): as `ACTIVE`.
 const SS_FROM: u64 = 6;
+/// `USERS`: the account at an index (`w0` bits 8..16): `[OK | uid << 8 | flags << 16, the name]`.
+const SS_USERS: u64 = 13;
 const SS_ACT_LOGIN: u64 = 2;
 const SS_OK: u64 = 0;
 const SS_MORE: u64 = 4;
@@ -711,10 +713,11 @@ impl Os {
                 return [0, 0, 0];
             }
             return if Some(sender) == self.cfg.manager && o == op::MGR_SET_SHELL {
-                // (the role: 0 none, 1 the desktop, a shell client, 2 the launcher, 3 the lock screen)
+                // (the role: 0 none, 1 the desktop, a shell client, 2 the launcher, 3 the lock screen, 4 the Settings app)
                 self.service.connect(w[1] as u32, arg == 1);
                 self.service.set_shell(w[1] as u32, arg == 1);
                 self.service.set_launcher(w[1] as u32, arg == 2);
+                self.service.set_settings(w[1] as u32, arg == 4);
                 // (the lock screen is the window service's own, `LOCK_CLIENT`: a program is never given the role)
                 self.service.set_lockscreen(w[1] as u32, false);
                 if arg == 3 {
@@ -735,8 +738,8 @@ impl Os {
             return self.login(sender, (arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
         }
         if o == op::ADD_USER {
-            // (SystemUI's Add user: the form is the lock screen client's, opened at its next step)
-            if !self.service.is_shell(sender) {
+            // (SystemUI's or Settings' Add user: the form is the lock screen client's, opened at its next step)
+            if !self.service.may_set(sender) {
                 return [E_PERM, 0, 0];
             }
             if self.cfg.sessions == 0 || !self.logged_in || self.lock.is_none() {
@@ -747,6 +750,19 @@ impl Os {
         }
         if o == op::CREATE_USER {
             return self.create_user(sender, (arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
+        }
+        if o == op::USERS {
+            // (the accounts for Settings: names and roles only, asked of the session service as the task that logged this tty's session in)
+            if !self.service.may_set(sender) {
+                return [E_PERM, 0, 0];
+            }
+            if self.cfg.sessions == 0 || !self.logged_in {
+                return [E_INVAL, 0, 0];
+            }
+            return match call(self.cfg.sessions, [SS_USERS | (arg & 0xFF) << 8, 0, 0]) {
+                (0, r) if r[0] & 0xFF == SS_OK => [r[0] & !0xFF, r[1], r[2]],
+                _ => [E_NOENT, 0, 0],
+            };
         }
         self.service.request(sender, w)
     }

@@ -81,7 +81,8 @@ pub mod op {
     /// Give glass pane `arg & 0xFF` of the window a soft shadow (or take it away): `arg` bit 8 = on, `w1` = [`ShadowSpec::pack`]. The shadow is drawn under the pane, outside it only,
     /// with the pane's corners, wherever the pane shows (scaled with a scaled window); it stays with the index while the pane is cleared and set again.
     pub const SET_SHADOW: u8 = 23;
-    /// From a shell client: the screen's brightness. `arg` bit 8 set: make it `arg & 0xFF` percent (0 to 100; 0 is the dimmest that still shows the screen); the reply's `w1` is the
+    /// From a shell client or the Settings app: the screen's brightness. `arg` bit 8 set: make it `arg & 0xFF` percent (0 to 100; 0 is the dimmest that still shows the screen);
+    /// from the Settings app, bit 9 set: a step of a finger still on its slider (the shell is told only of the value it ends at, without bit 9); the reply's `w1` is the
     /// brightness as the compositor last set it (100 until somebody sets it). The window argument is ignored.
     pub const BRIGHTNESS: u8 = 24;
     /// From a shell client: ask the lock screen to lock now (it gets the power key's press, as if that had been pressed).
@@ -93,7 +94,7 @@ pub mod op {
     /// passphrase (bits 8..16 bytes, at most 128). `[0, 0, 0]` logged in (the desktop starts), `E_LOGIN` no (`w1` the ms to wait before the next try), `E_PERM` not the lock
     /// screen, `E_INVAL` no session service here or somebody is logged in already.
     pub const LOGIN: u8 = 33;
-    /// From a shell client (SystemUI's Add user): the window service shows its Add user form (drawn by its own lock screen client: the new user's passphrase never passes
+    /// From a shell client or the Settings app (Add user): the window service shows its Add user form (drawn by its own lock screen client: the new user's passphrase never passes
     /// through a program). `[0, 0, 0]`, `E_PERM` not a shell client, `E_INVAL` there is no session service here.
     pub const ADD_USER: u8 = 34;
     /// From the lock screen client only (its Add user form): make an account. The scratch area holds the name (`arg` bits 0..8 bytes, at most 16) and then the passphrase
@@ -101,6 +102,10 @@ pub mod op {
     /// `E_PERM` not the lock screen, or the logged-in user is not an administrator; `E_INVAL` a name that is not allowed (lower-case letters, digits, `-` and `_`, a letter
     /// first) or no session service; `E_NOSPC` it could not be made.
     pub const CREATE_USER: u8 = 35;
+    /// From a shell client or the Settings app: the accounts, one an ask: `arg` = the index (0, 1, ...) → `[0 | uid << 8 | flags << 16, w1 w2]`, `w1 w2` the name (16 bytes,
+    /// NUL padded, little-endian words); flags: bit 0 an administrator, bit 1 logged in now, bit 2 the user whose session this is. `E_NOENT` past the last, `E_PERM` not allowed,
+    /// `E_INVAL` no session service here.
+    pub const USERS: u8 = 36;
     /// From a shell client (the gesture bar's back swipe): the app in front gets a CLOSE for its window, as Android's back; it decides what that means (the SDK's default: the app goes
     /// to the background). `E_NOENT` when no app is in front. The window argument is ignored.
     pub const BACK: u8 = 25;
@@ -118,7 +123,7 @@ pub mod op {
     pub const HOME_CARD: u32 = 0xFF_FFFF;
     /// Any client: the system's look ([`Theme`]), `arg` = which half (0 or 1): the reply's `w1`, `w2` are [`Theme::pack`]'s words `2 * arg` and `2 * arg + 1`.
     pub const THEME: u8 = 28;
-    /// From the shell only: a new look. `arg` = which half, `w1`, `w2` its words (as `THEME`); half 1 puts the whole in use: app windows' glass follows at once, and every
+    /// From the shell or the Settings app: a new look. `arg` = which half, `w1`, `w2` its words (as `THEME`); half 1 puts the whole in use: app windows' glass follows at once, and every
     /// app window is sent a CONFIGURE (an app draws again with the new look).
     pub const SET_THEME: u8 = 29;
     /// Any client, for one of its windows: `arg` bit 0 set, the window has a text field being typed in (it wants the keyboard); clear, not any more. The shell is told
@@ -132,7 +137,8 @@ pub mod op {
     pub const GESTURE_HOME: u8 = 32;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
-    /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 0 none; `w1` = the client's number.
+    /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 4 the Settings app (an app that may also use the settings requests: `BRIGHTNESS`,
+    /// `SET_THEME`, `ADD_USER`, `USERS`), 0 none; `w1` = the client's number.
     pub const MGR_SET_SHELL: u8 = 97;
     /// From the manager only: which program's app is in front (`w1` = its task, 0 = none: the home screen shows). Only that program's app windows are shown; until the manager
     /// first says, the app window raised last is.

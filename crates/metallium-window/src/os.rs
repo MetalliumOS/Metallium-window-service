@@ -175,8 +175,23 @@ impl Windows {
     pub fn lock(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.lock(t, w))
     }
+    /// The Settings app's brightness (`done` false while its finger is still on the slider).
+    pub fn set_brightness(&self, p: u8, done: bool) -> Result<u8, Error> {
+        self.with(|c, t| c.set_brightness(t, p, done))
+    }
     pub fn add_user(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.add_user(t, w))
+    }
+    /// The accounts (shell clients and the Settings app), in the order they were made.
+    pub fn users(&self) -> Result<alloc::vec::Vec<crate::User>, Error> {
+        let mut v = alloc::vec::Vec::new();
+        for i in 0..64u8 {
+            match self.with(|c, t| c.user(t, i))? {
+                Some(u) => v.push(u),
+                None => break,
+            }
+        }
+        Ok(v)
     }
     pub fn lock_verify(&self, w: Window, passphrase: &[u8]) -> Result<(), crate::Verdict> {
         self.with(|c, t| c.lock_verify(t, w, passphrase))

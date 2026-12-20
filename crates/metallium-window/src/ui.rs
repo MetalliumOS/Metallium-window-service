@@ -67,6 +67,25 @@ pub fn mix(a: u32, b: u32, t: u32) -> u32 {
 }
 
 /// A filled polygon with its corners in whole pixels (the list keeps polygons in sixteenths of a pixel, for smooth edges). Polygons are glyph shapes: see [`glyph_dot`].
+/// The value (0 to 100) of a slider drawn in `r` ([`Frame::slider`]) that a finger at `x` sets.
+pub fn slider_value(r: Rect, x: i32) -> u8 {
+    ((x - r.x) * 100 / r.w.max(1)).clamp(0, 100) as u8
+}
+
+/// The accent as text colour: the accent lifted toward white until it can be read on the glass (a dark accent such as #52307C cannot be, as it is).
+pub fn accent_ink(t: &Theme) -> u32 {
+    let c = t.accent;
+    let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    let luma = (r * 299 + g * 587 + b * 114) / 1000;
+    if luma >= 150 {
+        return c & 0xFF_FFFF;
+    }
+    // (mixed with white: the darker it is, the more)
+    let k = 150 - luma; // 0..=150
+    let mix = |v: u32| v + (255 - v) * k / 190;
+    mix(r) << 16 | mix(g) << 8 | mix(b)
+}
+
 pub fn polygon(l: &mut CommandList, px: &[(i32, i32)], color: u32, alpha: u32) {
     let mut pts = alloc::vec::Vec::with_capacity(px.len());
     pts.extend(px.iter().map(|&(x, y)| (x * 16, y * 16)));
@@ -304,6 +323,92 @@ impl Frame {
     /// A card (a group of things, a notification).
     pub fn card(&mut self, r: Rect) {
         let _ = self.list.fill_round(r, self.theme.card_radius as i32, self.theme.card, 255);
+    }
+
+    /// A slider in `r` (a value from 0 to 100, the shade's brightness slider's look): the bar as a control, the part up to the value in the accent, both rounded as tiles
+    /// are. [`slider_value`] turns a finger's x into the value.
+    pub fn slider(&mut self, r: Rect, value: u8) {
+        let t = self.theme;
+        let radius = r.h / 3;
+        let fw = (r.w * value.min(100) as i32 / 100).max(2 * radius);
+        let _ = self.list.fill_round(r, radius, t.control, 255);
+        let _ = self.list.fill_round(Rect::new(r.x, r.y, fw, r.h), radius, t.accent, 255);
+    }
+
+    /// An on/off switch in `r` (twice as wide as it is high is its shape): a rounded track, the accent when on, with the knob at that end; dimmed when it cannot be used.
+    pub fn switch(&mut self, r: Rect, on: bool, enabled: bool) {
+        let t = self.theme;
+        let a = if enabled { 255 } else { Ink::Disabled.alpha(&t) };
+        let _ = self.list.fill_round(r, r.h / 2, if on { t.accent } else { t.control }, a);
+        let k = r.h - r.h / 4;
+        let pad = (r.h - k) / 2;
+        let kx = if on { r.x + r.w - pad - k } else { r.x + pad };
+        let _ = self.list.fill_round(Rect::new(kx, r.y + pad, k, k), k / 2, t.ink, a);
+    }
+
+    /// A row of a settings list in `r`: `title`, and under it `summary` (dim) if there is one; at its right `value` (secondary) and, for a row that opens a page, a
+    /// chevron. Lit while `pressed`. Rows sit on the window's glass, one under the other, as Android's settings do.
+    pub fn row(&mut self, r: Rect, title: &str, summary: &str, value: &str, chevron: bool, pressed: bool) {
+        self.row_with(r, title, summary, value, chevron, pressed, 0);
+    }
+
+    /// A [`row`](Frame::row) with an on/off switch at its right end, its text kept clear of it.
+    pub fn switch_row(&mut self, r: Rect, title: &str, summary: &str, on: bool, enabled: bool, pressed: bool) {
+        let (sw, sh) = self.switch_size();
+        let pad = (r.h / 5).max(12);
+        self.row_with(r, title, summary, "", false, pressed, sw + pad);
+        self.switch(Rect::new(r.x + r.w - pad - sw, r.y + (r.h - sh) / 2, sw, sh), on, enabled);
+    }
+
+    /// How big a switch is drawn by [`switch_row`](Frame::switch_row): as high as a line of title text, twice as wide as it is high.
+    pub fn switch_size(&self) -> (i32, i32) {
+        let h = measure(FaceId::Title, "Ag").1 * 6 / 5;
+        (2 * h, h)
+    }
+
+    fn row_with(&mut self, r: Rect, title: &str, summary: &str, value: &str, chevron: bool, pressed: bool, reserve: i32) {
+        let t = self.theme;
+        if pressed {
+            let _ = self.list.fill_round(r, (r.h / 5).min(t.card_radius as i32), t.ink, t.pressed as u32 / 2 + 16);
+        }
+        let pad = (r.h / 5).max(12);
+        let (_, th) = measure(FaceId::Title, "Ag");
+        let (_, sh) = measure(FaceId::Body, "Ag");
+        let gap = 8;
+        let y = if summary.is_empty() { r.y + (r.h - th) / 2 } else { r.y + (r.h - th - gap - sh) / 2 };
+        let right = r.x + r.w - pad - if chevron { th / 2 + pad } else { 0 };
+        // (the title and the summary end before the value: cut there, not drawn over it)
+        let vw = if value.is_empty() { reserve } else { measure(FaceId::Body, value).0 + pad };
+        let _ = self.list.push_clip(Rect::new(r.x, r.y, (right - vw - r.x).max(0), r.h));
+        self.text(r.x + pad, y, FaceId::Title, Ink::Primary, title);
+        if !summary.is_empty() {
+            self.text(r.x + pad, y + th + gap, FaceId::Body, Ink::Dim, summary);
+        }
+        let _ = self.list.pop_clip();
+        if !value.is_empty() {
+            self.text_right(right, r.y + (r.h - sh) / 2, FaceId::Body, Ink::Secondary, value);
+        }
+        if chevron {
+            // (a ">" of two bars, as wide as half a line)
+            let (cx, cy, d, w) = (r.x + r.w - pad - th / 4, r.y + r.h / 2, th / 4, 3);
+            let (ink, a) = (t.ink, Ink::Dim.alpha(&t));
+            polygon(&mut self.list, &[(cx - d, cy - d - w), (cx + w, cy - w), (cx + w, cy + w), (cx - d, cy - d + w)], ink, a);
+            polygon(&mut self.list, &[(cx - d, cy + d - w), (cx + w, cy - w), (cx + w, cy + w), (cx - d, cy + d + w)], ink, a);
+        }
+    }
+
+    /// How high a [`row`](Frame::row) is: its title and summary with room around them.
+    pub fn row_height(&self) -> i32 {
+        let (_, th) = measure(FaceId::Title, "Ag");
+        let (_, sh) = measure(FaceId::Body, "Ag");
+        th + 8 + sh + 2 * (th * 3 / 5).max(16)
+    }
+
+    /// A section's heading in a settings list, at (x, y) in the accent, as Android's; returns its height.
+    pub fn section(&mut self, x: i32, y: i32, s: &str) -> i32 {
+        let t = self.theme;
+        let _ = self.list.label(x, y, FaceId::Caption, accent_ink(&t), 255, s);
+        measure(FaceId::Caption, "Ag").1
     }
 
     /// A text field in `r`: its text (or `hint`, dimmed, while it is empty) on a control's body; while it is being typed in, an accent edge and the cursor, and the

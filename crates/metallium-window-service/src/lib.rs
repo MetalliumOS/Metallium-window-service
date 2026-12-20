@@ -74,6 +74,8 @@ struct Client {
     launcher: bool,
     /// The lock screen: its window takes all input while it is shown, and it may ask for a passphrase to be checked.
     lockscreen: bool,
+    /// The Settings app: an app that may also change the system's settings (brightness, the look, Add user).
+    settings: bool,
     hello: bool,
 }
 
@@ -351,7 +353,7 @@ impl<P: Pages> WindowService<P> {
         if self.clients.len() >= MAX_CLIENTS || !self.pages.create(client) {
             return false;
         }
-        self.clients.push(Client { id: client, shell, launcher: false, lockscreen: false, hello: false });
+        self.clients.push(Client { id: client, shell, launcher: false, lockscreen: false, settings: false, hello: false });
         true
     }
 
@@ -401,6 +403,18 @@ impl<P: Pages> WindowService<P> {
     /// Whether `client` is a shell client (SystemUI).
     pub fn is_shell(&self, client: u32) -> bool {
         self.clients.iter().any(|c| c.id == client && c.shell)
+    }
+
+    /// The program manager says whether a client is the Settings app.
+    pub fn set_settings(&mut self, client: u32, settings: bool) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client) {
+            c.settings = settings;
+        }
+    }
+
+    /// Whether `client` may use the settings requests: a shell client (SystemUI) or the Settings app.
+    pub fn may_set(&self, client: u32) -> bool {
+        self.clients.iter().any(|c| c.id == client && (c.shell || c.settings))
     }
 
     pub fn is_lockscreen(&self, client: u32) -> bool {
@@ -488,7 +502,7 @@ impl<P: Pages> WindowService<P> {
             };
         }
         if op == op::SET_THEME {
-            if !shell {
+            if !(shell || self.clients[ci].settings) {
                 return [E_PERM, 0, 0];
             }
             match (arg, self.theme_half.take()) {
@@ -560,7 +574,7 @@ impl<P: Pages> WindowService<P> {
         }
         if op == op::BRIGHTNESS {
             // (no window: the screen's)
-            if !shell {
+            if !(shell || self.clients[ci].settings) {
                 return [E_PERM, 0, 0];
             }
             if arg >> 8 & 1 != 0 {
@@ -568,6 +582,15 @@ impl<P: Pages> WindowService<P> {
                 if p != self.brightness {
                     self.brightness = p;
                     self.brightness_new = true;
+                }
+                if !shell && arg >> 9 & 1 == 0 {
+                    // (the Settings app set it, and its finger is off the slider: the shell's windows are told again, so that its slider follows and it keeps the
+                    // brightness for the next boot)
+                    let shells: Vec<u32> = self.clients.iter().filter(|c| c.shell).map(|c| c.id).collect();
+                    for x in self.wins.iter_mut().filter(|x| shells.contains(&x.client)) {
+                        x.told = None;
+                    }
+                    self.relayout();
                 }
             }
             return [0, self.brightness as u64, 0];

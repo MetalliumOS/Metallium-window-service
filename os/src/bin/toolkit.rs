@@ -181,6 +181,21 @@ impl View for ToolkitView {
             f.text(x + p, top + y + r.h - p - line_h(FaceId::Caption), FaceId::Caption, Ink::Dim, "Hold a finger here: its menu");
             y += r.h + m * 2;
 
+            // Settings rows
+            y = heading(f, x, top, y, "Rows, switch, slider", m);
+            let rh = f.row_height();
+            f.row(at(Rect::new(x, y, w, rh)), "A row", "That opens a page", "", true, false);
+            y += rh;
+            f.row(at(Rect::new(x, y, w, rh)), "A value", "With a summary", "42 %", false, false);
+            y += rh;
+            f.switch_row(at(Rect::new(x, y, w, rh)), "A switch", "On", true, true, false);
+            y += rh;
+            f.switch_row(at(Rect::new(x, y, w, rh)), "Another", "Off, and cannot be used now", false, false, false);
+            y += rh + m / 2;
+            y += f.section(x, top + y, "A SECTION HEADING") + m / 2;
+            f.slider(at(Rect::new(x, y, w, rh / 2)), 60);
+            y += rh / 2 + m * 2;
+
             // Tones
             y = heading(f, x, top, y, "Tones", m);
             for (row, press) in [false, true].iter().enumerate() {
