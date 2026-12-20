@@ -212,6 +212,8 @@ struct SettingsView {
     tries: u32,
     /// The Wi-Fi driver's pages (shared with the task that reads them), whether this machine has none, and the network being joined with its passphrase field.
     wifi: Rc<RefCell<Option<WifiLink>>>,
+    /// The address the network service has for this device (DHCP over the Wi-Fi), while connected: asked about once a second.
+    addr: Rc<RefCell<Option<String>>>,
     no_wifi: bool,
     join: Option<wp::Net>,
     field: TextField,
@@ -426,6 +428,7 @@ impl View for SettingsView {
         let summaries: Vec<String> = SECTIONS.iter().map(|&p| self.summary(p)).collect();
         let (bright, users, space, said) = (self.bright, self.users.clone(), self.space, self.said.clone());
         let wifi = self.wifi.borrow().as_ref().map(|l| l.now);
+        let addr = self.addr.borrow().clone();
         let no_wifi = self.no_wifi;
         let field = self.field.clone();
         let join = self.join;
@@ -457,6 +460,14 @@ impl View for SettingsView {
                         let on = !matches!(st.state, WState::Off | WState::Broken);
                         f.switch_row(at(Rect::new(x, y, w, row_h)), "Use Wi-Fi", &wifi_line(&st), on, false, false);
                         y += row_h;
+                        if st.state == WState::Connected {
+                            let line = match &addr {
+                                Some(a) => format!("IP address {a}"),
+                                None => String::from("Getting an IP address"),
+                            };
+                            f.text(x + pad, top + y, FaceId::Body, Ink::Secondary, &line);
+                            y += line_h(FaceId::Body) + m / 2;
+                        }
                         let failed = failure_line(st.failure);
                         if !failed.is_empty() && st.state == WState::Idle {
                             f.text(x + pad, top + y, FaceId::Body, Ink::Secondary, failed);
@@ -757,17 +768,29 @@ impl UIAbility for Settings {
             stale: self.stale.clone(),
             tries: 0,
             wifi: Rc::new(RefCell::new(None)),
+            addr: Rc::new(RefCell::new(None)),
             no_wifi: false,
             join: None,
             field: TextField::with_max(64),
         };
         view.refresh();
         // the Wi-Fi driver's status page, read every 300 ms: the window is drawn again when it says something new
-        let (link, w2) = (view.wifi.clone(), slot.clone());
+        let (link, w2, addr) = (view.wifi.clone(), slot.clone(), view.addr.clone());
         ctx.spawn(async move {
+            let mut n = 0u32;
             loop {
                 async_rt::sleep(30).await;
-                let changed = link.borrow_mut().as_mut().is_some_and(|l| l.read());
+                let mut changed = link.borrow_mut().as_mut().is_some_and(|l| l.read());
+                // the address, from the network service, about once a second while the Wi-Fi is connected (none otherwise, or before DHCP has one)
+                n = n.wrapping_add(1);
+                let connected = link.borrow().as_ref().is_some_and(|l| l.now.state == WState::Connected);
+                if !connected || n % 3 == 0 {
+                    let now = if connected { net::config().ok().map(|c| format!("{}", c.addr)) } else { None };
+                    if *addr.borrow() != now {
+                        *addr.borrow_mut() = now;
+                        changed = true;
+                    }
+                }
                 if changed {
                     if let Some(w) = w2.borrow().as_ref() {
                         w.invalidate();

@@ -5,4 +5,5 @@ heap_pages = 256
 class = interactive
 role = settings
 permission = files
+permission = network
 ability = main ui bin/settings
