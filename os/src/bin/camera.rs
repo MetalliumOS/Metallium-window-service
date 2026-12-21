@@ -157,12 +157,29 @@ fn ui_line_height() -> i32 {
     metallium_window::ui::measure(FaceId::Title, "Ag").1
 }
 
+/// Turn a `w` x `h` picture a quarter turn clockwise (the result is `h` wide and `w` high). The sensor sits in the phone with its long side along the phone's short side, so what it sees is
+/// sideways to a phone held upright.
+fn rotate_cw(src: &[u32], w: usize, h: usize, dst: &mut Vec<u32>) {
+    dst.clear();
+    dst.resize(w * h, 0);
+    for y in 0..h {
+        for x in 0..w {
+            dst[x * h + (h - 1 - y)] = src[y * w + x];
+        }
+    }
+}
+
 /// Develop a whole frame and keep it as `/data/Pictures/IMG_nnnn.bmp` (24-bit, uncompressed: nothing here compresses, and any viewer reads it). The name of the file, or why not.
 fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params) -> Result<String, &'static str> {
     let mut bgra: Vec<u8> = alloc::vec![0u8; width * height * 4];
     if !develop(packed, width, height, params, &mut bgra) {
         return Err("Could not develop the frame");
     }
+    let mut turned: Vec<u32> = Vec::new();
+    let words: Vec<u32> = bgra.chunks_exact(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect();
+    rotate_cw(&words, width, height, &mut turned);
+    drop(words);
+    let (width, height) = (height, width);
     let _ = fs::create_dir(photos::DIR);
     let path = photos::next_path();
     let mut file = fs::File::create(&path).map_err(|_| "Could not create the file")?;
@@ -184,8 +201,8 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params) -> Re
     let mut line: Vec<u8> = alloc::vec![0u8; row + pad];
     for y in (0..height).rev() {
         for x in 0..width {
-            let s = (y * width + x) * 4;
-            line[x * 3..x * 3 + 3].copy_from_slice(&bgra[s..s + 3]);
+            let p = turned[y * width + x].to_le_bytes();
+            line[x * 3..x * 3 + 3].copy_from_slice(&p[..3]);
         }
         file.write_all(&line).map_err(|_| "Could not write the file")?;
     }
@@ -277,6 +294,7 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     // (the sensor's black level is 64 of 1023; the exposure and the white balance are followed in software from the viewfinder's own picture: see `follow`)
     let mut ae = Ae::START;
     let mut before: Vec<u32> = Vec::new();
+    let mut upright: Vec<u32> = Vec::new();
     let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Ae::START.gains(), ccm: Ccm::IMX519, tone: IspTone::Imx519, shading: Shading::imx519_720p(4500) };
     let say = |s: &str| {
         shared.borrow_mut().status = String::from(s);
@@ -395,9 +413,10 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                 }
                 drop(frame);
                 if let (Some((w, h)), Some(window), Some(windows)) = (made, win.window(), connect()) {
-                    if windows.upload_image(window, PICTURE_ID, w as i32, h as i32, &pixels).is_ok() {
+                    rotate_cw(&pixels, w, h, &mut upright);
+                    if windows.upload_image(window, PICTURE_ID, h as i32, w as i32, &upright).is_ok() {
                         let mut s = shared.borrow_mut();
-                        s.picture = Some((w as i32, h as i32));
+                        s.picture = Some((h as i32, w as i32));
                         s.sequence = seq;
                         s.shown += 1;
                         s.status = String::from("Viewfinder");
