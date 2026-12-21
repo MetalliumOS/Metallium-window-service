@@ -193,30 +193,62 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params) -> Re
     Ok(path)
 }
 
-/// Automatic exposure and white balance in software, one step a frame: the picture's average brightness is moved toward a mid value by a common gain (8x to start, up to 64x),
-/// and red and blue are moved until the three channel averages agree (grey world), within limits.
-fn follow(pixels: &[u32], g: Gains) -> Gains {
-    let (mut r, mut gr, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
-    for &p in pixels.iter().step_by(5) {
-        r += (p >> 16 & 0xFF) as u64;
-        gr += (p >> 8 & 0xFF) as u64;
-        b += (p & 0xFF) as u64;
-        n += 1;
+/// Automatic exposure and white balance, one step a frame. What the picture is to be is the average brightness moved toward a mid value (at most 12 % a frame); the change is spent first on
+/// the sensor's exposure time (up to 780 lines), then its analogue gain (to 16x), then a software gain, and taken back in the opposite order. White balance: red and blue move toward the green average.
+struct Ae {
+    /// Exposure lines, analogue gain (Q8, 256 = 1x) and software gain (Q8) as of now; red and blue against green (Q8).
+    exp: u32,
+    analog: u32,
+    soft: u32,
+    red: u32,
+    blue: u32,
+}
+
+impl Ae {
+    const EXP_MAX: u32 = 780;
+    const START: Ae = Ae { exp: 400, analog: 256, soft: 256, red: 256, blue: 256 };
+
+    fn gains(&self) -> Gains {
+        // (the exposure and the analogue gain are in the sensor already: the software gain is what is left)
+        Gains { red: self.soft * self.red / 256, green: self.soft, blue: self.soft * self.blue / 256 }
     }
-    if n == 0 {
-        return g;
+
+    /// The sensor's gain code for the analogue gain: gain = 1024 / (1024 - code).
+    fn gain_code(&self) -> u32 {
+        (1024 - 1024 * 256 / self.analog.clamp(256, 4096)).min(960)
     }
-    let (r, gr, b) = ((r / n).max(1), (gr / n).max(1), (b / n).max(1));
-    let luma = (r + gr + b) / 3;
-    // brightness: toward 100 (of 255), at most 12 % a frame
-    let step = (100 * 256 / luma.max(1)).clamp(228, 288);
-    let green = (g.green as u64 * step / 256).clamp(256, 64 * 256) as u32;
-    // white balance: red and blue toward the green average, at most 6 % a frame, within 0.5x and 4x of green
-    let toward = |c: u32, mean: u64| -> u32 {
-        let f = (gr * 256 / mean).clamp(241, 271);
-        ((c as u64 * f / 256) as u32).clamp(green / 2, green * 4)
-    };
-    Gains { red: toward(g.red.max(256), r), green, blue: toward(g.blue.max(256), b) }
+
+    /// One step from the viewfinder's picture; true if the sensor's exposure or analogue gain changed.
+    fn follow(&mut self, pixels: &[u32]) -> bool {
+        let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+        for &p in pixels.iter().step_by(5) {
+            r += (p >> 16 & 0xFF) as u64;
+            g += (p >> 8 & 0xFF) as u64;
+            b += (p & 0xFF) as u64;
+            n += 1;
+        }
+        if n == 0 {
+            return false;
+        }
+        let (r, g, b) = ((r / n).max(1), (g / n).max(1), (b / n).max(1));
+        let luma = (r + g + b) / 3;
+        let step = (100 * 256 / luma.max(1)).clamp(228, 288);
+        // the total light gain in lines x Q8 x Q8, moved by the step, then shared out again
+        let want = self.exp as u64 * self.analog as u64 * self.soft as u64 * step / 256;
+        let exp = (want / 65536).clamp(1, Self::EXP_MAX as u64);
+        let rest = want / exp; // Q16 of analogue x software
+        let analog = (rest / 256).clamp(256, 16 * 256);
+        let soft = (rest / analog).clamp(256, 16 * 256);
+        let changed = exp as u32 != self.exp || self.analog != analog as u32;
+        self.exp = exp as u32;
+        self.analog = analog as u32;
+        self.soft = soft as u32;
+        // white balance, at most 6 % a frame, within 0.5x and 4x of green
+        let toward = |c: u32, mean: u64| ((c as u64 * (g * 256 / mean).clamp(241, 271) / 256) as u32).clamp(128, 1024);
+        self.red = toward(self.red, r);
+        self.blue = toward(self.blue, b);
+        changed
+    }
 }
 
 /// Open the camera while the window shows, take frames, show them.
@@ -225,7 +257,8 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     let mut pixels: Vec<u32> = Vec::new();
     let mut saved_at = 0u64;
     // (the sensor's black level is 64 of 1023; the exposure and the white balance are followed in software from the viewfinder's own picture: see `follow`)
-    let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Gains { red: 2048, green: 2048, blue: 2048 }, ccm: Ccm::IMX519, tone: IspTone::Imx519 };
+    let mut ae = Ae::START;
+    let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Ae::START.gains(), ccm: Ccm::IMX519, tone: IspTone::Imx519 };
     let say = |s: &str| {
         shared.borrow_mut().status = String::from(s);
         win.invalidate();
@@ -291,6 +324,10 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                 Ok(c) => {
                     pixels = alloc::vec![0u32; c.width() / 2 / STEP * (c.height() / 2 / STEP)];
                     shared.borrow_mut().shown = 0;
+                    let ok = c.set_exposure(ae.exp, ae.gain_code());
+                    if !ok {
+                        println!("[camera] the camera service refused the exposure");
+                    }
                     camera = Some(c);
                 }
                 Err(e) => {
@@ -316,8 +353,11 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
             Ok(frame) => {
                 let made = develop_quads(frame.data(), c.width(), c.height(), &params, STEP, &mut pixels);
                 let seq = frame.sequence;
+                if made.is_some() && ae.follow(&pixels) {
+                    c.set_exposure(ae.exp, ae.gain_code());
+                }
                 if made.is_some() {
-                    params.gains = follow(&pixels, params.gains);
+                    params.gains = ae.gains();
                 }
                 if core::mem::take(&mut shared.borrow_mut().take) {
                     let result = save_photo(frame.data(), c.width(), c.height(), &params);
