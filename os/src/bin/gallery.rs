@@ -151,7 +151,15 @@ impl View for GalleryView {
 }
 
 async fn pump(win: AppWindow, shared: Rc<RefCell<Shared>>) {
+    // (just after the phone starts the data disk may not be there yet: an empty folder is looked at again, about twice a second for 20 seconds)
+    let (mut idle, mut retries) = (0u32, 0u32);
     loop {
+        idle += 1;
+        if idle >= 100 && retries < 40 && shared.borrow().names.is_empty() && shared.borrow().req.is_none() {
+            idle = 0;
+            retries += 1;
+            shared.borrow_mut().req = Some(Req::Reload);
+        }
         let req = shared.borrow_mut().req.take();
         if let Some(req) = req {
             let mut sh = shared.borrow_mut();
