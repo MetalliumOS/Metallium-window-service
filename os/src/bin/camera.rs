@@ -25,6 +25,18 @@ use metallium_window::ui::{Frame, Ink, Tone};
 /// The picture's id in the window, and how many quads apart its pixels are (2: a quarter of the sensor's size).
 const PICTURE_ID: u32 = 1;
 const STEP: usize = 2;
+/// The id of the picture of a saved photo being looked at.
+const REVIEW_ID: u32 = 2;
+
+/// What the view asks of the pump.
+enum Req {
+    /// Look at the latest photo.
+    Open,
+    /// The next (+1) or previous (-1) photo.
+    Step(i32),
+    /// Back to the viewfinder.
+    Leave,
+}
 
 #[derive(Default)]
 struct Shared {
@@ -39,13 +51,23 @@ struct Shared {
     take: bool,
     /// What the last photo came to (shown under the picture for a while).
     saved: String,
+    /// Looking at saved photos: which one (from 1) of how many, and the size of its picture.
+    review: bool,
+    index: u32,
+    count: u32,
+    review_pic: Option<(i32, i32)>,
+    req: Option<Req>,
 }
 
 struct CameraView {
     shared: Rc<RefCell<Shared>>,
-    /// Where the shutter button is (from the last draw) and whether a finger is on it.
-    shutter: Rect,
-    pressed: bool,
+    /// The buttons of the last draw: shutter, photos (or previous), next; and the one a finger is on.
+    keys: [Rect; 3],
+    pressed: Option<usize>,
+}
+
+fn inside(r: Rect, x: i32, y: i32) -> bool {
+    r.w > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 
 impl View for CameraView {
@@ -54,45 +76,78 @@ impl View for CameraView {
         let c = f.content();
         let sh = self.shared.borrow();
         let line = ui_line_height();
-        // the shutter at the bottom, the status line above it, the picture in what is left
+        // the buttons at the bottom, the status line above them, the picture in what is left
         let btn_h = (line * 2).max(96);
-        self.shutter = Rect::new(c.x, c.y + c.h - btn_h, c.w, btn_h);
-        let status_y = self.shutter.y - line - 12;
-        if let Some((pw, ph)) = sh.picture {
+        let row = Rect::new(c.x, c.y + c.h - btn_h, c.w, btn_h);
+        let gap = 12;
+        let status_y = row.y - line - 12;
+        let (id, pic) = if sh.review { (REVIEW_ID, sh.review_pic) } else { (PICTURE_ID, sh.picture) };
+        if let Some((pw, ph)) = pic {
             let (room_w, room_h) = (c.w, status_y - top - 12);
             let (dw, dh) = if room_w * ph <= room_h * pw { (room_w, room_w * ph / pw) } else { (room_h * pw / ph, room_h) };
-            let _ = f.list().blit_scaled(ImageId(PICTURE_ID), Rect::new(c.x + (c.w - dw) / 2, top + (room_h - dh) / 2, dw, dh), 12, 255);
+            let _ = f.list().blit_scaled(ImageId(id), Rect::new(c.x + (c.w - dw) / 2, top + (room_h - dh) / 2, dw, dh), 12, 255);
         }
-        let text = if !sh.saved.is_empty() {
-            sh.saved.clone()
-        } else if sh.picture.is_some() {
-            format!("{}  (frame {}, test pattern)", sh.status, sh.sequence)
+        if sh.review {
+            let third = (row.w - 2 * gap) / 3;
+            self.keys = [Rect::new(row.x + 2 * (third + gap), row.y, third, row.h), Rect::new(row.x, row.y, third, row.h), Rect::new(row.x + third + gap, row.y, third, row.h)];
+            let text = if sh.saved.is_empty() { format!("Photo {} of {}", sh.index, sh.count) } else { sh.saved.clone() };
+            f.text(c.x, status_y, FaceId::Title, Ink::Dim, &text);
+            f.button(self.keys[1], Tone::Control, "Previous", self.pressed == Some(1));
+            f.button(self.keys[2], Tone::Control, "Next", self.pressed == Some(2));
+            f.button(self.keys[0], Tone::Accent, "Done", self.pressed == Some(0));
         } else {
-            sh.status.clone()
-        };
-        f.text(c.x, status_y, FaceId::Title, Ink::Dim, &text);
-        f.button(self.shutter, Tone::Accent, "Take photo", self.pressed);
+            let photos_w = row.w * 3 / 10;
+            self.keys = [Rect::new(row.x + photos_w + gap, row.y, row.w - photos_w - gap, row.h), Rect::new(row.x, row.y, photos_w, row.h), Rect::new(0, 0, 0, 0)];
+            let text = if !sh.saved.is_empty() {
+                sh.saved.clone()
+            } else if sh.picture.is_some() {
+                format!("{}  (frame {}, test pattern)", sh.status, sh.sequence)
+            } else {
+                sh.status.clone()
+            };
+            f.text(c.x, status_y, FaceId::Title, Ink::Dim, &text);
+            f.button(self.keys[1], Tone::Control, "Photos", self.pressed == Some(1));
+            f.button(self.keys[0], Tone::Accent, "Take photo", self.pressed == Some(0));
+        }
     }
 
     fn pointer(&mut self, _id: u8, phase: Phase, x: i32, y: i32) -> bool {
-        let inside = x >= self.shutter.x && x < self.shutter.x + self.shutter.w && y >= self.shutter.y && y < self.shutter.y + self.shutter.h;
+        let hit = (0..3).find(|&i| inside(self.keys[i], x, y));
         match phase {
             Phase::Down => {
-                self.pressed = inside;
-                inside
+                self.pressed = hit;
+                hit.is_some()
             }
             Phase::Up => {
-                let was = core::mem::take(&mut self.pressed);
-                if was && inside {
+                let was = self.pressed.take();
+                if was.is_some() && was == hit {
                     let mut sh = self.shared.borrow_mut();
-                    sh.take = true;
-                    sh.saved = String::from("Taking the photo...");
+                    match (sh.review, was.unwrap()) {
+                        (false, 0) => {
+                            sh.take = true;
+                            sh.saved = String::from("Taking the photo...");
+                        }
+                        (false, 1) => sh.req = Some(Req::Open),
+                        (true, 0) => sh.req = Some(Req::Leave),
+                        (true, 1) => sh.req = Some(Req::Step(-1)),
+                        (true, 2) => sh.req = Some(Req::Step(1)),
+                        _ => {}
+                    }
                 }
-                was
+                was.is_some()
             }
-            Phase::Cancel => core::mem::take(&mut self.pressed),
+            Phase::Cancel => self.pressed.take().is_some(),
             _ => false,
         }
+    }
+
+    fn back(&mut self) -> bool {
+        let mut sh = self.shared.borrow_mut();
+        if sh.review {
+            sh.req = Some(Req::Leave);
+            return true;
+        }
+        false
     }
 }
 
@@ -109,7 +164,7 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params) -> Re
     let _ = fs::create_dir("/data/Pictures");
     let mut n = 1u32;
     let path = loop {
-        let p = format!("/data/Pictures/IMG_{n:04}.bmp");
+        let p = photo_path(n);
         if fs::File::open(&p).is_err() {
             break p;
         }
@@ -146,6 +201,46 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params) -> Re
     Ok(path)
 }
 
+/// Read a photo this app saved (`save_photo`'s BMP) and make a small picture of it (every fourth pixel), `0x00RRGGBB`: (width, height, pixels).
+fn load_small(path: &str) -> Option<(usize, usize, Vec<u32>)> {
+    let b = fs::read(path).ok()?;
+    if b.len() < 54 || &b[0..2] != b"BM" || u16::from_le_bytes([b[28], b[29]]) != 24 {
+        return None;
+    }
+    let rd32 = |i: usize| i32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let (off, w, h) = (rd32(10) as usize, rd32(18), rd32(22));
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (w, h) = (w as usize, h as usize);
+    let stride = (w * 3 + 3) & !3;
+    if b.len() < off + stride * h {
+        return None;
+    }
+    let (ow, oh) = (w / 4, h / 4);
+    let mut out = alloc::vec![0u32; ow * oh];
+    for oy in 0..oh {
+        let row = off + (h - 1 - oy * 4) * stride;
+        for ox in 0..ow {
+            let p = row + ox * 4 * 3;
+            out[oy * ow + ox] = (b[p + 2] as u32) << 16 | (b[p + 1] as u32) << 8 | b[p] as u32;
+        }
+    }
+    Some((ow, oh, out))
+}
+
+fn photo_path(n: u32) -> String {
+    format!("/data/Pictures/IMG_{n:04}.bmp")
+}
+
+fn count_photos() -> u32 {
+    let mut n = 0;
+    while fs::File::open(&photo_path(n + 1)).is_ok() {
+        n += 1;
+    }
+    n
+}
+
 /// Open the camera while the window shows, take frames, show them.
 async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     let mut camera = None;
@@ -162,6 +257,54 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                 shared.borrow_mut().picture = None; // (the window's picture stays; it is just not shown as current)
             }
             async_rt::sleep(20).await;
+            continue;
+        }
+        // the photo viewer: the camera is closed meanwhile (it goes off), and comes back when the user leaves
+        let req = shared.borrow_mut().req.take();
+        if let Some(req) = req {
+            let mut sh = shared.borrow_mut();
+            match req {
+                Req::Open => {
+                    sh.count = count_photos();
+                    if sh.count == 0 {
+                        sh.saved = String::from("No photos yet");
+                        saved_at = metallium_programs::ticks();
+                    } else {
+                        sh.review = true;
+                        sh.index = sh.count;
+                        sh.review_pic = None;
+                    }
+                }
+                Req::Step(d) if sh.review && sh.count > 0 => {
+                    sh.index = (sh.index as i64 - 1 + d as i64).rem_euclid(sh.count as i64) as u32 + 1;
+                    sh.review_pic = None;
+                }
+                Req::Leave => {
+                    sh.review = false;
+                    sh.saved.clear();
+                }
+                _ => {}
+            }
+            let (review, index, need) = (sh.review, sh.index, sh.review && sh.review_pic.is_none());
+            drop(sh);
+            if review && need {
+                camera = None;
+                match load_small(&photo_path(index)) {
+                    Some((w, h, px)) => {
+                        if let (Some(window), Some(windows)) = (win.window(), connect()) {
+                            if windows.upload_image(window, REVIEW_ID, w as i32, h as i32, &px).is_ok() {
+                                shared.borrow_mut().review_pic = Some((w as i32, h as i32));
+                            }
+                        }
+                    }
+                    None => shared.borrow_mut().saved = String::from("Could not read the photo"),
+                }
+            }
+            win.invalidate();
+        }
+        if shared.borrow().review {
+            camera = None;
+            async_rt::sleep(5).await;
             continue;
         }
         if camera.is_none() {
@@ -237,7 +380,7 @@ impl UIAbility for CameraApp {
     fn on_create(&mut self, ctx: &AppContext) {
         println!("[camera] started");
         let shared = Rc::new(RefCell::new(Shared { status: String::from("Starting the camera..."), ..Shared::default() }));
-        let win = app::open(ctx, "Camera", CameraView { shared: shared.clone(), shutter: Rect::new(0, 0, 0, 0), pressed: false });
+        let win = app::open(ctx, "Camera", CameraView { shared: shared.clone(), keys: [Rect::new(0, 0, 0, 0); 3], pressed: None });
         let (media, w) = (ctx.media(), win.clone());
         ctx.spawn(async move { pump(media, w, shared).await });
         self.win = Some(win);
