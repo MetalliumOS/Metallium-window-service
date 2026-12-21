@@ -4,6 +4,6 @@ version = 0.1.0
 heap_pages = 2048
 class = interactive
 permission = display
-permission = files
+permission = media
 permission = camera
 ability = main ui bin/camera

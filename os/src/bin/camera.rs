@@ -4,6 +4,8 @@
 // picture from it with the camera stack's software image steps (`metallium_camera::develop_quads`), gives the window that picture (`upload_image`) and draws it scaled to the screen.
 // Left to the background it closes the camera, so another program can have it. Until the phone's sensor link works the frames are the receiver's test pattern.
 extern crate alloc;
+#[path = "../photos.rs"]
+mod photos;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -161,18 +163,8 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params) -> Re
     if !develop(packed, width, height, params, &mut bgra) {
         return Err("Could not develop the frame");
     }
-    let _ = fs::create_dir("/data/Pictures");
-    let mut n = 1u32;
-    let path = loop {
-        let p = photo_path(n);
-        if fs::File::open(&p).is_err() {
-            break p;
-        }
-        n += 1;
-        if n > 9999 {
-            return Err("Too many photos");
-        }
-    };
+    let _ = fs::create_dir(photos::DIR);
+    let path = photos::next_path();
     let mut file = fs::File::create(&path).map_err(|_| "Could not create the file")?;
     let row = width * 3;
     let pad = (4 - row % 4) % 4;
@@ -201,46 +193,6 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params) -> Re
     Ok(path)
 }
 
-/// Read a photo this app saved (`save_photo`'s BMP) and make a small picture of it (every fourth pixel), `0x00RRGGBB`: (width, height, pixels).
-fn load_small(path: &str) -> Option<(usize, usize, Vec<u32>)> {
-    let b = fs::read(path).ok()?;
-    if b.len() < 54 || &b[0..2] != b"BM" || u16::from_le_bytes([b[28], b[29]]) != 24 {
-        return None;
-    }
-    let rd32 = |i: usize| i32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    let (off, w, h) = (rd32(10) as usize, rd32(18), rd32(22));
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let (w, h) = (w as usize, h as usize);
-    let stride = (w * 3 + 3) & !3;
-    if b.len() < off + stride * h {
-        return None;
-    }
-    let (ow, oh) = (w / 4, h / 4);
-    let mut out = alloc::vec![0u32; ow * oh];
-    for oy in 0..oh {
-        let row = off + (h - 1 - oy * 4) * stride;
-        for ox in 0..ow {
-            let p = row + ox * 4 * 3;
-            out[oy * ow + ox] = (b[p + 2] as u32) << 16 | (b[p + 1] as u32) << 8 | b[p] as u32;
-        }
-    }
-    Some((ow, oh, out))
-}
-
-fn photo_path(n: u32) -> String {
-    format!("/data/Pictures/IMG_{n:04}.bmp")
-}
-
-fn count_photos() -> u32 {
-    let mut n = 0;
-    while fs::File::open(&photo_path(n + 1)).is_ok() {
-        n += 1;
-    }
-    n
-}
-
 /// Open the camera while the window shows, take frames, show them.
 async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     let mut camera = None;
@@ -265,7 +217,7 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
             let mut sh = shared.borrow_mut();
             match req {
                 Req::Open => {
-                    sh.count = count_photos();
+                    sh.count = photos::list().len() as u32;
                     if sh.count == 0 {
                         sh.saved = String::from("No photos yet");
                         saved_at = metallium_programs::ticks();
@@ -289,7 +241,7 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
             drop(sh);
             if review && need {
                 camera = None;
-                match load_small(&photo_path(index)) {
+                match photos::list().get(index as usize - 1).and_then(|n| photos::load_small(&photos::path(n))) {
                     Some((w, h, px)) => {
                         if let (Some(window), Some(windows)) = (win.window(), connect()) {
                             if windows.upload_image(window, REVIEW_ID, w as i32, h as i32, &px).is_ok() {
