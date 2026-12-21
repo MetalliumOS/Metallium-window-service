@@ -2,7 +2,7 @@
 #![no_main]
 // Camera: a viewfinder on the window service. It opens the camera (`ctx.media().camera()`, `permission = camera`) while it is in front, takes a frame every few ticks, builds a small
 // picture from it with the camera stack's software image steps (`metallium_camera::develop_quads`), gives the window that picture (`upload_image`) and draws it scaled to the screen.
-// Left to the background it closes the camera, so another program can have it. Until the phone's sensor link works the frames are the receiver's test pattern.
+// Left to the background it closes the camera, so another program can have it. The frames are the rear sensor's (or, on a build without the sensor link, the receiver's test pattern).
 extern crate alloc;
 #[path = "../photos.rs"]
 mod photos;
@@ -103,7 +103,7 @@ impl View for CameraView {
             let text = if !sh.saved.is_empty() {
                 sh.saved.clone()
             } else if sh.picture.is_some() {
-                format!("{}  (frame {}, test pattern)", sh.status, sh.sequence)
+                format!("{}  (frame {})", sh.status, sh.sequence)
             } else {
                 sh.status.clone()
             };
