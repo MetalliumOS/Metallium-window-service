@@ -6,3 +6,4 @@ class = interactive
 permission = display
 permission = media
 ability = main ui bin/gallery
+quota = 400

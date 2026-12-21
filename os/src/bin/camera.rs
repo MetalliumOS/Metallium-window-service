@@ -222,6 +222,7 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
     let _ = fs::create_dir(photos::DIR);
     let path = photos::next_path();
     let mut file = fs::File::create(&path).map_err(|_| "Could not create the file")?;
+    println!("[camera] save: {path} created");
     let row = tw * 3;
     let pad = (4 - row % 4) % 4;
     let size = 54 + (row + pad) * th;
@@ -245,15 +246,22 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
     let (thw, thh) = (tw / THUMB_STEP, th / THUMB_STEP);
     let mut thumb: Vec<u32> = alloc::vec![0u32; thw * thh];
     let mut end = th;
+    let (mut t_dev, mut t_wr) = (0u64, 0u64);
+    // (the file system answers each write with a fixed cost, so rows go out in big pieces)
+    const CHUNK: usize = 256 * 1024;
+    let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK + row + pad);
     while end > 0 {
         // the file's rows run from the bottom: the last rows of the turned picture first. A band of rows with one more on each side for the denoise to look at.
         let start = end.saturating_sub(BAND);
         let (x0, x1) = (start.saturating_sub(1), (end + 1).min(th));
+        let ta = metallium_programs::ticks();
         if !develop_columns_turned(packed, width, height, params, x0, x1, &mut ext) {
             return Err("Could not develop the picture");
         }
         let n = x1 - x0;
         denoise(&mut ext[..n * tw], &mut rows, tw, n, noise);
+        t_dev += metallium_programs::ticks() - ta;
+        let tb = metallium_programs::ticks();
         for r in (start..end).rev() {
             if r % THUMB_STEP == 0 && r / THUMB_STEP < thh {
                 for tx in 0..thw {
@@ -264,12 +272,25 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
                 let p = p.to_le_bytes();
                 line[x * 3..x * 3 + 3].copy_from_slice(&p[..3]);
             }
-            file.write_all(&line).map_err(|_| "Could not write the file")?;
+            chunk.extend_from_slice(&line);
+            if chunk.len() >= CHUNK {
+                file.write_all(&chunk).map_err(|_| "Could not write the file")?;
+                chunk.clear();
+            }
+        }
+        t_wr += metallium_programs::ticks() - tb;
+        if (th - end) / BAND % 8 == 0 {
+            println!("[camera] save: {} of {th} rows, developing {t_dev} ticks, writing {t_wr}", th - end);
         }
         end = start;
     }
+    if !chunk.is_empty() {
+        file.write_all(&chunk).map_err(|_| "Could not write the file")?;
+    }
+    let tc = metallium_programs::ticks();
     let _ = photos::write_bmp(&photos::thumb_path(&path), thw, thh, &thumb);
     let _ = fs::sync();
+    println!("[camera] save: developing {t_dev} ticks, writing rows {t_wr}, thumbnail and sync {}", metallium_programs::ticks() - tc);
     Ok(path)
 }
 
@@ -488,8 +509,14 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                 }
                 if core::mem::take(&mut shared.borrow_mut().take) {
                     // a still of the sensor's binned 5 megapixel mode if it will give one, else the viewfinder's frame
+                    let t0 = metallium_programs::ticks();
                     let result = match c.still(ae.exp, ae.gain_code()) {
-                        Some(still) => save_still(still.data(), still.width, still.height, &params, ae.noise()),
+                        Some(still) => {
+                            println!("[camera] still captured after {} ticks", metallium_programs::ticks() - t0);
+                            let r = save_still(still.data(), still.width, still.height, &params, ae.noise());
+                            println!("[camera] still saved after {} ticks in all", metallium_programs::ticks() - t0);
+                            r
+                        }
                         None => {
                             println!("[camera] no still picture from the camera: saving the viewfinder frame");
                             save_photo(frame.data(), c.width(), c.height(), &params, ae.noise())

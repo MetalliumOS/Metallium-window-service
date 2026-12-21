@@ -7,3 +7,4 @@ permission = display
 permission = media
 permission = camera
 ability = main ui bin/camera
+quota = 400
