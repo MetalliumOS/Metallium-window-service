@@ -11,7 +11,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use metallium_camera::{develop, develop_quads, Bayer, Ccm, Gains, Params, Tone as IspTone};
+use metallium_camera::{develop, develop_quads, Bayer, Ccm, Gains, Params, Shading, Tone as IspTone};
 use metallium_draw::{FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::async_rt;
@@ -277,7 +277,7 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     // (the sensor's black level is 64 of 1023; the exposure and the white balance are followed in software from the viewfinder's own picture: see `follow`)
     let mut ae = Ae::START;
     let mut before: Vec<u32> = Vec::new();
-    let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Ae::START.gains(), ccm: Ccm::IMX519, tone: IspTone::Imx519 };
+    let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Ae::START.gains(), ccm: Ccm::IMX519, tone: IspTone::Imx519, shading: Shading::imx519_720p(4500) };
     let say = |s: &str| {
         shared.borrow_mut().status = String::from(s);
         win.invalidate();
@@ -380,6 +380,9 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                 }
                 if made.is_some() {
                     params.gains = ae.gains();
+                    // (the colour matrix follows the light the white balance found)
+                    params.ccm = Ccm::for_gains(params.gains);
+                    params.shading = Shading::imx519_720p(Ccm::cct_of(params.gains));
                 }
                 if core::mem::take(&mut shared.borrow_mut().take) {
                     let result = save_photo(frame.data(), c.width(), c.height(), &params);
