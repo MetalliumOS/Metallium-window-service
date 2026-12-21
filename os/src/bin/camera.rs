@@ -11,7 +11,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use metallium_camera::{denoise, develop, develop_quads, Bayer, Ccm, Gains, Params, Shading, Tone as IspTone};
+use metallium_camera::{denoise, develop, develop_columns_turned, develop_quads, Bayer, Ccm, Gains, Params, Shading, Tone as IspTone};
 use metallium_draw::{FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::async_rt;
@@ -209,6 +209,55 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params, noise
             line[x * 3..x * 3 + 3].copy_from_slice(&p[..3]);
         }
         file.write_all(&line).map_err(|_| "Could not write the file")?;
+    }
+    let _ = fs::sync();
+    Ok(path)
+}
+
+/// Develop a still picture of any size (packed RAW10, `width` x `height`) and keep it as the next `IMG_nnnn.bmp`, turned a quarter turn clockwise and denoised: a band of source columns at a time,
+/// since a picture of several megapixels does not fit the heap whole. The name of the file, or why not.
+fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise: u32) -> Result<String, &'static str> {
+    const BAND: usize = 32;
+    let (tw, th) = (height, width); // the turned picture's size
+    let _ = fs::create_dir(photos::DIR);
+    let path = photos::next_path();
+    let mut file = fs::File::create(&path).map_err(|_| "Could not create the file")?;
+    let row = tw * 3;
+    let pad = (4 - row % 4) % 4;
+    let size = 54 + (row + pad) * th;
+    let mut head = [0u8; 54];
+    head[0] = b'B';
+    head[1] = b'M';
+    head[2..6].copy_from_slice(&(size as u32).to_le_bytes());
+    head[10..14].copy_from_slice(&54u32.to_le_bytes());
+    head[14..18].copy_from_slice(&40u32.to_le_bytes());
+    head[18..22].copy_from_slice(&(tw as i32).to_le_bytes());
+    head[22..26].copy_from_slice(&(th as i32).to_le_bytes()); // positive: the rows run bottom to top
+    head[26..28].copy_from_slice(&1u16.to_le_bytes());
+    head[28..30].copy_from_slice(&24u16.to_le_bytes());
+    head[34..38].copy_from_slice(&(((row + pad) * th) as u32).to_le_bytes());
+    file.write_all(&head).map_err(|_| "Could not write the file")?;
+    let mut ext: Vec<u32> = alloc::vec![0u32; (BAND + 2) * tw];
+    let mut rows: Vec<u32> = alloc::vec![0u32; 3 * tw];
+    let mut line: Vec<u8> = alloc::vec![0u8; row + pad];
+    let mut end = th;
+    while end > 0 {
+        // the file's rows run from the bottom: the last rows of the turned picture first. A band of rows with one more on each side for the denoise to look at.
+        let start = end.saturating_sub(BAND);
+        let (x0, x1) = (start.saturating_sub(1), (end + 1).min(th));
+        if !develop_columns_turned(packed, width, height, params, x0, x1, &mut ext) {
+            return Err("Could not develop the picture");
+        }
+        let n = x1 - x0;
+        denoise(&mut ext[..n * tw], &mut rows, tw, n, noise);
+        for r in (start..end).rev() {
+            for (x, p) in ext[(r - x0) * tw..(r - x0 + 1) * tw].iter().enumerate() {
+                let p = p.to_le_bytes();
+                line[x * 3..x * 3 + 3].copy_from_slice(&p[..3]);
+            }
+            file.write_all(&line).map_err(|_| "Could not write the file")?;
+        }
+        end = start;
     }
     let _ = fs::sync();
     Ok(path)
@@ -428,7 +477,14 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                     params.shading = Shading::imx519_720p(Ccm::cct_of(params.gains));
                 }
                 if core::mem::take(&mut shared.borrow_mut().take) {
-                    let result = save_photo(frame.data(), c.width(), c.height(), &params, ae.noise());
+                    // a still of the sensor's binned 5 megapixel mode if it will give one, else the viewfinder's frame
+                    let result = match c.still(ae.exp, ae.gain_code()) {
+                        Some(still) => save_still(still.data(), still.width, still.height, &params, ae.noise()),
+                        None => {
+                            println!("[camera] no still picture from the camera: saving the viewfinder frame");
+                            save_photo(frame.data(), c.width(), c.height(), &params, ae.noise())
+                        }
+                    };
                     shared.borrow_mut().saved = match result {
                         Ok(path) => format!("Saved {path}"),
                         Err(why) => String::from(why),
