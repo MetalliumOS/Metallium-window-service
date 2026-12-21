@@ -240,6 +240,10 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
     let mut ext: Vec<u32> = alloc::vec![0u32; (BAND + 2) * tw];
     let mut rows: Vec<u32> = alloc::vec![0u32; 3 * tw];
     let mut line: Vec<u8> = alloc::vec![0u8; row + pad];
+    // a thumbnail on the way, one pixel in twelve each way
+    const THUMB_STEP: usize = 12;
+    let (thw, thh) = (tw / THUMB_STEP, th / THUMB_STEP);
+    let mut thumb: Vec<u32> = alloc::vec![0u32; thw * thh];
     let mut end = th;
     while end > 0 {
         // the file's rows run from the bottom: the last rows of the turned picture first. A band of rows with one more on each side for the denoise to look at.
@@ -251,6 +255,11 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
         let n = x1 - x0;
         denoise(&mut ext[..n * tw], &mut rows, tw, n, noise);
         for r in (start..end).rev() {
+            if r % THUMB_STEP == 0 && r / THUMB_STEP < thh {
+                for tx in 0..thw {
+                    thumb[r / THUMB_STEP * thw + tx] = ext[(r - x0) * tw + tx * THUMB_STEP];
+                }
+            }
             for (x, p) in ext[(r - x0) * tw..(r - x0 + 1) * tw].iter().enumerate() {
                 let p = p.to_le_bytes();
                 line[x * 3..x * 3 + 3].copy_from_slice(&p[..3]);
@@ -259,6 +268,7 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
         }
         end = start;
     }
+    let _ = photos::write_bmp(&photos::thumb_path(&path), thw, thh, &thumb);
     let _ = fs::sync();
     Ok(path)
 }

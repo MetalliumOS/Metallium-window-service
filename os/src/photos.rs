@@ -19,6 +19,45 @@ pub fn list() -> Vec<String> {
     v
 }
 
+/// The little picture kept beside a big photo (`IMG_nnnn.thm`, a 24-bit BMP a twelfth of the photo's size each way), so that the gallery's grid does not read a 12 MB file for each thumbnail.
+pub fn thumb_path(photo: &str) -> String {
+    format!("{}.thm", photo.strip_suffix(".bmp").unwrap_or(photo))
+}
+
+/// A photo's thumbnail: its `.thm` file if it has one, else the photo itself read sparsely.
+pub fn load_thumb(photo_path: &str) -> Option<(usize, usize, Vec<u32>)> {
+    load_step(&thumb_path(photo_path), 1).or_else(|| load_step(photo_path, 12))
+}
+
+/// Write `pixels` (`0x00RRGGBB`, `w` x `h`) as a 24-bit BMP at `path`.
+pub fn write_bmp(path: &str, w: usize, h: usize, pixels: &[u32]) -> Result<(), &'static str> {
+    use metallium_programs::io::Write;
+    let mut file = fs::File::create(path).map_err(|_| "Could not create the file")?;
+    let row = w * 3;
+    let pad = (4 - row % 4) % 4;
+    let mut head = [0u8; 54];
+    head[0] = b'B';
+    head[1] = b'M';
+    head[2..6].copy_from_slice(&((54 + (row + pad) * h) as u32).to_le_bytes());
+    head[10..14].copy_from_slice(&54u32.to_le_bytes());
+    head[14..18].copy_from_slice(&40u32.to_le_bytes());
+    head[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    head[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+    head[26..28].copy_from_slice(&1u16.to_le_bytes());
+    head[28..30].copy_from_slice(&24u16.to_le_bytes());
+    head[34..38].copy_from_slice(&(((row + pad) * h) as u32).to_le_bytes());
+    file.write_all(&head).map_err(|_| "Could not write the file")?;
+    let mut line = alloc::vec![0u8; row + pad];
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = pixels[y * w + x].to_le_bytes();
+            line[x * 3..x * 3 + 3].copy_from_slice(&p[..3]);
+        }
+        file.write_all(&line).map_err(|_| "Could not write the file")?;
+    }
+    Ok(())
+}
+
 /// The path for the next photo: one number above the highest there is.
 pub fn next_path() -> String {
     let last = list().last().and_then(|n| n.strip_prefix("IMG_")?.strip_suffix(".bmp")?.parse::<u32>().ok()).unwrap_or(0);

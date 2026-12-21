@@ -191,6 +191,7 @@ async fn pump(win: AppWindow, shared: Rc<RefCell<Shared>>) {
                     let at = sh.index;
                     let name = sh.names.remove(at);
                     let _ = fs::remove_file(&photos::path(&name));
+                    let _ = fs::remove_file(&photos::thumb_path(&photos::path(&name)));
                     let _ = fs::sync();
                     sh.index = sh.index.min(sh.names.len().saturating_sub(1));
                     let pages = sh.names.len().div_ceil(PER_PAGE).max(1);
@@ -210,7 +211,7 @@ async fn pump(win: AppWindow, shared: Rc<RefCell<Shared>>) {
                 if shared.borrow().req.is_some() {
                     break;
                 }
-                if let Some((w, h, px)) = photos::load_step(&photos::path(&n), 12) {
+                if let Some((w, h, px)) = photos::load_thumb(&photos::path(&n)) {
                     if let (Some(window), Some(windows)) = (win.window(), connect()) {
                         if windows.upload_image(window, THUMB_ID + k as u32, w as i32, h as i32, &px).is_ok() {
                             shared.borrow_mut().cells[k] = Some((w as i32, h as i32));
