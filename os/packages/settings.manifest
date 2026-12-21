@@ -6,4 +6,5 @@ class = interactive
 role = settings
 permission = files
 permission = network
+permission = shell
 ability = main ui bin/settings

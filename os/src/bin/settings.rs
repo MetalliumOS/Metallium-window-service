@@ -36,6 +36,9 @@ enum Page {
     Users,
     Time,
     About,
+    /// The installed programs, and one program's permissions (`SettingsView::app`).
+    Apps,
+    App,
     /// A secured network's passphrase (the network is `SettingsView::join`).
     WifiJoin,
 }
@@ -53,13 +56,15 @@ impl Page {
             Page::Users => "Users",
             Page::Time => "Date & time",
             Page::About => "About",
+            Page::Apps => "Apps",
+            Page::App => "App",
             Page::WifiJoin => "Join",
         }
     }
 }
 
 /// The main page's sections, in order.
-const SECTIONS: [Page; 9] = [Page::Wifi, Page::Display, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Users, Page::Time, Page::About];
+const SECTIONS: [Page; 10] = [Page::Wifi, Page::Display, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About];
 
 /// The accents to choose from: the system's own first.
 const ACCENTS: [(u32, &str); 6] = [(0x52307C, "Purple"), (0x2EC4B6, "Teal"), (0x2F6FDE, "Blue"), (0xE07A2F, "Orange"), (0xD6457A, "Pink"), (0x3E9B4F, "Green")];
@@ -77,6 +82,9 @@ enum Target {
     Disconnect,
     Field,
     Connect,
+    /// A program of the Apps page (its index in the list), and a permission of its page (the index in `ctl::PERMISSIONS`).
+    App(u8),
+    Perm(u8),
 }
 
 /// The Wi-Fi driver's two pages, mapped (`metallium_wifi::page`): what it says, read every 300 ms by a task of the app, and the page commands are written to.
@@ -217,6 +225,10 @@ struct SettingsView {
     no_wifi: bool,
     join: Option<wp::Net>,
     field: TextField,
+    /// The installed programs (id, name), the one whose permissions are shown, and its policy.
+    apps_list: Vec<(String, String)>,
+    app: usize,
+    pol: Option<ctl::Policy>,
 }
 
 impl SettingsView {
@@ -244,7 +256,23 @@ impl SettingsView {
         self.refresh();
     }
 
+    /// Switch one permission of the app on screen (its stored policy changes; the manager applies it from the app's next start).
+    fn toggle(&mut self, i: usize) {
+        let (Some(p), Some((id, _))) = (self.pol, self.apps_list.get(self.app)) else { return };
+        let bit = ctl::PERMISSIONS[i].0;
+        if !ctl::set_policy(id, p.off ^ bit) {
+            self.said = String::from("The change was not accepted");
+        }
+        self.pol = ctl::policy(id);
+    }
+
     fn refresh(&mut self) {
+        if matches!(self.page, Page::Apps | Page::App) {
+            if self.apps_list.is_empty() || self.page == Page::Apps {
+                self.apps_list = ctl::installed();
+            }
+            self.pol = self.apps_list.get(self.app).and_then(|(id, _)| ctl::policy(id));
+        }
         if self.sys.is_none() {
             self.sys = connect();
         }
@@ -354,7 +382,8 @@ impl SettingsView {
             },
             Page::Time => clock().map_or(String::from("Not set"), |(d, t)| format!("{t}, {d}")),
             Page::About => String::from("MetalliumOS"),
-            Page::Main | Page::WifiJoin => String::new(),
+            Page::Apps => String::from("Permissions"),
+            Page::Main | Page::WifiJoin | Page::App => String::new(),
         }
     }
 }
@@ -404,6 +433,7 @@ impl View for SettingsView {
         let c = f.content();
         let title = match (self.page, self.join) {
             (Page::WifiJoin, Some(n)) => ssid_text(n.ssid()),
+            (Page::App, _) => self.apps_list.get(self.app).map_or(String::from("App"), |a| a.1.clone()),
             _ => String::from(self.page.title()),
         };
         let top = f.title(&title);
@@ -432,6 +462,7 @@ impl View for SettingsView {
         let no_wifi = self.no_wifi;
         let field = self.field.clone();
         let join = self.join;
+        let (apps_list, pol) = (self.apps_list.clone(), self.pol);
         f.scrolled(area, &mut scroll, self.end.max(1), |f, top| {
             let x = area.x;
             let mut y = 0;
@@ -607,6 +638,41 @@ impl View for SettingsView {
                     info(f, &mut y, "Recovery key", NOT_YET, "");
                     info(f, &mut y, "Change passphrase", NOT_YET, "");
                 }
+                Page::Apps => {
+                    if apps_list.is_empty() {
+                        info(f, &mut y, "No apps", "The program manager did not answer", "");
+                    }
+                    for (i, (_, name)) in apps_list.iter().enumerate() {
+                        let r = Rect::new(x, y, w, row_h);
+                        f.row(at(r), name, "", "", true, pressed == Some(Target::App(i as u8)));
+                        hits.push((r, Target::App(i as u8)));
+                        y += row_h;
+                    }
+                }
+                Page::App => match pol {
+                    None => info(f, &mut y, "Not available", "", ""),
+                    Some(p) => {
+                        let mut any = false;
+                        for (i, (bit, name, what)) in ctl::PERMISSIONS.iter().enumerate() {
+                            // (only what the program asks for: it can never get more)
+                            if p.declared & bit == 0 {
+                                continue;
+                            }
+                            any = true;
+                            let r = Rect::new(x, y, w, row_h);
+                            f.switch_row(at(r), name, what, p.off & bit == 0, true, pressed == Some(Target::Perm(i as u8)));
+                            hits.push((r, Target::Perm(i as u8)));
+                            y += row_h;
+                        }
+                        if !any {
+                            info(f, &mut y, "No permissions", "This app asks for none", "");
+                        }
+                        y += m / 2;
+                        let note = if p.running { "A change applies the next time the app starts." } else { "A change applies when the app starts." };
+                        f.text(x + pad, top + y, FaceId::Caption, Ink::Dim, note);
+                        y += line_h(FaceId::Caption) + m;
+                    }
+                },
                 Page::Time => {
                     let (d, t) = clock().unwrap_or((String::from("Not set"), String::from("--:--")));
                     info(f, &mut y, "Time", "UTC", &t);
@@ -668,7 +734,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::Network(_) | Target::Scan | Target::Disconnect | Target::Connect));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::Connect));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -705,6 +771,11 @@ impl View for SettingsView {
                         self.set_accent(i, &t);
                     }
                     Some(Target::AddUser) => self.add_user(),
+                    Some(Target::App(i)) => {
+                        self.app = i as usize;
+                        self.open(Page::App);
+                    }
+                    Some(Target::Perm(i)) => self.toggle(i as usize),
                     _ => {}
                 }
                 true
@@ -731,6 +802,10 @@ impl View for SettingsView {
     fn back(&mut self) -> bool {
         match self.page {
             Page::Main => false,
+            Page::App => {
+                self.open(Page::Apps);
+                true
+            }
             Page::WifiJoin => {
                 self.field.clear();
                 self.field.blur();
@@ -776,6 +851,9 @@ impl UIAbility for Settings {
             no_wifi: false,
             join: None,
             field: TextField::with_max(64),
+            apps_list: Vec::new(),
+            app: 0,
+            pol: None,
         };
         view.refresh();
         // the Wi-Fi driver's status page, read every 300 ms: the window is drawn again when it says something new
