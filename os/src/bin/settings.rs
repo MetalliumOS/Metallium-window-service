@@ -618,7 +618,7 @@ impl View for SettingsView {
                         }
                         None => info(f, &mut y, "Data partition", "Not available", ""),
                     }
-                    let n = apps::list().map_or(0, |l| l.len());
+                    let n = ctl::installed().len();
                     info(f, &mut y, "Apps installed", "", &format!("{n}"));
                 }
                 Page::Users => {
