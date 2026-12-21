@@ -9,7 +9,7 @@ description = "The program side of the MetalliumOS window protocol, and ctx.wind
 metallium-window-proto = { path = "../metallium-window-proto" }
 metallium-draw.workspace = true
 metallium-draw-soft.workspace = true
-metallium-programs = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "d6a78df", optional = true }
+metallium-programs = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "09bbb0c", optional = true }
 
 [dev-dependencies]
 metallium-window-service = { path = "../metallium-window-service" }
