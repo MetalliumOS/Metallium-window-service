@@ -251,6 +251,24 @@ impl Ae {
     }
 }
 
+/// Temporal noise reduction for the viewfinder: each pixel channel is averaged with the one of the previous picture where they are close (a still scene gets half the noise), and taken
+/// as it is where they differ much (something moved, or the exposure changed).
+fn smooth(now: &mut [u32], before: &mut Vec<u32>) {
+    if before.len() == now.len() {
+        for (n, b) in now.iter_mut().zip(before.iter()) {
+            let mut out = 0u32;
+            for sh in [16u32, 8, 0] {
+                let (x, y) = ((*n >> sh & 0xFF) as i32, (*b >> sh & 0xFF) as i32);
+                let v = if (x - y).abs() < 28 { (x + y) / 2 } else { x };
+                out |= (v as u32) << sh;
+            }
+            *n = out;
+        }
+    }
+    before.clear();
+    before.extend_from_slice(now);
+}
+
 /// Open the camera while the window shows, take frames, show them.
 async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     let mut camera = None;
@@ -258,6 +276,7 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     let mut saved_at = 0u64;
     // (the sensor's black level is 64 of 1023; the exposure and the white balance are followed in software from the viewfinder's own picture: see `follow`)
     let mut ae = Ae::START;
+    let mut before: Vec<u32> = Vec::new();
     let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Ae::START.gains(), ccm: Ccm::IMX519, tone: IspTone::Imx519 };
     let say = |s: &str| {
         shared.borrow_mut().status = String::from(s);
@@ -353,6 +372,9 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
             Ok(frame) => {
                 let made = develop_quads(frame.data(), c.width(), c.height(), &params, STEP, &mut pixels);
                 let seq = frame.sequence;
+                if made.is_some() {
+                    smooth(&mut pixels, &mut before);
+                }
                 if made.is_some() && ae.follow(&pixels) {
                     c.set_exposure(ae.exp, ae.gain_code());
                 }
