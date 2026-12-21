@@ -1,0 +1,8 @@
+id = camera
+name = Camera
+version = 0.1.0
+heap_pages = 512
+class = interactive
+permission = display
+permission = camera
+ability = main ui bin/camera
