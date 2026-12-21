@@ -193,12 +193,39 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params) -> Re
     Ok(path)
 }
 
+/// Automatic exposure and white balance in software, one step a frame: the picture's average brightness is moved toward a mid value by a common gain (8x to start, up to 64x),
+/// and red and blue are moved until the three channel averages agree (grey world), within limits.
+fn follow(pixels: &[u32], g: Gains) -> Gains {
+    let (mut r, mut gr, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for &p in pixels.iter().step_by(5) {
+        r += (p >> 16 & 0xFF) as u64;
+        gr += (p >> 8 & 0xFF) as u64;
+        b += (p & 0xFF) as u64;
+        n += 1;
+    }
+    if n == 0 {
+        return g;
+    }
+    let (r, gr, b) = ((r / n).max(1), (gr / n).max(1), (b / n).max(1));
+    let luma = (r + gr + b) / 3;
+    // brightness: toward 100 (of 255), at most 12 % a frame
+    let step = (100 * 256 / luma.max(1)).clamp(228, 288);
+    let green = (g.green as u64 * step / 256).clamp(256, 64 * 256) as u32;
+    // white balance: red and blue toward the green average, at most 6 % a frame, within 0.5x and 4x of green
+    let toward = |c: u32, mean: u64| -> u32 {
+        let f = (gr * 256 / mean).clamp(241, 271);
+        ((c as u64 * f / 256) as u32).clamp(green / 2, green * 4)
+    };
+    Gains { red: toward(g.red.max(256), r), green, blue: toward(g.blue.max(256), b) }
+}
+
 /// Open the camera while the window shows, take frames, show them.
 async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     let mut camera = None;
     let mut pixels: Vec<u32> = Vec::new();
     let mut saved_at = 0u64;
-    let params = Params { bayer: Bayer::Rggb, black: 0, gains: Gains::UNITY };
+    // (the sensor's black level is 64 of 1023; the exposure and the white balance are followed in software from the viewfinder's own picture: see `follow`)
+    let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Gains { red: 2048, green: 2048, blue: 2048 } };
     let say = |s: &str| {
         shared.borrow_mut().status = String::from(s);
         win.invalidate();
@@ -289,6 +316,9 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
             Ok(frame) => {
                 let made = develop_quads(frame.data(), c.width(), c.height(), &params, STEP, &mut pixels);
                 let seq = frame.sequence;
+                if made.is_some() {
+                    params.gains = follow(&pixels, params.gains);
+                }
                 if core::mem::take(&mut shared.borrow_mut().take) {
                     let result = save_photo(frame.data(), c.width(), c.height(), &params);
                     shared.borrow_mut().saved = match result {
