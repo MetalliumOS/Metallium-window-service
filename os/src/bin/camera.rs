@@ -11,7 +11,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use metallium_camera::{develop, develop_quads, Bayer, Gains, Params};
+use metallium_camera::{develop, develop_quads, Bayer, Ccm, Gains, Params, Tone as IspTone};
 use metallium_draw::{FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::async_rt;
@@ -225,7 +225,7 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     let mut pixels: Vec<u32> = Vec::new();
     let mut saved_at = 0u64;
     // (the sensor's black level is 64 of 1023; the exposure and the white balance are followed in software from the viewfinder's own picture: see `follow`)
-    let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Gains { red: 2048, green: 2048, blue: 2048 } };
+    let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Gains { red: 2048, green: 2048, blue: 2048 }, ccm: Ccm::IMX519, tone: IspTone::Imx519 };
     let say = |s: &str| {
         shared.borrow_mut().status = String::from(s);
         win.invalidate();
