@@ -10,7 +10,7 @@ license = "Apache-2.0 OR MIT"
 
 [dependencies]
 # the OS Makefile points the Metallium-kernel ones at its own copies
-metallium-programs = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "d6a78df" }
+metallium-programs = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "09bbb0c" }
 metallium-window = { path = "../crates/metallium-window", features = ["os"] }
 metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
 metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
