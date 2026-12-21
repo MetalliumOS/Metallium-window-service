@@ -27,6 +27,11 @@ pub fn next_path() -> String {
 
 /// Read a photo (a 24-bit BMP as Camera writes) and make a small picture of it (every fourth pixel), `0x00RRGGBB`: (width, height, pixels).
 pub fn load_small(path: &str) -> Option<(usize, usize, Vec<u32>)> {
+    load_step(path, 4)
+}
+
+/// The same with every `step`th pixel (a thumbnail takes a bigger step).
+pub fn load_step(path: &str, step: usize) -> Option<(usize, usize, Vec<u32>)> {
     let b = fs::read(path).ok()?;
     if b.len() < 54 || &b[0..2] != b"BM" || u16::from_le_bytes([b[28], b[29]]) != 24 {
         return None;
@@ -41,12 +46,12 @@ pub fn load_small(path: &str) -> Option<(usize, usize, Vec<u32>)> {
     if b.len() < off + stride * h {
         return None;
     }
-    let (ow, oh) = (w / 4, h / 4);
+    let (ow, oh) = (w / step, h / step);
     let mut out = alloc::vec![0u32; ow * oh];
     for oy in 0..oh {
-        let row = off + (h - 1 - oy * 4) * stride;
+        let row = off + (h - 1 - oy * step) * stride;
         for ox in 0..ow {
-            let p = row + ox * 4 * 3;
+            let p = row + ox * step * 3;
             out[oy * ow + ox] = (b[p + 2] as u32) << 16 | (b[p + 1] as u32) << 8 | b[p] as u32;
         }
     }
