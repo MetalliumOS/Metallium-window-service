@@ -1567,3 +1567,32 @@ fn a_finger_on_an_apps_scrolling_piece_is_the_apps_windows_in_its_steady_coordin
     t.s.pointer(1, Phase::Up, 10, py);
     assert_eq!(app_y(&t.events(1), Phase::Up), Some(py - y0));
 }
+
+#[test]
+fn an_app_that_asks_for_the_whole_screen_has_no_bars_and_the_shell_is_told() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    assert_eq!(t.req(3, op::SET_INSETS, 0, 0, size_word(30, 20), 0)[0], 0);
+    t.create(3, 0, Kind::Gesture, 0, 0);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.s.set_front(Some(1));
+    let cfg = |e: &[Event], win: u8| e.iter().rev().find_map(|e| match *e { Event::Configure { window, state, .. } if window == win => Some(state), _ => None });
+    let _ = (t.events(1), t.events(3));
+    // only an app window may ask
+    assert_eq!(t.req(3, op::SET_FULLSCREEN, 0, 1, 0, 0)[0], E_PERM, "the shell's gesture window is no app window");
+    assert_eq!(t.req(1, op::SET_FULLSCREEN, 0, 1, 0, 0)[0], 0);
+    let app = cfg(&t.events(1), 0).expect("the app is told");
+    assert_eq!(app_insets(app), (0, 0), "no bars over it");
+    assert!(cfg(&t.events(3), 0).is_some_and(|s| s & STATE_FULLSCREEN != 0), "the shell hides its bars");
+    // recents shows: the bars come back (the shell is told), and so do the app's insets
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 1 << 16, pos_word(0, 0), size_word(SW as u32 / 2, SH as u32 / 2))[0], 0);
+    assert!(cfg(&t.events(3), 0).is_some_and(|s| s & STATE_FULLSCREEN == 0));
+    assert_eq!(app_insets(cfg(&t.events(1), 0).unwrap()), (30, 20));
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 0, 0, 0)[0], 0);
+    let _ = (t.events(1), t.events(3));
+    // not any more: the bars as usual
+    assert_eq!(t.req(1, op::SET_FULLSCREEN, 0, 0, 0, 0)[0], 0);
+    assert_eq!(app_insets(cfg(&t.events(1), 0).unwrap()), (30, 20));
+    assert!(cfg(&t.events(3), 0).is_some_and(|s| s & STATE_FULLSCREEN == 0));
+}

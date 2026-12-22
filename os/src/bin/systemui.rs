@@ -117,8 +117,7 @@ fn status_bar(w: i32, h: i32, t: &Theme) -> CommandList {
 const CARD_RADIUS: i32 = 56;
 const SLOP: i32 = 24;
 
-/// One card in recents: an open app, or the home screen (`app` none: the first card, which cannot be closed); where it is now, and what the window service was last
-/// told (the card, its text's fade).
+/// One card in recents: an open app (`app` is always there now: home has no card); where it is now, and what the window service was last told (the card, its text's fade).
 struct Card {
     app: Option<RunningApp>,
     cur: Rect,
@@ -160,8 +159,10 @@ struct Recents {
     win: Option<Window>,
     /// The cards follow the handle's finger: its progress (thousandths of the way to recents).
     follow: Option<i32>,
-    /// The card of what was on the screen when recents came (the app in front, or the home screen's): the one that follows the finger.
+    /// The card of the app that was in front when recents came (0, the most recent).
     front: usize,
+    /// Recents came from the home screen (no card is the screen's): leaving it without choosing a card is home.
+    from_home: bool,
     /// A card that grows to the whole screen (opening its app), and one pushed up (by this much; past the top: closing).
     open: Option<usize>,
     lift: Option<(usize, i32)>,
@@ -224,6 +225,12 @@ struct Ui {
     nav_down: Option<usize>,
     /// An app is in front (the window service says so with the side strips' CONFIGURE: they are shown only then).
     in_app: bool,
+    /// The app in front asked for the whole screen (`STATE_FULLSCREEN` in the strips' CONFIGURE): the bars hide, but for a while after a swipe in from an edge (until
+    /// `reveal_until`, a tick); `hidden` is what they are now, `edge` a swipe on a hidden bar's strip (which strip: 0 the top, 1 the bottom; where it went down).
+    fullscreen: bool,
+    reveal_until: u64,
+    hidden: bool,
+    edge: Option<(usize, i32)>,
     recents: Option<Recents>,
     /// The system's look (the window service's: read at the start and again when it changes).
     theme: Theme,
@@ -461,6 +468,16 @@ impl Ui {
         let _ = self.win.clear_glass(self.bar, 0);
         let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme), false);
         self.layout_gestures();
+        // (no recents from before: a SystemUI started again (pushed, or after a crash) while recents showed would leave the window service showing cards, and the home
+        // screen in one gets no touches)
+        if self.recents.is_none() {
+            let _ = self.win.show_app(0, None, 0, 0);
+        }
+        // (laid out again (a new look, say) while the bars are hidden over a full-screen app: hidden again)
+        if self.hidden {
+            self.hidden = false;
+            self.place_bars();
+        }
     }
 
     /// The gesture bar: the handle's strip at the bottom, the back strips along the sides between the bars (nothing drawn: they only catch the swipes),
@@ -477,6 +494,58 @@ impl Ui {
         self.side_strips(false);
         self.draw_nav();
         let _ = self.win.set_insets(self.bar_h as u32, self.gest_h as u32);
+    }
+
+    /// How long the bars show over a full-screen app after a swipe in from an edge (ticks of 10 ms), and how high the strips that catch that swipe are.
+    const REVEAL_TICKS: u64 = 500;
+    fn edge_h(&self) -> i32 {
+        (self.size.1 / 60).max(24)
+    }
+
+    /// Whether the bars should be hidden now: a full-screen app is in front, no swipe showed them lately, and nothing of theirs is in use (the shade, a finger on a
+    /// button, recents).
+    fn want_hidden(&self) -> bool {
+        self.fullscreen && ticks() >= self.reveal_until && self.shade.is_none() && self.pull.is_none() && self.shade_h == 0 && self.nav_down.is_none() && self.recents.is_none()
+    }
+
+    /// The bars follow `want_hidden`: hidden, each is a thin strip at its edge that draws nothing and only catches a swipe in; shown, as usual (over the app, which
+    /// keeps the whole screen).
+    fn place_bars(&mut self) {
+        let hide = self.want_hidden();
+        if hide == self.hidden {
+            return;
+        }
+        self.hidden = hide;
+        self.edge = None;
+        if hide {
+            let (w, h) = self.size;
+            let e = self.edge_h();
+            println!("[systemui] full screen: the bars hide");
+            let _ = self.win.set_rect(self.bar, 0, 0, w as u32, e as u32);
+            let _ = self.win.draw(self.bar, &CommandList::new(), false);
+            let _ = self.win.set_rect(self.gest[0], 0, h - e, w as u32, e as u32);
+            let _ = self.win.draw(self.gest[0], &CommandList::new(), false);
+        } else {
+            println!("[systemui] full screen: the bars show");
+            self.layout();
+        }
+    }
+
+    /// A finger on a hidden bar's strip (`which`: 0 the top, 1 the bottom; `y` in the strip's coordinates): in from the edge far enough, the bars show for a while.
+    fn edge_touch(&mut self, which: usize, phase: Phase, y: i32) {
+        match phase {
+            Phase::Down => self.edge = Some((which, y)),
+            Phase::Move => {
+                let Some((w, y0)) = self.edge else { return };
+                let inward = if w == 0 { y - y0 } else { y0 - y };
+                if inward > self.edge_h() {
+                    println!("[systemui] full screen: swipe in from the {}, the bars show for {} s", if w == 0 { "top" } else { "bottom" }, Self::REVEAL_TICKS / 100);
+                    self.reveal_until = ticks() + Self::REVEAL_TICKS;
+                    self.place_bars();
+                }
+            }
+            _ => self.edge = None,
+        }
     }
 
     fn draw_nav(&mut self) {
@@ -496,8 +565,7 @@ impl Ui {
             0 => {
                 if in_recents {
                     println!("[systemui] nav: back from recents");
-                    let front = self.recents.as_ref().map_or(0, |r| r.front);
-                    self.open_card(front, true);
+                    self.leave_recents();
                 } else {
                     println!("[systemui] nav: back");
                     let _ = self.win.back();
@@ -511,12 +579,12 @@ impl Ui {
                 if in_recents {
                     // (recents again: back to the app it came from, as Android's button does)
                     println!("[systemui] nav: recents closes");
-                    let front = self.recents.as_ref().map_or(0, |r| r.front);
-                    self.open_card(front, true);
+                    self.leave_recents();
                 } else {
                     println!("[systemui] nav: recents");
                     self.start_recents(self.in_app);
                     if self.recents.is_some() {
+                        self.place_cards();
                         self.show_recents();
                     }
                 }
@@ -582,8 +650,8 @@ impl Ui {
         w - 2 * (w / 22) + w / 22
     }
 
-    /// The finger starts taking the app in front (`in_app`), or the home screen, into recents: the home screen's card first, then the running apps (the one in front
-    /// first) as cards.
+    /// Recents comes, from the app in front (`in_app`) or from the home screen: the running apps as cards, the most recent (the one in front) first. Nothing comes when no
+    /// app is open.
     fn start_recents(&mut self, in_app: bool) {
         let apps = match metallium_programs::apps::recent() {
             Ok(v) => v,
@@ -592,13 +660,24 @@ impl Ui {
                 return;
             }
         };
+        if apps.is_empty() {
+            println!("[systemui] recents: no apps open");
+            return;
+        }
         let (w, h) = self.size;
         let full = Rect::new(0, 0, w, h);
-        let front = if in_app && !apps.is_empty() { 1 } else { 0 };
-        let mut cards = Vec::from([Card { app: None, cur: full, sent: None }]);
-        cards.extend(apps.into_iter().map(|app| Card { app: Some(app), cur: full, sent: None }));
-        let scroll = front as i32 * self.card_step();
-        self.recents = Some(Recents { cards, front, scroll, scroll_to: scroll, win: None, follow: Some(0), open: None, lift: None, after: After::Nothing, touch: None });
+        // (only the open apps: home is the navigation bar's circle. From an app its card shrinks out of the screen and the others come in from the right; from the
+        // home screen the cards rise into their row)
+        let cards = apps
+            .into_iter()
+            .enumerate()
+            .map(|(i, app)| {
+                let rest = self.card_rect(i, 0);
+                let cur = if !in_app { Rect::new(rest.x, rest.y + h / 3, rest.w, rest.h) } else if i == 0 { full } else { Rect::new(rest.x + w, rest.y, rest.w, rest.h) };
+                Card { app: Some(app), cur, sent: None }
+            })
+            .collect();
+        self.recents = Some(Recents { cards, front: 0, from_home: !in_app, scroll: 0, scroll_to: 0, win: None, follow: None, open: None, lift: None, after: After::Nothing, touch: None });
         // (a swipe from a side edge in recents moves the cards: the back strips are not there meanwhile)
         self.side_strips(false);
     }
@@ -685,6 +764,14 @@ impl Ui {
         self.drop_overlay();
     }
 
+    /// Recents is left without choosing a card: back to the app it came from, or home if it came from the home screen.
+    fn leave_recents(&mut self) {
+        match self.recents.as_ref().map(|r| (r.from_home, r.front)) {
+            Some((false, front)) => self.open_card(front, true),
+            _ => self.go_home(),
+        }
+    }
+
     fn drop_overlay(&mut self) {
         if let Some(o) = self.recents.as_mut().and_then(|r| r.win.take()) {
             self.win.destroy(o);
@@ -714,6 +801,8 @@ impl Ui {
     /// Home: the app in front goes to the background, and recents, if it showed, goes.
     fn go_home(&mut self) {
         self.end_recents();
+        // (whatever recents left behind: the screen as it is, no cards)
+        let _ = self.win.show_app(0, None, 0, 0);
         self.in_app = false;
         if !metallium_programs::ctl::home() {
             println!("[systemui] the program manager did not take home");
@@ -836,7 +925,10 @@ impl Ui {
                 r.lift = None;
                 if i < r.cards.len() && r.cards[i].app.is_some() {
                     let c = r.cards.remove(i);
-                    if r.front >= i && r.front > 0 {
+                    // (the app recents came from is closed: leaving recents is home now)
+                    if r.front == i {
+                        r.from_home = true;
+                    } else if r.front > i {
                         r.front -= 1;
                     }
                     let _ = self.win.show_app(c.task(), None, 0, 0);
@@ -849,10 +941,10 @@ impl Ui {
                 }
                 let step = self.card_step();
                 let Some(r) = self.recents.as_mut() else { return false };
-                if r.cards.len() <= 1 {
-                    // (the last app is closed: the home screen's card grows back to the screen)
-                    self.open_card(0, true);
-                    return true;
+                if r.cards.is_empty() {
+                    // (the last app is closed: home)
+                    self.go_home();
+                    return false;
                 }
                 r.scroll_to = r.scroll_to.min((r.cards.len() as i32 - 1) * step);
                 return true;
@@ -991,6 +1083,10 @@ impl Ui {
 
     fn event(&mut self, e: Event) {
         match e {
+            // (the bars hidden over a full-screen app: their strips only catch a swipe in from the edge)
+            Event::Pointer { window, phase, y, .. } if self.hidden && (window == self.bar.0 || window == self.gest[0].0) => {
+                self.edge_touch(if window == self.bar.0 { 0 } else { 1 }, phase, y);
+            }
             // (the overlay is under the status bar: its y is the screen's less the bar)
             Event::Pointer { window, phase, x, y, .. } if self.recents.as_ref().is_some_and(|r| r.win.is_some_and(|o| o.0 == window)) => self.recents_touch(phase, x, y + self.bar_h),
             Event::Input { on } => self.kb_want(on),
@@ -1003,6 +1099,13 @@ impl Ui {
             Event::Configure { window, state, .. } if window == self.gest[1].0 => {
                 if self.recents.is_none() {
                     self.in_app = state & 1 != 0;
+                }
+                // (a full-screen app came to the front, or went: the bars hide at once, or come back)
+                let full = state & metallium_window::proto::STATE_FULLSCREEN != 0;
+                if full != self.fullscreen {
+                    println!("[systemui] full screen app in front: {full}");
+                    self.fullscreen = full;
+                    self.reveal_until = 0;
                 }
             }
             Event::Configure { window, w, .. } if window == self.bar.0 && w > 0 => {
@@ -1143,7 +1246,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, back_from: None, recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -1187,13 +1290,14 @@ impl UIAbility for SystemUi {
                 ui.flush();
                 ui.step();
                 ui.step_recents();
+                ui.place_bars();
                 ui.kb_step();
                 n += 1;
                 if n % 5 == 0 {
                     ui.refresh_notes();
                 }
                 // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
-                if n % 50 == 0 && ui.shade.is_none() {
+                if n % 50 == 0 && ui.shade.is_none() && !ui.hidden {
                     let (w, _) = ui.size;
                     let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme), false);
                 }

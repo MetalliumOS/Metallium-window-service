@@ -216,6 +216,10 @@ impl Windows {
     pub fn is_in_card(&self, w: Window) -> bool {
         self.with(|c, _| c.is_in_card(w))
     }
+    /// App window `w` wants the whole screen, or not any more (the shell hides its bars while it is in front; a swipe in from an edge shows them a while).
+    pub fn fullscreen(&self, w: Window, on: bool) -> Result<(), Error> {
+        self.with(|c, t| c.fullscreen(t, w, on))
+    }
     /// `w` has a text field being typed in, or not any more (the shell shows the keyboard while one is).
     pub fn input(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.input(t, w, on))

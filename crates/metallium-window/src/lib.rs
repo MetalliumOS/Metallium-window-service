@@ -240,6 +240,11 @@ impl Connection {
         check(t.call([word0(op::BACK, 0, 0), 0, 0])).map(|_| ())
     }
 
+    /// App window `w` wants the whole screen, or not any more: the shell's bars hide while it is in front (see `op::SET_FULLSCREEN`).
+    pub fn fullscreen(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
+        check(t.call([word0(op::SET_FULLSCREEN, w.0, on as u64), 0, 0])).map(|_| ())
+    }
+
     /// `w` has a text field being typed in (or not any more): the shell shows the keyboard (see `op::INPUT`).
     pub fn input(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
         check(t.call([word0(op::INPUT, w.0, on as u64), 0, 0])).map(|_| ())

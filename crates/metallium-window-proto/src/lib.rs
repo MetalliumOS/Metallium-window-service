@@ -141,6 +141,10 @@ pub mod op {
     /// From the shell, for one of its gesture windows: `arg` bit 0 set, it shows over the home screen too (the handle's strip at the bottom: up from it is recents
     /// from home as well); clear, only while an app is in front (the back strips at the sides).
     pub const GESTURE_HOME: u8 = 32;
+    /// Any client, for one of its app windows: `arg` bit 0 set, the window wants the whole screen (a game, a video, a photo): while its program is in front the
+    /// shell hides its bars (the status bar and the navigation bar) and the window is told they take nothing ([`app_insets`] 0, 0); a swipe in from the screen's top
+    /// or bottom edge shows them over the app for a few seconds. Clear: the bars as usual. Opt-in: an app is never full screen unless it asks. `E_PERM` not an app window.
+    pub const SET_FULLSCREEN: u8 = 39;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 4 the Settings app (an app that may also use the settings requests: `BRIGHTNESS`,
@@ -334,6 +338,9 @@ pub fn recents_card_width(sw: i32) -> i32 {
 pub fn card_progress(state: u32) -> Option<i32> {
     (state & 4 != 0).then_some(((state >> 16) & 0x3FF) as i32)
 }
+
+/// A shell gesture window's CONFIGURE `state` bit: the app in front asked for the whole screen (`op::SET_FULLSCREEN`): the shell hides its bars until a swipe in from an edge.
+pub const STATE_FULLSCREEN: u32 = 16;
 
 /// The shell's bars over an app window (top, bottom, in pixels), from its CONFIGURE's `state`.
 pub fn app_insets(state: u32) -> (u32, u32) {

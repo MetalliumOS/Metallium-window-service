@@ -74,6 +74,8 @@ pub struct AppWindow {
     in_card: Rc<Cell<bool>>,
     menu: Rc<RefCell<Option<((i32, i32), Menu)>>>,
     win: Rc<Cell<Option<Window>>>,
+    /// Full screen wanted, and what the window service was last told.
+    full: Rc<Cell<(bool, bool)>>,
 }
 
 impl AppWindow {
@@ -93,6 +95,17 @@ impl AppWindow {
     pub fn is_in_card(&self) -> bool {
         self.in_card.get()
     }
+    /// Ask for the whole screen (`true`) or the usual bars (`false`). Opt-in, for games, videos, photos: while the app is in front the status bar and the navigation bar
+    /// hide, and the view's [`ui::Frame::safe`] is the whole screen; a swipe in from the top or the bottom edge shows the bars over the app for a few seconds.
+    pub fn set_fullscreen(&self, on: bool) {
+        let (_, sent) = self.full.get();
+        self.full.set((on, sent));
+        self.dirty.set(true);
+    }
+    /// Whether the app asked for the whole screen ([`set_fullscreen`](Self::set_fullscreen)).
+    pub fn is_fullscreen(&self) -> bool {
+        self.full.get().0
+    }
     /// Open `menu` as if a finger were held at `at` (window coordinates; a "more" button's middle, say). One menu at a time: another one open is closed.
     pub fn show_menu(&self, at: (i32, i32), menu: Menu) {
         *self.menu.borrow_mut() = Some((at, menu));
@@ -102,7 +115,7 @@ impl AppWindow {
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
@@ -201,6 +214,11 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
                     }
                 }
             }
+        }
+        // (full screen asked for, or not any more: the window service is told)
+        let (want, sent) = s.h.full.get();
+        if want != sent && s.win.fullscreen(s.w, want).is_ok() {
+            s.h.full.set((want, want));
         }
         let shown = s.win.is_shown(s.w);
         if shown && !s.h.shown.get() {

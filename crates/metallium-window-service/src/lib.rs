@@ -139,6 +139,8 @@ struct Win {
     text_fade: u8,
     /// A gesture window that shows over the home screen too (`op::GESTURE_HOME`).
     on_home: bool,
+    /// An app window that wants the whole screen (`op::SET_FULLSCREEN`).
+    fullscreen: bool,
     /// Opening and closing: how far an app's or the home screen's window has faded out (0 not at all, 255 gone), and what it was last doing (0 hidden, 1 shown, 2 a recents card).
     veil: u8,
     vstate: u8,
@@ -916,6 +918,14 @@ impl<P: Pages> WindowService<P> {
                 self.relayout();
                 [0, 0, 0]
             }
+            op::SET_FULLSCREEN => {
+                if self.wins[wi].kind != Kind::App {
+                    return [E_PERM, 0, 0];
+                }
+                self.wins[wi].fullscreen = arg & 1 != 0;
+                self.relayout();
+                [0, 0, 0]
+            }
             op::INPUT => {
                 let id = self.wins[wi].id;
                 if arg & 1 != 0 {
@@ -977,6 +987,7 @@ impl<P: Pages> WindowService<P> {
             scale: None,
             text_fade: 0,
             on_home: false,
+            fullscreen: false,
             // (once the animation runs, an app's or the home screen's window starts out of sight and fades in; any other window (the wallpaper, an overlay, the
             // lock screen) is never faded, and must not start faded: nothing would ever bring it back)
             veil: if self.anim_at != 0 && animated(kind) { 255 } else { 0 },
@@ -1219,6 +1230,9 @@ impl<P: Pages> WindowService<P> {
             .max()
             .unwrap_or(0);
         let app_insets = (self.insets.0, self.insets.1.max(kb));
+        // (the app in front wants the whole screen, and recents does not show: the shell hides its bars (its gesture windows are told so), and that app is told they take
+        // nothing but the keyboard)
+        let fullscreen = self.cards.is_empty() && top.is_some_and(|t| self.wins.iter().any(|w| w.id == t && w.fullscreen));
         for i in 0..self.wins.len() {
             let shown = self.is_shown(&self.wins[i]);
             let w = &self.wins[i];
@@ -1261,7 +1275,11 @@ impl<P: Pages> WindowService<P> {
                 state |= 8;
             }
             if w.kind == Kind::App {
-                state = with_insets(state, app_insets.0 as u32, app_insets.1 as u32);
+                let (t, b) = if w.fullscreen && fullscreen { (0, kb) } else { app_insets };
+                state = with_insets(state, t as u32, b as u32);
+            }
+            if w.kind == Kind::Gesture && fullscreen {
+                state |= crate::proto::STATE_FULLSCREEN;
             }
             // an app window has the system's glass under all of it (the wallpaper blurred, as under the app drawer), whatever the app draws
             let sys_glass = (w.kind == Kind::App).then(|| (Rect::new(0, 0, rect.w, rect.h), self.theme.glass(0)));

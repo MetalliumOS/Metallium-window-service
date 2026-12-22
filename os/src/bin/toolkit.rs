@@ -26,6 +26,8 @@ enum Target {
     MenuButton,
     /// The card (a long press: its menu).
     Card,
+    /// The full screen button (`AppWindow::set_fullscreen`).
+    Fullscreen,
 }
 
 const BUTTONS: [(&str, Tone); 4] = [("Control", Tone::Control), ("Accent", Tone::Accent), ("Card", Tone::Card), ("Large button", Tone::Accent)];
@@ -126,6 +128,7 @@ impl View for ToolkitView {
         let field = self.field.clone();
         let said_now = self.said.clone();
         let mut hits = Vec::new();
+        let full = self.win.borrow().as_ref().is_some_and(|w| w.is_fullscreen());
         let mut scroll = self.scroll;
         // (the page's height is the last drawing's: it is drawn the same way each time)
         let mut end = 0;
@@ -159,6 +162,15 @@ impl View for ToolkitView {
             f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "120 px or taller: a Large label, else Title");
             y += 12 + line_h(FaceId::Caption);
             y = said(f, x, top, y, &said_now[1]) + m * 2;
+
+            // Full screen
+            y = heading(f, x, top, y, "Full screen", m);
+            let r = Rect::new(x, y, w, 110);
+            f.button(at(r), if full { Tone::Accent } else { Tone::Control }, if full { "Leave full screen" } else { "Go full screen" }, pressed == Some(Target::Fullscreen));
+            hits.push((r, Target::Fullscreen));
+            y += r.h;
+            f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "AppWindow::set_fullscreen: the bars hide; swipe in from an edge");
+            y += 12 + line_h(FaceId::Caption) + m * 2;
 
             // Menu
             y = heading(f, x, top, y, "Menu", m);
@@ -291,7 +303,7 @@ impl View for ToolkitView {
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
         match self.scroll.pointer(self.page, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton | Target::Fullscreen));
                 self.pressed.is_some()
             }
             Touch::Scrolling => {
@@ -306,6 +318,11 @@ impl View for ToolkitView {
                 self.field.tap(fr, x, y);
                 match what {
                     Some(Target::Button(i)) => self.said[1] = format!("Tapped: {}", BUTTONS[i as usize].0),
+                    Some(Target::Fullscreen) => {
+                        if let Some(w) = self.win.borrow().as_ref() {
+                            w.set_fullscreen(!w.is_fullscreen());
+                        }
+                    }
                     Some(Target::MenuButton) => {
                         let r = self.hits.iter().find(|(_, t)| *t == Target::MenuButton).map(|&(r, _)| self.on_screen(r)).unwrap_or_default();
                         if let Some(w) = self.win.borrow().as_ref() {
