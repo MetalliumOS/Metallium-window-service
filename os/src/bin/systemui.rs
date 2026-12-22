@@ -279,11 +279,15 @@ struct Keyboard {
     dirty: bool,
 }
 
-/// How long the keyboard takes to come up or go (ticks), how long backspace is held before it repeats, and how often then.
 /// Haptic feedback (the vibration motor, `op::VIBRATE`): a key of the keyboard as a finger goes down on it, a navigation bar button as it is pressed (ms, percent).
 const KEY_BUZZ: (u32, u8) = (12, 45);
 const NAV_BUZZ: (u32, u8) = (20, 70);
-const KB_TICKS: u64 = 16;
+/// The keyboard's fade: ticks to come in (eased out: quick, then settling) and to go (eased in: it leaves faster than it came), and how far it travels while it
+/// fades, in percent of its height (it does not slide the whole way: mostly a fade, with a short rise).
+const KB_IN_TICKS: u64 = 24;
+const KB_OUT_TICKS: u64 = 18;
+const KB_RISE_PCT: i32 = 33;
+/// How long backspace is held before it repeats, and how often then (ticks).
 const KB_REPEAT_AFTER: u64 = 40;
 const KB_REPEAT_EVERY: u64 = 6;
 /// A finger moved this far down the keyboard (more down than sideways) is a swipe, not a key: lifted past `KB_SWIPE_HIDE` down, the keyboard goes.
@@ -330,15 +334,22 @@ impl Ui {
         }
         let target = if self.kb.on { full } else { 0 };
         if self.kb.shown != target {
-            let k = (ticks().saturating_sub(self.kb.t0) * 1000 / KB_TICKS).min(1000) as i32;
-            let e = metallium_window::ui::ease_out(k);
+            // (`shown` is how far it has come, 0 to its height: the fade and the rise are both reckoned from it)
+            let (span, on) = (if self.kb.on { KB_IN_TICKS } else { KB_OUT_TICKS }, self.kb.on);
+            let k = (ticks().saturating_sub(self.kb.t0) * 1000 / span).min(1000) as i32;
+            let e = if on { metallium_window::ui::ease_out(k) } else { 1000 - metallium_window::ui::ease_out(1000 - k) };
             self.kb.shown = self.kb.from + (target - self.kb.from) * e / 1000;
             if self.kb.shown == 0 {
                 let _ = self.win.set_rect(self.kb.win, 0, 0, 0, 0);
             } else {
-                // (it fades in as it slides up from the bottom, and out as it slides back down)
-                let _ = self.win.set_fade(self.kb.win, (255 - 255 * self.kb.shown.clamp(0, full) / full.max(1)) as u8);
-                let _ = self.win.set_rect(self.kb.win, 0, h - self.kb.shown, w as u32, full as u32);
+                let p = self.kb.shown.clamp(0, full) * 1000 / full.max(1); // 0..1000
+                // the fade: smooth at both ends (smoothstep); going, it is gone a little before it is down
+                let q = if on { p } else { (p * 13 / 10 - 300).clamp(0, 1000) };
+                let a = q * q * (3000 - 2 * q) / 1_000_000; // 0..1000
+                let _ = self.win.set_fade(self.kb.win, (255 - 255 * a / 1000) as u8);
+                // the rise: a third of its height, not the whole way
+                let below = (full - self.kb.shown.clamp(0, full)) * KB_RISE_PCT / 100;
+                let _ = self.win.set_rect(self.kb.win, 0, h - full + below, w as u32, full as u32);
             }
         }
         if let Some(at) = self.kb.repeat {
