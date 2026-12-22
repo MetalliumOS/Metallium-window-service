@@ -1,8 +1,7 @@
 //! systemui: the system's own windows on the window service: the status bar, and the shade that is pulled down from it (quick tiles and the notifications the program manager keeps).
 //! It is the desktop (`role = desktop`, a shell client): its windows are overlays, above the apps and the home screen. The wallpaper and the home screen are `home`'s (the launcher).
-//! While an app is in front it also has the **gesture bar** (gesture windows, which the compositor shows only then): a handle at the bottom, swiped up for home (the program manager
-//! sends the app to the background), and a strip at each side, swiped inward for back (the app is asked to close its window). The app's window is placed between the status bar
-//! and the gesture bar (`SET_INSETS`).
+//! At the bottom it has the **navigation bar** (a gesture window, which the compositor shows over apps and the home screen): back, home and recents buttons, tapped (no
+//! swipes). The app's window is placed between the status bar and the navigation bar (`SET_INSETS`).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -223,13 +222,8 @@ struct Ui {
     swipe: Option<(usize, i32, i32)>,
     /// The navigation bar's button under a finger (0 back, 1 home, 2 recents), lit while it is down.
     nav_down: Option<usize>,
-    /// An app is in front (the back strips show only then: the window service says so with their CONFIGURE), as it was when the handle's swipe started.
+    /// An app is in front (the window service says so with the side strips' CONFIGURE: they are shown only then).
     in_app: bool,
-    swipe_in_app: bool,
-    /// The gesture bar's finger went down with the shade open: the swipe closes the shade (up from the handle, or inward from a side) and does nothing else.
-    swipe_over_shade: bool,
-    /// The handle's finger: its last places on the screen (tick, y), to tell a quick flick (home) from a slide that stops (recents).
-    trail: Vec<(u64, i32)>,
     recents: Option<Recents>,
     /// The system's look (the window service's: read at the start and again when it changes).
     theme: Theme,
@@ -475,14 +469,12 @@ impl Ui {
         let (w, h) = self.size;
         // (the navigation bar's height: Android's 48 dp, about an eighteenth of a phone's screen)
         self.gest_h = (h / 18).max(48);
-        let edge = (w / 24).max(16);
-        let side_h = (h - self.bar_h - self.gest_h).max(1) as u32;
         let _ = self.win.set_rect(self.gest[0], 0, h - self.gest_h, w as u32, self.gest_h as u32);
         // (the handle's strip is there over the home screen too: up from it is recents from home; a swipe from a little higher is home's, the drawer)
         let _ = self.win.gesture_home(self.gest[0], true);
-        let _ = self.win.set_rect(self.gest[1], 0, self.bar_h, edge as u32, side_h);
-        let _ = self.win.set_rect(self.gest[2], w - edge, self.bar_h, edge as u32, side_h);
-        // (the bottom strip is the navigation bar: its three buttons drawn; the side strips draw nothing, they only catch the swipes)
+        // (no back swipes from the sides: the navigation bar's back button does it. The side strips stay, with no width, for their CONFIGURE, which says whether an
+        // app is in front)
+        self.side_strips(false);
         self.draw_nav();
         let _ = self.win.set_insets(self.bar_h as u32, self.gest_h as u32);
     }
@@ -532,103 +524,40 @@ impl Ui {
         }
     }
 
-    /// A finger on the gesture bar: up from the handle is home, inward from a side is back (each needs a tenth of the screen; a shorter swipe does nothing).
+    /// A finger on the navigation bar: a button lights while the finger is on it, and is pressed when the finger lifts still on it (no swipes: the buttons do
+    /// what the swipes did). The side strips catch nothing (they have no width).
     fn gesture(&mut self, which: usize, phase: Phase, x: i32, y: i32) {
-        let (w, h) = self.size;
-        // (the handle's window is at the screen's bottom: the finger's place on the screen)
-        let sy = if which == 0 { h - self.gest_h + y } else { y };
+        if which != 0 {
+            return;
+        }
+        let w = self.size.0.max(1);
+        let button = |x: i32| ((x * 3 / w).clamp(0, 2)) as usize;
         match phase {
             Phase::Down => {
-                if which == 0 {
-                    self.nav_down = Some(((x * 3 / w.max(1)).clamp(0, 2)) as usize);
-                    self.draw_nav();
-                }
-                self.swipe = Some((which, x, y));
-                self.swipe_in_app = self.in_app && self.recents.is_none();
-                self.swipe_over_shade = self.shade.is_some();
-                self.trail.clear();
-                self.trail.push((ticks(), sy));
+                self.nav_down = Some(button(x));
+                self.swipe = Some((0, x, y));
+                self.draw_nav();
             }
             Phase::Move => {
-                let Some((g, _, y0)) = self.swipe else { return };
-                self.trail.push((ticks(), sy));
-                if self.trail.len() > 32 {
-                    self.trail.remove(0);
-                }
-                // up from the handle: the app in front (or the home screen) becomes a card that follows the finger, the others come in from the sides
-                let up = y0 - y;
-                if g == 0 && up > h / 40 && !self.swipe_over_shade && self.recents.as_ref().is_none_or(|r| r.follow.is_some()) {
-                    if self.recents.is_none() {
-                        self.start_recents(self.swipe_in_app);
-                    }
-                    if let Some(r) = self.recents.as_mut() {
-                        r.follow = Some((up * 1000 / (h / 2).max(1)).clamp(0, 1000));
-                    }
-                    self.place_cards();
+                // (lit only while the finger is still on the button it went down on, and on the bar)
+                let on = self.swipe.map(|(_, x0, _)| button(x0)).filter(|&k| k == button(x) && y >= -self.gest_h / 2);
+                if on != self.nav_down {
+                    self.nav_down = on;
+                    self.draw_nav();
                 }
             }
             Phase::Up => {
-                let Some((g, x0, y0)) = self.swipe.take() else { return };
-                let up = y0 - y;
-                if g == 0 && self.nav_down.take().is_some() {
-                    self.draw_nav();
-                }
-                // a tap on the navigation bar (it hardly moved, and no card follows it): its button
-                let following = self.recents.as_ref().is_some_and(|r| r.follow.is_some());
-                if g == 0 && !following && up.abs() <= h / 40 && (x - x0).abs() <= w / 12 {
-                    self.nav_button(((x0 * 3 / w.max(1)).clamp(0, 2)) as usize);
-                    return;
-                }
-                let following = self.recents.as_ref().is_some_and(|r| r.follow.is_some());
-                let in_recents = self.recents.is_some() && !following;
-                let back = (g == 1 && x - x0 > w / 10) || (g == 2 && x0 - x > w / 10);
-                if self.swipe_over_shade {
-                    // (with the shade open, as on Android and iOS: the handle and back close the shade, and nothing under it is touched)
-                    if (g == 0 && up > h / 40) || back {
-                        println!("[systemui] gesture: the shade closes");
-                        self.pull = None;
-                        self.target = 0;
-                    }
-                } else if following {
-                    // how fast the finger went up at the end: from its oldest place in the last 60 ms (px per tick of 10 ms; a finger that stopped sends no moves, so
-                    // only old places are left: not moving)
-                    let now = ticks();
-                    let speed = self.trail.iter().find(|t| now.saturating_sub(t.0) <= 6).map_or(0, |t| (t.1 - sy) / (now.saturating_sub(t.0).max(1) as i32));
-                    let flick = speed >= 12;
-                    // a short quick flick up (under a quarter of the screen): home; any longer swipe, fast or slow, or a short slow one past a tenth of the screen:
-                    // recents; hardly moved: back to the app
-                    if flick && up > h / 20 && up < h / 4 {
-                        println!("[systemui] gesture: home ({up} px up, a flick at {speed} px a tick)");
-                        self.go_home();
-                    } else if up >= h / 10 {
-                        println!("[systemui] gesture: recents ({up} px up, {speed} px a tick)");
-                        self.show_recents();
-                    } else {
-                        println!("[systemui] gesture: too short ({up} px)");
-                        let front = self.recents.as_ref().map_or(0, |r| r.front);
-                        self.open_card(front, false);
-                    }
-                } else if g == 0 && up > h / 20 {
-                    println!("[systemui] gesture: home ({up} px up)");
-                    self.go_home();
-                } else if back && in_recents {
-                    println!("[systemui] gesture: back from recents");
-                    let front = self.recents.as_ref().map_or(0, |r| r.front);
-                    self.open_card(front, true);
-                } else if back {
-                    println!("[systemui] gesture: back ({} px in)", (x - x0).abs());
-                    let _ = self.win.back();
-                } else {
-                    println!("[systemui] gesture: too short ({} px)", if g == 0 { up } else { (x - x0).abs() });
+                let pressed = self.nav_down.take();
+                self.swipe = None;
+                self.draw_nav();
+                if let Some(k) = pressed {
+                    self.nav_button(k);
                 }
             }
             Phase::Cancel => {
                 self.swipe = None;
                 if self.nav_down.take().is_some() {
                     self.draw_nav();
-                }
-                if let Some(front) = self.recents.as_ref().filter(|r| r.follow.is_some()).map(|r| r.front) {
-                    self.open_card(front, false);
                 }
             }
             _ => {}
@@ -774,7 +703,9 @@ impl Ui {
     /// The back strips along the sides: where they catch swipes, or (`on` false) nowhere (recents: its cards take the swipes from the edges).
     fn side_strips(&mut self, on: bool) {
         let (w, h) = self.size;
-        let edge = if on { (w / 24).max(16) } else { 0 };
+        // (always none now: the navigation bar's back button replaced the edge swipes)
+        let _ = on;
+        let edge = 0;
         let side_h = (h - self.bar_h - self.gest_h).max(1) as u32;
         let _ = self.win.set_rect(self.gest[1], 0, self.bar_h, edge as u32, side_h);
         let _ = self.win.set_rect(self.gest[2], w - edge, self.bar_h, edge as u32, side_h);
@@ -1212,7 +1143,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, swipe_in_app: false, swipe_over_shade: false, back_from: None, trail: Vec::new(), recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, back_from: None, recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
