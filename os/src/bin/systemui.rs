@@ -30,7 +30,8 @@ fn clock() -> (i64, i64) {
 
 /// The navigation bar, `w` x `h`: back (a triangle pointing left), home (a ring) and recents (a square), outlined, each in the middle of its third; `pressed`: the button
 /// under a finger, a soft disc behind it.
-fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>) -> CommandList {
+/// The navigation bar: back, home, recents (`kb`: the keyboard is up, and back is a triangle pointing down, which puts it away).
+fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> CommandList {
     let mut l = CommandList::new();
     let a = Ink::Primary.alpha(t);
     // (in sixteenths of a pixel, as the canvas draws lines and shapes)
@@ -42,6 +43,13 @@ fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>) -> CommandList {
             let _ = l.disc((cx, cy), h * 16 * 42 / 100, t.ink, 40);
         }
         match k {
+            0 if kb => {
+                // the keyboard down: a triangle pointing down, a little lower than it is wide
+                let (b0, l0, r0) = ((cx, cy + s * 85 / 100), (cx - s, cy - s * 70 / 100), (cx + s, cy - s * 70 / 100));
+                for (p, q) in [(l0, r0), (r0, b0), (b0, l0)] {
+                    let _ = l.line(p, q, lw, t.ink, a);
+                }
+            }
             0 => {
                 // back: a triangle pointing left, a little narrower than it is tall
                 let (l0, r0, top, bot) = ((cx - s * 85 / 100, cy), cx + s * 70 / 100, cy - s, cy + s);
@@ -294,6 +302,10 @@ impl Ui {
             return;
         }
         self.kb.on = on;
+        // (back is "keyboard down" while it is up)
+        if !self.hidden {
+            self.draw_nav();
+        }
         self.kb.from = self.kb.shown;
         self.kb.t0 = ticks();
         self.kb.down.clear();
@@ -567,7 +579,7 @@ impl Ui {
     }
 
     fn draw_nav(&mut self) {
-        let _ = self.win.draw(self.gest[0], &nav_bar(self.size.0, self.gest_h, &self.theme, self.nav_down), false);
+        let _ = self.win.draw(self.gest[0], &nav_bar(self.size.0, self.gest_h, &self.theme, self.nav_down, self.kb.on), false);
     }
 
     /// A navigation bar button tapped: back, home or recents (with the shade open each just closes the shade, as the gestures do).
@@ -580,6 +592,10 @@ impl Ui {
         }
         let in_recents = self.recents.as_ref().is_some_and(|r| r.follow.is_none());
         match k {
+            0 if self.kb.on => {
+                println!("[systemui] nav: the keyboard goes down");
+                self.kb_dismiss();
+            }
             0 => {
                 if in_recents {
                     println!("[systemui] nav: back from recents");
