@@ -159,11 +159,11 @@ impl<P: Pages> WindowService<P> {
             gpu.free(id);
         }
         let order = self.draw_order();
+        let mut ok = self.scene_surfaces(gpu);
         // (where in `entries` each window's go, and how far it has faded out as it opens or closes: applied to its entries below)
         let mut veils: Vec<(usize, u8)> = Vec::new();
         let mut entries: Vec<[u32; 8]> = alloc::vec![Entry::clear(0)];
         let mut rects: Vec<[u32; 2]> = Vec::new();
-        let mut ok = true;
         // (pixels this frame may still draw of pictures that do not show yet: a piece of a scrolling part near the screen is drawn a little each frame)
         let mut ahead = AHEAD_PX;
         // (the shadows found on the way: where in `entries` each goes (under its pane), the pane, its radius, the shadow, and the window's scale in thousandths)
@@ -266,6 +266,13 @@ impl<P: Pages> WindowService<P> {
                     spec.radius = kx(spec.radius as i32).clamp(0, 255) as _;
                     entries.push(Entry::glass(r, &spec));
                 }
+                // (its surface, fitted in with it)
+                if let Some((sid, sr)) = w.surface.as_ref().and_then(|s| s.pic.map(|p| (p, s))) {
+                    let r = Rect::new(d.x + kx(sr.dest.x), d.y + ky(sr.dest.y), kx(sr.dest.w), ky(sr.dest.h));
+                    if !r.intersect(&screen).is_empty() && r.w > 0 && r.h > 0 {
+                        entries.push(Entry::scaled(sid, Rect::new(0, 0, sr.size.0, sr.size.1), r, false));
+                    }
+                }
                 if let (Some((id, pw, ph)), false) = (w.scene.pic, d.intersect(&screen).is_empty()) {
                     entries.push(Entry::scaled(id, Rect::new(0, 0, pw, ph), d, w.kind != Kind::Wallpaper));
                     if let Some((cid, _, _)) = w.scene.content {
@@ -302,6 +309,13 @@ impl<P: Pages> WindowService<P> {
                     shadows.push((entries.len(), r, spec.radius, sh, 1000));
                 }
                 entries.push(Entry::glass(r, &spec));
+            }
+            // its surface: over the glass, under what its list draws
+            if let Some((sid, sr)) = w.surface.as_ref().and_then(|s| s.pic.map(|p| (p, s))) {
+                let r = Rect::new(sr.dest.x + at.0, sr.dest.y + at.1, sr.dest.w, sr.dest.h);
+                if !r.intersect(&shows).is_empty() && r.w > 0 && r.h > 0 {
+                    entries.push(Entry::scaled(sid, Rect::new(0, 0, sr.size.0, sr.size.1), r, false));
+                }
             }
             if let Some((id, pw, ph)) = w.scene.pic {
                 let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
@@ -384,6 +398,32 @@ impl<P: Pages> WindowService<P> {
         }
         for (c, n) in told {
             self.push_event(c, Event::FrameDone { window: n });
+        }
+        ok
+    }
+
+    /// The surfaces shown since the last frame given to the GPU: each a picture of its own (made the first time), its pixels sent whole. A surface no picture could be
+    /// made for is not shown (no failure: the windows' own pictures come first).
+    fn scene_surfaces(&mut self, gpu: &mut dyn SceneGpu) -> bool {
+        let mut ok = true;
+        for i in 0..self.wins.len() {
+            let Some((size, pic)) = self.wins[i].surface.as_ref().filter(|s| s.fresh && !s.shown.is_empty()).map(|s| (s.size, s.pic)) else { continue };
+            let id = match pic {
+                Some(p) => p,
+                None => {
+                    let spare = self.scene_ids.iter().filter(|u| !**u).count() > 1;
+                    let Some(p) = self.scene_ids.iter().position(|u| !u).filter(|&p| spare && gpu.make(p as u8, size.0, size.1)) else { continue };
+                    self.scene_ids[p] = true;
+                    if let Some(s) = self.wins[i].surface.as_mut() {
+                        s.pic = Some(p as u8);
+                    }
+                    p as u8
+                }
+            };
+            if let Some(s) = self.wins[i].surface.as_mut() {
+                s.fresh = false;
+                ok &= gpu.upload(id, (0, 0), size.0, size.1, &s.shown);
+            }
         }
         ok
     }

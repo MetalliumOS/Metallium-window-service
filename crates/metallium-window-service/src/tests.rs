@@ -1596,3 +1596,43 @@ fn an_app_that_asks_for_the_whole_screen_has_no_bars_and_the_shell_is_told() {
     assert_eq!(app_insets(cfg(&t.events(1), 0).unwrap()), (30, 20));
     assert!(cfg(&t.events(3), 0).is_some_and(|s| s & STATE_FULLSCREEN == 0));
 }
+
+#[test]
+fn a_surfaces_pixels_show_scaled_under_the_windows_list_and_go_with_it() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    // the list: a white bar at the top, see-through elsewhere
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, 0, SW, 20), 0xFFFFFF).unwrap();
+    t.draw(1, 0, &l);
+    t.s.set_front(Some(1));
+    assert_eq!(t.req(1, op::SURFACE, 0, 1, size_word(0, 10), 0)[0], E_INVAL, "no size");
+    let r = t.req(1, op::SURFACE, 0, 1, size_word(4, 2), 0);
+    assert_eq!(r[0], 0);
+    let key = t.s.wins.iter().find(|w| w.client == 1 && w.num == 0).unwrap().id;
+    // 4 x 2 pixels: red on the left half, blue on the right
+    let px = t.s.pages.surface(key).unwrap();
+    for y in 0..2 {
+        for x in 0..4 {
+            px[y * 4 + x] = if x < 2 { 0xFF0000 } else { 0x0000FF };
+        }
+    }
+    // nothing shows until it is shown; then scaled into 40 x 40 at (10, 10), under the list's bar
+    t.compose();
+    assert_ne!(t.px(15, 30), 0xFF0000);
+    assert_eq!(t.req(1, op::SURFACE_SHOW, 0, 1, pos_word(10, 10), size_word(40, 40))[0], 0);
+    // (what the app writes after showing does not change what shows)
+    t.s.pages.surface(key).unwrap()[0] = 0x00FF00;
+    t.compose();
+    assert_eq!((t.px(15, 30), t.px(45, 30)), (0xFF0000, 0x0000FF), "the pixels scaled into their place");
+    assert_eq!(t.px(15, 15), 0xFFFFFF, "under the list");
+    assert!(t.events(1).contains(&Event::FrameDone { window: 0 }));
+    // the surface goes with its window
+    assert_eq!(t.req(1, op::DESTROY, 0, 0, 0, 0)[0], 0);
+    assert!(t.s.pages.surface(key).is_none());
+    // only app windows have one
+    t.client(3, true);
+    t.create(3, 0, Kind::Overlay, 0, 0);
+    assert_eq!(t.req(3, op::SURFACE, 0, 1, size_word(4, 2), 0)[0], E_PERM);
+}

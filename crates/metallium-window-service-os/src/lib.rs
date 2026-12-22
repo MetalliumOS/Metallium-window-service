@@ -128,10 +128,11 @@ struct Obj {
     given: Option<u64>,
 }
 
-/// Session pages in shared memory.
+/// Session pages in shared memory, and the windows' surfaces (`Obj::client` there is the window's id, kept apart from the pages by `surfaces`).
 #[derive(Default)]
 pub struct OsPages {
     objs: Vec<Obj>,
+    surfaces: Vec<(Obj, u32, usize)>,
 }
 
 impl Pages for OsPages {
@@ -162,6 +163,53 @@ impl Pages for OsPages {
         if let Some(i) = self.objs.iter().position(|o| o.client == client) {
             let o = self.objs.remove(i);
             // flag 1: the object itself goes, with every copy and mapping of it (a program still touching it faults, alone)
+            svc(CAP_REVOKE, o.slot, 1, 0, 0, 0);
+        }
+    }
+
+    fn surface_make(&mut self, key: u32, client: u32, words: usize) -> bool {
+        self.surface_drop(key);
+        let pages = (words * 4).div_ceil(4096) as u64;
+        let slot = svc(SHM_CREATE, pages, 0, 0, 0, 0)[0] as i64;
+        if slot < 0 {
+            metallium_driver_rt::println!("[window-service] no memory for a surface of {words} pixels ({slot})");
+            return false;
+        }
+        let addr = svc(MEM_MAP, slot as u64, 0, 1, 0, 0)[0] as i64;
+        if addr <= 0 {
+            svc(CAP_REVOKE, slot as u64, 1, 0, 0, 0);
+            return false;
+        }
+        self.surfaces.push((Obj { client: key, slot: slot as u64, addr: addr as usize, given: None }, client, words));
+        true
+    }
+
+    fn surface(&mut self, key: u32) -> Option<&mut [u32]> {
+        let (o, _, n) = self.surfaces.iter().find(|s| s.0.client == key)?;
+        // SAFETY: `addr` is the writable mapping MEM_MAP made for this object (at least `words` words); it stays mapped until `surface_drop` takes the entry out (which needs
+        // `&mut self`), so the slice, borrowed from `self`, cannot outlive it. The program writes the same memory: only words are read.
+        Some(unsafe { words(o.addr, *n) })
+    }
+
+    fn surface_slot(&mut self, key: u32) -> u64 {
+        let Some((o, client, _)) = self.surfaces.iter_mut().find(|s| s.0.client == key) else { return E_NOSPC };
+        if *client == LOCK_CLIENT {
+            return E_NOSPC;
+        }
+        if o.given.is_none() {
+            let r = svc(CAP_GRANT, o.slot, *client as u64, R_MAP_WRITE, 0, 0)[0] as i64;
+            if r < 0 {
+                return r as u64;
+            }
+            o.given = Some(r as u64);
+        }
+        o.given.unwrap_or(E_NOSPC)
+    }
+
+    fn surface_drop(&mut self, key: u32) {
+        if let Some(i) = self.surfaces.iter().position(|s| s.0.client == key) {
+            let (o, _, _) = self.surfaces.remove(i);
+            // (the object goes with every mapping of it: the app's too)
             svc(CAP_REVOKE, o.slot, 1, 0, 0, 0);
         }
     }
@@ -249,6 +297,24 @@ struct GpuScene<'a> {
 
 impl GpuScene<'_> {
     fn upload_rows(&mut self, id: u8, at: (i32, i32), w: i32, h: i32, px: &[u32]) -> bool {
+        let sw = self.screen.0;
+        // (wider than the screen (a surface): in columns that fit the buffer's rows)
+        if w > sw {
+            let mut x0 = 0;
+            while x0 < w {
+                let cw = (w - x0).min(sw);
+                let mut part = Vec::with_capacity((cw * h) as usize);
+                for y in 0..h {
+                    let from = (y * w + x0) as usize;
+                    part.extend_from_slice(&px[from..from + cw as usize]);
+                }
+                if !self.upload_rows(id, (at.0 + x0, at.1), cw, h, &part) {
+                    return false;
+                }
+                x0 += cw;
+            }
+            return true;
+        }
         let (sw, sh) = self.screen;
         // (in pieces that fit the buffer: a picture is at most the screen's width)
         let mut y0 = 0;

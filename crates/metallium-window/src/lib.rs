@@ -240,6 +240,21 @@ impl Connection {
         check(t.call([word0(op::BACK, 0, 0), 0, 0])).map(|_| ())
     }
 
+    /// A surface for app window `w`, `size` pixels (see `op::SURFACE`): the slot its shared memory is in.
+    pub fn surface(&mut self, t: &mut dyn Transport, w: Window, size: (u32, u32)) -> Result<u64, Error> {
+        check(t.call([word0(op::SURFACE, w.0, 1), size_word(size.0, size.1), 0])).map(|r| r[1])
+    }
+
+    /// App window `w`'s surface goes.
+    pub fn surface_off(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
+        check(t.call([word0(op::SURFACE, w.0, 0), 0, 0])).map(|_| ())
+    }
+
+    /// Show the surface's pixels as they are now, scaled into `dest` (x, y, w, h in the window; w or h 0: the pixels' size); `frame`: a FRAME_DONE once shown.
+    pub fn surface_show(&mut self, t: &mut dyn Transport, w: Window, dest: (i32, i32, u32, u32), frame: bool) -> Result<(), Error> {
+        check(t.call([word0(op::SURFACE_SHOW, w.0, frame as u64), pos_word(dest.0, dest.1), size_word(dest.2, dest.3)])).map(|_| ())
+    }
+
     /// App window `w` wants the whole screen, or not any more: the shell's bars hide while it is in front (see `op::SET_FULLSCREEN`).
     pub fn fullscreen(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
         check(t.call([word0(op::SET_FULLSCREEN, w.0, on as u64), 0, 0])).map(|_| ())

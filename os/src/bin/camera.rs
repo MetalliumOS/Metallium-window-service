@@ -59,6 +59,8 @@ struct Shared {
     count: u32,
     review_pic: Option<(i32, i32)>,
     req: Option<Req>,
+    /// Where the viewfinder's surface shows (set by the view as it lays itself out; the frame loop shows each picture there).
+    vf_dest: Option<Rect>,
 }
 
 struct CameraView {
@@ -76,7 +78,7 @@ impl View for CameraView {
     fn draw(&mut self, f: &mut Frame) {
         let top = f.title("Camera");
         let c = f.content();
-        let sh = self.shared.borrow();
+        let mut sh = self.shared.borrow_mut();
         let line = ui_line_height();
         // the buttons at the bottom, the status line above them, the picture in what is left
         let btn_h = (line * 2).max(96);
@@ -87,7 +89,13 @@ impl View for CameraView {
         if let Some((pw, ph)) = pic {
             let (room_w, room_h) = (c.w, status_y - top - 12);
             let (dw, dh) = if room_w * ph <= room_h * pw { (room_w, room_w * ph / pw) } else { (room_h * pw / ph, room_h) };
-            let _ = f.list().blit_scaled(ImageId(id), Rect::new(c.x + (c.w - dw) / 2, top + (room_h - dh) / 2, dw, dh), 12, 255);
+            let at = Rect::new(c.x + (c.w - dw) / 2, top + (room_h - dh) / 2, dw, dh);
+            if sh.review {
+                let _ = f.list().blit_scaled(ImageId(id), at, 12, 255);
+            } else {
+                // (the live picture is the window's surface, shown here by the frame loop: nothing drawn over it)
+                sh.vf_dest = Some(at);
+            }
         }
         if sh.review {
             let third = (row.w - 2 * gap) / 3;
@@ -159,9 +167,7 @@ fn ui_line_height() -> i32 {
 
 /// Turn a `w` x `h` picture a quarter turn clockwise (the result is `h` wide and `w` high). The sensor sits in the phone with its long side along the phone's short side, so what it sees is
 /// sideways to a phone held upright.
-fn rotate_cw(src: &[u32], w: usize, h: usize, dst: &mut Vec<u32>) {
-    dst.clear();
-    dst.resize(w * h, 0);
+fn rotate_cw(src: &[u32], w: usize, h: usize, dst: &mut [u32]) {
     for y in 0..h {
         for x in 0..w {
             dst[x * h + (h - 1 - y)] = src[y * w + x];
@@ -693,7 +699,8 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     // (the sensor's black level is 64 of 1023; the exposure and the white balance are followed in software from the viewfinder's own picture: see `follow`)
     let mut ae = Ae::START;
     let mut before: Vec<u32> = Vec::new();
-    let mut upright: Vec<u32> = Vec::new();
+    // (the viewfinder's surface: pixels shared with the window service, shown without being drawn from a list)
+    let mut surface: Option<metallium_window::os::Surface> = None;
     let mut scratch: Vec<u32> = Vec::new();
     let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Ae::START.gains(), ccm: Ccm::IMX519, tone: IspTone::Imx519, shading: Shading::imx519_720p(4500) };
     let say = |s: &str| {
@@ -754,6 +761,11 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
         }
         if shared.borrow().review {
             camera = None;
+            if surface.take().is_some() {
+                if let (Some(window), Some(windows)) = (win.window(), connect()) {
+                    let _ = windows.surface_off(window);
+                }
+            }
             async_rt::sleep(5).await;
             continue;
         }
@@ -894,10 +906,20 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                     saved_at = metallium_programs::ticks();
                 }
                 drop(frame);
-                if let (Some((w, h)), Some(window), Some(windows)) = (made, win.window(), connect()) {
+                if let Some((w, h)) = made {
                     let t_u0 = us();
-                    rotate_cw(&pixels, w, h, &mut upright);
-                    let up_ok = windows.upload_image(window, PICTURE_ID, h as i32, w as i32, &upright).is_ok();
+                    // (upright: `h` wide, `w` high)
+                    if surface.as_ref().is_none_or(|s| s.size() != (h as u32, w as u32)) {
+                        surface = win.surface((h as u32, w as u32));
+                    }
+                    let dest = shared.borrow().vf_dest;
+                    let up_ok = match surface.as_mut() {
+                        Some(s) => {
+                            rotate_cw(&pixels, w, h, s.pixels());
+                            dest.is_none_or(|d| s.show((d.x, d.y, d.w as u32, d.h as u32), false).is_ok())
+                        }
+                        None => false,
+                    };
                     prof[5] += us() - t_u0;
                     if up_ok {
                         let mut s = shared.borrow_mut();

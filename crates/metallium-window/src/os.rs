@@ -73,6 +73,34 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// An app window's surface ([`Windows::surface`]): write its [`pixels`](Surface::pixels) (`0x00RRGGBB`, row after row), then [`show`](Surface::show) them. `show` copies
+/// them at once, so the next picture can be written as soon as it returns.
+pub struct Surface {
+    windows: Windows,
+    win: Window,
+    size: (u32, u32),
+    addr: usize,
+}
+
+impl Surface {
+    /// Its size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    /// Its pixels, to write.
+    pub fn pixels(&mut self) -> &mut [u32] {
+        // SAFETY: the kernel mapped the surface's memory (at least `w * h` words, page aligned) writable at `addr` for this program, and it stays mapped while the window
+        // service keeps the surface (a surface it took away faults, which only a program that keeps writing after `surface_off` would see). The window service only reads
+        // it, during `show`; the slice is borrowed from `self`, so no second one exists.
+        unsafe { core::slice::from_raw_parts_mut(self.addr as *mut u32, (self.size.0 * self.size.1) as usize) }
+    }
+    /// Show the pixels as they are now, scaled into `dest` (x, y, width, height in the window; under what the window's list draws there, which should leave it
+    /// see-through). `frame`: a FRAME_DONE comes once it is on the screen.
+    pub fn show(&self, dest: (i32, i32, u32, u32), frame: bool) -> Result<(), Error> {
+        self.windows.with(|c, t| c.surface_show(t, self.win, dest, frame))
+    }
+}
+
 /// `ctx.window()`: the application's windows.
 pub trait WindowContext {
     /// Connect to the window service (once; later calls give the same connection). `None`: the manifest does not say `permission = display`, or there is no service.
@@ -215,6 +243,20 @@ impl Windows {
     /// Whether app window `w` shows only as a card in recents.
     pub fn is_in_card(&self, w: Window) -> bool {
         self.with(|c, _| c.is_in_card(w))
+    }
+    /// A surface for app window `w`: `size` pixels the app writes straight into memory shared with the window service, shown with [`Surface::show`] without being
+    /// drawn from a list (a camera's viewfinder, a video, a game). Asking again at another size gives a new one (the old one's memory goes).
+    pub fn surface(&self, w: Window, size: (u32, u32)) -> Result<Surface, Error> {
+        let slot = self.with(|c, t| c.surface(t, w, size))?;
+        let addr = metallium_programs::map_anywhere(slot, true);
+        if addr <= 0 {
+            return Err(Error(addr));
+        }
+        Ok(Surface { windows: *self, win: w, size, addr: addr as usize })
+    }
+    /// App window `w`'s surface goes.
+    pub fn surface_off(&self, w: Window) -> Result<(), Error> {
+        self.with(|c, t| c.surface_off(t, w))
     }
     /// App window `w` wants the whole screen, or not any more (the shell hides its bars while it is in front; a swipe in from an edge shows them a while).
     pub fn fullscreen(&self, w: Window, on: bool) -> Result<(), Error> {

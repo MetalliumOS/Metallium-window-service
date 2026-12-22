@@ -145,6 +145,15 @@ pub mod op {
     /// shell hides its bars (the status bar and the navigation bar) and the window is told they take nothing ([`app_insets`] 0, 0); a swipe in from the screen's top
     /// or bottom edge shows them over the app for a few seconds. Clear: the bars as usual. Opt-in: an app is never full screen unless it asks. `E_PERM` not an app window.
     pub const SET_FULLSCREEN: u8 = 39;
+    /// Any client, for one of its app windows: a **surface**, pixels the app writes straight into memory it shares with the window service (a camera's viewfinder, a
+    /// video, a game), shown without being drawn from a list: `arg` bit 0 set, make it `w1` = a size word of pixels (each side 1 to [`MAX_PICTURE`], at most
+    /// [`MAX_SURFACE_PIXELS`]) → `[0, the memory's slot in the caller's table, 0]` (asked again at the same size: the same memory); clear, it goes. The memory is
+    /// `w * h` words, `0x00RRGGBB`, row after row. Nothing shows until [`SURFACE_SHOW`]. `E_PERM` not an app window, `E_INVAL` a size out of range, `E_NOSPC` no memory.
+    pub const SURFACE: u8 = 40;
+    /// Show the surface's pixels as they are now: the window service copies them at once (the app may write the next picture as soon as this returns) and shows
+    /// them scaled into the rectangle `w1` = a position word, `w2` = a size word (the window's coordinates; size 0: the pixels' own), under what the window's list
+    /// draws (leave it see-through there) and over its glass. `arg` bit 0: send FRAME_DONE when it has been shown. `E_NOENT` no surface.
+    pub const SURFACE_SHOW: u8 = 41;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 4 the Settings app (an app that may also use the settings requests: `BRIGHTNESS`,
@@ -154,6 +163,9 @@ pub mod op {
     /// first says, the app window raised last is.
     pub const MGR_SET_FRONT: u8 = 98;
 }
+
+/// The most pixels a surface (`op::SURFACE`) may have: twice a large phone's screen.
+pub const MAX_SURFACE_PIXELS: usize = 6 << 20;
 
 /// `LIST_COMMIT`/`LIST_ONE` flag: send FRAME_DONE when this frame has been shown.
 pub const COMMIT_FRAME: u64 = 1;

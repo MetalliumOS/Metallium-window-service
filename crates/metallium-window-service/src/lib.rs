@@ -45,11 +45,18 @@ pub trait Pages {
     /// What the client is told in HELLO: the capability slot (or a handle) it finds the page under. The OS gives the page to the client here, the first time. A negative
     /// number (as an `i64`) means that could not be done: HELLO then fails.
     fn slot(&mut self, client: u32) -> u64;
+    /// A surface's memory for window `key` (its id), `words` long, zeroed, for `client`. False: no memory.
+    fn surface_make(&mut self, key: u32, client: u32, words: usize) -> bool;
+    fn surface(&mut self, key: u32) -> Option<&mut [u32]>;
+    /// The slot the client finds the surface's memory under (given to it the first time); negative (as an `i64`): could not be done.
+    fn surface_slot(&mut self, key: u32) -> u64;
+    fn surface_drop(&mut self, key: u32);
 }
 
 #[derive(Default)]
 pub struct HeapPages {
     pages: Vec<(u32, Vec<u32>)>,
+    surfaces: Vec<(u32, Vec<u32>)>,
 }
 
 impl Pages for HeapPages {
@@ -66,6 +73,20 @@ impl Pages for HeapPages {
     }
     fn slot(&mut self, client: u32) -> u64 {
         client as u64
+    }
+    fn surface_make(&mut self, key: u32, _client: u32, words: usize) -> bool {
+        self.surface_drop(key);
+        self.surfaces.push((key, alloc::vec![0u32; words]));
+        true
+    }
+    fn surface(&mut self, key: u32) -> Option<&mut [u32]> {
+        self.surfaces.iter_mut().find(|p| p.0 == key).map(|p| p.1.as_mut_slice())
+    }
+    fn surface_slot(&mut self, key: u32) -> u64 {
+        1000 + key as u64
+    }
+    fn surface_drop(&mut self, key: u32) {
+        self.surfaces.retain(|p| p.0 != key);
     }
 }
 
@@ -141,6 +162,8 @@ struct Win {
     on_home: bool,
     /// An app window that wants the whole screen (`op::SET_FULLSCREEN`).
     fullscreen: bool,
+    /// Its surface (`op::SURFACE`), if it has one.
+    surface: Option<Surface>,
     /// Opening and closing: how far an app's or the home screen's window has faded out (0 not at all, 255 gone), and what it was last doing (0 hidden, 1 shown, 2 a recents card).
     veil: u8,
     vstate: u8,
@@ -148,6 +171,16 @@ struct Win {
     fade: u8,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
+}
+
+/// An app window's surface (`op::SURFACE`): its pixels' size, what was last shown (copied out of the shared memory at `SURFACE_SHOW`), where in the window, whether the
+/// GPU's picture of it is old, and that picture.
+pub(crate) struct Surface {
+    pub(crate) size: (i32, i32),
+    pub(crate) shown: Vec<u32>,
+    pub(crate) dest: Rect,
+    pub(crate) fresh: bool,
+    pub(crate) pic: Option<u8>,
 }
 
 impl Win {
@@ -398,6 +431,10 @@ impl<P: Pages> WindowService<P> {
     pub fn scene_lost(&mut self) {
         for w in &mut self.wins {
             w.scene = scene::ScenePic::default();
+            if let Some(s) = w.surface.as_mut() {
+                s.pic = None;
+                s.fresh = true;
+            }
         }
         self.scene_ids = [false; SCENE_PICS];
         self.scene_frees.clear();
@@ -918,6 +955,56 @@ impl<P: Pages> WindowService<P> {
                 self.relayout();
                 [0, 0, 0]
             }
+            op::SURFACE => {
+                if self.wins[wi].kind != Kind::App {
+                    return [E_PERM, 0, 0];
+                }
+                let id = self.wins[wi].id;
+                if arg & 1 == 0 {
+                    self.drop_surface(wi);
+                    return [0, 0, 0];
+                }
+                let (sw, sh) = split_size(w[1]);
+                let (sw, sh) = (sw as i32, sh as i32);
+                if !(1..=MAX_PICTURE).contains(&sw) || !(1..=MAX_PICTURE).contains(&sh) || (sw * sh) as usize > MAX_SURFACE_PIXELS {
+                    return [E_INVAL, 0, 0];
+                }
+                if self.wins[wi].surface.as_ref().is_none_or(|s| s.size != (sw, sh)) {
+                    self.drop_surface(wi);
+                    if !self.pages.surface_make(id, client, (sw * sh) as usize) {
+                        return [E_NOSPC, 0, 0];
+                    }
+                    self.wins[wi].surface = Some(Surface { size: (sw, sh), shown: Vec::new(), dest: Rect::new(0, 0, 0, 0), fresh: false, pic: None });
+                }
+                let slot = self.pages.surface_slot(id);
+                if (slot as i64) < 0 {
+                    self.drop_surface(wi);
+                    return [slot, 0, 0];
+                }
+                [0, slot, 0]
+            }
+            op::SURFACE_SHOW => {
+                let id = self.wins[wi].id;
+                let Some(size) = self.wins[wi].surface.as_ref().map(|s| s.size) else { return [E_NOENT, 0, 0] };
+                let n = (size.0 * size.1) as usize;
+                let Some(px) = self.pages.surface(id) else { return [E_NOENT, 0, 0] };
+                // (copied now: the app may write the next picture as soon as it has the reply; what it wrote is made opaque here, the GPU's pictures being premultiplied)
+                let mut shown = Vec::with_capacity(n);
+                shown.extend(px[..n].iter().map(|p| p | 0xFF00_0000));
+                let (x, y) = split_pos(w[1]);
+                let (dw, dh) = split_size(w[2]);
+                let (dw, dh) = if dw == 0 || dh == 0 { size } else { (dw as i32, dh as i32) };
+                if let Some(s) = self.wins[wi].surface.as_mut() {
+                    s.shown = shown;
+                    s.dest = Rect::new(x, y, dw, dh);
+                    s.fresh = true;
+                }
+                if arg & 1 != 0 {
+                    self.wins[wi].frame_wanted = true;
+                }
+                self.dirty = true;
+                [0, 0, 0]
+            }
             op::SET_FULLSCREEN => {
                 if self.wins[wi].kind != Kind::App {
                     return [E_PERM, 0, 0];
@@ -988,6 +1075,7 @@ impl<P: Pages> WindowService<P> {
             text_fade: 0,
             on_home: false,
             fullscreen: false,
+            surface: None,
             // (once the animation runs, an app's or the home screen's window starts out of sight and fades in; any other window (the wallpaper, an overlay, the
             // lock screen) is never faded, and must not start faded: nothing would ever bring it back)
             veil: if self.anim_at != 0 && animated(kind) { 255 } else { 0 },
@@ -1185,11 +1273,25 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
+    /// Window `wi`'s surface goes: its memory and its picture.
+    fn drop_surface(&mut self, wi: usize) {
+        let id = self.wins[wi].id;
+        if let Some(s) = self.wins[wi].surface.take() {
+            self.pages.surface_drop(id);
+            if let Some(p) = s.pic {
+                self.scene_frees.push(p);
+                self.scene_ids[p as usize] = false;
+            }
+            self.dirty = true;
+        }
+    }
+
     fn remove_window(&mut self, id: u32) {
         if self.input == Some(id) {
             self.input = None;
         }
         if let Some(i) = self.wins.iter().position(|w| w.id == id) {
+            self.drop_surface(i);
             let w = self.wins.remove(i);
             for (id, _, _) in [w.scene.pic, w.scene.content].into_iter().flatten() {
                 self.scene_frees.push(id);

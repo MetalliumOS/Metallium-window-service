@@ -102,6 +102,12 @@ impl AppWindow {
         self.full.set((on, sent));
         self.dirty.set(true);
     }
+    /// A surface for the window (`size` pixels: a camera's viewfinder, a video, a game's frames), once the window is made: see [`super::Surface`]. The view leaves the
+    /// place it is shown at see-through.
+    pub fn surface(&self, size: (u32, u32)) -> Option<super::Surface> {
+        let w = self.win.get()?;
+        super::connect()?.surface(w, size).ok()
+    }
     /// Whether the app asked for the whole screen ([`set_fullscreen`](Self::set_fullscreen)).
     pub fn is_fullscreen(&self) -> bool {
         self.full.get().0
