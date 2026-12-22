@@ -237,9 +237,7 @@ const OV_TICKS: u64 = 28;
 /// How far a finger may wander before the touch is a swipe and not a press (pixels: a finger that stays is never quite still).
 const SLOP: i32 = 24;
 const MENU_ITEM_H: i32 = ui::MENU_ITEM_H;
-const MENU_ITEMS: [&str; 2] = ["New folder", "Reset layout"];
-/// The menu of a long press on an app in the drawer.
-const APP_MENU_ITEMS: [&str; 1] = ["Add to home screen"];
+const MENU_ITEMS: [&str; 1] = ["New folder"];
 
 /// The cards of each page, in order from the top: none. (The built-in demo cards (a clock, weather, calendar, now playing) are gone; the cards' places, moving and saving
 /// stay for the apps' widgets to come.)
@@ -724,6 +722,8 @@ struct Drag {
     hover: Hover,
     /// Taken out of an open folder (the folder, the app's place in it): it has no place on a page, and goes back into the folder if it is not put anywhere.
     folder: Option<(usize, usize)>,
+    /// Taken from the app drawer: a copy of the app, with no place to leave; put nowhere, it is just gone (the app stays in the drawer).
+    drawer: bool,
 }
 
 /// A card in the hand: its page, which card, where the finger took it (from the card's top), its size and place across, and whether it is over the Remove bar.
@@ -746,8 +746,6 @@ enum Pop {
     Menu(usize, Rect),
     /// An open folder, at this rectangle.
     Folder(usize, Rect),
-    /// The menu of a long press on this app in the drawer, at this rectangle.
-    AppMenu(u8, Rect),
     /// Every page at once (a pinch in), this one chosen: the Delete button takes it away, a touch on it shows it.
     Overview(usize),
 }
@@ -1053,7 +1051,7 @@ impl Ui {
     /// The place of page `p` (or the dock) shown pressed, the one whose icon is in the hand, and the one the icon in the hand is over.
     fn marks(&self, p: usize) -> (Option<usize>, Option<usize>, Option<usize>) {
         let pressed = self.pressed.filter(|x| x.0 == p).map(|x| x.1);
-        let hidden = self.drag.filter(|d| d.page == p && d.folder.is_none()).map(|d| d.from);
+        let hidden = self.drag.filter(|d| d.page == p && d.folder.is_none() && !d.drawer).map(|d| d.from);
         // (not on a folder: it opens for the icon instead)
         let target = self.drag.and_then(|d| match d.hover {
             Hover::Slot(q, t) if q == p && !matches!(self.slots[q][t], Some(Item::Folder(_))) => Some(t),
@@ -1136,7 +1134,7 @@ impl Ui {
     /// The open menu or folder closes: it goes back where it came from (see `step`); anything else (the overview) at once.
     fn close_pop(&mut self) {
         if self.pop != Pop::None {
-            let back = matches!(self.pop, Pop::Menu(..) | Pop::AppMenu(..) | Pop::Folder(..));
+            let back = matches!(self.pop, Pop::Menu(..) | Pop::Folder(..));
             self.pop = Pop::None;
             match self.pan {
                 Some(mut a) if back && a.phase != PanPhase::Closing => {
@@ -1199,7 +1197,7 @@ impl Ui {
 
     /// Which entries of the open menu can be chosen.
     fn menu_enabled(&self, page: usize) -> Vec<bool> {
-        Vec::from([self.free_place(page).is_some(), true])
+        Vec::from([self.free_place(page).is_some()])
     }
 
     /// Where the cards of page `p` are, in the page's coordinates, in the order of `card_ids`.
@@ -1275,7 +1273,7 @@ impl Ui {
         let (fx, fy) = (r.x + x, r.y + y);
         let size = slot_rect(dock_grid(w, h), 0).w * 12 / 10;
         let p = self.page_now();
-        self.drag = Some(Drag { page: p, cur: p, from: usize::MAX, item: Item::App(app), fx, fy, size, hover: Hover::None, folder: Some((f, i)) });
+        self.drag = Some(Drag { page: p, cur: p, from: usize::MAX, item: Item::App(app), fx, fy, size, hover: Hover::None, folder: Some((f, i)), drawer: false });
         self.touch = Touch::Drag;
         let mut l = CommandList::new();
         item_icon(&mut l, Rect::new(size / 24, size / 24, size * 11 / 12, size * 11 / 12), Item::App(app), &self.folders);
@@ -1295,33 +1293,24 @@ impl Ui {
         }
     }
 
-    /// A long press on the open drawer at (x, y) (the card's coordinates): on an app, its menu, by the finger. The drawer stays where it was (a finger that stays is never quite still).
-    fn app_long_press(&mut self, x: i32, y: i32) {
+    /// A long press on the open drawer at (x, y) (the card's coordinates): on an app, a copy of it is in the hand, the drawer goes down, and the app can be put on a
+    /// page or the dock (as an icon taken from a page is; let go anywhere else, nothing happens).
+    fn drawer_lift(&mut self, x: i32, y: i32) {
         let (w, h) = self.size;
         let c = drawer_card(w, h, self.bar_h);
         let Some(app) = drawer_app_at(c.w, c.h, x, y) else { return };
-        if let Touch::Drawer { open0, .. } = self.touch {
-            self.open_to = open0;
-        }
-        self.touch = Touch::None;
-        let r = menu_rect(w, h, self.bar_h, c.x + x, c.y + y, APP_MENU_ITEMS.len());
-        let enabled = [self.free_place(self.page_now()).is_some()];
-        self.pop = Pop::AppMenu(app, r);
-        let (fx, fy) = (c.x + x, c.y + y);
-        self.show_panel(r, 40, &menu_list(r, &APP_MENU_ITEMS, &enabled, 1000), Rect::new(fx - r.w / 10, fy - r.h / 10, r.w / 5, r.h / 5), None, Some((&APP_MENU_ITEMS, [enabled[0], true])));
-        println!("[home] long press on {} in the drawer", app_id(app));
-    }
-
-    /// The app goes on the first free place (the page shown first, then the others): the drawer closes and that page comes into view.
-    fn add_to_home(&mut self, app: u8) {
-        self.close_pop();
-        let Some((q, i)) = self.free_place(self.page_now()) else { return };
-        self.slots[q][i] = Some(Item::App(app));
-        self.draw_page(q);
-        self.scroll_to = self.page_for(q) as i32 * self.size.0;
+        // (the drawer goes down at once: the pages and the dock are where it goes)
         self.open_to = 0;
-        self.save();
-        println!("[home] {} put on page {} place {}", app_id(app), q, i);
+        let (fx, fy) = (c.x + x, c.y + y);
+        let size = slot_rect(dock_grid(w, h), 0).w * 12 / 10;
+        let p = self.page_now();
+        self.drag = Some(Drag { page: p, cur: p, from: usize::MAX, item: Item::App(app), fx, fy, size, hover: Hover::None, folder: None, drawer: true });
+        self.touch = Touch::Drag;
+        let mut l = CommandList::new();
+        item_icon(&mut l, Rect::new(size / 24, size / 24, size * 11 / 12, size * 11 / 12), Item::App(app), &self.folders);
+        let _ = self.win.draw(self.dragw, &l, false);
+        let _ = self.win.set_rect(self.dragw, fx - size / 2, fy - size / 2, size as u32, size as u32);
+        println!("[home] {} taken from the drawer", app_id(app));
     }
 
     /// A tap on an app: the program manager starts it (or brings it back to the front), and the window service shows it over the home screen.
@@ -1502,21 +1491,6 @@ impl Ui {
                     self.save();
                 }
             }
-            1 => {
-                self.slots = default_slots();
-                self.card_ids = default_cards();
-                self.card_y = [None; 4];
-                self.npages = FIRST_PAGES;
-                self.page_grid = default_grids();
-                self.scroll = self.scroll.min((FIRST_PAGES as i32 - 1) * self.size.0);
-                self.scroll_to = self.scroll_to.min((FIRST_PAGES as i32 - 1) * self.size.0);
-                self.folders.clear();
-                self.folder_seq = 0;
-                self.close_pop();
-                self.layout();
-                self.save();
-                return;
-            }
             _ => {}
         }
         self.close_pop();
@@ -1532,7 +1506,7 @@ impl Ui {
             }
             let Some(g) = self.grid_on_screen(hd.page) else { return };
             let size = slot_rect(g, from).w * 12 / 10;
-            self.drag = Some(Drag { page: hd.page, cur: self.page_for(hd.page), from, item, fx: hd.x0, fy: hd.y0, size, hover: Hover::None, folder: None });
+            self.drag = Some(Drag { page: hd.page, cur: self.page_for(hd.page), from, item, fx: hd.x0, fy: hd.y0, size, hover: Hover::None, folder: None, drawer: false });
             self.touch = Touch::Drag;
             let mut l = CommandList::new();
             item_icon(&mut l, Rect::new(size / 24, size / 24, size * 11 / 12, size * 11 / 12), item, &self.folders);
@@ -1786,7 +1760,7 @@ impl Ui {
                             }
                         }
                         // (two places change their icons: not for one out of a folder, which has no place to give)
-                        (Some(other), _) if d.folder.is_none() => {
+                        (Some(other), _) if d.folder.is_none() && !d.drawer => {
                             self.slots[dest][t] = Some(d.item);
                             self.slots[src][d.from] = Some(other);
                         }
@@ -1815,6 +1789,7 @@ impl Ui {
             self.close_pop();
         }
         match d.folder {
+            None if d.drawer => println!("[home] the app from the drawer {}", if left && d.hover != Hover::Remove { "put down" } else { "not put anywhere" }),
             None if left => self.slots[src][d.from] = None,
             None => {}
             Some((f, i)) => {
@@ -2063,7 +2038,7 @@ impl Ui {
         if let Some((x, y, t0)) = self.dhold {
             if ticks().saturating_sub(t0) >= HOLD_TICKS {
                 self.dhold = None;
-                self.app_long_press(x, y);
+                self.drawer_lift(x, y);
             }
         }
         // (the overview opening or closing: eased, quick at first)
@@ -2480,20 +2455,30 @@ impl Ui {
                 _ => self.fhold = None,
             },
             Event::Pointer { window, phase, y, .. } if window == self.menu.0 => {
-                if let (Phase::Up, Pop::AppMenu(app, r)) = (phase, self.pop) {
-                    let i = (y - 12).div_euclid(MENU_ITEM_H);
-                    if i == 0 && self.free_place(self.page_now()).is_some() {
-                        self.add_to_home(app);
-                    } else if y < 0 || y > r.h {
-                        self.close_pop();
-                    }
-                } else if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
+                if let (Phase::Up, Pop::Menu(page, r)) = (phase, self.pop) {
                     let i = (y - 12).div_euclid(MENU_ITEM_H);
                     if (0..MENU_ITEMS.len() as i32).contains(&i) && self.menu_enabled(page)[i as usize] {
                         self.menu_action(page, i as usize);
                     } else if y < 0 || y > r.h {
                         self.close_pop();
                     }
+                }
+            }
+            Event::Pointer { window, phase, x, y, .. } if window == self.drawer.0 && self.touch == Touch::Drag => {
+                // (an app taken from the drawer: the finger stays with the drawer's window, whose coordinates are its card's resting place while it goes down)
+                let (w, h) = self.size;
+                let c = drawer_card(w, h, self.bar_h);
+                let (sx, sy) = (x + c.x, y + c.y);
+                match phase {
+                    Phase::Move => self.drag_move(sx, sy),
+                    Phase::Up | Phase::Cancel => {
+                        if phase == Phase::Up {
+                            self.drag_move(sx, sy);
+                        }
+                        self.drag_drop(phase == Phase::Cancel);
+                        self.touch = Touch::None;
+                    }
+                    _ => {}
                 }
             }
             Event::Pointer { window, phase, x, y, .. } if window == self.drawer.0 => match phase {
@@ -2795,7 +2780,7 @@ impl Ui {
             return;
         };
         if self.pop_fade.is_none() {
-            if !matches!(self.pop, Pop::Menu(..) | Pop::AppMenu(..) | Pop::Folder(..)) && !self.pan.is_some_and(|a| a.phase == PanPhase::Closing) {
+            if !matches!(self.pop, Pop::Menu(..) | Pop::Folder(..)) && !self.pan.is_some_and(|a| a.phase == PanPhase::Closing) {
                 return;
             }
             println!("[home] recents: the menu fades out with the slide");
@@ -3057,7 +3042,7 @@ impl Ui {
         }
     }
 
-    /// Page `p` goes, and what was on it (its icons and folders, which stay in the drawer, and its cards, which the layout menu's reset brings back); the pages after it move up one.
+    /// Page `p` goes, and what was on it (its icons and folders, which stay in the drawer, and its cards); the pages after it move up one.
     fn delete_page(&mut self, p: usize) {
         if self.npages <= 1 || p >= self.npages {
             return;
