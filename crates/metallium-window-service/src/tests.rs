@@ -1532,8 +1532,38 @@ fn an_apps_part_that_scrolls_is_a_layer_moved_without_drawing_again() {
     t.compose();
     assert_eq!((t.px(5, py + 5), t.px(5, py + ph + 5)), (0x00AA00, 0x111111));
     assert_eq!(t.s.take_stats().redrawn_px, 0, "moved, not drawn again");
-    // a touch on it comes in its picture's coordinates
+    // a touch on it is the app window's, in that window's coordinates (which do not move with the scroll)
     t.events(1);
     t.s.pointer(1, Phase::Down, 5, py + 5);
-    assert!(t.events(1).contains(&Event::Pointer { window: 1, id: 1, phase: Phase::Down, x: 5, y: py + 5 + ph }));
+    let e = t.events(1);
+    assert!(e.iter().any(|e| matches!(e, Event::Pointer { window: 0, id: 1, phase: Phase::Down, x: 5, .. })) && !e.iter().any(|e| matches!(e, Event::Pointer { window: 1, .. })), "{e:?}");
+}
+
+#[test]
+fn a_finger_on_an_apps_scrolling_piece_is_the_apps_windows_in_its_steady_coordinates() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.s.set_front(Some(1));
+    // a piece of a part from py down, its layer's top at py - 20 (the content scrolled by 20)
+    let py = SH / 4;
+    assert_eq!(t.req(1, op::CREATE, 1, Kind::Popup as u64, size_word(SW as u32, 64), 1)[0], 0);
+    t.draw(1, 1, &list_fill(SW, 64, 0x404040));
+    assert_eq!(t.req(1, op::SET_LAYER, 1, 1, pos_word(0, py - 20), size_word(SW as u32, 64))[0], 0);
+    assert_eq!(t.req(1, op::SET_RECT, 1, 0, pos_word(0, py), size_word(SW as u32, 128))[0], 0);
+    t.compose();
+    let _ = t.events(1);
+    let app_y = |e: &[Event], ph: Phase| e.iter().find_map(|e| match *e { Event::Pointer { window: 0, phase, y, .. } if phase == ph => Some(y), _ => None });
+    let (x0, y0) = t.s.wins.iter().find(|w| w.client == 1 && w.num == 0).map(|w| w.origin()).unwrap();
+    t.s.pointer(1, Phase::Down, 10, py + 10);
+    assert_eq!(app_y(&t.events(1), Phase::Down), Some(py + 10 - y0), "the app's window has it, not the piece");
+    let _ = x0;
+    // the piece moves with the content (and is closed): the finger's place stays the app window's, and its lift arrives
+    assert_eq!(t.req(1, op::SET_LAYER, 1, 1, pos_word(0, py - 70), size_word(SW as u32, 64))[0], 0);
+    t.s.pointer(1, Phase::Move, 10, py + 5);
+    assert_eq!(app_y(&t.events(1), Phase::Move), Some(py + 5 - y0));
+    assert_eq!(t.req(1, op::DESTROY, 1, 0, 0, 0)[0], 0);
+    t.s.pointer(1, Phase::Up, 10, py);
+    assert_eq!(app_y(&t.events(1), Phase::Up), Some(py - y0));
 }

@@ -1357,7 +1357,17 @@ impl<P: Pages> WindowService<P> {
             return None;
         }
         let homed = self.home_card().is_some();
-        self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && self.popup_card(w).is_none() && !(homed && self.of_home(w)) && w.rect.contains(x, y)).map(|w| w.id)
+        let w = self.visible_order().into_iter().rev().map(|i| &self.wins[i]).find(|w| w.scale.is_none() && self.card_of(w).is_none() && self.popup_card(w).is_none() && !(homed && self.of_home(w)) && w.rect.contains(x, y))?;
+        // (a piece of an app's scrolling part (a popup of the app's window with a layer: its coordinates start at the layer's corner, which moves with every
+        // step of the scroll) gives its touches to the app's window, whose coordinates stay put: given in the piece's, a finger dragging the content would be
+        // placed by where the piece was when the touch came, not where the app last put it, and the content would jump back and forth; and its lift would be lost
+        // with a piece the app closes as it scrolls away)
+        if w.kind == Kind::Popup && w.layer_rect.is_some() {
+            if let Some(app) = w.parent.and_then(|p| self.wins.iter().find(|x| x.client == w.client && x.num == p && x.kind == Kind::App)) {
+                return Some(app.id);
+            }
+        }
+        Some(w.id)
     }
 
     fn deliver_pointer(&mut self, win: u32, id: u8, phase: Phase, x: i32, y: i32) {
