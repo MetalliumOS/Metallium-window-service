@@ -6,7 +6,7 @@
 #![no_main]
 extern crate alloc;
 
-use alloc::{format, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use metallium_draw::{CommandList, FaceId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
@@ -235,6 +235,20 @@ struct Ui {
     /// The system's look (the window service's: read at the start and again when it changes).
     theme: Theme,
     kb: Keyboard,
+    /// The program manager's question to the user (an app asked for a permission), on the screen.
+    ask: Option<Ask>,
+}
+
+/// A permission question: "Allow <app> to use the camera?", over everything but the bars, until it is answered (the navigation bar's buttons answer no).
+struct Ask {
+    id: String,
+    k: usize,
+    win: Window,
+    /// The buttons in the window's coordinates: "Don't allow", "Allow"; the one under a finger.
+    buttons: [Rect; 2],
+    card: Rect,
+    down: Option<usize>,
+    lines: [String; 2],
 }
 
 /// The on-screen keyboard: a window at the bottom (above the handle's strip, which stays under it for the home swipe), slid up while an app types (`Event::Input`).
@@ -258,6 +272,9 @@ struct Keyboard {
 }
 
 /// How long the keyboard takes to come up or go (ticks), how long backspace is held before it repeats, and how often then.
+/// Haptic feedback (the vibration motor, `op::VIBRATE`): a key of the keyboard as a finger goes down on it, a navigation bar button as it is pressed (ms, percent).
+const KEY_BUZZ: (u32, u8) = (12, 45);
+const NAV_BUZZ: (u32, u8) = (20, 70);
 const KB_TICKS: u64 = 16;
 const KB_REPEAT_AFTER: u64 = 40;
 const KB_REPEAT_EVERY: u64 = 6;
@@ -382,6 +399,7 @@ impl Ui {
                 self.kb.down.retain(|d| d.0 != id);
                 if let Some(i) = at {
                     self.kb.down.push((id, i));
+                    let _ = self.win.vibrate(KEY_BUZZ.0, KEY_BUZZ.1);
                     if self.kb.keys[i].1 == Key::Backspace {
                         self.kb_send(Key::Backspace);
                         self.kb.repeat = Some(ticks() + KB_REPEAT_AFTER);
@@ -604,6 +622,7 @@ impl Ui {
             Phase::Down => {
                 self.nav_down = Some(button(x));
                 self.swipe = Some((0, x, y));
+                let _ = self.win.vibrate(NAV_BUZZ.0, NAV_BUZZ.1);
                 self.draw_nav();
             }
             Phase::Move => {
@@ -1081,8 +1100,93 @@ impl Ui {
         true
     }
 
+    /// The program manager's next question, if one waits and none is on the screen.
+    fn poll_ask(&mut self) {
+        if self.ask.is_some() {
+            return;
+        }
+        let Some((id, name, k, _)) = metallium_programs::ctl::prompt() else { return };
+        let Some(p) = metallium_programs::permissions::Permission::from_index(k) else { return };
+        let (w, h) = self.size;
+        let top = self.bar_h;
+        let wh = (h - top - self.gest_h).max(1);
+        let Ok(win) = self.win.create(Kind::Overlay, (w as u32, wh as u32), None) else { return };
+        let _ = self.win.set_title(win, "Permission");
+        let _ = self.win.set_rect(win, 0, top, w as u32, wh as u32);
+        // a card near the bottom (where the thumb is), on the system's glass, over the dimmed app
+        let m = w / 20;
+        let (cw, ch) = (w - 2 * m, (h / 4).max(520));
+        let card = Rect::new(m, wh - ch - m, cw, ch);
+        let _ = self.win.set_glass(win, 0, (card.x, card.y, card.w, card.h), self.theme.glass(0));
+        let bh = (ch / 5).max(120);
+        let bw = (cw - 3 * m) / 2;
+        let by = card.y + ch - bh - m;
+        let buttons = [Rect::new(card.x + m, by, bw, bh), Rect::new(card.x + 2 * m + bw, by, bw, bh)];
+        println!("[systemui] asking: may {id} {}?", p.what());
+        self.ask = Some(Ask { id, k, win, buttons, card, down: None, lines: [format!("Allow {name}"), format!("to {}?", p.what())] });
+        self.draw_ask();
+    }
+
+    fn draw_ask(&mut self) {
+        let Some(a) = self.ask.as_ref() else { return };
+        let t = self.theme;
+        let (w, h) = self.size;
+        let mut l = CommandList::new();
+        let _ = l.fill_blend(Rect::new(0, 0, w, h), 0, 110);
+        let [no, yes] = a.buttons;
+        let (m, card) = (w / 20, a.card);
+        let y0 = card.y;
+        let _ = l.fill_round(card, t.card_radius as i32, t.card, 120);
+        let _ = l.label(card.x + m, y0 + m, FaceId::Title, t.ink, Ink::Primary.alpha(&t), &a.lines[0]);
+        let _ = l.label(card.x + m, y0 + m + 80, FaceId::Title, t.ink, Ink::Primary.alpha(&t), &a.lines[1]);
+        let r = no.h / 2;
+        let lit = |i: usize| if a.down == Some(i) { 200 } else { 255 };
+        let _ = l.fill_round(no, r, t.control, lit(0));
+        ui::label_centred(&mut l, no, FaceId::Body, t.ink, Ink::Primary.alpha(&t), "Don't allow");
+        let _ = l.fill_round(yes, r, t.accent, lit(1));
+        ui::label_centred(&mut l, yes, FaceId::Body, 0xFFFFFF, 255, "Allow");
+        let _ = self.win.draw(a.win, &l, false);
+    }
+
+    fn ask_touch(&mut self, phase: Phase, x: i32, y: i32) {
+        let Some(a) = self.ask.as_mut() else { return };
+        let on = a.buttons.iter().position(|b| x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h);
+        match phase {
+            Phase::Down | Phase::Move => {
+                if a.down != on {
+                    a.down = on;
+                    self.draw_ask();
+                }
+            }
+            Phase::Up => {
+                a.down = None;
+                match on {
+                    Some(i) => self.answer_ask(i == 1),
+                    None => self.draw_ask(),
+                }
+            }
+            _ => {
+                a.down = None;
+                self.draw_ask();
+            }
+        }
+    }
+
+    /// The question is answered (`allow`), and goes.
+    fn answer_ask(&mut self, allow: bool) {
+        let Some(a) = self.ask.take() else { return };
+        println!("[systemui] {}: {}", a.id, if allow { "allowed" } else { "not allowed" });
+        if !metallium_programs::ctl::answer(&a.id, a.k, allow) {
+            println!("[systemui] the program manager did not take the answer");
+        }
+        self.win.destroy(a.win);
+    }
+
     fn event(&mut self, e: Event) {
         match e {
+            Event::Pointer { window, phase, x, y, .. } if self.ask.as_ref().is_some_and(|a| a.win.0 == window) => self.ask_touch(phase, x, y),
+            // (a button of the navigation bar while a question is up: the answer is no)
+            Event::Pointer { window, phase: Phase::Down, .. } if self.ask.is_some() && window == self.gest[0].0 => self.answer_ask(false),
             // (the bars hidden over a full-screen app: their strips only catch a swipe in from the edge)
             Event::Pointer { window, phase, y, .. } if self.hidden && (window == self.bar.0 || window == self.gest[0].0) => {
                 self.edge_touch(if window == self.bar.0 { 0 } else { 1 }, phase, y);
@@ -1246,7 +1350,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -1295,6 +1399,9 @@ impl UIAbility for SystemUi {
                 n += 1;
                 if n % 5 == 0 {
                     ui.refresh_notes();
+                }
+                if n % 20 == 0 {
+                    ui.poll_ask();
                 }
                 // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
                 if n % 50 == 0 && ui.shade.is_none() && !ui.hidden {

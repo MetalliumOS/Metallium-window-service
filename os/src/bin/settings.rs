@@ -5,6 +5,7 @@
 // is. What has nothing behind it yet (sound, Bluetooth, the battery, setting the clock, the recovery key) is shown with a note that says so. Wi-Fi: the
 // Wi-Fi service's networks and connecting, where the machine has one.
 extern crate alloc;
+use metallium_programs::permissions::Permission;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -134,6 +135,8 @@ enum Target {
     /// A program of the Apps page (its index in the list), and a permission of its page (the index in `ctl::PERMISSIONS`).
     App(u8),
     Perm(u8),
+    /// A permission the user is asked for (its consent index, `permissions::Permission`).
+    Consent(u8),
 }
 
 /// The Wi-Fi driver's two pages, mapped (`metallium_wifi::page`): what it says, read every 300 ms by a task of the app, and the page commands are written to.
@@ -281,6 +284,8 @@ struct SettingsView {
     apps_list: Vec<(String, String)>,
     app: usize,
     pol: Option<ctl::Policy>,
+    /// Its answers to the permissions the user is asked for, and whether it is asked at all.
+    consent: Option<([Option<ctl::Consent>; 7], bool)>,
 }
 
 impl SettingsView {
@@ -318,12 +323,23 @@ impl SettingsView {
         self.pol = ctl::policy(id);
     }
 
+    /// Allow one asked-for permission of the app on screen, or take it back (a running app that gets or loses the camera, photos or the network starts again).
+    fn toggle_consent(&mut self, k: usize) {
+        let Some((id, _)) = self.apps_list.get(self.app) else { return };
+        let on = self.consent.is_some_and(|c| c.0[k] == Some(ctl::Consent::Allowed));
+        if !ctl::set_consent(id, k, !on) {
+            self.said = String::from("The change was not accepted");
+        }
+        self.consent = ctl::consents(id);
+    }
+
     fn refresh(&mut self) {
         if matches!(self.page, Page::Apps | Page::App) {
             if self.apps_list.is_empty() || self.page == Page::Apps {
                 self.apps_list = ctl::installed();
             }
             self.pol = self.apps_list.get(self.app).and_then(|(id, _)| ctl::policy(id));
+            self.consent = self.apps_list.get(self.app).and_then(|(id, _)| ctl::consents(id));
         }
         if self.sys.is_none() {
             self.sys = connect();
@@ -537,7 +553,7 @@ impl View for SettingsView {
         let no_wifi = self.no_wifi;
         let field = self.field.clone();
         let join = self.join;
-        let (apps_list, pol) = (self.apps_list.clone(), self.pol);
+        let (apps_list, pol, consent) = (self.apps_list.clone(), self.pol, self.consent);
         f.scrolled(area, &mut scroll, self.end.max(1), |f, top| {
             let x = area.x;
             let mut y = 0;
@@ -756,9 +772,27 @@ impl View for SettingsView {
                     None => info(f, &mut y, "Not available", "", ""),
                     Some(p) => {
                         let mut any = false;
+                        // the permissions the user is asked for: allowed or not (a "no" can be changed here after the app stopped asking)
+                        let asks = consent.filter(|c| c.1);
+                        if let Some((c, _)) = asks {
+                            for (k, st) in c.iter().enumerate() {
+                                let (Some(st), Some(perm)) = (st, Permission::from_index(k)) else { continue };
+                                any = true;
+                                let r = Rect::new(x, y, w, row_h);
+                                let what = match st {
+                                    ctl::Consent::Allowed => "Allowed",
+                                    ctl::Consent::NotAsked => "Not asked yet",
+                                    ctl::Consent::DeniedOnce => "Not allowed (it may ask once more)",
+                                    ctl::Consent::Denied => "Not allowed",
+                                };
+                                f.switch_row(at(r), perm.name(), what, *st == ctl::Consent::Allowed, true, pressed == Some(Target::Consent(k as u8)));
+                                hits.push((r, Target::Consent(k as u8)));
+                                y += row_h;
+                            }
+                        }
                         for (i, (bit, name, what)) in ctl::PERMISSIONS.iter().enumerate() {
-                            // (only what the program asks for: it can never get more)
-                            if p.declared & bit == 0 {
+                            // (only what the program asks for: it can never get more; the network and the camera of an app that asks are the rows above)
+                            if p.declared & bit == 0 || (asks.is_some() && (*bit == 2 || *bit == 256)) {
                                 continue;
                             }
                             any = true;
@@ -889,6 +923,7 @@ impl View for SettingsView {
                         self.open(Page::App);
                     }
                     Some(Target::Perm(i)) => self.toggle(i as usize),
+                    Some(Target::Consent(k)) => self.toggle_consent(k as usize),
                     _ => {}
                 }
                 true
@@ -968,6 +1003,7 @@ impl UIAbility for Settings {
             apps_list: Vec::new(),
             app: 0,
             pol: None,
+            consent: None,
         };
         view.refresh();
         // the Wi-Fi driver's status page, read every 300 ms: the window is drawn again when it says something new

@@ -1,0 +1,8 @@
+id = picker
+name = Files
+version = 0.1.0
+heap_pages = 1280
+class = interactive
+role = picker
+permission = media
+ability = main ui bin/picker

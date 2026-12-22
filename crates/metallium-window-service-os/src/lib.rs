@@ -1061,6 +1061,10 @@ impl Os {
         if let Some(p) = self.service.take_brightness() {
             let _ = call(self.cfg.gpu, [GPU_BACKLIGHT, p as u64, 0]);
         }
+        // a haptic buzz (the input driver's `VIBRATE`: a machine without a motor answers "none")
+        if let Some((ms, pct)) = self.service.take_vibrate() {
+            let _ = call(self.cfg.input, [metallium_driver_rt::proto::input::VIBRATE, ms as u64, pct as u64]);
+        }
         // apps and the home screen opening and closing fade (`WindowService::animate`): the next frame is wanted while one does
         if self.service.animate(now_ms()) {
             busy = true;

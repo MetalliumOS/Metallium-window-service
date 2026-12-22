@@ -77,7 +77,13 @@ impl View for GalleryView {
         self.keys = [Rect::new(0, 0, 0, 0); 4];
         self.cells = [Rect::new(0, 0, 0, 0); PER_PAGE];
         if sh.names.is_empty() {
-            f.text(c.x, top + 24, FaceId::Title, Ink::Dim, "No photos yet. Take one with Camera.");
+            // (photos is a permission the user is asked for: without it the shared folder is not this app's)
+            let why = match metallium_programs::permissions::check(metallium_programs::permissions::Permission::Photos) {
+                metallium_programs::permissions::Answer::Allowed => "No photos yet. Take one with Camera.",
+                metallium_programs::permissions::Answer::Asking => "Gallery needs your permission to see your photos",
+                metallium_programs::permissions::Answer::Refused => "Photos are not allowed (Settings, Apps, Gallery)",
+            };
+            f.text(c.x, top + 24, FaceId::Title, Ink::Dim, why);
             return;
         }
         if sh.grid {
@@ -246,6 +252,8 @@ struct GalleryApp {
 
 impl UIAbility for GalleryApp {
     fn on_create(&mut self, ctx: &AppContext) {
+        // the shared photos folder is asked for at each start until it is allowed (a "no" is asked again once; allowing starts the app again with it)
+        let _ = metallium_programs::permissions::request(metallium_programs::permissions::Permission::Photos);
         let shared = Rc::new(RefCell::new(Shared { req: Some(Req::Reload), ..Shared::default() }));
         let win = app::open(ctx, "Gallery", GalleryView { shared: shared.clone(), keys: [Rect::new(0, 0, 0, 0); 4], cells: [Rect::new(0, 0, 0, 0); PER_PAGE], pressed: None });
         let s = shared.clone();

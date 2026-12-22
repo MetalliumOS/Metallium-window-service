@@ -6,6 +6,7 @@
 extern crate alloc;
 #[path = "../photos.rs"]
 mod photos;
+use metallium_programs::permissions::{self as perm, Answer, Permission};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -707,6 +708,9 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
         shared.borrow_mut().status = String::from(s);
         win.invalidate();
     };
+    // the user is asked for the camera once per start (a "no" is asked again at the next start, then not any more); with the camera, for the shared photos folder
+    // (where the gallery finds the pictures; without it they stay in the app's own folder). Allowing either starts the app again with it.
+    let (mut asked, mut allowed) = (false, false);
     loop {
         // (out of sight, or only a card in recents: the camera goes off until the app is in front again)
         if !win.is_shown() || win.is_in_card() {
@@ -715,6 +719,26 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
             }
             async_rt::sleep(20).await;
             continue;
+        }
+        if !allowed {
+            let a = if asked { perm::check(Permission::Camera) } else { perm::request(Permission::Camera) };
+            asked = true;
+            match a {
+                Answer::Allowed => {
+                    allowed = true;
+                    let _ = perm::request(Permission::Photos);
+                }
+                Answer::Asking => {
+                    say("The camera needs your permission");
+                    async_rt::sleep(20).await;
+                    continue;
+                }
+                Answer::Refused => {
+                    say("The camera is not allowed (Settings, Apps, Camera)");
+                    async_rt::sleep(50).await;
+                    continue;
+                }
+            }
         }
         // the photo viewer: the camera is closed meanwhile (it goes off), and comes back when the user leaves
         let req = shared.borrow_mut().req.take();

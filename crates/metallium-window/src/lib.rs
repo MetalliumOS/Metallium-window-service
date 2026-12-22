@@ -256,6 +256,11 @@ impl Connection {
     }
 
     /// App window `w` wants the whole screen, or not any more: the shell's bars hide while it is in front (see `op::SET_FULLSCREEN`).
+    /// A short buzz of the vibration motor (haptic feedback): `ms` up to `MAX_VIBRATE_MS`, `pct` strength (see `op::VIBRATE`).
+    pub fn vibrate(&mut self, t: &mut dyn Transport, ms: u32, pct: u8) -> Result<(), Error> {
+        check(t.call([word0(op::VIBRATE, 0, 0), ms as u64, pct as u64])).map(|_| ())
+    }
+
     pub fn fullscreen(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
         check(t.call([word0(op::SET_FULLSCREEN, w.0, on as u64), 0, 0])).map(|_| ())
     }

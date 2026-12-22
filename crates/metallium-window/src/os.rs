@@ -259,6 +259,10 @@ impl Windows {
         self.with(|c, t| c.surface_off(t, w))
     }
     /// App window `w` wants the whole screen, or not any more (the shell hides its bars while it is in front; a swipe in from an edge shows them a while).
+    /// A short buzz of the vibration motor (haptic feedback: a key, a button).
+    pub fn vibrate(&self, ms: u32, pct: u8) -> Result<(), Error> {
+        self.with(|c, t| c.vibrate(t, ms, pct))
+    }
     pub fn fullscreen(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.fullscreen(t, w, on))
     }

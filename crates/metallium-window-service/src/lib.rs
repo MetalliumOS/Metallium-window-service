@@ -227,6 +227,8 @@ pub struct WindowService<P: Pages> {
     /// The screen's brightness (percent) as a shell client last asked for it, and whether the machine has yet to be told (`take_brightness`).
     brightness: u8,
     brightness_new: bool,
+    /// A buzz of the vibration motor a client asked for (ms, percent), for the machine to pass on (`take_vibrate`).
+    vibrate: Option<(u16, u8)>,
     /// Something changed since the last frame (the first frame, a window, its place, its glass).
     dirty: bool,
     /// The program whose app is in front, as the program manager last said (`Some(None)`: none, the home screen shows); `None` until it first says (then the app window raised last is).
@@ -335,6 +337,7 @@ impl<P: Pages> WindowService<P> {
             shadow_pics: Vec::new(),
             brightness: 100,
             brightness_new: false,
+            vibrate: None,
             dirty: true,
             front: None,
             insets: (0, 0),
@@ -445,6 +448,11 @@ impl<P: Pages> WindowService<P> {
     /// A brightness a shell client set since the last call (percent): the machine passes it to the display (the latest only: a slider's drag sends many).
     pub fn take_brightness(&mut self) -> Option<u8> {
         core::mem::take(&mut self.brightness_new).then_some(self.brightness)
+    }
+
+    /// A buzz a client asked for since the last call (ms, percent): the machine passes it to its vibration motor.
+    pub fn take_vibrate(&mut self) -> Option<(u16, u8)> {
+        self.vibrate.take()
     }
 
     pub fn pages(&mut self) -> &mut P {
@@ -685,6 +693,15 @@ impl<P: Pages> WindowService<P> {
                 self.insets = (t, b);
                 self.relayout();
             }
+            return [0, 0, 0];
+        }
+        if op == op::VIBRATE {
+            // (no window: the machine's motor; only a client that has a window, the shell always)
+            if !shell && !self.wins.iter().any(|x| x.client == self.clients[ci].id) {
+                return [E_PERM, 0, 0];
+            }
+            let (ms, pct) = (w[1].clamp(1, MAX_VIBRATE_MS), w[2].clamp(1, 100));
+            self.vibrate = Some((ms as u16, pct as u8));
             return [0, 0, 0];
         }
         if op == op::BRIGHTNESS {

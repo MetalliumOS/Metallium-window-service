@@ -6,3 +6,4 @@ class = interactive
 permission = display
 permission = files
 ability = main ui bin/notepad
+handles = share main

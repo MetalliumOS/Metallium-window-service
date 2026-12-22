@@ -154,6 +154,10 @@ pub mod op {
     /// them scaled into the rectangle `w1` = a position word, `w2` = a size word (the window's coordinates; size 0: the pixels' own), under what the window's list
     /// draws (leave it see-through there) and over its glass. `arg` bit 0: send FRAME_DONE when it has been shown. `E_NOENT` no surface.
     pub const SURFACE_SHOW: u8 = 41;
+    /// Any client, no window: a short buzz of the machine's vibration motor (haptic feedback: a key, a button): `w1` = how long in milliseconds (1 to
+    /// [`MAX_VIBRATE_MS`]), `w2` = strength in percent (1 to 100). The window service passes it to the input driver at its next step; a machine without a motor
+    /// ignores it. A client without a window is not heard: `E_PERM`.
+    pub const VIBRATE: u8 = 42;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 4 the Settings app (an app that may also use the settings requests: `BRIGHTNESS`,
@@ -163,6 +167,9 @@ pub mod op {
     /// first says, the app window raised last is.
     pub const MGR_SET_FRONT: u8 = 98;
 }
+
+/// The longest buzz `op::VIBRATE` plays (haptic feedback, not a ring).
+pub const MAX_VIBRATE_MS: u64 = 400;
 
 /// The most pixels a surface (`op::SURFACE`) may have: twice a large phone's screen.
 pub const MAX_SURFACE_PIXELS: usize = 6 << 20;

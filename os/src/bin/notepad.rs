@@ -3,7 +3,9 @@
 // Notes: short notes the user types, newest first, kept in the app's own storage. The sample for typing (`ui::TextField`: the system's keyboard comes up while the field
 // at the top is typed in, Enter adds the note) and for a context menu on a list (a long press on a note: Delete).
 extern crate alloc;
+use alloc::rc::Rc;
 use alloc::string::String;
+use core::cell::RefCell;
 use alloc::vec::Vec;
 use metallium_draw::{FaceId, Rect};
 use metallium_programs::app::*;
@@ -17,6 +19,8 @@ const FILE: &str = "notes.txt";
 const MAX_NOTES: usize = 50;
 
 struct NotesView {
+    /// Notes shared to this app (a `share` intent: the text of a file the manager copied in), added at the next draw.
+    incoming: Rc<RefCell<Vec<String>>>,
     storage: Storage,
     field: TextField,
     notes: Vec<String>,
@@ -68,6 +72,14 @@ fn draw_note(f: &mut Frame, r: Rect, n: &str, m: i32) {
 
 impl View for NotesView {
     fn draw(&mut self, f: &mut Frame) {
+        let shared: Vec<String> = self.incoming.borrow_mut().drain(..).collect();
+        if !shared.is_empty() {
+            for n in shared {
+                self.notes.insert(0, n);
+            }
+            self.notes.truncate(MAX_NOTES);
+            self.save();
+        }
         let c = f.content();
         let top = f.title("Notes");
         let m = f.margin();
@@ -160,6 +172,7 @@ impl View for NotesView {
 #[derive(Default)]
 struct Notepad {
     win: Option<AppWindow>,
+    incoming: Rc<RefCell<Vec<String>>>,
 }
 
 impl UIAbility for Notepad {
@@ -170,10 +183,26 @@ impl UIAbility for Notepad {
             _ => Vec::new(),
         };
         println!("[notepad] started ({} notes)", notes.len());
-        self.win = Some(app::open(ctx, "Notes", NotesView { storage, field: TextField::with_max(200), notes, field_at: Rect::default(), rows: Vec::new(), list_at: Rect::default(), scroll: Scroll::new() }));
+        self.win = Some(app::open(ctx, "Notes", NotesView { incoming: self.incoming.clone(), storage, field: TextField::with_max(200), notes, field_at: Rect::default(), rows: Vec::new(), list_at: Rect::default(), scroll: Scroll::new() }));
     }
     fn on_foreground(&mut self, _ctx: &AppContext) {
         println!("[notepad] in front");
+    }
+    /// A file shared to Notes (`handles = share main`): its text becomes a note; the copy is removed.
+    fn on_intent(&mut self, _ctx: &AppContext, intent: &metallium_programs::intents::Intent) {
+        if intent.action != "share" || intent.data.contains('/') {
+            return;
+        }
+        let path = alloc::format!("/data/{}", intent.data);
+        let text = metallium_programs::fs::read(&path).map(|b| String::from(String::from_utf8_lossy(&b[..b.len().min(200)]).trim())).unwrap_or_default();
+        let _ = metallium_programs::fs::remove_file(&path);
+        println!("[notepad] a note shared from {}", intent.from);
+        if !text.is_empty() {
+            self.incoming.borrow_mut().push(text);
+            if let Some(w) = &self.win {
+                w.invalidate();
+            }
+        }
     }
 }
 

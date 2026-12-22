@@ -28,6 +28,9 @@ enum Target {
     Card,
     /// The full screen button (`AppWindow::set_fullscreen`).
     Fullscreen,
+    /// Files: pick a photo (`picker::pick_photo`), share a note (`picker::share`).
+    Pick,
+    Share,
 }
 
 const BUTTONS: [(&str, Tone); 4] = [("Control", Tone::Control), ("Accent", Tone::Accent), ("Card", Tone::Card), ("Large button", Tone::Accent)];
@@ -44,6 +47,9 @@ struct ToolkitView {
     said: [String; 3],
     /// What a finger is on now (lit while it stays there).
     pressed: Option<Target>,
+    /// The photo picker was asked and has not answered yet; what came of the last pick or share.
+    picking: bool,
+    files_said: String,
     /// Where each thing was drawn last, in the content's own coordinates (as `Scroll` gives taps).
     hits: Vec<(Rect, Target)>,
     /// The scrolling page: where it is and how far it is scrolled.
@@ -171,6 +177,30 @@ impl View for ToolkitView {
             y += r.h;
             f.text(x, top + y + 12, FaceId::Caption, Ink::Dim, "AppWindow::set_fullscreen: the bars hide; swipe in from an edge");
             y += 12 + line_h(FaceId::Caption) + m * 2;
+
+            // Files
+            if self.picking {
+                if let Some(r) = metallium_programs::picker::picked() {
+                    self.picking = false;
+                    self.files_said = match r {
+                        Some(n) => {
+                            let len = metallium_programs::fs::metadata(&format!("/data/{n}")).map_or(0, |m| m.len);
+                            format!("Picked {n}: {} KB, copied into this app's folder", len / 1024)
+                        }
+                        None => String::from("No photo chosen"),
+                    };
+                }
+            }
+            let files_said = self.files_said.clone();
+            y = heading(f, x, top, y, "Files", m);
+            let half = (w - m) / 2;
+            let (r1, r2) = (Rect::new(x, y, half, 110), Rect::new(x + half + m, y, w - half - m, 110));
+            f.button(at(r1), Tone::Control, "Pick a photo", pressed == Some(Target::Pick));
+            f.button(at(r2), Tone::Control, "Share a note", pressed == Some(Target::Share));
+            hits.push((r1, Target::Pick));
+            hits.push((r2, Target::Share));
+            y += 110;
+            y = said(f, x, top, y, &files_said) + m * 2;
 
             // Menu
             y = heading(f, x, top, y, "Menu", m);
@@ -303,7 +333,7 @@ impl View for ToolkitView {
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
         match self.scroll.pointer(self.page, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton | Target::Fullscreen));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share));
                 self.pressed.is_some()
             }
             Touch::Scrolling => {
@@ -322,6 +352,17 @@ impl View for ToolkitView {
                         if let Some(w) = self.win.borrow().as_ref() {
                             w.set_fullscreen(!w.is_fullscreen());
                         }
+                    }
+                    Some(Target::Pick) => {
+                        self.picking = metallium_programs::picker::pick_photo();
+                        if !self.picking {
+                            self.files_said = String::from("The picker did not start");
+                        }
+                    }
+                    Some(Target::Share) => {
+                        let text = if self.field.text().trim().is_empty() { "A note from Toolkit" } else { self.field.text().trim() };
+                        let ok = metallium_programs::fs::write("/data/note.txt", text.as_bytes()).is_ok() && metallium_programs::picker::share("note.txt");
+                        self.files_said = String::from(if ok { "Sharing note.txt" } else { "Could not share" });
                     }
                     Some(Target::MenuButton) => {
                         let r = self.hits.iter().find(|(_, t)| *t == Target::MenuButton).map(|&(r, _)| self.on_screen(r)).unwrap_or_default();
@@ -388,6 +429,8 @@ impl UIAbility for Toolkit {
             field: TextField::with_max(80),
             said: [String::new(), String::new(), String::new()],
             pressed: None,
+            picking: false,
+            files_said: String::new(),
             hits: Vec::new(),
             page: Rect::default(),
             scroll: Scroll::new(),
