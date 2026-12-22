@@ -1252,6 +1252,10 @@ impl<P: Pages> WindowService<P> {
             if let Some(card) = self.popup_card(w).filter(|_| shown) {
                 state |= 4 | progress(card);
             }
+            // (an app shown as one of recents' cards is told so (no progress: its insets use those bits): a camera, say, stops its live picture)
+            if w.kind == Kind::App && shown && !self.cards.is_empty() {
+                state |= 4;
+            }
             // (the lock window of a locked session: a lock screen that has just started locks at once)
             if w.kind == Kind::Lock && self.session_locked {
                 state |= 8;

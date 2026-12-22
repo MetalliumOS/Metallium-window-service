@@ -360,6 +360,9 @@ pub struct Os {
     /// Of `copy_ns`, handing pictures to the display driver; and the slowest frame's drawing (ns).
     upload_ns: u64,
     slowest_ns: u64,
+    /// This tty is behind another user's (the input driver's `INPUT_ACTIVE` says so): nothing is drawn until it comes to the front, and when (ms) that was last asked.
+    hidden: bool,
+    hidden_checked: u64,
     /// Screenshots (a debugging aid): the buffer on the screen, and whether the volume keys are down.
     front: usize,
     vol: u8,
@@ -448,7 +451,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
+        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -996,7 +999,17 @@ impl Os {
         if self.service.animate(now_ms()) {
             busy = true;
         }
-        if self.service.needs_frame() {
+        // (whether this tty is in front, every half second: one behind draws nothing, its clock ticking included, which by the CPU cost a quarter of a second each time;
+        // brought to the front it draws everything again)
+        if now.saturating_sub(self.hidden_checked) >= 500 {
+            self.hidden_checked = now;
+            let hidden = matches!(call(self.cfg.input, [INPUT_ACTIVE, 0, 0]), (0, r) if r[2] == 1 && r[1] == 0);
+            if self.hidden && !hidden {
+                self.service.damage_all();
+            }
+            self.hidden = hidden;
+        }
+        if self.service.needs_frame() && !self.hidden {
             self.render_frame();
             busy = true;
         }

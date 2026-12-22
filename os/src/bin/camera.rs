@@ -268,7 +268,11 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
     let (mut t_dev, mut t_wr) = (0u64, 0u64);
     // (a 1:1 crop of the middle of the picture for the debug log)
     const CROP: usize = 192;
-    let (crop_x, crop_y) = ((tw - CROP) / 2, (th - CROP) / 2);
+    // (the debug crop: the middle, or `METALLIUM_CAMERA_CROP=x,y` for the top left corner of another place, in the picture as saved)
+    let (crop_x, crop_y) = option_env!("METALLIUM_CAMERA_CROP")
+        .and_then(|v| v.split_once(','))
+        .and_then(|(x, y)| Some((x.trim().parse::<usize>().ok()?.min(tw - CROP), y.trim().parse::<usize>().ok()?.min(th - CROP))))
+        .unwrap_or(((tw - CROP) / 2, (th - CROP) / 2));
     let mut crop: Vec<u32> = alloc::vec![0u32; CROP * CROP];
     // (the file system answers each write with a fixed cost, so rows go out in big pieces)
     const CHUNK: usize = 256 * 1024;
@@ -375,6 +379,22 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
             while t.elapsed().as_micros() < 5000 {}
         }
     }
+    // (and the thumbnail, the whole picture small, to see where the crop lies)
+    if option_env!("METALLIUM_CAMERA_CROP").is_some() {
+        println!("[thumb] size {thw} {thh}, crop at {crop_x} {crop_y}");
+        for (y, line) in thumb.chunks(thw).enumerate() {
+            for x0 in (0..thw).step_by(30) {
+                let mut text = String::with_capacity(48 * 6 + 24);
+                text.push_str(&format!("[thumb] {y} {x0} "));
+                for p in &line[x0..(x0 + 30).min(thw)] {
+                    text.push_str(&format!("{:06x}", p & 0xFF_FFFF));
+                }
+                println!("{text}");
+                let t = metallium_programs::time::Instant::now();
+                while t.elapsed().as_micros() < 5000 {}
+            }
+        }
+    }
     let tc = metallium_programs::ticks();
     let _ = photos::write_bmp(&photos::thumb_path(&path), thw, thh, &thumb);
     println!("[camera] save: developing {t_dev} ticks, writing rows {t_wr}, thumbnail and sync {}", metallium_programs::ticks() - tc);
@@ -393,6 +413,9 @@ struct Ae {
     blue: u32,
     /// Frames still to let go by after a change of exposure (the sensor takes a frame or two to apply it, and a picture taken meanwhile would be judged against the old exposure).
     wait: u32,
+    /// The light the scene asks for, in lines x Q8 x Q8, up to what a photo can give (`EXP_MAX` lines at 16x and 16x): the viewfinder takes as much of it as its shorter exposure allows,
+    /// a photo all of it (so a dim scene that the viewfinder cannot brighten fully still gets the long exposure in the photo).
+    light: u64,
 }
 
 impl Ae {
@@ -400,7 +423,7 @@ impl Ae {
     const EXP_MAX: u32 = 4000;
     /// The longest exposure the viewfinder's frames use: a frame lasts as long as its exposure, so a short one keeps the preview quick (the light that is missing comes from gain, a noisier preview; the photo takes the long exposure and less gain).
     const PREVIEW_EXP_MAX: u32 = 1700;
-    const START: Ae = Ae { exp: 400, analog: 256, soft: 256, red: 491, blue: 440, wait: 0 }; // (the gains of 4500 K light)
+    const START: Ae = Ae { exp: 400, analog: 256, soft: 256, red: 491, blue: 440, wait: 0, light: 400 * 256 * 256 }; // (the gains of 4500 K light)
 
     /// About how much noise the picture has, as a brightness step (0 to 255): more the more gain the scene needed.
     fn noise(&self) -> u32 {
@@ -417,9 +440,9 @@ impl Ae {
         (1024 - 1024 * 256 / self.analog.clamp(256, 4096)).min(960)
     }
 
-    /// The same total light shared out again with exposures up to `max` lines: the longest the exposure can be first, then analogue gain, then software gain.
+    /// The scene's light shared out with exposures up to `max` lines: the longest the exposure can be first, then analogue gain, then software gain.
     fn shared_out(&self, max: u32) -> Ae {
-        let want = self.exp as u64 * self.analog as u64 * self.soft as u64;
+        let want = self.light;
         let exp = (want / 65536).clamp(1, max as u64);
         let rest = want / exp;
         let analog = (rest / 256).clamp(256, 16 * 256);
@@ -447,16 +470,19 @@ impl Ae {
         let luma = (r + g + b) / 3;
         // (up to double or half in one go: a change takes effect two frames later, which the wait below covers)
         let step = (100 * 256 / luma.max(1)).clamp(160, 512);
-        // the total light gain in lines x Q8 x Q8, moved by the step, then shared out again
-        let want = self.exp as u64 * self.analog as u64 * self.soft as u64 * step / 256;
-        let exp = (want / 65536).clamp(1, Self::PREVIEW_EXP_MAX as u64);
-        let rest = want / exp; // Q16 of analogue x software
-        let analog = (rest / 256).clamp(256, 16 * 256);
-        let soft = (rest / analog).clamp(256, 16 * 256);
-        let changed = exp as u32 != self.exp || self.analog != analog as u32;
-        self.exp = exp as u32;
-        self.analog = analog as u32;
-        self.soft = soft as u32;
+        // the light the scene asks for: what the viewfinder shows, moved by the step; when the viewfinder is at its own limit (it shows less than the scene asks for) the whole shortfall
+        // is judged from its picture at once, since no later frame can show more (the picture is tone-mapped, about light to the power 1/2, so the brightness ratio is squared)
+        let shown = self.exp as u64 * self.analog as u64 * self.soft as u64;
+        let step = if shown < self.light {
+            let s = (100 * 256 / luma.max(1)).clamp(160, 1024);
+            s * s / 256
+        } else {
+            step
+        };
+        self.light = (shown * step / 256).clamp(65536, Self::EXP_MAX as u64 * 4096 * 4096);
+        let view = self.shared_out(Self::PREVIEW_EXP_MAX);
+        let changed = view.exp != self.exp || view.analog != self.analog;
+        (self.exp, self.analog, self.soft) = (view.exp, view.analog, view.soft);
         if changed && !(228..=288).contains(&step) {
             self.wait = 2; // (a big change: let it show before judging again)
         }
@@ -675,7 +701,8 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
         win.invalidate();
     };
     loop {
-        if !win.is_shown() {
+        // (out of sight, or only a card in recents: the camera goes off until the app is in front again)
+        if !win.is_shown() || win.is_in_card() {
             if camera.take().is_some() {
                 shared.borrow_mut().picture = None; // (the window's picture stays; it is just not shown as current)
             }

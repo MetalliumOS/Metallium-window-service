@@ -71,6 +71,7 @@ pub trait View {
 pub struct AppWindow {
     dirty: Rc<Cell<bool>>,
     shown: Rc<Cell<bool>>,
+    in_card: Rc<Cell<bool>>,
     menu: Rc<RefCell<Option<((i32, i32), Menu)>>>,
     win: Rc<Cell<Option<Window>>>,
 }
@@ -88,6 +89,10 @@ impl AppWindow {
     pub fn is_shown(&self) -> bool {
         self.shown.get()
     }
+    /// Whether the window shows only as a card in recents (shown, but small and not in use: a live picture can stop meanwhile).
+    pub fn is_in_card(&self) -> bool {
+        self.in_card.get()
+    }
     /// Open `menu` as if a finger were held at `at` (window coordinates; a "more" button's middle, say). One menu at a time: another one open is closed.
     pub fn show_menu(&self, at: (i32, i32), menu: Menu) {
         *self.menu.borrow_mut() = Some((at, menu));
@@ -97,7 +102,7 @@ impl AppWindow {
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
@@ -207,6 +212,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.hold = None;
         }
         s.h.shown.set(shown);
+        s.h.in_card.set(shown && s.win.is_in_card(s.w));
         s.long_press();
         let asked = s.h.menu.borrow_mut().take();
         if let Some((at, m)) = asked {

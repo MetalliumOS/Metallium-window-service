@@ -428,6 +428,11 @@ impl Connection {
         self.sizes.get(w.0 as usize).map_or((0, 0), |s| metallium_window_proto::app_insets(s.2))
     }
 
+    /// Whether app window `w` shows only as a card in recents, as its last CONFIGURE said.
+    pub fn is_in_card(&self, w: Window) -> bool {
+        self.sizes.get(w.0 as usize).is_some_and(|s| s.2 & 4 != 0)
+    }
+
     pub fn is_focused(&self, w: Window) -> bool {
         self.sizes.get(w.0 as usize).is_some_and(|s| s.2 & 2 != 0)
     }

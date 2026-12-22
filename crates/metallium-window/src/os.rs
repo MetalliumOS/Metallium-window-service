@@ -212,6 +212,10 @@ impl Windows {
     pub fn is_shown(&self, w: Window) -> bool {
         self.with(|c, _| c.is_shown(w))
     }
+    /// Whether app window `w` shows only as a card in recents.
+    pub fn is_in_card(&self, w: Window) -> bool {
+        self.with(|c, _| c.is_in_card(w))
+    }
     /// `w` has a text field being typed in, or not any more (the shell shows the keyboard while one is).
     pub fn input(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.input(t, w, on))

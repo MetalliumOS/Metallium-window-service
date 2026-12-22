@@ -459,6 +459,18 @@ impl<P: Pages> WindowService<P> {
                 None => alloc::vec![(f.list.clone(), Some(id))],
             }
         };
+        // (where each list draws anything at all, a little wider for antialiased edges: a strip, or the part of one, that none of it reaches is transparent and is not drawn; apps on glass leave
+        // most of their picture empty, and a new window's whole picture drawn by the CPU was the first frame of every opening animation, some 100 ms)
+        let bounds: Vec<Option<Rect>> = lists
+            .iter()
+            .map(|(l, _)| {
+                l.damage_per_command(&self.wins[i].pics, &SoftMeasure)
+                    .into_iter()
+                    .filter(|r| r.w > 0 && r.h > 0)
+                    .map(|r| Rect::new(r.x.saturating_sub(2), r.y.saturating_sub(2), r.w.saturating_add(4), r.h.saturating_add(4)))
+                    .reduce(|a, b| a.union(&b))
+            })
+            .collect();
         // (where the content is: a strip it does not reach, whose content tiles are empty already, leaves the content's picture as it is)
         let reach: Vec<Rect> = match (content, &self.wins[i].frame) {
             (Some(_), Some(f)) => {
@@ -488,7 +500,7 @@ impl<P: Pages> WindowService<P> {
                 if k == 1 && !fresh && !reach.iter().any(|c| !c.intersect(&r).is_empty()) && tiles_empty(&self.wins[i].scene.ctiles, r, cols) {
                     continue;
                 }
-                let px = self.draw_part(i, list, r);
+                let px = self.draw_part(i, list, r, bounds[k]);
                 let tiles = if k == 0 { &mut self.wins[i].scene.tiles } else { &mut self.wins[i].scene.ctiles };
                 classify(&px, r, tiles, cols);
                 self.stats.redrawn_px += px.len() as u64;
@@ -520,17 +532,26 @@ impl<P: Pages> WindowService<P> {
 
     /// `list` (window `i`'s, or a part of it) drawn into `r` of its picture: premultiplied pixels, from drawing it over black and over white (the two together give
     /// each pixel's colour and how much of what is under it shows through).
-    fn draw_part(&self, i: usize, list: &metallium_draw::CommandList, r: Rect) -> Vec<u32> {
+    /// Part `r` of window `i`'s picture drawn from `list`, premultiplied; `bounds` is where the list draws anything (None: nowhere), outside which the part is transparent
+    /// and is not drawn.
+    fn draw_part(&self, i: usize, list: &metallium_draw::CommandList, r: Rect, bounds: Option<Rect>) -> Vec<u32> {
         let n = (r.w * r.h) as usize;
         let mut black = alloc::vec![0u32; n];
+        // (the part of `r` anything is drawn in, in the part's own coordinates)
+        let Some(b) = bounds.map(|b| b.intersect(&r)).filter(|b| !b.is_empty()) else { return black };
+        let b = Rect::new(b.x - r.x, b.y - r.y, b.w, b.h);
         let mut white = alloc::vec![0x00FF_FFFFu32; n];
         for buf in [&mut black, &mut white] {
             let mut canvas = Canvas::new(buf, r.w, r.h, r.w);
-            canvas.set_clip(Rect::new(0, 0, r.w, r.h));
+            canvas.set_clip(b);
             render_at(list, &self.wins[i].pics, &mut canvas, -r.x, -r.y);
         }
-        for (b, wh) in black.iter_mut().zip(white.iter()) {
-            *b = premultiplied(*b, *wh);
+        // (outside `b` black is 0 already, which is what transparent is premultiplied)
+        for y in b.y..b.bottom() {
+            let row = (y * r.w) as usize;
+            for x in (row + b.x as usize)..(row + b.right() as usize) {
+                black[x] = premultiplied(black[x], white[x]);
+            }
         }
         black
     }
