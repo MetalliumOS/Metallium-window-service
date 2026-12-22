@@ -1,10 +1,11 @@
 id = camera
 name = Camera
 version = 0.1.0
-heap_pages = 2048
+heap_pages = 3072
 class = interactive
 permission = display
 permission = media
 permission = camera
 ability = main ui bin/camera
 quota = 400
+threads = 3
