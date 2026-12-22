@@ -303,11 +303,13 @@ pub struct Theme {
     /// How much white goes over a control under the finger (of 255), and a card's corners.
     pub pressed: u8,
     pub card_radius: u8,
+    /// Choices of the home screen's that go with the look ([`Theme::NO_DOCK`]).
+    pub flags: u8,
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 28, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28 }
+        Theme { blur: 28, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0 }
     }
 }
 
@@ -319,7 +321,7 @@ impl Theme {
             self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40,
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24,
             rgb(self.control) | rgb(self.accent) << 24,
-            rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32,
+            rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | (self.flags as u64) << 40,
         ]
     }
     pub fn unpack(w: [u64; 4]) -> Theme {
@@ -336,7 +338,14 @@ impl Theme {
             card: rgb(w[3]),
             pressed: (w[3] >> 24) as u8,
             card_radius: (w[3] >> 32) as u8,
+            flags: (w[3] >> 40) as u8,
         }
+    }
+    /// `flags`: the home screen has no dock (its apps are kept, and come back with it).
+    pub const NO_DOCK: u8 = 1;
+    /// Whether the home screen shows its dock.
+    pub fn dock(&self) -> bool {
+        self.flags & Self::NO_DOCK == 0
     }
     /// The glass in this look, with corners of `radius` (0 square, as an app window's).
     pub fn glass(&self, radius: i32) -> GlassSpec {
@@ -661,7 +670,7 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99 };
+        let u = Theme { blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK };
         assert_eq!(Theme::unpack(u.pack()), u);
         assert_eq!(t.glass(0).tint_alpha, 70);
     }

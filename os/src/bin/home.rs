@@ -884,6 +884,16 @@ struct Ui {
 
 impl Ui {
     /// The dock's window: the whole width, from the top of its icons to the bottom of the screen (a swipe up on it pulls the drawer).
+    /// The dock's window where it is, `down` pixels lower (the overview's opening sinks it); nowhere when the look says the home screen has no dock.
+    fn place_dock(&self, down: i32) {
+        let d = self.dock_rect();
+        if th().dock() {
+            let _ = self.win.set_rect(self.dock, d.0, d.1 + down, d.2 as u32, d.3 as u32);
+        } else {
+            let _ = self.win.set_rect(self.dock, 0, 0, 0, 0);
+        }
+    }
+
     fn dock_rect(&self) -> (i32, i32, i32, i32) {
         let (w, h) = self.size;
         let y = dock_grid(w, h).y;
@@ -904,8 +914,7 @@ impl Ui {
     fn layout(&mut self) {
         let (w, h) = self.size;
         self.bar_h = top_bar_h(h);
-        let d = self.dock_rect();
-        let _ = self.win.set_rect(self.dock, d.0, d.1, d.2 as u32, d.3 as u32);
+        self.place_dock(0);
         let _ = self.win.clear_glass(self.dock, 0);
         for k in 0..self.cards.len() {
             let (p, win, _) = self.cards[k];
@@ -1671,7 +1680,7 @@ impl Ui {
         let over = |q: usize, t: usize| if q == d.page && t == d.from { Hover::None } else { Hover::Slot(q, t) };
         let hover = if fy < rr.bottom() + 40 {
             Hover::Remove
-        } else if let Some(t) = self.slot_hit(DOCK, fx, fy) {
+        } else if let Some(t) = self.slot_hit(DOCK, fx, fy).filter(|_| th().dock()) {
             over(DOCK, t)
         } else if self.scroll % w != 0 {
             Hover::None
@@ -2689,7 +2698,7 @@ impl Ui {
         if early >= 1000 {
             let _ = self.win.set_rect(self.dock, 0, 0, 0, 0);
         } else {
-            let _ = self.win.set_rect(self.dock, d.0, d.1 + (h - d.1) * early / 1000, d.2 as u32, d.3 as u32);
+            self.place_dock((h - d.1) * early / 1000);
         }
         let _ = self.win.set_rect(self.menu, 0, h + (add.y - h) * late / 1000, w as u32, add.h as u32);
         // the names under the icons fade out in the first half of the way to the overview (and in again in the last half of the way back), in 16 steps: each is the pages drawn
@@ -2938,8 +2947,7 @@ impl Ui {
         }
         self.placed = false;
         self.place_pages();
-        let d = self.dock_rect();
-        let _ = self.win.set_rect(self.dock, d.0, d.1, d.2 as u32, d.3 as u32);
+        self.place_dock(0);
         for p in 0..MAX_PAGES {
             let _ = self.win.clear_glass(self.pages[p], 0);
             let _ = self.win.set_scale(self.pages[p], None);

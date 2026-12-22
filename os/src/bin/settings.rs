@@ -125,6 +125,8 @@ enum Target {
     /// The glass tint's colour slider, and its button back to the system's own tint.
     Tint,
     TintDefault,
+    /// Look & feel: the home screen's dock on or off.
+    Dock,
     AddUser,
     /// A network of the Wi-Fi page's list (its index on the status page).
     Network(u8),
@@ -376,6 +378,18 @@ impl SettingsView {
             if s.set_brightness(p, done).is_err() {
                 self.said = String::from("The brightness could not be changed");
             }
+        }
+    }
+
+    /// The home screen's dock on or off (a flag of the look: the home screen follows when the look changes, and SystemUI keeps it for the next boot).
+    fn toggle_dock(&mut self) {
+        let Some(s) = self.sys else { return };
+        let now = s.theme().unwrap_or_default();
+        let t = Theme { flags: now.flags ^ Theme::NO_DOCK, ..now };
+        if s.set_theme(&t).is_err() {
+            self.said = String::from("The dock could not be changed");
+        } else {
+            println!("[settings] dock {}", if t.dock() { "on" } else { "off" });
         }
     }
 
@@ -705,6 +719,12 @@ impl View for SettingsView {
                     f.button(at(r), Tone::Control, "Default glass", pressed == Some(Target::TintDefault));
                     hits.push((r, Target::TintDefault));
                     y += r.h + m;
+                    // the home screen
+                    y += f.section(x + pad, top + y, "HOME SCREEN") + m / 2;
+                    let r = Rect::new(x, y, w, row_h);
+                    f.switch_row(at(r), "Dock", "The row of apps at the bottom of the home screen", th.dock(), true, pressed == Some(Target::Dock));
+                    hits.push((r, Target::Dock));
+                    y += r.h + m;
                 }
                 Page::Sound => {
                     y += f.section(x + pad, top + y, "VOLUME") + m / 2;
@@ -880,7 +900,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::Connect | Target::TintDefault));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::Connect | Target::TintDefault | Target::Dock));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -918,6 +938,7 @@ impl View for SettingsView {
                     }
                     Some(Target::AddUser) => self.add_user(),
                     Some(Target::TintDefault) => self.set_tint(u32::MAX, true),
+                    Some(Target::Dock) => self.toggle_dock(),
                     Some(Target::App(i)) => {
                         self.app = i as usize;
                         self.open(Page::App);
