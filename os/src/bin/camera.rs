@@ -11,7 +11,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use metallium_camera::{band_plane_len, denoise, develop, develop_band_turned, develop_quads, Bayer, Ccm, Gains, Params, Shading, Tone as IspTone};
+use metallium_camera::{band_plane_len, denoise, sharpen, smooth_chroma, develop, develop_band_turned, develop_quads, Bayer, Ccm, Gains, Params, Shading, Tone as IspTone};
 use metallium_draw::{FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::async_rt;
@@ -185,7 +185,12 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params, noise
     let (width, height) = (src_h, src_w);
     let _ = fs::create_dir(photos::DIR);
     let path = photos::next_path();
-    let mut file = fs::File::create(&path).map_err(|_| "Could not create the file")?;
+    let mut file = fs::File::create(&path).map_err(|e| {
+        let n = fs::read_dir("/data/Pictures").map(|v| v.len()).ok();
+        let first = photos::list().first().map(|f| fs::File::open(&photos::path(f)).is_ok());
+        println!("[camera] save: creating {path} failed: {e:?}; space {:?}; {n:?} entries in /data/Pictures; can open the first photo: {first:?}", fs::space());
+        "Could not create the file"
+    })?;
     let row = width * 3;
     let pad = (4 - row % 4) % 4;
     let size = 54 + (row + pad) * height;
@@ -219,6 +224,8 @@ fn save_photo(packed: &[u8], width: usize, height: usize, params: &Params, noise
 fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise: u32) -> Result<String, &'static str> {
     const BAND: usize = 32;
     const WORKERS: usize = 3;
+    // rows of border round a band for the stages that look at neighbours: the denoise 1, the colour smoothing 6, the sharpening 1
+    const BORD: usize = 8;
     let (tw, th) = (height, width); // the turned picture's size
     // the camera's memory is not cached: reading it column by column is slow, so the frame is copied once into the heap (one sequential pass)
     let tcp = metallium_programs::ticks();
@@ -232,7 +239,12 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
     println!("[camera] save: the frame copied in {} ticks (in the heap: {})", metallium_programs::ticks() - tcp, core::ptr::eq(packed.as_ptr(), copy.as_ptr()));
     let _ = fs::create_dir(photos::DIR);
     let path = photos::next_path();
-    let mut file = fs::File::create(&path).map_err(|_| "Could not create the file")?;
+    let mut file = fs::File::create(&path).map_err(|e| {
+        let n = fs::read_dir("/data/Pictures").map(|v| v.len()).ok();
+        let first = photos::list().first().map(|f| fs::File::open(&photos::path(f)).is_ok());
+        println!("[camera] save: creating {path} failed: {e:?}; space {:?}; {n:?} entries in /data/Pictures; can open the first photo: {first:?}", fs::space());
+        "Could not create the file"
+    })?;
     println!("[camera] save: {path} created");
     let row = tw * 3;
     let pad = (4 - row % 4) % 4;
@@ -254,6 +266,10 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
     let (thw, thh) = (tw / THUMB_STEP, th / THUMB_STEP);
     let mut thumb: Vec<u32> = alloc::vec![0u32; thw * thh];
     let (mut t_dev, mut t_wr) = (0u64, 0u64);
+    // (a 1:1 crop of the middle of the picture for the debug log)
+    const CROP: usize = 192;
+    let (crop_x, crop_y) = ((tw - CROP) / 2, (th - CROP) / 2);
+    let mut crop: Vec<u32> = alloc::vec![0u32; CROP * CROP];
     // (the file system answers each write with a fixed cost, so rows go out in big pieces)
     const CHUNK: usize = 256 * 1024;
     let mut chunk: Vec<u8> = Vec::with_capacity(CHUNK + row + pad);
@@ -262,15 +278,17 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
         plane: Vec<u16>,
         rows_t: Vec<[i32; 4]>,
         ext: Vec<u32>,
+        planes: Vec<i16>,
         scratch: Vec<u32>,
         bytes: Vec<u8>,
         ok: bool,
     }
     let mut works: Vec<Work> = (0..WORKERS)
         .map(|_| Work {
-            plane: alloc::vec![0u16; band_plane_len(BAND + 2, height)],
+            plane: alloc::vec![0u16; band_plane_len(BAND + 2 * BORD, height)],
             rows_t: alloc::vec![[0i32; 4]; height],
-            ext: alloc::vec![0u32; (BAND + 2) * tw],
+            ext: alloc::vec![0u32; (BAND + 2 * BORD) * tw],
+            planes: alloc::vec![0i16; 3 * (BAND + 2 * BORD) * tw],
             scratch: alloc::vec![0u32; 3 * tw],
             bytes: alloc::vec![0u8; BAND * (row + pad)],
             ok: true,
@@ -291,13 +309,16 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
         thread::scope(|sc| {
             for (w, &(start, bend)) in works.iter_mut().zip(bands.iter()) {
                 sc.spawn(move || {
-                    let (x0, x1) = (start.saturating_sub(1), (bend + 1).min(th));
+                    let (x0, x1) = (start.saturating_sub(BORD), (bend + BORD).min(th));
                     let n = x1 - x0;
                     w.ok = develop_band_turned(packed, width, height, params, x0, x1, &mut w.plane, &mut w.rows_t, &mut w.ext);
                     if !w.ok {
                         return;
                     }
-                    denoise(&mut w.ext[..n * tw], &mut w.scratch, tw, n, noise);
+                    // (a gentler denoise than the viewfinder's, then the unsharp mask: what the denoise smears of the edges comes back; the mask ignores detail below the noise)
+                    denoise(&mut w.ext[..n * tw], &mut w.scratch, tw, n, noise * 3 / 4);
+                    smooth_chroma(&mut w.ext[..n * tw], &mut w.planes, tw, n, 6, 2, noise as i32 + 20);
+                    sharpen(&mut w.ext[..n * tw], &mut w.scratch, tw, n, 400, (noise / 4).max(3));
                     let mut at = 0;
                     for r in (start..bend).rev() {
                         for (x, p) in w.ext[(r - x0) * tw..(r - x0 + 1) * tw].iter().enumerate() {
@@ -318,8 +339,11 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
             if !w.ok {
                 return Err("Could not develop the picture");
             }
-            let x0 = start.saturating_sub(1);
+            let x0 = start.saturating_sub(BORD);
             for r in (start..bend).rev() {
+                if r >= crop_y && r < crop_y + CROP {
+                    crop[(r - crop_y) * CROP..(r - crop_y + 1) * CROP].copy_from_slice(&w.ext[(r - x0) * tw + crop_x..(r - x0) * tw + crop_x + CROP]);
+                }
                 if r % THUMB_STEP == 0 && r / THUMB_STEP < thh {
                     for tx in 0..thw {
                         thumb[r / THUMB_STEP * thw + tx] = w.ext[(r - x0) * tw + tx * THUMB_STEP];
@@ -338,15 +362,28 @@ fn save_still(packed: &[u8], width: usize, height: usize, params: &Params, noise
     if !chunk.is_empty() {
         file.write_all(&chunk).map_err(|_| "Could not write the file")?;
     }
+    // (a debug build, `METALLIUM_CAMERA_CROP=1`, writes the middle of the picture 1:1 into the log; the log drops lines when many come at once, so each waits a little, as the screenshots' do)
+    for (y, line) in crop.chunks(CROP).enumerate().filter(|_| option_env!("METALLIUM_CAMERA_CROP").is_some()) {
+        for x0 in (0..CROP).step_by(30) {
+            let mut text = String::with_capacity(48 * 6 + 24);
+            text.push_str(&format!("[crop] {y} {x0} "));
+            for p in &line[x0..(x0 + 30).min(CROP)] {
+                text.push_str(&format!("{:06x}", p & 0xFF_FFFF));
+            }
+            println!("{text}");
+            let t = metallium_programs::time::Instant::now();
+            while t.elapsed().as_micros() < 5000 {}
+        }
+    }
     let tc = metallium_programs::ticks();
     let _ = photos::write_bmp(&photos::thumb_path(&path), thw, thh, &thumb);
-    let _ = fs::sync();
     println!("[camera] save: developing {t_dev} ticks, writing rows {t_wr}, thumbnail and sync {}", metallium_programs::ticks() - tc);
     Ok(path)
 }
 
 /// Automatic exposure and white balance, one step a frame. What the picture is to be is the average brightness moved toward a mid value (at most 12 % a frame); the change is spent first on
 /// the sensor's exposure time (up to 4000 lines, a frame of some 40 ms: the camera service lengthens the sensor's frame for it), then its analogue gain (to 16x), then a software gain, and taken back in the opposite order. White balance: red and blue move toward the green average.
+#[derive(Clone, Copy)]
 struct Ae {
     /// Exposure lines, analogue gain (Q8, 256 = 1x) and software gain (Q8) as of now; red and blue against green (Q8).
     exp: u32,
@@ -354,11 +391,16 @@ struct Ae {
     soft: u32,
     red: u32,
     blue: u32,
+    /// Frames still to let go by after a change of exposure (the sensor takes a frame or two to apply it, and a picture taken meanwhile would be judged against the old exposure).
+    wait: u32,
 }
 
 impl Ae {
+    /// The longest exposure of a photo, in lines.
     const EXP_MAX: u32 = 4000;
-    const START: Ae = Ae { exp: 400, analog: 256, soft: 256, red: 491, blue: 440 }; // (the gains of 4500 K light)
+    /// The longest exposure the viewfinder's frames use: a frame lasts as long as its exposure, so a short one keeps the preview quick (the light that is missing comes from gain, a noisier preview; the photo takes the long exposure and less gain).
+    const PREVIEW_EXP_MAX: u32 = 1700;
+    const START: Ae = Ae { exp: 400, analog: 256, soft: 256, red: 491, blue: 440, wait: 0 }; // (the gains of 4500 K light)
 
     /// About how much noise the picture has, as a brightness step (0 to 255): more the more gain the scene needed.
     fn noise(&self) -> u32 {
@@ -375,8 +417,22 @@ impl Ae {
         (1024 - 1024 * 256 / self.analog.clamp(256, 4096)).min(960)
     }
 
+    /// The same total light shared out again with exposures up to `max` lines: the longest the exposure can be first, then analogue gain, then software gain.
+    fn shared_out(&self, max: u32) -> Ae {
+        let want = self.exp as u64 * self.analog as u64 * self.soft as u64;
+        let exp = (want / 65536).clamp(1, max as u64);
+        let rest = want / exp;
+        let analog = (rest / 256).clamp(256, 16 * 256);
+        let soft = (rest / analog).clamp(256, 16 * 256);
+        Ae { exp: exp as u32, analog: analog as u32, soft: soft as u32, ..*self }
+    }
+
     /// One step from the viewfinder's picture; true if the sensor's exposure or analogue gain changed.
     fn follow(&mut self, pixels: &[u32]) -> bool {
+        if self.wait > 0 {
+            self.wait -= 1;
+            return false;
+        }
         let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
         for &p in pixels.iter().step_by(5) {
             r += (p >> 16 & 0xFF) as u64;
@@ -389,10 +445,11 @@ impl Ae {
         }
         let (r, g, b) = ((r / n).max(1), (g / n).max(1), (b / n).max(1));
         let luma = (r + g + b) / 3;
-        let step = (100 * 256 / luma.max(1)).clamp(228, 288);
+        // (up to double or half in one go: a change takes effect two frames later, which the wait below covers)
+        let step = (100 * 256 / luma.max(1)).clamp(160, 512);
         // the total light gain in lines x Q8 x Q8, moved by the step, then shared out again
         let want = self.exp as u64 * self.analog as u64 * self.soft as u64 * step / 256;
-        let exp = (want / 65536).clamp(1, Self::EXP_MAX as u64);
+        let exp = (want / 65536).clamp(1, Self::PREVIEW_EXP_MAX as u64);
         let rest = want / exp; // Q16 of analogue x software
         let analog = (rest / 256).clamp(256, 16 * 256);
         let soft = (rest / analog).clamp(256, 16 * 256);
@@ -400,6 +457,9 @@ impl Ae {
         self.exp = exp as u32;
         self.analog = analog as u32;
         self.soft = soft as u32;
+        if changed && !(228..=288).contains(&step) {
+            self.wait = 2; // (a big change: let it show before judging again)
+        }
         // white balance, at most 6 % a frame, within 0.5x and 4x of green
         let toward = |c: u32, mean: u64| ((c as u64 * (g * 256 / mean).clamp(241, 271) / 256) as u32).clamp(128, 1024);
         self.red = toward(self.red, r);
@@ -461,18 +521,21 @@ struct Af {
     scores: Vec<(u32, u64)>,
     fine: bool,
     locked: Option<u64>,
+    center: (u32, u64),
+    /// Frames to wait before a sweep may start (the exposure has to settle first: a sweep over a black picture finds nothing).
+    retry: u32,
     watch: u32,
     cur: u64,
 }
 
 impl Af {
     fn idle() -> Af {
-        Af { list: Vec::new(), i: 0, skip: 0, acc: 0, n: 0, scores: Vec::new(), fine: false, locked: None, watch: 0, cur: 0 }
+        Af { list: Vec::new(), i: 0, skip: 0, acc: 0, n: 0, scores: Vec::new(), fine: false, locked: None, center: (0, 0), retry: 0, watch: 0, cur: 0 }
     }
     fn begin(&mut self, c: &metallium_programs::media::Camera) {
-        self.list = alloc::vec![0, 256, 512, 768, 1024, 1280, 1536, 2047];
+        self.list = alloc::vec![0, 400, 800, 1200, 1600, 2047];
         self.i = 0;
-        self.skip = 3;
+        self.skip = 2;
         self.acc = 0;
         self.n = 0;
         self.scores.clear();
@@ -489,6 +552,15 @@ impl Af {
     }
     fn frame(&mut self, c: &metallium_programs::media::Camera, score: u64) {
         if self.i >= self.list.len() {
+            if self.locked.is_none() && self.retry > 0 {
+                self.retry -= 1;
+                if self.retry == 0 && score > 0 {
+                    self.begin(c);
+                } else if self.retry == 0 {
+                    self.retry = 15; // (still dark: look again soon)
+                }
+                return;
+            }
             if let Some(r) = self.locked {
                 self.watch += 1;
                 self.cur += score;
@@ -510,7 +582,7 @@ impl Af {
         }
         self.acc += score;
         self.n += 1;
-        if self.n < 2 {
+        if self.n < 1 {
             return;
         }
         let pos = self.list[self.i];
@@ -522,23 +594,65 @@ impl Af {
         self.i += 1;
         if self.i < self.list.len() {
             c.set_focus(self.list[self.i]);
-            self.skip = 2;
+            self.skip = 1;
             return;
         }
         let best = *self.scores.iter().max_by_key(|e| e.1).unwrap();
+        if !self.fine && best.1 == 0 {
+            println!("[camera] focus: the picture is too dark to focus on, trying again later");
+            self.list.clear();
+            self.i = 0;
+            self.retry = 30;
+            return;
+        }
         if !self.fine {
             self.fine = true;
-            self.list = [best.0.saturating_sub(128), best.0.saturating_sub(64), (best.0 + 64).min(2047), (best.0 + 128).min(2047)].into_iter().filter(|p| *p != best.0).collect();
-            self.list.dedup();
+            self.center = best;
+            self.list = [best.0.saturating_sub(100), (best.0 + 100).min(2047)].into_iter().filter(|p| *p != best.0).collect();
             self.i = 0;
             c.set_focus(self.list[0]);
-            self.skip = 2;
-        } else {
-            c.set_focus(best.0);
+            self.skip = 1;
+            return;
+        }
+        // the sharpest sample and its two neighbours 100 apart: the top of the parabola through them
+        let mid = self.center;
+        let mut at = best.0 as i64;
+        let (l, r) = (self.scores.iter().find(|e| e.0 == mid.0.saturating_sub(100) && e.0 != mid.0), self.scores.iter().find(|e| e.0 == (mid.0 + 100).min(2047) && e.0 != mid.0));
+        if let (Some(l), Some(r)) = (l, r) {
+            let (sl, sm, sr) = (l.1 as i64, mid.1 as i64, r.1 as i64);
+            let den = sl - 2 * sm + sr;
+            if den < 0 {
+                at = mid.0 as i64 + (100 * (sl - sr) / (2 * den)).clamp(-100, 100);
+            }
+        }
+        {
+            c.set_focus(at as u32);
             self.locked = Some(best.1);
-            println!("[camera] focus: locked at {} (sharpness {})", best.0, best.1);
+            println!("[camera] focus: locked at {at} (best sample {} sharpness {})", best.0, best.1);
         }
     }
+}
+
+/// How fast one core runs: a chain of dependent additions (one cycle each), so iterations a microsecond is about the clock in MHz.
+fn core_mhz() -> u64 {
+    // 16 dependent additions per round, each one cycle: cycles = 16 * rounds
+    const ROUNDS: u64 = 4_000_000;
+    let t = metallium_programs::time::Instant::now();
+    let mut x = 1u64;
+    for _ in 0..ROUNDS {
+        // SAFETY: only register arithmetic.
+        unsafe {
+            core::arch::asm!(
+                "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1",
+                "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1",
+                "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1",
+                "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1",
+                x = inout(reg) x, options(nomem, nostack)
+            );
+        }
+    }
+    core::hint::black_box(x);
+    ROUNDS * 16 / (t.elapsed().as_micros() as u64).max(1)
 }
 
 async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
@@ -625,7 +739,13 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                     if !ok {
                         println!("[camera] the camera service refused the exposure");
                     }
-                    af.begin(&c);
+                    {
+                        let main_mhz = core_mhz();
+                        let worker_mhz = metallium_programs::thread::scope(|sc| sc.spawn(core_mhz).join());
+                        println!("[camera] cpu: about {main_mhz} MHz on this task's core, {worker_mhz} MHz on a worker thread");
+                    }
+                    af = Af::idle();
+                    af.retry = 45; // (the sweep starts about 3 seconds in, once the exposure has settled)
                     camera = Some(c);
                 }
                 Err(e) => {
@@ -673,7 +793,10 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                 let t_d = us();
                 prof = [prof[0] + (t_b - t_a), prof[1] + (t_c - t_b), prof[2] + (t_d - t_c), prof[3] + 1, prof[4], prof[5]];
                 if made.is_some() && seq % 15 == 0 {
+                    // (a profiling build, `METALLIUM_CAMERA_PROFILE=1`, says where a frame's time goes)
+                    if option_env!("METALLIUM_CAMERA_PROFILE").is_some() {
                     println!("[camera] frame cost (average over {} frames, microseconds): copy {}, develop {}, denoise and smooth {}, waiting for the frame {}, rotate and upload {}", prof[3], prof[0] / prof[3].max(1), prof[1] / prof[3].max(1), prof[2] / prof[3].max(1), prof[4] / prof[3].max(1), prof[5] / prof[3].max(1));
+                    }
                     prof = [0; 6];
                     let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
                     for &p in pixels.iter().step_by(7) {
@@ -712,10 +835,15 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                     win.invalidate();
                     async_rt::sleep(3).await;
                     let t0 = metallium_programs::ticks();
-                    let result = match c.still(ae.exp, ae.gain_code()) {
+                    // (the photo's exposure and gains: the same light as the preview's, with the long exposure the preview gave up for speed)
+                    let shot = ae.shared_out(Ae::EXP_MAX);
+                    let preview_gains = params.gains;
+                    params.gains = shot.gains();
+                    println!("[camera] still: exposure {} lines analogue {}/256 software {}/256 (preview {} lines analogue {} software {})", shot.exp, shot.analog, shot.soft, ae.exp, ae.analog, ae.soft);
+                    let result = match c.still(shot.exp, shot.gain_code()) {
                         Some(still) => {
                             println!("[camera] still captured after {} ticks", metallium_programs::ticks() - t0);
-                            let r = save_still(still.data(), still.width, still.height, &params, ae.noise());
+                            let r = save_still(still.data(), still.width, still.height, &params, shot.noise());
                             println!("[camera] still saved after {} ticks in all", metallium_programs::ticks() - t0);
                             r
                         }
@@ -724,11 +852,18 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                             save_photo(frame.data(), c.width(), c.height(), &params, ae.noise())
                         }
                     };
+                    params.gains = preview_gains;
                     shared.borrow_mut().saved = match result {
                         Ok(path) => format!("Saved {path}"),
                         Err(why) => String::from(why),
                     };
                     win.invalidate();
+                    saved_at = metallium_programs::ticks();
+                    // (the banner is up; now the disk is flushed, which takes seconds for 12 MB)
+                    async_rt::sleep(3).await;
+                    let t_s = metallium_programs::ticks();
+                    let _ = fs::sync();
+                    println!("[camera] save: sync {} ticks", metallium_programs::ticks() - t_s);
                     saved_at = metallium_programs::ticks();
                 }
                 drop(frame);
@@ -756,7 +891,7 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
             say(if e == CameraError::Hardware { "The camera stopped" } else { "Lost the camera" });
             async_rt::sleep(50).await;
         }
-        async_rt::sleep(3).await;
+        async_rt::sleep(1).await;
     }
 }
 
