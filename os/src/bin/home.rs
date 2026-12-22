@@ -284,9 +284,15 @@ fn default_slots() -> Slots {
 }
 
 /// The dock's grid on the screen: a page's grid at the bottom (the same icons and spacing; only its first row is used, the others would be under the screen's edge).
+/// The height of SystemUI's navigation bar at the screen's bottom (`systemui.rs`, `layout_gestures`: the same reckoning): the dock and the panels end above it.
+fn nav_h(h: i32) -> i32 {
+    (h / 18).max(48)
+}
+
 fn dock_grid(w: i32, h: i32) -> Rect {
-    let pitch = row_pitch(w);
-    Rect::new(w / 20, h - pitch + pitch / 10, w * 9 / 10, pitch * ROWS)
+    // (the grid's next row, on the screen: the dock lines up with the pages' icons, a row's pitch under their last row)
+    let pitch = row_pitch(w, h);
+    Rect::new(w / 20, top_bar_h(h) + grid_rect(w, h).bottom(), w * 9 / 10, pitch * ROWS)
 }
 
 /// The size of an icon in a grid inside `r`, and the cell's width and height.
@@ -380,12 +386,19 @@ fn glass_card(_radius_div: i32, r: Rect) -> GlassSpec {
 /// The icon grid of a page (in the page's coordinates): the same place on every page that has one, under the clock's first place. Its rows are close together; cards snap to them.
 fn grid_rect(w: i32, sh: i32) -> Rect {
     let cw = w * 9 / 10;
-    Rect::new(w / 20, sh / 40 + sh / 7 + sh / 50, cw, row_pitch(w) * ROWS)
+    Rect::new(w / 20, sh / 40 + sh / 7 + sh / 50, cw, row_pitch(w, sh) * ROWS)
 }
 
 /// The height of one row of the icon grid.
-fn row_pitch(w: i32) -> i32 {
-    w * 9 / 10 / COLS * 13 / 10
+/// as wide as a cell and a third as tall, or less on a short screen: the grid's rows and the dock's under them all fit above the navigation bar.
+fn row_pitch(w: i32, h: i32) -> i32 {
+    let room = h - nav_h(h) - top_bar_h(h) - (h / 40 + h / 7 + h / 50);
+    (w * 9 / 10 / COLS * 13 / 10).min(room / (ROWS + 1)).max(1)
+}
+
+/// The height of the status bar over the home screen (`Ui::layout`'s `bar_h`).
+fn top_bar_h(h: i32) -> i32 {
+    (h / 28).max(40)
 }
 
 /// Where card `id` is at first (page coordinates): the clock on the first page, then the three of the second page one under the other.
@@ -467,7 +480,7 @@ fn panel_card(w: i32, h: i32, bar_h: i32) -> Rect {
     // (as wide as a card in recents)
     let g = (w - recents_card_width(w)) / 2;
     let top = bar_h + g;
-    Rect::new(g, top, w - 2 * g, h - top - g)
+    Rect::new(g, top, w - 2 * g, h - nav_h(h) - top - g)
 }
 
 /// The drawer's card on the screen when it is all the way up: as a panel, but ending a gap above the dock, which stays in sight under it.
@@ -520,7 +533,7 @@ fn drawer_list(cw: i32, ch: i32, left: u32) -> CommandList {
 fn menu_rect(w: i32, h: i32, bar_h: i32, fx: i32, fy: i32, items: usize) -> Rect {
     let (mw, mh) = (w * 56 / 100, items as i32 * MENU_ITEM_H + 24);
     let x = (fx - mw / 2).clamp(20, (w - mw - 20).max(20));
-    let y = if fy - mh - 40 >= bar_h + 10 { fy - mh - 40 } else { (fy + 40).min(h - mh - 20) };
+    let y = if fy - mh - 40 >= bar_h + 10 { fy - mh - 40 } else { (fy + 40).min(h - nav_h(h) - mh - 20) };
     Rect::new(x, y, mw, mh)
 }
 
@@ -559,7 +572,7 @@ fn folder_rect(w: i32, h: i32, bar_h: i32, n: usize, name: &str, at: Rect) -> Re
     let ph = FOLDER_TOP + rows * (cell * 7 / 6) + 60;
     let (cx, cy) = (at.x + at.w / 2, at.y + at.h / 2);
     let x = (cx - pw / 2).clamp(w / 20, (w - w / 20 - pw).max(w / 20));
-    let y = (cy - ph / 2).clamp(bar_h + 10, (h - 20 - ph).max(bar_h + 10));
+    let y = (cy - ph / 2).clamp(bar_h + 10, (h - nav_h(h) - 20 - ph).max(bar_h + 10));
     Rect::new(x, y, pw, ph)
 }
 
@@ -892,7 +905,7 @@ impl Ui {
 
     fn layout(&mut self) {
         let (w, h) = self.size;
-        self.bar_h = (h / 28).max(40);
+        self.bar_h = top_bar_h(h);
         let d = self.dock_rect();
         let _ = self.win.set_rect(self.dock, d.0, d.1, d.2 as u32, d.3 as u32);
         let _ = self.win.clear_glass(self.dock, 0);
@@ -1228,7 +1241,7 @@ impl Ui {
         }
         let d = self.dock_rect();
         let max_y = (d.1 - self.bar_h - gap - ch).max(0);
-        let pitch = row_pitch(w).max(1);
+        let pitch = row_pitch(w, h).max(1);
         let first = -((g.y).div_euclid(pitch));
         (first..first + max_y / pitch + 3)
             .map(|k| g.y + k * pitch)
