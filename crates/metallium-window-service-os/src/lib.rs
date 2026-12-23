@@ -400,6 +400,8 @@ pub struct Os {
     shadow: Vec<u32>,
     /// The CPU's pictures, once it draws the scenes (`None`: the GPU does).
     soft: Option<SoftScene>,
+    /// Times in a row the display driver refused a scene and the GPU's pictures were all given back for another try (before the CPU takes over).
+    gpu_resets: u8,
     w: i32,
     presenter: Presenter<GpuLink>,
     idle_since: u64,
@@ -571,7 +573,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
+        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -702,10 +704,32 @@ impl Os {
     }
 
     /// The CPU draws the scenes from now on (the GPU keeps no pictures, or refused a scene): the windows' pictures are made again for it.
-    fn to_cpu(&mut self) {
+    /// `false` when there is no memory for the CPU's picture of the screen (the GPU goes on trying then: a panic here would restart the whole screen task and log the user out).
+    fn to_cpu(&mut self) -> bool {
         let (w, h) = self.service.screen();
-        self.shadow = alloc::vec![0u32; (w * h) as usize];
+        let n = (w * h) as usize;
+        let mut shadow: Vec<u32> = Vec::new();
+        if shadow.try_reserve_exact(n).is_err() {
+            metallium_driver_rt::println!("[window-service] no memory for the CPU's picture of the screen: staying on the GPU");
+            self.gpu_resets = 0;
+            self.service.scene_lost();
+            return false;
+        }
+        shadow.resize(n, 0);
+        self.shadow = shadow;
         self.soft = Some(SoftScene::default());
+        self.service.scene_lost();
+        true
+    }
+
+    /// Every picture the display driver holds for the scenes given back, and the service made to start from nothing (its ids and tiles).
+    fn reset_gpu_pictures(&mut self) {
+        let (w, h) = self.service.screen();
+        let mut dummy = [0u32; 0];
+        let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut dummy, buffer: 0, screen: (w, h), sent_px: 0, upload_ns: 0 };
+        for id in 0..metallium_window_service::SCENE_PICS {
+            g.free(id as u8);
+        }
         self.service.scene_lost();
     }
 
@@ -1312,11 +1336,19 @@ impl Os {
             if !ok {
                 if self.soft.is_some() {
                     metallium_driver_rt::println!("[window-service] the CPU could not draw a scene");
-                } else {
-                    metallium_driver_rt::println!("[window-service] the display driver refused a scene: the CPU draws them from now on");
-                    self.to_cpu();
+                } else if self.gpu_resets < 3 {
+                    // (most often no room among the pictures after many apps came and went: the pool is in pieces; every picture goes back and is made again, from the front)
+                    self.gpu_resets += 1;
+                    metallium_driver_rt::println!("[window-service] the display driver refused a scene: all pictures given back, try {}", self.gpu_resets);
+                    self.reset_gpu_pictures();
+                    continue;
+                } else if self.to_cpu() {
+                    metallium_driver_rt::println!("[window-service] the display driver keeps refusing scenes: the CPU draws them from now on");
                     continue;
                 }
+            }
+            if ok {
+                self.gpu_resets = 0;
             }
             let changed = alloc::vec![SwRect::new(0, 0, w, h)];
             let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
