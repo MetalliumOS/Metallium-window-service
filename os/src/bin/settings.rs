@@ -134,6 +134,8 @@ enum Target {
     Network(u8),
     Scan,
     Disconnect,
+    /// The Wi-Fi switch (the radio's use on or off).
+    WifiSwitch,
     Field,
     Connect,
     /// A program of the Apps page (its index in the list), and a permission of its page (the index in `ctl::PERMISSIONS`).
@@ -615,8 +617,18 @@ impl View for SettingsView {
                     }
                     Some(st) => {
                         let on = !matches!(st.state, WState::Off | WState::Broken);
-                        f.switch_row(at(Rect::new(x, y, w, row_h)), "Use Wi-Fi", &wifi_line(&st), on, false, false);
+                        // (not while the radio starts or when it is broken: there is nothing to turn)
+                        let usable = !matches!(st.state, WState::Starting | WState::Broken);
+                        let r = Rect::new(x, y, w, row_h);
+                        f.switch_row(at(r), "Use Wi-Fi", &wifi_line(&st), on, usable, pressed == Some(Target::WifiSwitch));
+                        if usable {
+                            hits.push((r, Target::WifiSwitch));
+                        }
                         y += row_h;
+                        if st.state == WState::Off {
+                            f.text(x + pad, top + y + 12, FaceId::Body, Ink::Dim, "Turn Wi-Fi on to look for networks");
+                            y += 12 + line_h(FaceId::Body);
+                        } else {
                         if st.state == WState::Connected {
                             let line = match &addr {
                                 Some(a) => format!("IP address {a}"),
@@ -666,6 +678,7 @@ impl View for SettingsView {
                             let none = if st.state == WState::Scanning || st.state == WState::Starting { "Looking" } else { "No networks heard" };
                             f.text(x + pad, top + y, FaceId::Body, Ink::Dim, none);
                             y += line_h(FaceId::Body);
+                        }
                         }
                     }
                 },
@@ -924,7 +937,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::Connect | Target::TintDefault | Target::Dock));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::TintDefault | Target::Dock));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -944,6 +957,10 @@ impl View for SettingsView {
                     Some(Target::Open(p)) => self.open(p),
                     Some(Target::Scan) => self.wifi_send(wp::Command::new(0, wp::Op::Scan)),
                     Some(Target::Disconnect) => self.wifi_send(wp::Command::new(0, wp::Op::Disconnect)),
+                    Some(Target::WifiSwitch) => {
+                        let off = self.wifi.borrow().as_ref().is_some_and(|l| l.now.state == WState::Off);
+                        self.wifi_send(wp::Command::new(0, if off { wp::Op::On } else { wp::Op::Off }));
+                    }
                     Some(Target::Network(i)) => {
                         let n = self.wifi.borrow().as_ref().and_then(|l| l.now.nets().get(i as usize).copied());
                         if let Some(n) = n {
