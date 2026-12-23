@@ -245,7 +245,25 @@ struct Ui {
     kb: Keyboard,
     /// The program manager's question to the user (an app asked for a permission), on the screen.
     ask: Option<Ask>,
+    /// The volume panel (shown while the volume keys are used, or a finger is on it), and a volume key held down: (direction, the tick of its next repeat).
+    vol: Option<Vol>,
+    vol_hold: Option<(i32, u64)>,
 }
+
+/// The volume panel: a narrow glass panel at the screen's left edge with a vertical slider; it goes `until` (a tick) unless a finger is on it.
+struct Vol {
+    win: Window,
+    level: u8,
+    until: u64,
+    track: Rect,
+    touching: bool,
+}
+
+const VOL_STEP: i32 = 5;
+/// How long the panel stays after the last key (ticks of 10 ms), the wait before a held key repeats, and the time between repeats.
+const VOL_SHOW: u64 = 200;
+const VOL_HOLD: u64 = 40;
+const VOL_EVERY: u64 = 10;
 
 /// A permission question: "Allow <app> to use the camera?", over everything but the bars, until it is answered (the navigation bar's buttons answer no).
 struct Ask {
@@ -1209,8 +1227,100 @@ impl Ui {
         self.win.destroy(a.win);
     }
 
+    /// A volume key: one step, the panel shown; held down it repeats.
+    fn vol_key(&mut self, code: u32, down: bool) {
+        if !down {
+            self.vol_hold = None;
+            return;
+        }
+        let dir = if code == 115 { 1 } else { -1 };
+        self.vol_step(dir);
+        self.vol_hold = Some((dir, ticks() + VOL_HOLD));
+    }
+
+    fn vol_step(&mut self, dir: i32) {
+        let Some(cur) = self.vol.as_ref().map(|v| v.level as u32).or_else(audio::master_volume) else { return };
+        let now = (cur as i32 + dir * VOL_STEP).clamp(0, 100) as u8;
+        if now as u32 != cur {
+            let _ = audio::set_master_volume(now as u32);
+        }
+        self.vol_show(now);
+    }
+
+    /// The panel with the level `level` (made first if it is not there).
+    fn vol_show(&mut self, level: u8) {
+        let (w, h) = self.size;
+        let (pw, ph) = ((w / 7).max(120), (h / 3).max(500));
+        if self.vol.is_none() {
+            let Ok(win) = self.win.create(Kind::Overlay, (pw as u32, ph as u32), None) else { return };
+            let _ = self.win.set_title(win, "Volume");
+            let (x, y) = (w / 40, (h - ph) / 2);
+            let _ = self.win.set_rect(win, x, y, pw as u32, ph as u32);
+            let _ = self.win.set_glass(win, 0, (0, 0, pw, ph), self.theme.glass(pw / 3));
+            let (tw, top) = (pw * 2 / 5, pw);
+            let track = Rect::new((pw - tw) / 2, top, tw, ph - top - pw / 3);
+            self.vol = Some(Vol { win, level, until: 0, track, touching: false });
+        }
+        let Some(v) = self.vol.as_mut() else { return };
+        v.level = level;
+        v.until = ticks() + VOL_SHOW;
+        self.draw_vol();
+    }
+
+    fn draw_vol(&mut self) {
+        let Some(v) = self.vol.as_ref() else { return };
+        let t = self.theme;
+        let (w, h) = self.size;
+        let (pw, ph) = ((w / 7).max(120), (h / 3).max(500));
+        let mut l = CommandList::new();
+        let tr = v.track;
+        let r = tr.w / 2;
+        let _ = l.fill_round(tr, r, t.control, 255);
+        let fh = (tr.h * v.level as i32 / 100).max(2 * r).min(tr.h);
+        let _ = l.fill_round(Rect::new(tr.x, tr.y + tr.h - fh, tr.w, fh), r, t.accent, 255);
+        ui::label_centred(&mut l, Rect::new(0, pw / 6, pw, pw * 2 / 3), FaceId::Body, t.ink, Ink::Primary.alpha(&t), &format!("{}", v.level));
+        let _ = ph;
+        let _ = self.win.draw(v.win, &l, false);
+    }
+
+    fn vol_touch(&mut self, phase: Phase, y: i32) {
+        let Some(v) = self.vol.as_mut() else { return };
+        let tr = v.track;
+        match phase {
+            Phase::Down | Phase::Move => {
+                v.touching = true;
+                let level = ((tr.y + tr.h - y) * 100 / tr.h.max(1)).clamp(0, 100) as u8;
+                if level != v.level {
+                    let _ = audio::set_master_volume(level as u32);
+                }
+                self.vol_show(level);
+            }
+            _ => {
+                v.touching = false;
+                v.until = ticks() + VOL_SHOW;
+            }
+        }
+    }
+
+    /// Each turn of the loop: a held volume key repeats, and the panel goes when its time is up.
+    fn vol_tick(&mut self) {
+        if let Some((dir, at)) = self.vol_hold {
+            if ticks() >= at {
+                self.vol_step(dir);
+                self.vol_hold = Some((dir, ticks() + VOL_EVERY));
+            }
+        }
+        if self.vol.as_ref().is_some_and(|v| !v.touching && ticks() >= v.until) {
+            if let Some(v) = self.vol.take() {
+                self.win.destroy(v.win);
+            }
+        }
+    }
+
     fn event(&mut self, e: Event) {
         match e {
+            Event::Key { code: c @ (114 | 115), down, .. } => self.vol_key(c, down),
+            Event::Pointer { window, phase, y, .. } if self.vol.as_ref().is_some_and(|v| v.win.0 == window) => self.vol_touch(phase, y),
             Event::Pointer { window, phase, x, y, .. } if self.ask.as_ref().is_some_and(|a| a.win.0 == window) => self.ask_touch(phase, x, y),
             // (a button of the navigation bar while a question is up: the answer is no)
             Event::Pointer { window, phase: Phase::Down, .. } if self.ask.is_some() && window == self.gest[0].0 => self.answer_ask(false),
@@ -1377,7 +1487,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, glass_h: 0, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -1411,7 +1521,7 @@ impl UIAbility for SystemUi {
             let mut n = 0u32;
             loop {
                 // (short waits while the shade moves, longer ones at rest)
-                let wait = if ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() { 2 } else { 10 };
+                let wait = if ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some() { 2 } else { 10 };
                 if let Ok(e) = timeout(wait, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
@@ -1423,6 +1533,7 @@ impl UIAbility for SystemUi {
                 ui.step_recents();
                 ui.place_bars();
                 ui.kb_step();
+                ui.vol_tick();
                 n += 1;
                 if n % 5 == 0 {
                     ui.refresh_notes();

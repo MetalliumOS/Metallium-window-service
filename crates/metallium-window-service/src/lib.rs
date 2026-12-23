@@ -204,6 +204,9 @@ pub struct Stats {
 
 /// The power key's code (Linux's `KEY_POWER`).
 pub const KEY_POWER: u32 = 116;
+/// The volume keys' codes (Linux's `KEY_VOLUMEDOWN` and `KEY_VOLUMEUP`): they go to the shell (SystemUI shows the volume), whatever is in front.
+pub const KEY_VOLUMEDOWN: u32 = 114;
+pub const KEY_VOLUMEUP: u32 = 115;
 
 pub struct WindowService<P: Pages> {
     stats: Stats,
@@ -1555,6 +1558,13 @@ impl<P: Pages> WindowService<P> {
 
     /// A key goes to the focused window.
     pub fn key(&mut self, code: u32, down: bool, mods: u32) {
+        // (the volume keys are the system's: the shell's first window gets them, with the lock screen up or an app in front, and nobody else)
+        if code == KEY_VOLUMEDOWN || code == KEY_VOLUMEUP {
+            if let Some((client, num)) = self.wins.iter().find(|w| self.is_shell(w.client)).map(|w| (w.client, w.num)) {
+                self.push_event(client, Event::Key { window: num, code, down, mods });
+            }
+            return;
+        }
         // (the lock screen has every key while it is shown, and the power key when it is not: that is how it is asked to lock)
         let lock = self.locked().or_else(|| if code == KEY_POWER { self.wins.iter().find(|w| w.kind == Kind::Lock).map(|w| w.id) } else { None });
         // (locked: the keys are the lock screen's or nobody's)
