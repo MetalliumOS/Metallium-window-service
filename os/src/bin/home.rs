@@ -481,6 +481,9 @@ fn panel_card(w: i32, h: i32, bar_h: i32) -> Rect {
     Rect::new(g, top, w - 2 * g, h - nav_h(h) - top - g)
 }
 
+/// How long the drawer takes to slide down when back or home closes it (ticks of 10 ms).
+const DRAWER_CLOSE_TICKS: u64 = 30;
+
 /// The drawer's card on the screen when it is all the way up: as a panel, but ending a gap above the dock, which stays in sight under it.
 fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
     let p = panel_card(w, h, bar_h);
@@ -866,6 +869,8 @@ struct Ui {
     /// How far up the drawer reaches (pixels), where it is going, and the last values sent to the service.
     open: i32,
     open_to: i32,
+    /// The drawer is being closed by back or home: when, and how far open it was (it slides down over `DRAWER_CLOSE_TICKS`, eased, instead of the halving steps).
+    dr_close: Option<(u64, i32)>,
     sent_open: i32,
     /// Everything that slides as a kept picture: the cards, then the icon strips of the pages that have icons (page, window, home place).
     slides: Vec<(usize, Window, Rect)>,
@@ -2142,7 +2147,23 @@ impl Ui {
                 moving = true;
             }
         }
-        if !matches!(self.touch, Touch::Drawer { .. }) && self.open != self.open_to {
+        if let Some((t0, from)) = self.dr_close {
+            if self.open_to != 0 || matches!(self.touch, Touch::Drawer { .. }) {
+                self.dr_close = None;
+            } else {
+                // (slides down: smooth at both ends)
+                let k = (ticks().saturating_sub(t0) * 1000 / DRAWER_CLOSE_TICKS).min(1000) as i32;
+                let e = k * k * (3000 - 2 * k) / 1_000_000;
+                self.open = from - from * e / 1000;
+                if k >= 1000 {
+                    self.open = 0;
+                    self.dr_close = None;
+                }
+                self.place_drawer();
+                moving = true;
+            }
+        }
+        if self.dr_close.is_none() && !matches!(self.touch, Touch::Drawer { .. }) && self.open != self.open_to {
             let d = self.open_to - self.open;
             self.open += if d.abs() <= 24 { d } else { d / 2 };
             self.place_drawer();
@@ -2239,6 +2260,7 @@ impl Ui {
         // (back or home from the navigation bar while the home screen is up: what is open over it closes, the drawer first)
         if let Event::Close { .. } = e {
             if self.open > 0 || self.open_to > 0 {
+                self.dr_close = Some((ticks(), self.open));
                 self.open_to = 0;
             } else if self.pop != Pop::None {
                 self.close_pop();
@@ -3194,6 +3216,7 @@ fn setup() -> Option<(Windows, Ui)> {
         scroll_to: 0,
         open: 0,
         open_to: 0,
+        dr_close: None,
         sent_open: -1,
         slides: Vec::new(),
         sent_cx: Vec::new(),

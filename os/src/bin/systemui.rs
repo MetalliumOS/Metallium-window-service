@@ -644,10 +644,10 @@ impl Ui {
             1 => {
                 println!("[systemui] nav: home");
                 // (already on the home screen: home closes what is open over it, the app drawer)
-                let on_home = !self.in_app && self.recents.is_none();
-                self.go_home();
-                if on_home {
+                if !self.in_app && self.recents.is_none() {
                     let _ = self.win.back();
+                } else {
+                    self.go_home();
                 }
             }
             _ => {
