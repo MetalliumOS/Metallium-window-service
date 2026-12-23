@@ -106,7 +106,8 @@ impl Lock {
         let ty = self.size.1 / 12;
         let (cancel, add) = self.form_buttons();
         let button = |l: &mut CommandList, r: Rect, label: &str, main: bool| {
-            let _ = l.fill_round(r, r.h / 2, if main { th.accent } else { th.control }, 255);
+            let (bc, ba) = if main { (th.accent, 255) } else { th.control_fill() };
+            let _ = l.fill_round(r, r.h / 2, bc, ba);
             ui::label_centred(l, r, FaceId::Title, th.ink, Ink::Primary.alpha(&th), label);
         };
         if let Some((name, key)) = &a.made {

@@ -343,6 +343,50 @@ impl Theme {
             flags: (w[3] >> 40) as u8,
         }
     }
+    /// The glass tint made vibrant: the same hue, more saturated and much lighter (a dark navy tint becomes a clear blue). Buttons and cards are drawn in it, translucent, over the
+    /// window's blurred glass, so they read as panes of the same glass in a livelier colour of the panel's own. A grey tint stays grey.
+    pub fn vibrant(&self) -> u32 {
+        let (r, g, b) = (((self.tint >> 16) & 0xFF) as i32, ((self.tint >> 8) & 0xFF) as i32, (self.tint & 0xFF) as i32);
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let d = max - min;
+        let s = if max == 0 { 0 } else { d * 255 / max };
+        let h6 = if d == 0 {
+            0
+        } else if max == r {
+            (g - b) * 255 / d
+        } else if max == g {
+            (b - r) * 255 / d + 2 * 255
+        } else {
+            (r - g) * 255 / d + 4 * 255
+        };
+        // (hue in sixths of a turn, each sixth 255 wide)
+        let h6 = h6.rem_euclid(6 * 255);
+        let s2 = if s < 24 { s } else { (s * 9 / 10 + 30).min(215) };
+        let v2 = (max * 2 + 70).clamp(110, 205);
+        let (i, f) = (h6 / 255, h6 % 255);
+        let (p, q, t) = (v2 * (255 - s2) / 255, v2 * (255 - s2 * f / 255) / 255, v2 * (255 - s2 * (255 - f) / 255) / 255);
+        let (r, g, b) = match i {
+            0 => (v2, t, p),
+            1 => (q, v2, p),
+            2 => (p, v2, t),
+            3 => (p, q, v2),
+            4 => (t, p, v2),
+            _ => (v2, p, q),
+        };
+        ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+    }
+    /// A button at rest (colour, transparency of 255) in the vibrant tint, and a card (fainter: it is bigger).
+    pub fn control_fill(&self) -> (u32, u32) {
+        (self.vibrant(), 150)
+    }
+    pub fn card_fill(&self) -> (u32, u32) {
+        (self.vibrant(), 105)
+    }
+    /// `fill` as one solid colour, mixed with the glass tint as it would show over it (for pictures that are drawn again at every frame of a pull, where a blended fill costs too much).
+    pub fn baked(&self, fill: (u32, u32)) -> u32 {
+        let ch = |s: u32| ((((fill.0 >> s) & 0xFF) * fill.1 + ((self.tint >> s) & 0xFF) * (255 - fill.1)) / 255) << s;
+        ch(16) | ch(8) | ch(0)
+    }
     /// `flags`: the home screen has no dock (its apps are kept, and come back with it).
     pub const NO_DOCK: u8 = 1;
     /// Whether the home screen shows its dock.

@@ -53,9 +53,17 @@ impl Tone {
     /// Its colour in the look `t`.
     pub fn color(self, t: &Theme) -> u32 {
         match self {
-            Tone::Control => t.control,
+            Tone::Control => t.vibrant(),
             Tone::Accent => t.accent,
-            Tone::Card => t.card,
+            Tone::Card => t.vibrant(),
+        }
+    }
+    /// How solid it is drawn (of 255): controls and cards are translucent panes of the vibrant tint over the window's glass, the accent is solid.
+    pub fn alpha(self, t: &Theme) -> u32 {
+        match self {
+            Tone::Control => t.control_fill().1,
+            Tone::Accent => 255,
+            Tone::Card => t.card_fill().1,
         }
     }
 }
@@ -310,7 +318,7 @@ impl Frame {
     /// A control's body: rounded as the shade's tiles are (a third of its height), lighter while `pressed`.
     pub fn tile(&mut self, r: Rect, tone: Tone, pressed: bool) {
         let c = self.color(tone, pressed);
-        let _ = self.list.fill_round(r, r.w.min(r.h) / 3, c, 255);
+        let _ = self.list.fill_round(r, r.w.min(r.h) / 3, c, tone.alpha(&self.theme));
     }
 
     /// A button: a tile with `label` in its middle.
@@ -322,7 +330,8 @@ impl Frame {
 
     /// A card (a group of things, a notification).
     pub fn card(&mut self, r: Rect) {
-        let _ = self.list.fill_round(r, self.theme.card_radius as i32, self.theme.card, 255);
+        let (c, a) = self.theme.card_fill();
+        let _ = self.list.fill_round(r, self.theme.card_radius as i32, c, a);
     }
 
     /// A slider in `r` (a value from 0 to 100, the shade's brightness slider's look): the bar as a control, the part up to the value in the accent, both rounded as tiles

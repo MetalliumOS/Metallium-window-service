@@ -427,7 +427,8 @@ impl Lock {
             ui::label_centred(&mut l, Rect::new(0, below + 30, w, ui::measure(FaceId::Body, "Ag").1), FaceId::Body, 0xFF9A90, 255, &self.note);
         }
         if let Some(b) = self.switch_rect() {
-            let _ = l.fill_round(b, b.h / 2, th.control, 200);
+            let (bc, ba) = th.control_fill();
+            let _ = l.fill_round(b, b.h / 2, bc, ba);
             let label = "Switch user";
             ui::label_centred(&mut l, b, FaceId::Title, th.ink, Ink::Primary.alpha(&th), label);
         }

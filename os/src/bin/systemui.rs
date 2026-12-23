@@ -1152,7 +1152,7 @@ impl Ui {
         for (i, name) in TILES.iter().enumerate() {
             let (x, ty) = (gap + (i % ROW) as i32 * (side + gap), ty + (i / ROW) as i32 * row_h);
             // (solid colours: a blended fill costs much more per pixel than a plain one, and the shade is drawn again with every frame of its pull)
-            let (c, a) = if self.tiles[i] { (t.accent, 255) } else { (t.control, 255) };
+            let (c, a) = if self.tiles[i] { (t.accent, 255) } else { (t.baked(t.control_fill()), 255) };
             let _ = l.fill_round(Rect::new(x, ty, side, side), side / 3, c, a);
             let b = ui::bounds(FaceId::Caption, name);
             let _ = l.label(x + (side - b.w) / 2 - b.x, ty + side + 14, FaceId::Caption, t.ink, 230, name);
@@ -1166,7 +1166,7 @@ impl Ui {
         }
         for (i, n) in self.notes.iter().take(10).enumerate() {
             let y = y1 + i as i32 * 196;
-            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 180), t.card_radius as i32, t.card, 255);
+            let _ = l.fill_round(Rect::new(gap / 2, y, w - gap, 180), t.card_radius as i32, t.baked(t.card_fill()), 255);
             let _ = l.label(gap, y + 16, FaceId::Caption, t.ink, 180, &n.app);
             let _ = l.label(gap, y + 56, FaceId::Title, t.ink, Ink::Primary.alpha(&t), &n.title);
             if !n.text.is_empty() {
@@ -1241,12 +1241,14 @@ impl Ui {
         let [no, yes] = a.buttons;
         let (m, card) = (w / 20, a.card);
         let y0 = card.y;
-        let _ = l.fill_round(card, t.card_radius as i32, t.card, 120);
+        let (cc, ca) = t.card_fill();
+        let _ = l.fill_round(card, t.card_radius as i32, cc, ca.max(150));
         let _ = l.label(card.x + m, y0 + m, FaceId::Title, t.ink, Ink::Primary.alpha(&t), &a.lines[0]);
         let _ = l.label(card.x + m, y0 + m + 80, FaceId::Title, t.ink, Ink::Primary.alpha(&t), &a.lines[1]);
         let r = no.h / 2;
         let lit = |i: usize| if a.down == Some(i) { 200 } else { 255 };
-        let _ = l.fill_round(no, r, t.control, lit(0));
+        let (nc, na) = t.control_fill();
+        let _ = l.fill_round(no, r, nc, na * lit(0) as u32 / 255);
         ui::label_centred(&mut l, no, FaceId::Body, t.ink, Ink::Primary.alpha(&t), "Don't allow");
         let _ = l.fill_round(yes, r, t.accent, lit(1));
         ui::label_centred(&mut l, yes, FaceId::Body, 0xFFFFFF, 255, "Allow");

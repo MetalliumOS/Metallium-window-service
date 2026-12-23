@@ -159,14 +159,15 @@ pub fn draw(t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) ->
 pub fn draw_into(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) {
     let l = &mut *l;
     for (i, &(r, k)) in keys.iter().enumerate() {
-        let tone = match k {
-            Key::Char(_) | Key::Space => t.control,
-            Key::Enter => t.accent,
-            Key::Shift if layer.shift => t.accent,
-            _ => t.card,
+        // (letters in the controls' vibrant pane, the other keys in the fainter card one, Enter and an active Shift in the accent: solid)
+        let (tone, alpha): (u32, u32) = match k {
+            Key::Char(_) | Key::Space => t.control_fill(),
+            Key::Enter => (t.accent, 255),
+            Key::Shift if layer.shift => (t.accent, 255),
+            _ => t.card_fill(),
         };
         let c = if pressed.contains(&i) { ui::mix(tone, 0xFFFFFF, t.pressed as u32) } else { tone };
-        let _ = l.fill_round(r, (r.h / 4).min(t.card_radius as i32), c, 255);
+        let _ = l.fill_round(r, (r.h / 4).min(t.card_radius as i32), c, alpha);
         let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
         let s = r.h * 2 / 5;
         let a = Ink::Primary.alpha(t);
