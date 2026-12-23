@@ -614,7 +614,8 @@ impl<P: Pages> WindowService<P> {
             if !shell {
                 return [E_PERM, 0, 0];
             }
-            let Some(top) = self.top_app() else { return [E_NOENT, 0, 0] };
+            // (no app in front: back is the home screen's, which closes what is open over it, the app drawer)
+            let Some(top) = self.top_app().or_else(|| self.wins.iter().find(|w| w.kind == Kind::Home && self.is_launcher(w.client)).map(|w| w.id)) else { return [E_NOENT, 0, 0] };
             let Some((c, n)) = self.wins.iter().find(|w| w.id == top).map(|w| (w.client, w.num)) else { return [E_NOENT, 0, 0] };
             self.push_event(c, Event::Close { window: n });
             return [0, 0, 0];

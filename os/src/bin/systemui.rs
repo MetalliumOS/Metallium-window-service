@@ -176,7 +176,14 @@ struct Recents {
     lift: Option<(usize, i32)>,
     after: After,
     touch: Option<RTouch>,
+    /// With no app open: when the note's fade-in began (0: none), and when its fade-out began (recents is over when it is done).
+    note_t0: u64,
+    leave_t0: Option<u64>,
 }
+
+/// The note's fade in and out (ticks of 10 ms).
+const NOTE_IN: u64 = 22;
+const NOTE_OUT: u64 = 16;
 
 const TILES: [&str; 5] = ["Wi-Fi", "Bluetooth", "Airplane", "Lock", "Add user"];
 /// The tiles that act once when touched instead of toggling: Lock and Add user.
@@ -636,7 +643,12 @@ impl Ui {
             }
             1 => {
                 println!("[systemui] nav: home");
+                // (already on the home screen: home closes what is open over it, the app drawer)
+                let on_home = !self.in_app && self.recents.is_none();
                 self.go_home();
+                if on_home {
+                    let _ = self.win.back();
+                }
             }
             _ => {
                 if in_recents {
@@ -714,8 +726,8 @@ impl Ui {
         w - 2 * (w / 22) + w / 22
     }
 
-    /// Recents comes, from the app in front (`in_app`) or from the home screen: the running apps as cards, the most recent (the one in front) first. Nothing comes when no
-    /// app is open.
+    /// Recents comes, from the app in front (`in_app`) or from the home screen: the running apps as cards, the most recent (the one in front) first. With no app open it
+    /// shows a note (`show_recents`).
     fn start_recents(&mut self, in_app: bool) {
         let apps = match metallium_programs::apps::recent() {
             Ok(v) => v,
@@ -725,8 +737,8 @@ impl Ui {
             }
         };
         if apps.is_empty() {
+            // (no app is open: recents still opens, with a note instead of cards)
             println!("[systemui] recents: no apps open");
-            return;
         }
         let (w, h) = self.size;
         let full = Rect::new(0, 0, w, h);
@@ -741,7 +753,7 @@ impl Ui {
                 Card { app: Some(app), cur, sent: None }
             })
             .collect();
-        self.recents = Some(Recents { cards, front: 0, from_home: !in_app, scroll: 0, scroll_to: 0, win: None, follow: None, open: None, lift: None, after: After::Nothing, touch: None });
+        self.recents = Some(Recents { cards, front: 0, from_home: !in_app, scroll: 0, scroll_to: 0, win: None, follow: None, open: None, lift: None, after: After::Nothing, touch: None, note_t0: 0, leave_t0: None });
         // (a swipe from a side edge in recents moves the cards: the back strips are not there meanwhile)
         self.side_strips(false);
     }
@@ -794,7 +806,20 @@ impl Ui {
         let _ = self.win.set_title(ov, "Recents");
         // (from under the status bar: a pull down from the top is the shade's, over recents too)
         let _ = self.win.set_rect(ov, 0, self.bar_h, w as u32, (h - self.bar_h).max(1) as u32);
-        let _ = self.win.draw(ov, &CommandList::new(), false);
+        let mut l = CommandList::new();
+        if self.recents.as_ref().is_some_and(|r| r.cards.is_empty()) {
+            // (nothing open: a small glass note in the middle; a tap anywhere is home)
+            let (nw, nh) = (w * 3 / 5, 200);
+            let note = Rect::new((w - nw) / 2, (h - self.bar_h - nh) / 2, nw, nh);
+            let _ = self.win.set_glass(ov, 0, (note.x, note.y, note.w, note.h), self.theme.glass(nh / 3));
+            ui::label_centred(&mut l, note, FaceId::Body, self.theme.ink, Ink::Primary.alpha(&self.theme), "No recent apps");
+            // (it fades in: invisible until the first step)
+            let _ = self.win.set_fade(ov, 255);
+            if let Some(r) = self.recents.as_mut() {
+                r.note_t0 = ticks().max(1);
+            }
+        }
+        let _ = self.win.draw(ov, &l, false);
         if let Some(r) = self.recents.as_mut() {
             r.follow = None;
             r.win = Some(ov);
@@ -844,6 +869,19 @@ impl Ui {
 
     /// Recents (or the cards following the finger) goes: the window service shows the screen as before.
     fn end_recents(&mut self) {
+        // (the note with no cards fades out first; `step_recents` finishes)
+        if let Some(r) = self.recents.as_mut() {
+            if r.cards.is_empty() && r.win.is_some() {
+                if r.leave_t0.is_none() {
+                    r.leave_t0 = Some(ticks());
+                }
+                return;
+            }
+        }
+        self.finish_recents();
+    }
+
+    fn finish_recents(&mut self) {
         self.drop_overlay();
         if self.recents.take().is_some() {
             let _ = self.win.show_app(0, None, 0, 0);
@@ -946,6 +984,28 @@ impl Ui {
         let Some(r) = self.recents.as_mut() else { return false };
         if r.follow.is_some() {
             return true;
+        }
+        if let (true, Some(ov)) = (r.cards.is_empty(), r.win) {
+            let now = ticks();
+            if let Some(t) = r.leave_t0 {
+                let k = (now.saturating_sub(t) * 1000 / NOTE_OUT).min(1000) as i32;
+                let _ = self.win.set_fade(ov, (255 * k / 1000) as u8);
+                if k >= 1000 {
+                    self.finish_recents();
+                    return false;
+                }
+                return true;
+            }
+            if r.note_t0 != 0 {
+                let k = (now.saturating_sub(r.note_t0) * 1000 / NOTE_IN).min(1000) as i32;
+                let e = metallium_window::ui::ease_out(k);
+                let _ = self.win.set_fade(ov, (255 - 255 * e / 1000) as u8);
+                if k >= 1000 {
+                    r.note_t0 = 0;
+                } else {
+                    return true;
+                }
+            }
         }
         let ease = |a: i32, b: i32| if (b - a).abs() <= 6 { b } else { a + (b - a) / 2 };
         r.scroll = ease(r.scroll, r.scroll_to);

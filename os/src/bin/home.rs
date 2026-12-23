@@ -2236,6 +2236,15 @@ impl Ui {
 
     fn event_one(&mut self, e: Event) {
         let (w, h) = self.size;
+        // (back or home from the navigation bar while the home screen is up: what is open over it closes, the drawer first)
+        if let Event::Close { .. } = e {
+            if self.open > 0 || self.open_to > 0 {
+                self.open_to = 0;
+            } else if self.pop != Pop::None {
+                self.close_pop();
+            }
+            return;
+        }
         // (in the overview the pages are scaled pictures that get no touches: a touch lands on the wallpaper, or on the buttons' band)
         if let (Pop::Overview(sel), Event::Pointer { window, phase, x, y, .. }) = (self.pop, e) {
             if let Some((sx, sy)) = self.to_screen(window, x, y) {
