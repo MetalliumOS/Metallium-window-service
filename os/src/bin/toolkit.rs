@@ -28,6 +28,8 @@ enum Target {
     Card,
     /// The full screen button (`AppWindow::set_fullscreen`).
     Fullscreen,
+    /// A switch of the Rows section (0 the first, 1 the second): a tap on its row turns it.
+    Switch(u8),
     /// Files: pick a photo (`picker::pick_photo`), share a note (`picker::share`).
     Pick,
     Share,
@@ -47,6 +49,8 @@ struct ToolkitView {
     said: [String; 3],
     /// What a finger is on now (lit while it stays there).
     pressed: Option<Target>,
+    /// The two switches that work (the third row stays off and disabled, to show that look).
+    switches: [bool; 2],
     /// The photo picker was asked and has not answered yet; what came of the last pick or share.
     picking: bool,
     files_said: String,
@@ -131,6 +135,7 @@ impl View for ToolkitView {
         let page = self.page;
         let (w, gap) = (page.w, m / 2);
         let pressed = self.pressed;
+        let switches = self.switches;
         let field = self.field.clone();
         let said_now = self.said.clone();
         let mut hits = Vec::new();
@@ -230,9 +235,14 @@ impl View for ToolkitView {
             y += rh;
             f.row(at(Rect::new(x, y, w, rh)), "A value", "With a summary", "42 %", false, false);
             y += rh;
-            f.switch_row(at(Rect::new(x, y, w, rh)), "A switch", "On", true, true, false);
-            y += rh;
-            f.switch_row(at(Rect::new(x, y, w, rh)), "Another", "Off, and cannot be used now", false, false, false);
+            for (i, name) in ["A switch", "Another"].iter().enumerate() {
+                let r = Rect::new(x, y, w, rh);
+                let on = switches[i];
+                f.switch_row(at(r), name, if on { "On: tap to turn it off" } else { "Off: tap to turn it on" }, on, true, pressed == Some(Target::Switch(i as u8)));
+                hits.push((r, Target::Switch(i as u8)));
+                y += rh;
+            }
+            f.switch_row(at(Rect::new(x, y, w, rh)), "Disabled", "Off, and cannot be used now", false, false, false);
             y += rh + m / 2;
             y += f.section(x, top + y, "A SECTION HEADING") + m / 2;
             f.slider(at(Rect::new(x, y, w, rh / 2)), 60);
@@ -333,7 +343,7 @@ impl View for ToolkitView {
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
         match self.scroll.pointer(self.page, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share | Target::Switch(_)));
                 self.pressed.is_some()
             }
             Touch::Scrolling => {
@@ -348,6 +358,7 @@ impl View for ToolkitView {
                 self.field.tap(fr, x, y);
                 match what {
                     Some(Target::Button(i)) => self.said[1] = format!("Tapped: {}", BUTTONS[i as usize].0),
+                    Some(Target::Switch(i)) => self.switches[i as usize] = !self.switches[i as usize],
                     Some(Target::Fullscreen) => {
                         if let Some(w) = self.win.borrow().as_ref() {
                             w.set_fullscreen(!w.is_fullscreen());
@@ -429,6 +440,7 @@ impl UIAbility for Toolkit {
             field: TextField::with_max(80),
             said: [String::new(), String::new(), String::new()],
             pressed: None,
+            switches: [true, false],
             picking: false,
             files_said: String::new(),
             hits: Vec::new(),
