@@ -65,6 +65,10 @@ impl SoundView {
                 let m = if b == B::Up { (self.master + 10).min(100) } else { self.master.saturating_sub(10) };
                 if audio::set_master_volume(m) {
                     self.master = m;
+                    self.note = String::new();
+                } else {
+                    // (the system volume is the user's: only SystemUI and Settings hold the control endpoint; the volume keys and Settings' slider change it)
+                    self.note = String::from("Refused: apps cannot change the system volume");
                 }
             }
             _ => {

@@ -1,0 +1,9 @@
+id = music
+name = Music
+version = 0.1.0
+heap_pages = 640
+class = interactive
+permission = display
+permission = files
+ability = main ui bin/music
+quota = 400
