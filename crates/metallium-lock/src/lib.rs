@@ -256,12 +256,8 @@ impl Lock {
     }
 
     /// Whether the Switch user button shows (the caller knows whether there is another user's screen to go to).
-    pub fn set_switch(&mut self, on: bool) {
-        if self.switch_shown != on {
-            self.switch_shown = on;
-            self.dirty = true;
-        }
-    }
+    /// (The lock screen has no such button any more: this does nothing, kept for the caller.)
+    pub fn set_switch(&mut self, _on: bool) {}
 
     /// The login screen starts again (empty, on the name): its user was sent to the screen they are logged in at.
     pub fn clear_login(&mut self) {
@@ -389,9 +385,6 @@ impl Lock {
         let on_again = self.login.as_ref().is_some_and(|l| l.on_again && !l.done);
         // the name: a control-coloured pill with the name in it, the accent round the one typed in
         if let (Some(nf), Some(lg)) = (name_field, self.login.as_ref()) {
-            if on_name {
-                let _ = l.fill_round(nf.inflate(4), nf.h / 2 + 4, th.accent, 255);
-            }
             let _ = l.fill_round(nf, nf.h / 2, th.control, 255);
             if lg.name.is_empty() {
                 ui::label_mid(&mut l, nf.x + 40, nf, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), "User name");
@@ -407,9 +400,6 @@ impl Lock {
         let again_text = self.login.as_ref().map_or(&empty, |lg| &lg.again);
         for (r, text, on, hint) in [(Some(field), &self.text, self.login.is_some() && !on_name && !on_again, "Passphrase"), (again, again_text, on_again, "Passphrase again")] {
             let Some(r) = r else { continue };
-            if on {
-                let _ = l.fill_round(r.inflate(4), r.h / 2 + 4, th.accent, 255);
-            }
             let _ = l.fill_round(r, r.h / 2, th.control, 255);
             let n = text.len().min(22) as i32;
             let step = 44;

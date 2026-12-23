@@ -139,9 +139,6 @@ impl Lock {
         }
         let _ = l.label(x, ty, FaceId::Display, th.ink, Ink::Primary.alpha(&th), "Add user");
         for (i, r) in f.iter().enumerate() {
-            if a.field == i {
-                let _ = l.fill_round(r.inflate(4), r.h / 2 + 4, th.accent, 255);
-            }
             let _ = l.fill_round(*r, r.h / 2, th.control, 255);
             let text = [&a.name, &a.pass, &a.again][i];
             if text.is_empty() {
