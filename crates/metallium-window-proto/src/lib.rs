@@ -373,7 +373,10 @@ impl Theme {
             4 => (t, p, v2),
             _ => (v2, p, q),
         };
-        ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+        // (toned down: two thirds of the way back to the plain control colour, so that it sits with the fields, sliders and switches and only leans toward the glass tint)
+        let c = self.control;
+        let back = |v: i32, shift: u32| (v * 85 + (((c >> shift) & 0xFF) as i32) * 170) / 255;
+        ((back(r, 16) as u32) << 16) | ((back(g, 8) as u32) << 8) | back(b, 0) as u32
     }
     /// A button at rest (colour, transparency of 255) in the vibrant tint, and a card (fainter: it is bigger).
     pub fn control_fill(&self) -> (u32, u32) {
