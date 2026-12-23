@@ -159,18 +159,6 @@ impl<P: Pages> WindowService<P> {
             gpu.free(id);
         }
         let order = self.draw_order();
-        // A window that is not shown (an app that was left, kept in the background) gives its pictures back: they are as big as the screen, and a dozen of them fill the GPU's pool, after which
-        // no picture can be made and the frames go to the CPU for good. When it is shown again its picture is made and drawn whole (as for a window that has changed its size).
-        for i in 0..self.wins.len() {
-            if order.contains(&i) || (self.wins[i].scene.pic.is_none() && self.wins[i].scene.content.is_none()) {
-                continue;
-            }
-            let old = core::mem::take(&mut self.wins[i].scene);
-            for (id, _, _) in [old.pic, old.content].into_iter().flatten() {
-                gpu.free(id);
-                self.scene_ids[id as usize] = false;
-            }
-        }
         let mut ok = self.scene_surfaces(gpu);
         // (where in `entries` each window's go, and how far it has faded out as it opens or closes: applied to its entries below)
         let mut veils: Vec<(usize, u8)> = Vec::new();
@@ -455,6 +443,10 @@ impl<P: Pages> WindowService<P> {
             if made.is_none() && self.drop_content_pictures(gpu) {
                 made = self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, size.0, size.1));
             }
+            // (still none: the windows that are not shown give theirs back, the apps left longest ago first, one at a time until this one fits)
+            while made.is_none() && self.drop_hidden_picture(gpu, i) {
+                made = self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, size.0, size.1));
+            }
             let Some(id) = made else { return false };
             self.scene_ids[id] = true;
             let (tx, ty) = (tiles_in(size.0), tiles_in(size.1));
@@ -564,6 +556,22 @@ impl<P: Pages> WindowService<P> {
 
     /// Every content picture given back (a window's own picture could not be made): those windows' content is drawn into their own pictures again, and they
     /// make no content picture until the GPU's pictures are lost. Whether there was any.
+    /// The picture of one window that is not shown (other than `keep`), the one left longest ago, given back: `false` when there is none. Pictures of windows out of sight are
+    /// kept while there is room (recents and going back to an app then cost nothing), and go only when a picture that shows needs the room.
+    fn drop_hidden_picture(&mut self, gpu: &mut dyn SceneGpu, keep: usize) -> bool {
+        let order = self.draw_order();
+        let victim = (0..self.wins.len())
+            .filter(|&j| j != keep && !order.contains(&j) && (self.wins[j].scene.pic.is_some() || self.wins[j].scene.content.is_some()))
+            .min_by_key(|&j| self.wins[j].stamp);
+        let Some(j) = victim else { return false };
+        let old = core::mem::take(&mut self.wins[j].scene);
+        for (id, _, _) in [old.pic, old.content].into_iter().flatten() {
+            gpu.free(id);
+            self.scene_ids[id as usize] = false;
+        }
+        true
+    }
+
     fn drop_content_pictures(&mut self, gpu: &mut dyn SceneGpu) -> bool {
         let mut any = false;
         for w in &mut self.wins {
