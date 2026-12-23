@@ -460,7 +460,8 @@ const PHOTO_H: i32 = 1170;
 /// Give the lock screen its photo (once, as it starts).
 fn photo(os: &mut Os) {
     if let Some(mut l) = os.lock.take() {
-        l.set_photo(&mut InProc { os: &mut *os }, PHOTO_W, PHOTO_H, PHOTO);
+        let r = l.set_photo(&mut InProc { os: &mut *os }, PHOTO_W, PHOTO_H, PHOTO);
+        metallium_driver_rt::println!("[window-service] the login screen's wallpaper: {r:?}");
         os.lock = Some(l);
     }
 }

@@ -345,8 +345,8 @@ impl Lock {
         let (w, h) = self.size;
         let th = self.theme;
         let mut l = CommandList::new();
-        // (before anybody is logged in there is nothing behind the glass yet: the theme's colour, under everything else)
-        if self.login.is_some() || self.volume || self.notice.is_some() {
+        // (before anybody is logged in the wallpaper under the glass is the lock screen's own photo; the theme's colour fills only where that is not there)
+        if self.wall.is_none() && (self.login.is_some() || self.volume || self.notice.is_some()) {
             let _ = l.fill(Rect::new(0, 0, w, h), th.tint);
         }
         self.minute = now / 60_000;
@@ -554,11 +554,9 @@ impl Lock {
     }
 
     /// The photo wallpaper (`w` x `h`, raw 24-bit RGB) behind the login screen: scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
-    pub fn set_photo(&mut self, t: &mut dyn Transport, w: i32, h: i32, rgb: &[u8]) {
-        let Some(wall) = self.wall else { return };
-        if self.conn.upload_image_rgb(t, wall, 1, w, h, rgb).is_err() {
-            return;
-        }
+    pub fn set_photo(&mut self, t: &mut dyn Transport, w: i32, h: i32, rgb: &[u8]) -> Result<(), i64> {
+        let Some(wall) = self.wall else { return Err(-1000) };
+        self.conn.upload_image_rgb(t, wall, 1, w, h, rgb).map_err(|e| e.0)?;
         let (sw, sh) = self.size;
         let (iw, ih) = if sw * h >= sh * w { (sw, sw * h / w) } else { (sh * w / h, sh) };
         let mut l = CommandList::new();
@@ -566,7 +564,7 @@ impl Lock {
         let _ = l.push_clip(Rect::new(0, 0, sw, sh));
         let _ = l.blit_scaled(metallium_draw::ImageId(1), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
         let _ = l.pop_clip();
-        let _ = self.conn.draw(t, wall, &l, false);
+        self.conn.draw(t, wall, &l, false).map_err(|e| e.0)
     }
 
     /// A swipe down put the keyboard away: its glass goes, and the next picture has no keys. (Window `self.w` and the Add user form's, whichever is there.)
