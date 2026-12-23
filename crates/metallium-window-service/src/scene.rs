@@ -159,6 +159,18 @@ impl<P: Pages> WindowService<P> {
             gpu.free(id);
         }
         let order = self.draw_order();
+        // A window that is not shown (an app that was left, kept in the background) gives its pictures back: they are as big as the screen, and a dozen of them fill the GPU's pool, after which
+        // no picture can be made and the frames go to the CPU for good. When it is shown again its picture is made and drawn whole (as for a window that has changed its size).
+        for i in 0..self.wins.len() {
+            if order.contains(&i) || (self.wins[i].scene.pic.is_none() && self.wins[i].scene.content.is_none()) {
+                continue;
+            }
+            let old = core::mem::take(&mut self.wins[i].scene);
+            for (id, _, _) in [old.pic, old.content].into_iter().flatten() {
+                gpu.free(id);
+                self.scene_ids[id as usize] = false;
+            }
+        }
         let mut ok = self.scene_surfaces(gpu);
         // (where in `entries` each window's go, and how far it has faded out as it opens or closes: applied to its entries below)
         let mut veils: Vec<(usize, u8)> = Vec::new();
