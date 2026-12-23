@@ -142,6 +142,7 @@ impl Pages for OsPages {
         self.release(client);
         let slot = svc(SHM_CREATE, 1, 0, 0, 0, 0)[0] as i64;
         if slot < 0 {
+            metallium_driver_rt::println!("[window-service] no page for client {client} ({slot}): {} held", self.objs.len() + self.surfaces.len());
             return false;
         }
         let addr = svc(MEM_MAP, slot as u64, 0, 1, 0, 0)[0] as i64;
@@ -898,6 +899,7 @@ impl Os {
             };
         }
         if !self.service.is_connected(sender) && !self.service.connect(sender, false) {
+            metallium_driver_rt::println!("[window-service] client {sender} refused: no room ({} clients)", self.service.client_ids().len());
             return [E_NOSPC, 0, 0];
         }
         if o == op::LOCK_VERIFY {
@@ -948,7 +950,11 @@ impl Os {
                 _ => [E_NOENT, 0, 0],
             };
         }
-        self.service.request(sender, w)
+        let r = self.service.request(sender, w);
+        if (o == op::CREATE || o == op::HELLO) && (r[0] as i64) < 0 {
+            metallium_driver_rt::println!("[window-service] client {sender}: op {o} failed ({}), {} clients", r[0] as i64, self.service.client_ids().len());
+        }
+        r
     }
 
     fn input(&mut self, e: u64) {
