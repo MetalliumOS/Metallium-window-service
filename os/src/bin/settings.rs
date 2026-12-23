@@ -121,6 +121,8 @@ fn hue_name(h: u32) -> &'static str {
 enum Target {
     Open(Page),
     Brightness,
+    /// The system volume's slider (Sound).
+    Volume,
     Accent(usize),
     /// The glass tint's colour slider, and its button back to the system's own tint.
     Tint,
@@ -263,7 +265,9 @@ struct SettingsView {
     pressed: Option<Target>,
     /// The screen's brightness, and the finger on its slider.
     bright: u8,
-    /// A finger on a slider: its id, and which slider (the brightness or the glass tint).
+    /// The system volume (percent), as the audio service has it.
+    volume: u8,
+    /// A finger on a slider: its id, and which slider (the brightness, the volume or the glass tint).
     sliding: Option<(u8, Target)>,
     /// The tint's hue last sent while the finger moves (sent again only when it has moved a few degrees, since each new look is saved by SystemUI).
     tint_sent: u32,
@@ -343,6 +347,11 @@ impl SettingsView {
             self.pol = self.apps_list.get(self.app).and_then(|(id, _)| ctl::policy(id));
             self.consent = self.apps_list.get(self.app).and_then(|(id, _)| ctl::consents(id));
         }
+        if self.sliding.is_none() {
+            if let Some(v) = audio::master_volume() {
+                self.volume = v.min(100) as u8;
+            }
+        }
         if self.sys.is_none() {
             self.sys = connect();
         }
@@ -378,6 +387,17 @@ impl SettingsView {
             if s.set_brightness(p, done).is_err() {
                 self.said = String::from("The brightness could not be changed");
             }
+        }
+    }
+
+    /// The system volume from its slider (the audio service keeps it; a program that cannot reach the service just sees it not change).
+    fn set_volume(&mut self, p: u8) {
+        if p == self.volume {
+            return;
+        }
+        self.volume = p;
+        if !audio::set_master_volume(p as u32) {
+            self.said = String::from("The volume could not be changed");
         }
     }
 
@@ -478,7 +498,8 @@ impl SettingsView {
                 let glass = if t.tint == Theme::default().tint { String::from("default") } else { hue_name(hue_of(t.tint)).to_lowercase() };
                 format!("{accent} accent, {glass} glass")
             }
-            Page::Sound | Page::Bluetooth | Page::Battery => String::from(NOT_YET),
+            Page::Sound => format!("Volume {} %", self.volume),
+            Page::Bluetooth | Page::Battery => String::from(NOT_YET),
             Page::Storage => self.space.map_or(String::from("Not available"), |(free, total)| format!("{} free of {}", bytes(free), bytes(total))),
             Page::Users => match self.users.len() {
                 0 => String::from("Not available"),
@@ -561,7 +582,7 @@ impl View for SettingsView {
         let mut end = 0;
         let page = self.page;
         let summaries: Vec<String> = SECTIONS.iter().map(|&p| self.summary(p)).collect();
-        let (bright, users, space, said) = (self.bright, self.users.clone(), self.space, self.said.clone());
+        let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
         let wifi = self.wifi.borrow().as_ref().map(|l| l.now);
         let addr = self.addr.borrow().clone();
         let no_wifi = self.no_wifi;
@@ -729,10 +750,11 @@ impl View for SettingsView {
                 Page::Sound => {
                     y += f.section(x + pad, top + y, "VOLUME") + m / 2;
                     let r = Rect::new(x, y, w, row_h / 2);
-                    f.tile(at(r), Tone::Control, false);
+                    f.slider(at(r), volume);
+                    hits.push((r.inflate(16), Target::Volume));
                     y += r.h + 12;
-                    f.text(x + pad, top + y, FaceId::Body, Ink::Dim, NOT_YET);
-                    y += line_h(FaceId::Body) + m;
+                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{volume} %"));
+                    y += line_h(FaceId::Caption) + m;
                     info(f, &mut y, "Ringtone", NOT_YET, "");
                     info(f, &mut y, "Vibrate on touch", NOT_YET, "");
                 }
@@ -877,6 +899,7 @@ impl View for SettingsView {
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
                 Target::Tint => self.set_tint(ui::slider_value(r, x) as u32 * 359 / 100, done),
+                Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
             if done {
@@ -886,12 +909,13 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Tint));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Tint));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
                         Target::Tint => self.set_tint(ui::slider_value(r, x) as u32 * 359 / 100, false),
+                        Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
                     return true;
@@ -1009,6 +1033,7 @@ impl UIAbility for Settings {
             hits: Vec::new(),
             pressed: None,
             bright: 100,
+            volume: 60,
             sliding: None,
             tint_sent: u32::MAX,
             users: Vec::new(),
