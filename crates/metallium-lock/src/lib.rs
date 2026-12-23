@@ -49,6 +49,9 @@ const KB_SWIPE_HIDE: i32 = 120;
 const MAX: usize = 120;
 const MAX_NAME: usize = 16;
 
+/// The one user of the device: nobody types a name, the login (and the setup, which makes this account) use this one.
+pub const OWNER: &str = "computer";
+
 /// The login screen's state: the name typed, whether it is the field being typed in, and whether the login is done (the desktop is starting). Setting up (no
 /// account yet), the passphrase is asked for twice: `again`, and whether that is the field being typed in.
 struct Login {
@@ -143,7 +146,7 @@ impl Lock {
     /// The login screen: the lock, asking for a name as well, shown at once (the window service starts before anybody is logged in).
     pub fn start_login(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
         let mut l = Lock::start(t)?;
-        l.login = Some(Login { name: Vec::new(), on_name: true, done: false, setup: false, again: Vec::new(), on_again: false });
+        l.login = Some(Login { name: OWNER.as_bytes().to_vec(), on_name: false, done: false, setup: false, again: Vec::new(), on_again: false });
         l.lock(t, now);
         Ok(l)
     }
@@ -167,7 +170,7 @@ impl Lock {
     /// The setup screen: the login screen of a phone with no account yet, which makes the first one (the administrator) and logs it in.
     pub fn start_setup(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
         let mut l = Lock::start(t)?;
-        l.login = Some(Login { name: Vec::new(), on_name: true, done: false, setup: true, again: Vec::new(), on_again: false });
+        l.login = Some(Login { name: OWNER.as_bytes().to_vec(), on_name: false, done: false, setup: true, again: Vec::new(), on_again: false });
         l.lock(t, now);
         Ok(l)
     }
@@ -228,8 +231,8 @@ impl Lock {
             return 0;
         }
         match &self.login {
-            Some(lg) if lg.setup && !lg.done => 3,
-            Some(_) => 2,
+            Some(lg) if lg.setup && !lg.done => 2,
+            Some(_) => 1,
             None => 1,
         }
     }
@@ -249,8 +252,8 @@ impl Lock {
         if let Some(lg) = &self.login {
             // (the name above the passphrase, both under the header; setting up, the passphrase again under them, all over the keyboard)
             let under = if lg.setup && !lg.done { fh + gap } else { 0 };
-            fy = fy.max(top + fh + gap).min(k.y - fh - 20 - under);
-            return (Some(pass(fy - fh - gap)), pass(fy));
+            fy = fy.min(k.y - fh - 20 - under);
+            return (None, pass(fy));
         }
         (None, pass(fy))
     }
@@ -264,8 +267,8 @@ impl Lock {
         self.clear_input();
         self.note.clear();
         if let Some(lg) = self.login.as_mut().filter(|l| !l.done) {
-            lg.name.clear();
-            lg.on_name = true;
+            lg.name = OWNER.as_bytes().to_vec();
+            lg.on_name = false;
             lg.on_again = false;
             lg.again.iter_mut().for_each(|b| *b = 0);
             lg.again.clear();
@@ -738,14 +741,10 @@ impl Lock {
             }
             Err(Verdict::Wrong(wait_ms)) => {
                 self.wait_until = now + wait_ms;
-                self.note = if wait_ms > 0 { alloc::format!("Wrong passphrase. Wait {} s", wait_ms / 1000 + 1) } else { String::from("Wrong name or passphrase") };
+                self.note = if wait_ms > 0 { alloc::format!("Wrong passphrase. Wait {} s", wait_ms / 1000 + 1) } else { String::from("Wrong passphrase") };
             }
             Err(Verdict::LoggedIn) => {
-                let who = core::str::from_utf8(&name).unwrap_or("That user");
-                self.note = alloc::format!("{who} is logged in already");
-                if let Some(lg) = self.login.as_mut() {
-                    lg.on_name = true;
-                }
+                self.note = String::from("Already logged in");
             }
             Err(Verdict::Failed) => self.note = String::from("Cannot log in"),
         }
@@ -797,11 +796,9 @@ impl Lock {
             // (made, but not logged in: the login screen, for that user)
             Ok(Err(_)) => {
                 lg.setup = false;
-                lg.on_name = false;
                 self.note = String::from("Set up. Log in to go on");
             }
             Err(e) => {
-                lg.on_name = true;
                 self.note = String::from(match e {
                     x if x == metallium_window::proto::E_EXIST => "That name is taken",
                     x if x == metallium_window::proto::E_INVAL => "That name is not allowed",
@@ -866,8 +863,8 @@ impl Lock {
                 // Switch user: what was typed goes, and the caller brings the next user's screen to the front (this one stays locked behind it)
                 self.clear_input();
                 if let Some(lg) = self.login.as_mut() {
-                    lg.name.clear();
-                    lg.on_name = true;
+                    lg.name = OWNER.as_bytes().to_vec();
+                    lg.on_name = false;
                 }
                 self.note.clear();
                 self.switch_asked = true;
