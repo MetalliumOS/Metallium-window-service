@@ -43,6 +43,9 @@ mod tests;
 pub const KEY_POWER: u32 = 116;
 
 /// The longest passphrase taken, and the longest user name.
+/// A finger that moves this far down a keyboard (more down than sideways) is a swipe; lifted past the second distance, the keyboard goes (as SystemUI's).
+const KB_SWIPE_START: i32 = 40;
+const KB_SWIPE_HIDE: i32 = 120;
 const MAX: usize = 120;
 const MAX_NAME: usize = 16;
 
@@ -67,6 +70,13 @@ pub struct Lock {
     theme: Theme,
     layer: Layer,
     pressed: Option<usize>,
+    /// Backspace held: its repeat is armed (the next step sets the time) and when it repeats next (milliseconds since boot).
+    repeat_arm: bool,
+    /// The keyboard is put away (a swipe down on it); a tap on a field brings it back. Where a finger went down on the keyboard, and whether it has turned into a swipe.
+    kb_hidden: bool,
+    swipe: Option<(i32, i32, bool)>,
+    hide_asked: bool,
+    repeat: Option<u64>,
     /// What the screen says under the field, and until when (ms) the next try is held off.
     note: String,
     wait_until: u64,
@@ -104,6 +114,11 @@ impl Lock {
             theme,
             layer: Layer::default(),
             pressed: None,
+            repeat_arm: false,
+            kb_hidden: false,
+            swipe: None,
+            hide_asked: false,
+            repeat: None,
             note: String::new(),
             wait_until: 0,
             dirty: false,
@@ -282,6 +297,7 @@ impl Lock {
         while let Some(e) = self.conn.next_event(t) {
             self.event(t, e, now);
         }
+        self.repeat_step(t, now);
         if self.adding.is_some() {
             if self.dirty {
                 self.draw_form(t);
@@ -409,9 +425,11 @@ impl Lock {
             ui::label_centred(&mut l, b, FaceId::Title, th.ink, Ink::Primary.alpha(&th), label);
         }
         // the keys: the system's keyboard
-        let keys = self.keys();
-        let pressed: Vec<usize> = self.pressed.into_iter().collect();
-        kbd::draw_into(&mut l, &th, self.layer, &keys, &pressed);
+        if !self.kb_hidden {
+            let keys = self.keys();
+            let pressed: Vec<usize> = self.pressed.into_iter().collect();
+            kbd::draw_into(&mut l, &th, self.layer, &keys, &pressed);
+        }
         let _ = self.conn.draw(t, self.w, &l, false);
         self.dirty = false;
     }
@@ -434,6 +452,7 @@ impl Lock {
         g.tint_alpha = g.tint_alpha.max(150);
         let _ = self.conn.set_glass(t, self.w, 0, (0, 0, w, h), g);
         let lw = self.w;
+        self.kb_hidden = false;
         if self.notice.is_none() {
             self.keyboard_glass(t, lw);
         }
@@ -449,31 +468,132 @@ impl Lock {
     }
 
     /// A finger on the keyboard: the key it lifted from (where it went down), if any.
-    fn key_pointer(&mut self, phase: Phase, x: i32, y: i32) -> Option<Key> {
+    fn key_pointer(&mut self, t: &mut dyn Transport, phase: Phase, x: i32, y: i32) -> Option<Key> {
+        if self.kb_hidden {
+            return None;
+        }
         let k = self.kb_rect();
+        // a finger that slides down the keyboard is a swipe, not a key: the key under it no longer types, and lifted far enough down it puts the keyboard away
+        if phase == Phase::Down && y >= k.y - 12 {
+            self.swipe = Some((x, y, false));
+        }
+        if let Some((x0, y0, swiping)) = self.swipe {
+            let (dx, dy) = (x - x0, y - y0);
+            if !swiping && phase == Phase::Move && dy > KB_SWIPE_START && dy > dx.abs() {
+                self.swipe = Some((x0, y0, true));
+                self.pressed = None;
+                self.repeat = None;
+                self.repeat_arm = false;
+                self.dirty = true;
+            }
+            if self.swipe.is_some_and(|s| s.2) {
+                if phase == Phase::Up || phase == Phase::Cancel {
+                    self.swipe = None;
+                    if phase == Phase::Up && dy > KB_SWIPE_HIDE {
+                        self.hide_asked = true;
+                    }
+                }
+                return None;
+            }
+            if phase == Phase::Up || phase == Phase::Cancel {
+                self.swipe = None;
+            }
+        }
         let hit = kbd::key_at(&kbd::keys(self.layer, k.w), x - k.x, y - k.y);
         match phase {
             Phase::Down | Phase::Move => {
                 if self.pressed != hit {
                     self.pressed = hit;
                     self.dirty = true;
+                    // (haptic feedback as SystemUI's keyboard gives it: a short buzz as a finger goes down on a key)
+                    self.repeat = None;
+                    self.repeat_arm = false;
+                    if hit.is_some() && phase == Phase::Down {
+                        let _ = self.conn.vibrate(t, kbd::KEY_BUZZ.0, kbd::KEY_BUZZ.1);
+                        // (backspace types as the finger goes down, and again while it stays, as SystemUI's keyboard does)
+                        if hit.is_some_and(|i| self.keys().get(i).is_some_and(|k| k.1 == Key::Backspace)) {
+                            self.repeat_arm = true;
+                            return Some(Key::Backspace);
+                        }
+                    }
                 }
                 None
             }
             Phase::Up => {
                 let was = self.pressed.take();
                 self.dirty = true;
+                self.repeat = None;
+                self.repeat_arm = false;
                 match (was, hit) {
-                    (Some(i), Some(j)) if i == j => Some(self.keys()[i].1),
+                    // (backspace was typed when the finger went down)
+                    (Some(i), Some(j)) if i == j && self.keys()[i].1 != Key::Backspace => Some(self.keys()[i].1),
                     _ => None,
                 }
             }
             Phase::Cancel => {
                 self.pressed = None;
+                self.repeat = None;
+                self.repeat_arm = false;
                 self.dirty = true;
                 None
             }
             Phase::Hover => None,
+        }
+    }
+
+    /// A finger is sliding down the keyboard: its lift is for `key_pointer` (to put the keyboard away), not a tap on a field or a button.
+    pub(crate) fn swiping(&self) -> bool {
+        self.swipe.is_some_and(|s| s.2)
+    }
+
+    /// A swipe down put the keyboard away: its glass goes, and the next picture has no keys. (Window `self.w` and the Add user form's, whichever is there.)
+    fn hide_keyboard(&mut self, t: &mut dyn Transport) {
+        self.hide_asked = false;
+        self.kb_hidden = true;
+        self.pressed = None;
+        let _ = self.conn.clear_glass(t, self.w, 1);
+        if let Some(f) = self.form {
+            let _ = self.conn.clear_glass(t, f, 1);
+        }
+        self.dirty = true;
+    }
+
+    /// A tap on a field brings the keyboard back.
+    fn show_keyboard(&mut self, t: &mut dyn Transport) {
+        if !self.kb_hidden {
+            return;
+        }
+        self.kb_hidden = false;
+        if self.adding.is_some() {
+            if let Some(f) = self.form {
+                self.keyboard_glass(t, f);
+            }
+        } else if self.notice.is_none() {
+            let lw = self.w;
+            self.keyboard_glass(t, lw);
+        }
+        self.dirty = true;
+    }
+
+    /// Backspace held: the first repeat after `REPEAT_AFTER_MS`, then one every `REPEAT_EVERY_MS`, while the finger stays on the key.
+    fn repeat_step(&mut self, t: &mut dyn Transport, now: u64) {
+        if self.repeat_arm {
+            self.repeat_arm = false;
+            self.repeat = Some(now + kbd::REPEAT_AFTER_MS);
+        }
+        let Some(at) = self.repeat else { return };
+        if now < at {
+            return;
+        }
+        if self.pressed.is_some_and(|i| self.keys().get(i).is_some_and(|k| k.1 == Key::Backspace)) {
+            self.repeat = Some(now + kbd::REPEAT_EVERY_MS);
+            if self.adding.is_some() {
+                self.form_key(t, Key::Backspace);
+            } else {
+                self.key(t, Key::Backspace, now);
+            }
+        } else {
+            self.repeat = None;
         }
     }
 
@@ -730,7 +850,7 @@ impl Lock {
                     }
                 }
             },
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
                 // Switch user: what was typed goes, and the caller brings the next user's screen to the front (this one stays locked behind it)
                 self.clear_input();
                 if let Some(lg) = self.login.as_mut() {
@@ -741,7 +861,8 @@ impl Lock {
                 self.switch_asked = true;
                 self.dirty = true;
             }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.login.as_ref().is_some_and(|l| !l.done) => {
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && self.login.as_ref().is_some_and(|l| !l.done) => {
+                self.swipe = None;
                 // (a tap on a field of the login screen: type in it)
                 let (name, pass) = self.fields();
                 let again = self.again_field();
@@ -758,11 +879,15 @@ impl Lock {
                     lg.on_name = on_name;
                     lg.on_again = on_again;
                     self.dirty = true;
+                    self.show_keyboard(t);
                 }
             }
             Event::Pointer { phase, x, y, .. } if self.locked => {
-                if let Some(key) = self.key_pointer(phase, x, y) {
+                if let Some(key) = self.key_pointer(t, phase, x, y) {
                     self.key(t, key, now);
+                }
+                if self.hide_asked {
+                    self.hide_keyboard(t);
                 }
             }
             _ => {}

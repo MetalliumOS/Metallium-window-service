@@ -49,6 +49,7 @@ impl Lock {
         self.adding = Some(AddUser::default());
         self.layer = Layer::default();
         self.pressed = None;
+        self.kb_hidden = false;
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
         let mut g = self.theme.glass(0);
         g.blur = g.blur.max(36);
@@ -160,9 +161,11 @@ impl Lock {
         }
         button(&mut l, cancel, "Cancel", false);
         button(&mut l, add, "Add", true);
-        let keys = self.keys();
-        let pressed: Vec<usize> = self.pressed.into_iter().collect();
-        kbd::draw_into(&mut l, &th, self.layer, &keys, &pressed);
+        if !self.kb_hidden {
+            let keys = self.keys();
+            let pressed: Vec<usize> = self.pressed.into_iter().collect();
+            kbd::draw_into(&mut l, &th, self.layer, &keys, &pressed);
+        }
         let _ = self.conn.draw(t, form, &l, false);
         self.dirty = false;
     }
@@ -171,7 +174,8 @@ impl Lock {
     pub(crate) fn form_pointer(&mut self, t: &mut dyn Transport, phase: Phase, x: i32, y: i32) {
         let made = self.adding.as_ref().is_some_and(|a| a.made.is_some());
         let (cancel, add) = self.form_buttons();
-        if phase == Phase::Up && self.pressed.is_none() {
+        if phase == Phase::Up && self.pressed.is_none() && !self.swiping() {
+            self.swipe = None;
             if made {
                 if add.contains(x, y) {
                     self.close_form(t);
@@ -187,14 +191,18 @@ impl Lock {
             if let (Some(i), Some(a)) = (self.form_fields().iter().position(|r| r.contains(x, y)), self.adding.as_mut()) {
                 a.field = i;
                 self.dirty = true;
+                self.show_keyboard(t);
             }
             return;
         }
         if made {
             return;
         }
-        if let Some(k) = self.key_pointer(phase, x, y) {
+        if let Some(k) = self.key_pointer(t, phase, x, y) {
             self.form_key(t, k);
+        }
+        if self.hide_asked {
+            self.hide_keyboard(t);
         }
     }
 

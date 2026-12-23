@@ -305,7 +305,7 @@ struct Keyboard {
 }
 
 /// Haptic feedback (the vibration motor, `op::VIBRATE`): a key of the keyboard as a finger goes down on it, a navigation bar button as it is pressed (ms, percent).
-const KEY_BUZZ: (u32, u8) = (12, 45);
+const KEY_BUZZ: (u32, u8) = kbd::KEY_BUZZ;
 const NAV_BUZZ: (u32, u8) = (20, 70);
 /// The keyboard's fade: ticks to come in (eased out: quick, then settling) and to go (eased in: it leaves faster than it came), and how far it travels while it
 /// fades, in percent of its height (it does not slide the whole way: mostly a fade, with a short rise).
@@ -313,8 +313,8 @@ const KB_IN_TICKS: u64 = 24;
 const KB_OUT_TICKS: u64 = 18;
 const KB_RISE_PCT: i32 = 33;
 /// How long backspace is held before it repeats, and how often then (ticks).
-const KB_REPEAT_AFTER: u64 = 40;
-const KB_REPEAT_EVERY: u64 = 6;
+const KB_REPEAT_AFTER: u64 = kbd::REPEAT_AFTER_MS / 10;
+const KB_REPEAT_EVERY: u64 = kbd::REPEAT_EVERY_MS / 10;
 /// A finger moved this far down the keyboard (more down than sideways) is a swipe, not a key: lifted past `KB_SWIPE_HIDE` down, the keyboard goes.
 const KB_SWIPE_START: i32 = 40;
 const KB_SWIPE_HIDE: i32 = 120;

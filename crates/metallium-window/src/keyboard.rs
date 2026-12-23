@@ -38,6 +38,12 @@ const LETTERS: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
 const SYMBOLS: [&str; 3] = ["1234567890", "@#$_&-+()/", "*\"':;!?"];
 const MORE: [&str; 3] = ["[]{}#%^*+=", "_\\|~<>`$&", ".,?!'\"/"];
 
+/// Haptic feedback as a finger goes down on a key (the vibration motor: ms, percent), and how backspace repeats while held (milliseconds before the first repeat and between
+/// repeats): the same on every keyboard the system shows (SystemUI's and the lock screen's).
+pub const KEY_BUZZ: (u32, u8) = (12, 45);
+pub const REPEAT_AFTER_MS: u64 = 400;
+pub const REPEAT_EVERY_MS: u64 = 60;
+
 /// How high the keys' part of a keyboard `w` wide is (four rows and the gaps).
 pub fn keys_height(w: i32) -> i32 {
     let (kh, gap) = sizes(w);
