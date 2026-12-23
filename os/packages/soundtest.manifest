@@ -1,0 +1,7 @@
+id = soundtest
+name = Sound test
+version = 0.1.0
+heap_pages = 256
+class = interactive
+permission = display
+ability = main ui bin/soundtest
