@@ -70,6 +70,10 @@ impl Page {
 /// The main page's sections, in order.
 const SECTIONS: [Page; 11] = [Page::Wifi, Page::Display, Page::Look, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About];
 
+/// The glass's blur strength range of the slider (the look's `blur`; the system's own is 28).
+const BLUR_MIN: i32 = 4;
+const BLUR_MAX: i32 = 80;
+
 /// The accents to choose from: the system's own first.
 const ACCENTS: [(u32, &str); 6] = [(0x52307C, "Purple"), (0x2EC4B6, "Teal"), (0x2F6FDE, "Blue"), (0xE07A2F, "Orange"), (0xD6457A, "Pink"), (0x3E9B4F, "Green")];
 
@@ -126,6 +130,8 @@ enum Target {
     Accent(usize),
     /// The glass tint's colour slider, and its button back to the system's own tint.
     Tint,
+    /// The glass's blur (how many passes: its strength) slider on the Look page.
+    Blur,
     TintDefault,
     /// Look & feel: the home screen's dock on or off.
     Dock,
@@ -445,6 +451,22 @@ impl SettingsView {
         self.redraw();
     }
 
+    /// The glass's blur from its slider (`pct` 0 to 100: from `BLUR_MIN` to `BLUR_MAX`, the look's own `blur` value, which sets how many times the backdrop is shrunk and blurred).
+    fn set_blur(&mut self, pct: i32, done: bool) {
+        let Some(s) = self.sys else { return };
+        let blur = (BLUR_MIN + pct.clamp(0, 100) * (BLUR_MAX - BLUR_MIN) / 100) as u8;
+        let now = s.theme().unwrap_or_default();
+        if now.blur == blur || (!done && now.blur.abs_diff(blur) < 2) {
+            return;
+        }
+        if s.set_theme(&Theme { blur, ..now }).is_err() {
+            self.said = String::from("The glass could not be changed");
+        } else if done {
+            println!("[settings] glass blur {blur}");
+        }
+        self.redraw();
+    }
+
     fn add_user(&mut self) {
         let w = self.win.borrow().as_ref().and_then(|w| w.window());
         match (self.sys, w) {
@@ -753,6 +775,14 @@ impl View for SettingsView {
                     f.button(at(r), Tone::Control, "Default glass", pressed == Some(Target::TintDefault));
                     hits.push((r, Target::TintDefault));
                     y += r.h + m;
+                    // how strongly the glass blurs what is behind it
+                    y += f.section(x + pad, top + y, "GLASS BLUR") + m / 2;
+                    let r = Rect::new(x, y, w, row_h / 2);
+                    f.slider(at(r), ((th.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8);
+                    hits.push((r.inflate(16), Target::Blur));
+                    y += r.h + 12;
+                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{}", th.blur));
+                    y += line_h(FaceId::Caption) + m;
                     // the home screen
                     y += f.section(x + pad, top + y, "HOME SCREEN") + m / 2;
                     let r = Rect::new(x, y, w, row_h);
@@ -912,6 +942,7 @@ impl View for SettingsView {
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
                 Target::Tint => self.set_tint(ui::slider_value(r, x) as u32 * 359 / 100, done),
+                Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -922,12 +953,13 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Tint));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Tint | Target::Blur));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
                         Target::Tint => self.set_tint(ui::slider_value(r, x) as u32 * 359 / 100, false),
+                        Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }

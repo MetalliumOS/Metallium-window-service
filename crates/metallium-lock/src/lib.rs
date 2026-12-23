@@ -456,7 +456,7 @@ impl Lock {
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
         let mut g = self.theme.glass(0);
         // (the user's look: its glass tint and strength, its accent; the wallpaper shows through, blurred at least this much)
-        g.blur = g.blur.max(32);
+        g.blur = g.blur.max(3);
         let _ = self.conn.set_glass(t, self.w, 0, (0, 0, w, h), g);
         let lw = self.w;
         self.kb_hidden = false;
