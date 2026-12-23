@@ -401,18 +401,22 @@ impl Lock {
         let again = self.again_field();
         let empty = Vec::new();
         let again_text = self.login.as_ref().map_or(&empty, |lg| &lg.again);
-        for (r, text, on, hint) in [(Some(field), &self.text, self.login.is_some() && !on_name && !on_again, "Passphrase"), (again, again_text, on_again, "Passphrase again")] {
+        for (r, text, on, hint) in [(Some(field), &self.text, self.login.is_none() || (!on_name && !on_again), "Passphrase"), (again, again_text, on_again, "Passphrase again")] {
             let Some(r) = r else { continue };
-            let _ = l.fill_round(r, r.h / 2, th.control, 255);
-            let n = text.len().min(22) as i32;
-            let step = 44;
-            let x0 = cx - (n * step) / 2 + step / 2;
-            for i in 0..n {
-                let d = Rect::new(x0 + i * step - 13, r.y + r.h / 2 - 13, 26, 26);
+            // (drawn as every text field of the system is: the toolkit's body, accent edge and cursor; a dot for each character, as many as fit, the last ones)
+            let inner = ui::field_body(&mut l, &th, r, on);
+            let (step, cap) = (44, (inner.w / 44).max(1));
+            let n = text.len() as i32;
+            let shown = n.min(cap);
+            for i in 0..shown {
+                let d = Rect::new(inner.x + i * step, r.y + r.h / 2 - 13, 26, 26);
                 let _ = l.fill_round(d, 13, th.ink, Ink::Primary.alpha(&th));
             }
             if text.is_empty() {
-                ui::label_centred(&mut l, r, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), hint);
+                ui::label_mid(&mut l, inner.x, r, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), hint);
+            }
+            if on {
+                ui::field_cursor(&mut l, &th, r, inner.x + shown * step - 8);
             }
         }
         if !self.note.is_empty() {

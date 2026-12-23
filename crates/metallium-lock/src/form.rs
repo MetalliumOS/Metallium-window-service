@@ -139,18 +139,28 @@ impl Lock {
         }
         let _ = l.label(x, ty, FaceId::Display, th.ink, Ink::Primary.alpha(&th), "Add user");
         for (i, r) in f.iter().enumerate() {
-            let _ = l.fill_round(*r, r.h / 2, th.control, 255);
+            // (as every text field of the system: the toolkit's body, accent edge on the one typed in, and the cursor)
+            let inner = ui::field_body(&mut l, &th, *r, a.field == i);
             let text = [&a.name, &a.pass, &a.again][i];
+            let (step, cap) = (44, (inner.w / 44).max(1));
+            let mut end = inner.x;
             if text.is_empty() {
                 let hint = ["User name", "Passphrase", "Passphrase again"][i];
-                ui::label_mid(&mut l, r.x + 40, *r, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), hint);
+                ui::label_mid(&mut l, inner.x, *r, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), hint);
             } else if i == 0 {
-                ui::label_mid(&mut l, r.x + 40, *r, ui::FIELD_FACE, th.ink, Ink::Primary.alpha(&th), core::str::from_utf8(text).unwrap_or("?"));
+                let s = core::str::from_utf8(text).unwrap_or("?");
+                ui::label_mid(&mut l, inner.x, *r, ui::FIELD_FACE, th.ink, Ink::Primary.alpha(&th), s);
+                end = inner.x + ui::measure(ui::FIELD_FACE, s).0;
             } else {
-                for j in 0..text.len().min(22) as i32 {
-                    let d = Rect::new(r.x + 40 + j * 44, r.y + r.h / 2 - 13, 26, 26);
+                let shown = (text.len() as i32).min(cap);
+                for j in 0..shown {
+                    let d = Rect::new(inner.x + j * step, r.y + r.h / 2 - 13, 26, 26);
                     let _ = l.fill_round(d, 13, th.ink, Ink::Primary.alpha(&th));
                 }
+                end = inner.x + shown * step - 8;
+            }
+            if a.field == i {
+                ui::field_cursor(&mut l, &th, *r, end);
             }
         }
         if !a.note.is_empty() {

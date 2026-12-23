@@ -154,6 +154,25 @@ pub fn measure(face: FaceId, s: &str) -> (i32, i32) {
     (b.w, b.h)
 }
 
+/// The body of a text field in `r` drawn into `l` as [`Frame::text_field`] draws it (a control's body; while `focused` with an accent edge): the rectangle its text goes in. Also
+/// what the lock screen's fields are drawn with, so that every text field of the system looks alike.
+pub fn field_body(l: &mut CommandList, t: &Theme, r: Rect, focused: bool) -> Rect {
+    let radius = (r.h / 3).min(t.card_radius as i32 + 8);
+    if focused {
+        let _ = l.fill_round(r, radius, t.accent, 255);
+        let _ = l.fill_round(r.inflate(-3), radius - 3, t.control, 255);
+    } else {
+        let _ = l.fill_round(r, radius, t.control, 255);
+    }
+    let pad = (r.h / 3).max(12);
+    Rect::new(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h)
+}
+
+/// The cursor of a focused text field in `r`, at `x`.
+pub fn field_cursor(l: &mut CommandList, t: &Theme, r: Rect, x: i32) {
+    let _ = l.fill_round(Rect::new(x, r.y + r.h / 5, 4, r.h * 3 / 5), 2, t.accent, 255);
+}
+
 /// What an app draws for one picture of its window: its size, where the shell's bars are, the system's look, and the drawing.
 pub struct Frame {
     list: CommandList,
@@ -424,16 +443,10 @@ impl Frame {
     /// keyboard comes up for it. Longer text than fits scrolls so that the cursor stays in sight.
     pub fn text_field(&mut self, r: Rect, field: &TextField, hint: &str) {
         let t = self.theme;
-        let radius = (r.h / 3).min(t.card_radius as i32 + 8);
         if field.focused {
             self.input |= field.keyboard;
-            let _ = self.list.fill_round(r, radius, t.accent, 255);
-            let _ = self.list.fill_round(r.inflate(-3), radius - 3, t.control, 255);
-        } else {
-            let _ = self.list.fill_round(r, radius, t.control, 255);
         }
-        let pad = (r.h / 3).max(12);
-        let inner = Rect::new(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h);
+        let inner = field_body(&mut self.list, &t, r, field.focused);
         let face = FIELD_FACE;
         let (_, th) = measure(face, "Ag");
         let y = r.y + (r.h - th) / 2;
@@ -447,7 +460,7 @@ impl Frame {
             let _ = self.list.label(inner.x - shift, y, face, t.ink, Ink::Primary.alpha(&t), &field.text);
         }
         if field.focused {
-            let _ = self.list.fill_round(Rect::new(inner.x - shift + before, r.y + r.h / 5, 4, r.h * 3 / 5), 2, t.accent, 255);
+            field_cursor(&mut self.list, &t, r, inner.x - shift + before);
         }
         let _ = self.list.pop_clip();
     }
