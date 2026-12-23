@@ -1259,6 +1259,10 @@ impl<P: Pages> WindowService<P> {
     }
 
     fn is_shown(&self, w: &Win) -> bool {
+        // (the lock screen's own wallpaper, for the login screen: not while the launcher's is up)
+        if w.kind == Kind::Wallpaper && self.is_lockscreen(w.client) && self.has_wallpaper() {
+            return false;
+        }
         // (locked, with the lock screen gone: the wallpaper only, until it is back)
         if self.session_locked && self.locked().is_none() {
             return matches!(w.kind, Kind::Wallpaper | Kind::Lock);

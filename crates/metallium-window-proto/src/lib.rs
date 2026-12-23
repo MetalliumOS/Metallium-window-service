@@ -235,7 +235,9 @@ impl Kind {
         match self {
             Kind::App => true,
             Kind::Lock => lockscreen,
-            Kind::Wallpaper | Kind::Home => shell || launcher,
+            Kind::Home => shell || launcher,
+            // (the lock screen has a wallpaper of its own for the login screen, before the launcher's is there; the service shows it only while the launcher has none)
+            Kind::Wallpaper => shell || launcher || lockscreen,
             Kind::Popup | Kind::Gesture | Kind::Keyboard => shell,
             // (the launcher's own drawer is an overlay)
             // (and the window service's own lock screen client: its Add user form)

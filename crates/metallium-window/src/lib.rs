@@ -167,6 +167,25 @@ impl Connection {
         check(t.call([word0(op::IMAGE_COMMIT, win.0, 0), 0, 0])).map(|_| ())
     }
 
+    /// As `upload_image`, from raw 24-bit RGB bytes (`r, g, b` per pixel): no list of pixels is built, a chunk at a time is converted.
+    pub fn upload_image_rgb(&mut self, t: &mut dyn Transport, win: Window, id: u32, w: i32, h: i32, rgb: &[u8]) -> Result<(), Error> {
+        if w <= 0 || h <= 0 || rgb.len() != (w as usize) * (h as usize) * 3 {
+            return Err(Error(E_INVAL as i64));
+        }
+        check(t.call([word0(op::IMAGE_BEGIN, win.0, id as u64), w as u64, h as u64]))?;
+        let per = session::SCRATCH_BYTES / 4;
+        let mut bytes = Vec::with_capacity(session::SCRATCH_BYTES);
+        for chunk in rgb.chunks(per * 3) {
+            bytes.clear();
+            for p in chunk.chunks_exact(3) {
+                bytes.extend_from_slice(&((p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).to_le_bytes());
+            }
+            t.page(self.page).map(|p| ring::scratch_write(p, &bytes));
+            check(t.call([word0(op::IMAGE_CHUNK, win.0, bytes.len() as u64), 0, 0]))?;
+        }
+        check(t.call([word0(op::IMAGE_COMMIT, win.0, 0), 0, 0])).map(|_| ())
+    }
+
     pub fn drop_image(&mut self, t: &mut dyn Transport, win: Window, id: u32) -> Result<(), Error> {
         check(t.call([word0(op::IMAGE_DROP, win.0, id as u64), 0, 0])).map(|_| ())
     }

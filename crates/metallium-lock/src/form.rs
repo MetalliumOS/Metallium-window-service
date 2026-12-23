@@ -52,8 +52,7 @@ impl Lock {
         self.kb_hidden = false;
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
         let mut g = self.theme.glass(0);
-        g.blur = g.blur.max(36);
-        g.tint_alpha = g.tint_alpha.max(150);
+        g.blur = g.blur.max(32);
         let _ = self.conn.set_glass(t, form, 0, (0, 0, w, h), g);
         self.keyboard_glass(t, form);
         self.draw_form(t);

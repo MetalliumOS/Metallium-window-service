@@ -216,8 +216,17 @@ struct Folder {
 const COLS: i32 = 4;
 /// The icon grid's rows: they reach from under the first card's place down to the dock (five on the phone's 1080 x 2340 screen; the grid was two rows once, and nothing
 /// could be put on the lower half of a page).
-const ROWS: i32 = 5;
+/// (a page keeps six rows of places: the home screen has five of them with its dock, the sixth one lying where the dock is, and all six when the look says it has no dock)
+const ROWS: i32 = 6;
 const SLOTS: usize = (COLS * ROWS) as usize;
+/// The rows of the icon grid that show now: the dock takes the sixth one's place.
+fn rows() -> i32 {
+    if th().dock() {
+        ROWS - 1
+    } else {
+        ROWS
+    }
+}
 const FOLDER_MAX: usize = 9;
 /// The dock's places, and its row in [`Slots`] (after the pages'): a page's grid of which only the first row is used.
 const DOCK_SLOTS: usize = 4;
@@ -267,14 +276,16 @@ fn places(p: usize) -> usize {
     if p == DOCK {
         DOCK_SLOTS
     } else {
-        SLOTS
+        (COLS * rows()) as usize
     }
 }
 
 /// A new layout: the installed apps on the first page, then the third (the second has the cards), in the drawer's order; the dock is empty until the user puts apps on it.
 fn default_slots() -> Slots {
     let mut s: Slots = [[None; SLOTS]; MAX_PAGES + 1];
-    let places = (0..SLOTS).map(|i| (0, i)).chain((0..SLOTS).map(|i| (2, i)));
+    // (five rows of places, whether the home screen has a dock or not: the same first layout either way)
+    let five = (COLS * (ROWS - 1)) as usize;
+    let places = (0..five).map(|i| (0, i)).chain((0..five).map(|i| (2, i)));
     for (a, (page, i)) in present_apps().into_iter().zip(places) {
         s[page][i] = Some(Item::App(a));
     }
@@ -290,12 +301,12 @@ fn nav_h(h: i32) -> i32 {
 fn dock_grid(w: i32, h: i32) -> Rect {
     // (the grid's next row, on the screen: the dock lines up with the pages' icons, a row's pitch under their last row)
     let pitch = row_pitch(w, h);
-    Rect::new(w / 20, top_bar_h(h) + grid_rect(w, h).bottom(), w * 9 / 10, pitch * ROWS)
+    Rect::new(w / 20, top_bar_h(h) + grid_rect(w, h).bottom(), w * 9 / 10, pitch * rows())
 }
 
 /// The size of an icon in a grid inside `r`, and the cell's width and height.
 fn cell_geometry(r: Rect) -> (i32, i32, i32) {
-    let (cw, ch) = (r.w / COLS, r.h / ROWS);
+    let (cw, ch) = (r.w / COLS, r.h / rows());
     (cw, ch, cw.min(ch) * 6 / 10)
 }
 
@@ -311,7 +322,7 @@ fn slot_at(r: Rect, x: i32, y: i32) -> Option<usize> {
     if !r.contains(x, y) {
         return None;
     }
-    let (col, row) = (((x - r.x) * COLS / r.w.max(1)).clamp(0, COLS - 1), ((y - r.y) * ROWS / r.h.max(1)).clamp(0, ROWS - 1));
+    let (col, row) = (((x - r.x) * COLS / r.w.max(1)).clamp(0, COLS - 1), ((y - r.y) * rows() / r.h.max(1)).clamp(0, rows() - 1));
     Some((row * COLS + col) as usize)
 }
 
@@ -329,7 +340,7 @@ fn item_icon(l: &mut CommandList, r: Rect, item: Item, folders: &[Folder]) {
 
 /// The glass under the folders of grid `r` (a page's or the dock's, in its window's coordinates): the rounded squares of its folders, but the one in the finger.
 fn folder_panes(r: Rect, cells: &[Option<Item>; SLOTS], hidden: Option<usize>) -> Vec<Rect> {
-    (0..SLOTS).filter(|&i| matches!(cells[i], Some(Item::Folder(_))) && hidden != Some(i)).map(|i| slot_rect(r, i)).collect()
+    (0..(COLS * rows()) as usize).filter(|&i| matches!(cells[i], Some(Item::Folder(_))) && hidden != Some(i)).map(|i| slot_rect(r, i)).collect()
 }
 
 /// A folder's frosted glass: the app drawer's.
@@ -351,7 +362,7 @@ fn item_name<'a>(item: Item, folders: &'a [Folder]) -> &'a str {
 fn slot_icons(l: &mut CommandList, r: Rect, cells: &[Option<Item>; SLOTS], folders: &[Folder], pressed: Option<usize>, hidden: Option<usize>, target: Option<usize>, names: u32, glassed: usize) {
     let mut nfolder = 0;
     let (cw, _, s) = cell_geometry(r);
-    for i in 0..SLOTS {
+    for i in 0..(COLS * rows()) as usize {
         let full = slot_rect(r, i);
         if target == Some(i) {
             let g = s / 6;
@@ -384,14 +395,14 @@ fn glass_card(_radius_div: i32, r: Rect) -> GlassSpec {
 /// The icon grid of a page (in the page's coordinates): the same place on every page that has one, under the clock's first place. Its rows are close together; cards snap to them.
 fn grid_rect(w: i32, sh: i32) -> Rect {
     let cw = w * 9 / 10;
-    Rect::new(w / 20, sh / 40 + sh / 7 + sh / 50, cw, row_pitch(w, sh) * ROWS)
+    Rect::new(w / 20, sh / 40 + sh / 7 + sh / 50, cw, row_pitch(w, sh) * rows())
 }
 
 /// The height of one row of the icon grid.
 /// as wide as a cell and a third as tall, or less on a short screen: the grid's rows and the dock's under them all fit above the navigation bar.
 fn row_pitch(w: i32, h: i32) -> i32 {
     let room = h - nav_h(h) - top_bar_h(h) - (h / 40 + h / 7 + h / 50);
-    (w * 9 / 10 / COLS * 13 / 10).min(room / (ROWS + 1)).max(1)
+    (w * 9 / 10 / COLS * 13 / 10).min(room / ROWS).max(1)
 }
 
 /// The height of the status bar over the home screen (`Ui::layout`'s `bar_h`).
@@ -484,9 +495,13 @@ fn panel_card(w: i32, h: i32, bar_h: i32) -> Rect {
 /// How long the drawer takes to slide down when back or home closes it (ticks of 10 ms).
 const DRAWER_CLOSE_TICKS: u64 = 30;
 
-/// The drawer's card on the screen when it is all the way up: as a panel, but ending a gap above the dock, which stays in sight under it.
+/// The drawer's card on the screen when it is all the way up: as a panel, but ending a gap above the dock, which stays in sight under it (no dock: the whole panel).
 fn drawer_card(w: i32, h: i32, bar_h: i32) -> Rect {
     let p = panel_card(w, h, bar_h);
+    // (with no dock the drawer has the whole panel: down to the navigation bar)
+    if !th().dock() {
+        return p;
+    }
     let bottom = dock_grid(w, h).y - p.x;
     Rect::new(p.x, p.y, p.w, (bottom - p.y).max(1))
 }
@@ -1244,8 +1259,8 @@ impl Ui {
         let g = grid_rect(w, h);
         if self.page_grid[p] {
             // (the rows of the icon grid that have icons in them: a card goes in the others)
-            let ch_row = g.h / ROWS;
-            for row in 0..ROWS as usize {
+            let ch_row = g.h / rows();
+            for row in 0..rows() as usize {
                 if self.slots[p][row * COLS as usize..(row + 1) * COLS as usize].iter().any(|c| c.is_some()) {
                     obstacles.push(Rect::new(g.x, g.y + row as i32 * ch_row, g.w, ch_row));
                 }

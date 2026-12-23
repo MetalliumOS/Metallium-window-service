@@ -70,6 +70,8 @@ pub struct Lock {
     theme: Theme,
     layer: Layer,
     pressed: Option<usize>,
+    /// The lock screen's own wallpaper window (for the login screen, where the launcher has none yet), if the service gave it.
+    wall: Option<Window>,
     /// Backspace held: its repeat is armed (the next step sets the time) and when it repeats next (milliseconds since boot).
     repeat_arm: bool,
     /// The keyboard is put away (a swipe down on it); a tap on a field brings it back. Where a finger went down on the keyboard, and whether it has turned into a swipe.
@@ -104,10 +106,15 @@ impl Lock {
         let (sw, sh) = conn.screen();
         let w = conn.create(t, Kind::Lock, (sw, sh), None)?;
         let _ = conn.set_title(t, w, "Lock screen");
+        let wall = conn.create(t, Kind::Wallpaper, (0, 0), None).ok();
+        if let Some(wall) = wall {
+            let _ = conn.set_title(t, wall, "Login wallpaper");
+        }
         let theme = conn.theme(t).unwrap_or_default();
         Ok(Lock {
             conn,
             w,
+            wall,
             size: (sw as i32, sh as i32),
             locked: false,
             text: Vec::new(),
@@ -448,8 +455,8 @@ impl Lock {
         // (the look may have changed since the last time: the user's theme)
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
         let mut g = self.theme.glass(0);
-        g.blur = g.blur.max(36);
-        g.tint_alpha = g.tint_alpha.max(150);
+        // (the user's look: its glass tint and strength, its accent; the wallpaper shows through, blurred at least this much)
+        g.blur = g.blur.max(32);
         let _ = self.conn.set_glass(t, self.w, 0, (0, 0, w, h), g);
         let lw = self.w;
         self.kb_hidden = false;
@@ -544,6 +551,22 @@ impl Lock {
     /// A finger is sliding down the keyboard: its lift is for `key_pointer` (to put the keyboard away), not a tap on a field or a button.
     pub(crate) fn swiping(&self) -> bool {
         self.swipe.is_some_and(|s| s.2)
+    }
+
+    /// The photo wallpaper (`w` x `h`, raw 24-bit RGB) behind the login screen: scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
+    pub fn set_photo(&mut self, t: &mut dyn Transport, w: i32, h: i32, rgb: &[u8]) {
+        let Some(wall) = self.wall else { return };
+        if self.conn.upload_image_rgb(t, wall, 1, w, h, rgb).is_err() {
+            return;
+        }
+        let (sw, sh) = self.size;
+        let (iw, ih) = if sw * h >= sh * w { (sw, sw * h / w) } else { (sh * w / h, sh) };
+        let mut l = CommandList::new();
+        let _ = l.gradient_v(Rect::new(0, 0, sw, sh), 0x0B0F2A, 0x05060F);
+        let _ = l.push_clip(Rect::new(0, 0, sw, sh));
+        let _ = l.blit_scaled(metallium_draw::ImageId(1), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
+        let _ = l.pop_clip();
+        let _ = self.conn.draw(t, wall, &l, false);
     }
 
     /// A swipe down put the keyboard away: its glass goes, and the next picture has no keys. (Window `self.w` and the Add user form's, whichever is there.)
