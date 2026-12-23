@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 // Settings: the system's settings, a list of sections as Android's, each a page of its own. What works is real: the screen's brightness and the system's accent
-// (through the window service, kept for the next boot by SystemUI), the users (the list, Add user), the data partition's space, the clock, and what the machine
+// (through the window service, kept for the next boot by SystemUI), the users (the list), the data partition's space, the clock, and what the machine
 // is. What has nothing behind it yet (sound, Bluetooth, the battery, setting the clock, the recovery key) is shown with a note that says so. Wi-Fi: the
 // Wi-Fi service's networks and connecting, where the machine has one.
 extern crate alloc;
@@ -135,7 +135,6 @@ enum Target {
     TintDefault,
     /// Look & feel: the home screen's dock on or off.
     Dock,
-    AddUser,
     /// A network of the Wi-Fi page's list (its index on the status page).
     Network(u8),
     Scan,
@@ -465,18 +464,6 @@ impl SettingsView {
             println!("[settings] glass blur {blur}");
         }
         self.redraw();
-    }
-
-    fn add_user(&mut self) {
-        let w = self.win.borrow().as_ref().and_then(|w| w.window());
-        match (self.sys, w) {
-            (Some(s), Some(w)) => {
-                if s.add_user(w).is_err() {
-                    self.said = String::from("Only an administrator can add users");
-                }
-            }
-            _ => self.said = String::from("Add user is not available"),
-        }
     }
 
     fn wifi_send(&mut self, c: wp::Command) {
@@ -834,11 +821,7 @@ impl View for SettingsView {
                     if users.is_empty() {
                         info(f, &mut y, "No users", "The session service is not running", "");
                     }
-                    y += m / 2;
-                    let r = Rect::new(x, y, w, row_h * 3 / 4);
-                    f.button(at(r), Tone::Accent, "Add user", pressed == Some(Target::AddUser));
-                    hits.push((r, Target::AddUser));
-                    y += r.h + m;
+                    y += m;
                     info(f, &mut y, "Recovery key", NOT_YET, "");
                     info(f, &mut y, "Change passphrase", NOT_YET, "");
                 }
@@ -969,7 +952,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::AddUser | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::TintDefault | Target::Dock));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::TintDefault | Target::Dock));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1009,7 +992,6 @@ impl View for SettingsView {
                         let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
                         self.set_accent(i, &t);
                     }
-                    Some(Target::AddUser) => self.add_user(),
                     Some(Target::TintDefault) => self.set_tint(u32::MAX, true),
                     Some(Target::Dock) => self.toggle_dock(),
                     Some(Target::App(i)) => {
