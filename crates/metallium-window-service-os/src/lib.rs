@@ -19,7 +19,7 @@ const INPUT_TTYS: u64 = 79;
 const SWITCH_BACK: u64 = 0x100;
 use metallium_driver_rt::{call, mem_map, svc, va, CAP_GRANT, CAP_REVOKE, CLOCK, IPC_RECV, IPC_REPLY, MEM_MAP, SLEEP, SLEEP_US, SYSINFO};
 use metallium_surface::{copy_rect, BufferDesc, Format, Note, Outcome, Presenter, Proto, Rect as SwRect, Transport};
-use metallium_window_proto::{op, ring, session, Phase, E_EXIST, E_INVAL, E_LOGIN, E_NOENT, E_NOSPC, E_PERM};
+use metallium_window_proto::{op, ring, session, Phase, Theme, E_EXIST, E_INVAL, E_LOGIN, E_NOENT, E_NOSPC, E_PERM};
 use metallium_window_service::{Pages, SceneGpu, SoftFrame, SoftScene, WindowService};
 
 const SHM_CREATE: u64 = 37;
@@ -88,6 +88,8 @@ const SS_ACTIVE: u64 = 5;
 const SS_FROM: u64 = 6;
 /// `USERS`: the account at an index (`w0` bits 8..16): `[OK | uid << 8 | flags << 16, the name]`.
 const SS_USERS: u64 = 13;
+const SS_THEME_SET: u64 = 14;
+const SS_THEME_GET: u64 = 15;
 /// The screen task's slots for the Wi-Fi driver's pages (the board's platform grants them where there is Wi-Fi; Metallium-fajita): its status page and its command
 /// page, both with the right to give them on, to the Settings app only.
 const SL_WIFI_STATUS: u64 = 27;
@@ -442,6 +444,8 @@ pub struct Os {
     lock: Option<metallium_lock::Lock>,
     /// Started before anybody was logged in (`login_then_run`): whether somebody has logged in since (the session is then asked of the screen task).
     logged_in: bool,
+    /// The look the session service has kept for the login screen (`SS_THEME_SET`): what it holds, so that a change is sent once.
+    theme_kept: Option<[u64; 4]>,
     /// When (ms) the lock screen last asked whether there is a session to switch to.
     switch_checked: u64,
     /// SystemUI asked for the Add user form: the lock screen client opens it at its next step.
@@ -502,6 +506,41 @@ fn task_alive(task: u32) -> bool {
 }
 
 impl Os {
+    /// The look the session service kept (the data volume is there before anybody logs in): the login screen is drawn in it, not in the default one.
+    fn load_login_theme(&mut self) {
+        if self.cfg.sessions == 0 {
+            return;
+        }
+        let (a, b) = (call(self.cfg.sessions, [SS_THEME_GET, 0, 0]), call(self.cfg.sessions, [SS_THEME_GET | 1 << 8, 0, 0]));
+        if let ((0, x), (0, y)) = (a, b) {
+            if x[0] == SS_OK && y[0] == SS_OK {
+                let w = [x[1], x[2], y[1], y[2]];
+                self.theme_kept = Some(w);
+                self.service.load_theme(w);
+                metallium_driver_rt::println!("[window-service] the login screen shows the kept look");
+            }
+        }
+    }
+
+    /// A look the clients changed is given to the session service, which keeps it for the next boot's login screen (only a change is sent).
+    fn keep_theme(&mut self) {
+        if self.cfg.sessions == 0 || !self.logged_in {
+            return;
+        }
+        let w = self.service.theme_words();
+        if self.theme_kept == Some(w) || (self.theme_kept.is_none() && w == Theme::default().pack()) {
+            return;
+        }
+        let ok = matches!(call(self.cfg.sessions, [SS_THEME_SET, w[0], w[1]]), (0, r) if r[0] == SS_OK) && matches!(call(self.cfg.sessions, [SS_THEME_SET | 1 << 8, w[2], w[3]]), (0, r) if r[0] == SS_OK);
+        if ok {
+            self.theme_kept = Some(w);
+            metallium_driver_rt::println!("[window-service] the look is kept for the login screen");
+        } else {
+            self.theme_kept = Some(w);
+            metallium_driver_rt::println!("[window-service] the session service did not keep the look");
+        }
+    }
+
     pub fn new(cfg: Config) -> Os {
         for (name, ep, op, ours) in [("display", cfg.gpu, GPU_HELLO, GPU_PROTOCOL), ("input", cfg.input, INPUT_HELLO, INPUT_PROTOCOL)] {
             if let Err(theirs) = driver_speaks(ep, op, ours) {
@@ -531,7 +570,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
+        let mut os = Os { theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -1019,6 +1058,7 @@ impl Os {
     /// Serve what is waiting (requests, input, timers) and present what changed. Returns whether anything happened.
     pub fn step(&mut self) -> bool {
         let mut busy = false;
+        self.keep_theme();
         // (a program changes several windows for one frame with a request each, every one waiting for its answer: once something came, a moment more is given for the rest
         // before the frame is drawn, or each of them waited for a frame of its own: the pages of the home screen moved at a quarter of the screen's rate)
         let (mut last, start) = (0u64, svc(CLOCK, 0, 0, 0, 0, 0)[0]);
@@ -1402,6 +1442,7 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
         cfg.sessions = 0;
     }
     let mut os = Os::new(cfg);
+    os.load_login_theme();
     os.logged_in = false;
     if damaged {
         // the volume does not read (it is never formatted over): nothing can be done from here, and it stays said

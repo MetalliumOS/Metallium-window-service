@@ -449,6 +449,21 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// A brightness a shell client set since the last call (percent): the machine passes it to the display (the latest only: a slider's drag sends many).
+    /// The system's look as `Theme::pack`'s words (what the session service keeps for the login screen).
+    pub fn theme_words(&self) -> [u64; 4] {
+        self.theme.pack()
+    }
+
+    /// Take a look kept from before (the login screen shows it before anybody has set one).
+    pub fn load_theme(&mut self, w: [u64; 4]) {
+        self.theme = Theme::unpack(w);
+        for x in &mut self.wins {
+            x.told = None;
+        }
+        self.dirty = true;
+        self.relayout();
+    }
+
     pub fn take_brightness(&mut self) -> Option<u8> {
         core::mem::take(&mut self.brightness_new).then_some(self.brightness)
     }
