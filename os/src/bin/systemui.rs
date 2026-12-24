@@ -81,6 +81,38 @@ fn frame(l: &mut CommandList, r: Rect, w: i32, color: u32) {
     let _ = l.fill(Rect::new(r.x + r.w - w, r.y + w, w, r.h - 2 * w), color);
 }
 
+/// The cosine and sine of `deg` (a multiple of 15), times 4096.
+fn trig(deg: i32) -> (i32, i32) {
+    const C: [i32; 7] = [4096, 3956, 3547, 2896, 2048, 1060, 0];
+    let cos = |d: i32| {
+        let d = d.rem_euclid(360);
+        let d = if d > 180 { 360 - d } else { d };
+        if d <= 90 { C[(d / 15) as usize] } else { -C[((180 - d) / 15) as usize] }
+    };
+    (cos(deg), cos(deg - 90))
+}
+
+/// An icon's line: `w` wide through `pts`, with round ends and round joints (all in 16ths of a pixel).
+fn path(l: &mut CommandList, pts: &[(i32, i32)], w: i32, color: u32) {
+    for p in pts.windows(2) {
+        let _ = l.line(p[0], p[1], w, color, 255);
+    }
+    for &p in pts {
+        let _ = l.disc(p, w / 2, color, 255);
+    }
+}
+
+/// The points of an arc about `c` with radius `r`, from `from` to `to` degrees (multiples of 15, counted anticlockwise from the right), in 16ths of a pixel.
+fn arc_pts(c: (i32, i32), r: i32, from: i32, to: i32) -> Vec<(i32, i32)> {
+    (from..=to)
+        .step_by(15)
+        .map(|d| {
+            let (co, si) = trig(d);
+            (c.0 + r * co / 4096, c.1 - r * si / 4096)
+        })
+        .collect()
+}
+
 fn text(l: &mut CommandList, x: i32, y: i32, face: FaceId, color: u32, alpha: u32, s: &str) {
     let b = ui::bounds(face, s);
     let _ = l.label(x - b.x, y - b.y, face, color, alpha, s);
@@ -131,30 +163,30 @@ fn battery(l: &mut CommandList, x: i32, y: i32, h: i32, color: u32) {
 fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.fill(Rect::new(0, 0, w, h), BG);
-    let s = (h * 24 / 100).max(10);
-    let lw = (h / 22).max(3);
+    // (the icons are drawn in 16ths of a pixel: `s` is half an icon's size, `lw` its line's width)
+    let s = (h * 22 / 100).max(10) * 16;
+    let lw = (h / 26).max(3) * 16;
     for k in 0..3usize {
-        let (cx, cy) = (w * (2 * k as i32 + 1) / 6, h / 2);
+        let (cx, cy) = (w * (2 * k as i32 + 1) / 6 * 16, h / 2 * 16);
         let c = if pressed == Some(k) { t.accent } else { INK };
+        let at = |x: i32, y: i32| (cx + s * x / 100, cy + s * y / 100);
         match k {
-            0 if kb => {
-                stroke(&mut l, (cx - s, cy - s / 2), (cx, cy + s / 2), lw, c);
-                stroke(&mut l, (cx, cy + s / 2), (cx + s, cy - s / 2), lw, c);
-            }
+            // hide the keyboard: an arrowhead pointing down
+            0 if kb => path(&mut l, &[at(-100, -50), at(0, 50), at(100, -50)], lw, c),
+            // back: an arrow to the left
             0 => {
-                stroke(&mut l, (cx - s, cy), (cx + s, cy), lw, c);
-                stroke(&mut l, (cx - s, cy), (cx - s / 2, cy - s / 2), lw, c);
-                stroke(&mut l, (cx - s, cy), (cx - s / 2, cy + s / 2), lw, c);
+                path(&mut l, &[at(-100, 0), at(100, 0)], lw, c);
+                path(&mut l, &[at(-25, -75), at(-100, 0), at(-25, 75)], lw, c);
             }
+            // home: a house
             1 => {
-                frame(&mut l, Rect::new(cx - s, cy - s, 2 * s, 2 * s), lw, c);
-                let _ = l.fill(Rect::new(cx - s / 3, cy - s / 3, 2 * s / 3, 2 * s / 3), c);
+                path(&mut l, &[at(-115, 0), at(0, -105), at(115, 0)], lw, c);
+                path(&mut l, &[at(-75, -36), at(-75, 100), at(75, 100), at(75, -36)], lw, c);
             }
+            // recents: a window in front of another
             _ => {
-                let d = s * 3 / 4;
-                frame(&mut l, Rect::new(cx - d - s / 4, cy - d + s / 4, 2 * d, 2 * d), lw, c);
-                let _ = l.fill(Rect::new(cx - d + s / 4, cy - d - s / 4, 2 * d, lw), c);
-                let _ = l.fill(Rect::new(cx + d + s / 4 - lw, cy - d - s / 4, lw, 2 * d), c);
+                path(&mut l, &[at(-100, -55), at(55, -55), at(55, 100), at(-100, 100), at(-100, -55)], lw, c);
+                path(&mut l, &[at(-55, -55), at(-55, -100), at(100, -100), at(100, 55), at(55, 55)], lw, c);
             }
         }
     }
@@ -2069,42 +2101,45 @@ fn setup() -> Option<(Windows, Ui)> {
 
 /// A quick action's symbol in the middle of its square: Wi-Fi (three rising chevrons), Bluetooth (its rune), airplane mode (a plane from above), lock (a padlock).
 fn quick_symbol(l: &mut CommandList, r: Rect, i: usize) {
-    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
-    let s = r.w / 5;
-    let lw = (r.w / 40).max(3);
+    // (drawn in 16ths of a pixel: `s` is half the icon's size, `lw` its line's width)
+    let (cx, cy) = ((r.x + r.w / 2) * 16, (r.y + r.h / 2) * 16);
+    let s = r.w / 5 * 16;
+    let lw = (r.w / 44).max(3) * 16;
+    let at = |x: i32, y: i32| (cx + s * x / 100, cy + s * y / 100);
     match i {
+        // Wi-Fi: three arcs over a dot
         0 => {
+            let o = at(0, 70);
             for k in 1..=3 {
-                let d = s * k / 3;
-                stroke(l, (cx - d, cy + s / 2 - d / 2), (cx, cy + s / 2 - d), lw, INK);
-                stroke(l, (cx, cy + s / 2 - d), (cx + d, cy + s / 2 - d / 2), lw, INK);
+                path(l, &arc_pts(o, s * 55 * k / 100, 45, 135), lw, INK);
             }
-            let _ = l.fill(Rect::new(cx - lw, cy + s / 2 - lw, 2 * lw, 2 * lw), INK);
+            let _ = l.disc(o, lw * 9 / 10, INK, 255);
         }
-        1 => {
-            let (t, b, x1) = (cy - s, cy + s, cx + s / 2);
-            stroke(l, (cx - s / 2, cy - s / 2), (x1, cy + s / 2), lw, INK);
-            stroke(l, (x1, cy + s / 2), (cx, b), lw, INK);
-            stroke(l, (cx, b), (cx, t), lw, INK);
-            stroke(l, (cx, t), (x1, cy - s / 2), lw, INK);
-            stroke(l, (x1, cy - s / 2), (cx - s / 2, cy + s / 2), lw, INK);
-        }
-        4 => {
-            // (a record button: a white disc with a red one in it)
-            let _ = l.fill_round(Rect::new(cx - s, cy - s, 2 * s, 2 * s), s, INK, 255);
-            let _ = l.fill_round(Rect::new(cx - s * 3 / 5, cy - s * 3 / 5, s * 6 / 5, s * 6 / 5), s * 3 / 5, 0xE53935, 255);
-        }
+        // Bluetooth: its rune
+        1 => path(l, &[at(-50, -50), at(50, 50), at(0, 100), at(0, -100), at(50, -50), at(-50, 50)], lw, INK),
+        // aeroplane mode: an aeroplane seen from above, flying up
         2 => {
-            stroke(l, (cx, cy - s), (cx, cy + s), lw * 2, INK);
-            stroke(l, (cx - s, cy + s / 4), (cx, cy - s / 4), lw, INK);
-            stroke(l, (cx, cy - s / 4), (cx + s, cy + s / 4), lw, INK);
-            stroke(l, (cx - s / 2, cy + s), (cx + s / 2, cy + s), lw, INK);
+            let _ = l.line(at(0, -85), at(0, 80), s * 26 / 100, INK, 255);
+            let _ = l.disc(at(0, -85), s * 13 / 100, INK, 255);
+            let _ = l.disc(at(0, 80), s * 13 / 100, INK, 255);
+            for m in [-1, 1] {
+                let _ = l.poly(&[at(0, -40), at(100 * m, 25), at(100 * m, 48), at(0, 15)], INK, 255);
+                let _ = l.poly(&[at(0, 50), at(45 * m, 82), at(45 * m, 98), at(0, 80)], INK, 255);
+            }
         }
+        // screen recording: a ring with a red disc in it
+        4 => {
+            path(l, &arc_pts((cx, cy), s * 92 / 100, 0, 360), lw, INK);
+            let _ = l.disc((cx, cy), s * 50 / 100, 0xE53935, 255);
+        }
+        // lock: a padlock
         _ => {
-            frame(l, Rect::new(cx - s * 3 / 4, cy - s / 4, s * 3 / 2, s * 5 / 4), lw, INK);
-            stroke(l, (cx - s / 2, cy - s / 4), (cx - s / 2, cy - s * 3 / 4), lw, INK);
-            stroke(l, (cx - s / 2, cy - s * 3 / 4), (cx + s / 2, cy - s * 3 / 4), lw, INK);
-            stroke(l, (cx + s / 2, cy - s * 3 / 4), (cx + s / 2, cy - s / 4), lw, INK);
+            let mut p = alloc::vec![at(42, -5)];
+            p.extend(arc_pts(at(0, -45), s * 42 / 100, 0, 180));
+            p.push(at(-42, -5));
+            path(l, &p, lw, INK);
+            let (bx, by) = at(-70, -8);
+            let _ = l.fill_round(Rect::new(bx / 16, by / 16, s * 140 / 100 / 16, s * 105 / 100 / 16), s / 16 / 8, INK, 255);
         }
     }
 }
