@@ -152,10 +152,12 @@ fn centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s
 
 /// A battery: an outline with its cap, `h` high, its top left at (x, y). The system has no battery reading yet: no level is drawn in it.
 fn battery(l: &mut CommandList, x: i32, y: i32, h: i32, color: u32) {
+    // (an outline with round corners, drawn in 16ths of a pixel, and the pole at its right)
     let w = h * 2;
     let lw = (h / 8).max(2);
-    frame(l, Rect::new(x, y, w, h), lw, color);
-    let _ = l.fill(Rect::new(x + w, y + h / 3, lw * 2, h / 3), color);
+    let (x0, y0, x1, y1) = (x * 16 + lw * 8, y * 16 + lw * 8, (x + w) * 16 - lw * 8, (y + h) * 16 - lw * 8);
+    path(l, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)], lw * 16, color);
+    let _ = l.fill_round(Rect::new(x + w + 1, y + h / 3, lw * 2, h - 2 * (h / 3)), lw, color, 255);
 }
 
 /// The navigation bar, `w` x `h`, black: back (an arrow; with the keyboard up, a chevron down that puts it away), start (a square of four tiles' worth: an outline
@@ -178,11 +180,8 @@ fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> Comma
                 path(&mut l, &[at(-100, 0), at(100, 0)], lw, c);
                 path(&mut l, &[at(-25, -75), at(-100, 0), at(-25, 75)], lw, c);
             }
-            // home: a house
-            1 => {
-                path(&mut l, &[at(-115, 0), at(0, -105), at(115, 0)], lw, c);
-                path(&mut l, &[at(-75, -36), at(-75, 100), at(75, 100), at(75, -36)], lw, c);
-            }
+            // home: a ring
+            1 => path(&mut l, &arc_pts((cx, cy), s, 0, 360), lw, c),
             // recents: a window in front of another
             _ => {
                 path(&mut l, &[at(-100, -55), at(55, -55), at(55, 100), at(-100, 100), at(-100, -55)], lw, c);
@@ -211,25 +210,23 @@ fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>) -> Comma
     let base = (h + gh) / 2;
     for k in 0..4 {
         let kh = gh * (k + 1) / 4;
-        let _ = l.fill(Rect::new(m + k * (bw + bw / 2 + 1), base - kh, bw, kh), 0x5A5A5A);
+        let _ = l.fill_round(Rect::new(m + k * (bw + bw / 2 + 1), base - kh, bw, kh), bw / 2, 0x5A5A5A, 255);
     }
     if wifi {
-        // (three chevrons over a dot, as the quick action's symbol)
+        // (three arcs over a dot, as the quick action's symbol; in 16ths of a pixel)
         let x0 = m + 4 * (bw + bw / 2 + 1) + m / 2;
-        let s = gh / 2;
-        let (cx, lw) = (x0 + s, (gh / 9).max(2));
+        let lw = (gh / 10).max(2) * 16;
+        let o = ((x0 + gh * 6 / 10) * 16, base * 16 - lw);
         for k in 1..=3 {
-            let d = s * k / 3;
-            stroke(&mut l, (cx - d, base - d / 2 - lw), (cx, base - d - lw), lw, INK);
-            stroke(&mut l, (cx, base - d - lw), (cx + d, base - d / 2 - lw), lw, INK);
+            path(&mut l, &arc_pts(o, gh * 16 * 85 / 100 * k / 3, 45, 135), lw, INK);
         }
-        let _ = l.fill(Rect::new(cx - lw, base - 2 * lw, 2 * lw, 2 * lw), INK);
+        let _ = l.disc(o, lw * 9 / 10, INK, 255);
     }
     // a screen recording: a red dot and the time it has run
     if let Some(secs) = rec {
-        let x = m + 4 * (bw + bw / 2 + 1) + m / 2 + if wifi { gh + m } else { 0 } + m;
+        let x = m + 4 * (bw + bw / 2 + 1) + m / 2 + if wifi { gh * 12 / 10 + m } else { 0 } + m;
         let d = (gh * 3 / 5).max(8);
-        let _ = l.fill_round(Rect::new(x, (h - d) / 2, d, d), d / 2, 0xE53935, 255);
+        let _ = l.disc(((x * 2 + d) * 8, h * 8), d * 8, 0xE53935, 255);
         text(&mut l, x + d + 10, y, FaceId::Body, INK, 255, &format!("{}:{:02}", secs / 60, secs % 60));
     }
     l
