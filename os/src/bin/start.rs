@@ -32,8 +32,6 @@ use wallpaper::{blurred, photo_bytes, PHOTO_H, PHOTO_ID, PHOTO_W};
 /// The page's colour (8.1's dark theme), and the text on it.
 const BG: u32 = 0x000000;
 const INK: u32 = 0xFFFFFF;
-/// How much of the accent lies over the wallpaper in a tile (of 255): enough to tell tiles from the page, little enough to see the picture.
-const TILE_TINT: u32 = 60;
 
 /// The photo scaled to cover the screen, centred; dark over the bands the system's bars will have.
 fn wallpaper(w: i32, h: i32) -> CommandList {
@@ -373,7 +371,10 @@ struct Ui {
     wall: Window,
     /// The photo as read, and the blur it was last uploaded with (none: not yet).
     photo: Option<Vec<u8>>,
-    photo_blur: Option<u8>,
+    photo_blur: Option<(u8, u8)>,
+    /// The photo blurred as `photo_base_blur` says, before the vibrancy: kept so that the vibrancy slider does not blur it again.
+    photo_base: Vec<u32>,
+    photo_base_blur: Option<u8>,
     /// Over the strips, drawn empty: every touch on the pages comes to it, in coordinates that stay put (a strip's start at its layer's corner, which moves with
     /// every step of a scroll, and a strip is used again for another part of the page: a touch given in a strip's could be read a whole strip away).
     touch: Window,
@@ -568,7 +569,7 @@ impl Ui {
                 continue;
             }
             let r = local(*r);
-            let _ = l.fill_round(r, 0, t.accent, TILE_TINT);
+            let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
             self.tile_face(&mut l, r, self.tiles[i]);
             if self.lit == Some(Lit::Tile(i)) {
                 // (pressed: the page's dark closes in round it, so it looks pushed in)
@@ -646,14 +647,14 @@ impl Ui {
                     let mut b = [0u8; 4];
                     // (the outline shows the blurred wallpaper under a tile's tint)
                     for bar in ring(sq) {
-                        let _ = l.fill_round(bar, 0, t.accent, TILE_TINT);
+                        let _ = l.fill_round(bar, 0, t.accent, t.tile_alpha as u32);
                     }
                     let s = c.encode_utf8(&mut b);
                     let bb = ui::bounds(FaceId::Title, "a");
                     text(&mut l, sq.x + side / 8, sq.y + side - bb.h - side / 8, FaceId::Title, INK, alpha, s);
                 }
                 Row::App(a) => {
-                    let _ = l.fill_round(sq, 0, t.accent, TILE_TINT);
+                    let _ = l.fill_round(sq, 0, t.accent, t.tile_alpha as u32);
                     let name = app_name(a);
                     let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
                     centred(&mut l, sq, FaceId::Title, INK, 255, &first);
@@ -724,7 +725,7 @@ impl Ui {
         let b = self.button_side();
         let r = Rect::new(0, b / 4, r0.w, r0.h);
         let mut l = CommandList::new();
-        let _ = l.fill_round(r, 0, t.accent, TILE_TINT + 40);
+        let _ = l.fill_round(r, 0, t.accent, (t.tile_alpha as u32 + 40).min(255));
         self.tile_face(&mut l, r, self.tiles[e]);
         let (unpin, resize) = self.edit_buttons(r);
         for bt in [unpin, resize] {
@@ -1300,17 +1301,22 @@ impl Ui {
 
     /// The photo, blurred as the look says, to the wallpaper window: when the blur differs from the one it was sent with.
     fn upload_photo(&mut self) {
-        let blur = th().blur;
+        let blur = (th().blur, th().vibrancy);
         if self.photo_blur == Some(blur) {
             return;
         }
         let Some(px) = self.photo.as_ref() else { return };
         let t0 = ticks();
-        let img = blurred(px, blur, self.size.0);
+        if self.photo_base_blur != Some(blur.0) {
+            self.photo_base = blurred(px, blur.0, self.size.0);
+            self.photo_base_blur = Some(blur.0);
+        }
+        let mut img = self.photo_base.clone();
+        wallpaper::vivid(&mut img, blur.1);
         match self.win.upload_image(self.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &img) {
             Ok(()) => {
                 self.photo_blur = Some(blur);
-                println!("[start] wallpaper blurred {blur} and uploaded in {} ticks", ticks() - t0);
+                println!("[start] wallpaper blurred {}, vibrancy {} and uploaded in {} ticks", blur.0, blur.1, ticks() - t0);
             }
             Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
         }
@@ -1481,6 +1487,8 @@ fn setup() -> Option<(Windows, Ui)> {
         wall,
         photo: None,
         photo_blur: None,
+        photo_base: Vec::new(),
+        photo_base_blur: None,
         touch,
         pieces,
         held,

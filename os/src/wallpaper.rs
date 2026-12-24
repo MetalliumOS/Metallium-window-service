@@ -55,3 +55,17 @@ pub fn blurred(rgb: &[u8], blur: u8, screen_w: i32) -> Vec<u32> {
     a
 }
 
+/// Every pixel's colour pushed away from its grey (`vibrancy` percent: 100 leaves the photo as it is, 0 makes it grey, 200 doubles the saturation).
+pub fn vivid(px: &mut [u32], vibrancy: u8) {
+    if vibrancy == 100 {
+        return;
+    }
+    let k = vibrancy as i32;
+    for p in px.iter_mut() {
+        let (r, g, b) = ((*p >> 16 & 255) as i32, (*p >> 8 & 255) as i32, (*p & 255) as i32);
+        let l = (r * 299 + g * 587 + b * 114) / 1000;
+        let f = |c: i32| (l + (c - l) * k / 100).clamp(0, 255) as u32;
+        *p = f(r) << 16 | f(g) << 8 | f(b);
+    }
+}
+

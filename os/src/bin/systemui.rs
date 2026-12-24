@@ -33,8 +33,6 @@ mod wallpaper;
 const BG: u32 = 0x000000;
 const INK: u32 = 0xFFFFFF;
 const OFF: u32 = 0x262626;
-/// How much of the accent lies over the wallpaper in an off square (of 255): the same as Start's tiles (`TILE_TINT` there).
-const TILE_TINT: u32 = 60;
 const DIM: u32 = 150;
 
 /// The time of day (hours, minutes) and, when the system knows the date, the date (year, month 1-12, day, weekday 0 = Sunday): from the wall clock (UTC), or the
@@ -312,7 +310,10 @@ struct Ui {
     dirty: bool,
     /// The wallpaper photo's file (for the shade's panes), and the blur its picture in the shade window was made with.
     photo: Option<Vec<u8>>,
-    photo_blur: Option<u8>,
+    photo_blur: Option<(u8, u8)>,
+    /// The photo blurred as `photo_base_blur` says, before the vibrancy.
+    photo_base: Vec<u32>,
+    photo_base_blur: Option<u8>,
     /// The blurred picture (made for `photo_blur`), kept to upload to each new shade window, and whether the shade window now has it.
     photo_img: Vec<u32>,
     photo_up: bool,
@@ -1361,7 +1362,7 @@ impl Ui {
         for (i, name) in TILES.iter().enumerate() {
             let r = Rect::new(gap + i as i32 * (side + gap), ty, side, side);
             // (the accent's tint when on, a grey one when off, over the blurred backdrop)
-            let _ = l.fill_round(r, 0, t.accent, if self.tiles[i] { TILE_TINT + 110 } else { TILE_TINT });
+            let _ = l.fill_round(r, 0, t.accent, if self.tiles[i] { (t.tile_alpha as u32 + 110).min(255) } else { t.tile_alpha as u32 });
             quick_symbol(&mut l, Rect::new(r.x, r.y, r.w, r.h - cap - 10), i);
             let _ = l.push_clip(Rect::new(r.x + 10, r.y, r.w - 20, r.h));
             text(&mut l, r.x + 14, r.y + side - cap - 16, FaceId::Caption, INK, 255, name);
@@ -1372,7 +1373,7 @@ impl Ui {
         let th = (r.h / 5).max(6);
         let track = Rect::new(r.x, r.y + (r.h - th) / 2, r.w, th);
         let fw = r.w * self.bright as i32 / 100;
-        let _ = l.fill_round(track, 0, t.accent, TILE_TINT);
+        let _ = l.fill_round(track, 0, t.accent, t.tile_alpha as u32);
         let _ = l.fill_round(Rect::new(track.x, track.y, fw, th), 0, t.accent, 200);
         let tw = (r.h / 4).max(10);
         let _ = l.fill(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.right() - tw), r.y + r.h / 6, tw, r.h * 2 / 3), INK);
@@ -1406,7 +1407,7 @@ impl Ui {
 
     /// The wallpaper photo, blurred as the look says, in the shade window's pictures (blurred when the blur changes, uploaded to each new shade window).
     fn upload_photo(&mut self, s: Window) {
-        let blur = self.theme.blur;
+        let blur = (self.theme.blur, self.theme.vibrancy);
         if self.photo_blur == Some(blur) && self.photo_up {
             return;
         }
@@ -1415,7 +1416,12 @@ impl Ui {
                 self.photo = wallpaper::photo_bytes();
             }
             let Some(px) = self.photo.as_ref() else { return };
-            self.photo_img = wallpaper::blurred(px, blur, self.size.0);
+            if self.photo_base_blur != Some(blur.0) {
+                self.photo_base = wallpaper::blurred(px, blur.0, self.size.0);
+                self.photo_base_blur = Some(blur.0);
+            }
+            self.photo_img = self.photo_base.clone();
+            wallpaper::vivid(&mut self.photo_img, blur.1);
             self.photo_blur = Some(blur);
         }
         self.photo_up = self.win.upload_image(s, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok();
@@ -1823,7 +1829,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {

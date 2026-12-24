@@ -307,11 +307,15 @@ pub struct Theme {
     pub card_radius: u8,
     /// Choices of the home screen's that go with the look ([`Theme::NO_DOCK`]).
     pub flags: u8,
+    /// How much of the accent lies over the blurred wallpaper in the shell's squares (tiles, the app list's squares, the quick actions), of 255: the squares' opacity.
+    pub tile_alpha: u8,
+    /// How vivid the wallpaper shows through those squares, in percent (100 as the photo is, 0 grey, 200 twice as saturated).
+    pub vibrancy: u8,
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 28, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0 }
+        Theme { blur: 28, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY }
     }
 }
 
@@ -322,8 +326,8 @@ impl Theme {
         [
             self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40,
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24,
-            rgb(self.control) | rgb(self.accent) << 24,
-            rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | (self.flags as u64) << 40,
+            rgb(self.control) | rgb(self.accent) << 24 | (self.tile_alpha as u64) << 48 | (self.vibrancy as u64) << 56,
+            rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | ((self.flags | Self::HAS_SQUARES) as u64) << 40,
         ]
     }
     pub fn unpack(w: [u64; 4]) -> Theme {
@@ -340,9 +344,17 @@ impl Theme {
             card: rgb(w[3]),
             pressed: (w[3] >> 24) as u8,
             card_radius: (w[3] >> 32) as u8,
-            flags: (w[3] >> 40) as u8,
+            flags: (w[3] >> 40) as u8 & !Self::HAS_SQUARES,
+            // (a look kept before these two existed has neither: the system's own)
+            tile_alpha: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 48) as u8 } else { Self::TILE_ALPHA },
+            vibrancy: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 56) as u8 } else { Self::VIBRANCY },
         }
     }
+    /// The squares' opacity and the wallpaper's vibrancy in the system's own look.
+    pub const TILE_ALPHA: u8 = 60;
+    pub const VIBRANCY: u8 = 100;
+    /// In the packed `flags` only: the words carry `tile_alpha` and `vibrancy` (never in `flags` itself).
+    const HAS_SQUARES: u8 = 0x80;
     /// The glass tint made vibrant: the same hue, more saturated and much lighter (a dark navy tint becomes a clear blue). Buttons and cards are drawn in it, translucent, over the
     /// window's blurred glass, so they read as panes of the same glass in a livelier colour of the panel's own. A grey tint stays grey.
     pub fn vibrant(&self) -> u32 {

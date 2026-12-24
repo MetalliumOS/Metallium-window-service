@@ -74,6 +74,11 @@ const SECTIONS: [Page; 11] = [Page::Wifi, Page::Display, Page::Look, Page::Sound
 const BLUR_MIN: i32 = 4;
 const BLUR_MAX: i32 = 80;
 
+/// The squares' opacity range of its slider (the look's `tile_alpha`, of 255; the system's own is 60), and the wallpaper's vibrancy range (percent; the system's own is 100).
+const OPACITY_MIN: i32 = 10;
+const OPACITY_MAX: i32 = 255;
+const VIBRANCY_MAX: i32 = 200;
+
 /// The accents to choose from: the system's own first.
 const ACCENTS: [(u32, &str); 6] = [(0x52307C, "Purple"), (0x2EC4B6, "Teal"), (0x2F6FDE, "Blue"), (0xE07A2F, "Orange"), (0xD6457A, "Pink"), (0x3E9B4F, "Green")];
 
@@ -132,6 +137,9 @@ enum Target {
     Tint,
     /// The glass's blur (how many passes: its strength) slider on the Look page.
     Blur,
+    /// The squares' opacity and the wallpaper's vibrancy sliders on the Look page.
+    Opacity,
+    Vibrancy,
     TintDefault,
     /// Look & feel: the home screen's dock on or off.
     Dock,
@@ -466,6 +474,38 @@ impl SettingsView {
         self.redraw();
     }
 
+    /// The shell squares' opacity from its slider (`pct` 0 to 100: from `OPACITY_MIN` to `OPACITY_MAX` of 255).
+    fn set_opacity(&mut self, pct: i32, done: bool) {
+        let Some(s) = self.sys else { return };
+        let tile_alpha = (OPACITY_MIN + pct.clamp(0, 100) * (OPACITY_MAX - OPACITY_MIN) / 100) as u8;
+        let now = s.theme().unwrap_or_default();
+        if now.tile_alpha == tile_alpha || (!done && now.tile_alpha.abs_diff(tile_alpha) < 4) {
+            return;
+        }
+        if s.set_theme(&Theme { tile_alpha, ..now }).is_err() {
+            self.said = String::from("The look could not be changed");
+        } else if done {
+            println!("[settings] tile opacity {tile_alpha}");
+        }
+        self.redraw();
+    }
+
+    /// The wallpaper's vibrancy from its slider (`pct` 0 to 100: from 0 to `VIBRANCY_MAX` percent).
+    fn set_vibrancy(&mut self, pct: i32, done: bool) {
+        let Some(s) = self.sys else { return };
+        let vibrancy = (pct.clamp(0, 100) * VIBRANCY_MAX / 100) as u8;
+        let now = s.theme().unwrap_or_default();
+        if now.vibrancy == vibrancy || (!done && now.vibrancy.abs_diff(vibrancy) < 4) {
+            return;
+        }
+        if s.set_theme(&Theme { vibrancy, ..now }).is_err() {
+            self.said = String::from("The look could not be changed");
+        } else if done {
+            println!("[settings] wallpaper vibrancy {vibrancy}");
+        }
+        self.redraw();
+    }
+
     fn wifi_send(&mut self, c: wp::Command) {
         match self.wifi.borrow_mut().as_mut() {
             Some(l) => l.send(c),
@@ -769,6 +809,22 @@ impl View for SettingsView {
                     y += r.h + 12;
                     f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{}", th.blur));
                     y += line_h(FaceId::Caption) + m;
+                    // how much of the accent lies over the wallpaper in the home screen's, the app list's and the quick actions' squares
+                    y += f.section(x + pad, top + y, "TILE OPACITY") + m / 2;
+                    let r = Rect::new(x, y, w, row_h / 2);
+                    f.slider(at(r), ((th.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8);
+                    hits.push((r.inflate(16), Target::Opacity));
+                    y += r.h + 12;
+                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{} %", th.tile_alpha as i32 * 100 / 255));
+                    y += line_h(FaceId::Caption) + m;
+                    // how vivid the wallpaper shows through them
+                    y += f.section(x + pad, top + y, "WALLPAPER VIBRANCY") + m / 2;
+                    let r = Rect::new(x, y, w, row_h / 2);
+                    f.slider(at(r), (th.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8);
+                    hits.push((r.inflate(16), Target::Vibrancy));
+                    y += r.h + 12;
+                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{} %", th.vibrancy));
+                    y += line_h(FaceId::Caption) + m;
                     // the home screen
                     y += f.section(x + pad, top + y, "HOME SCREEN") + m / 2;
                     let r = Rect::new(x, y, w, row_h);
@@ -925,6 +981,8 @@ impl View for SettingsView {
             match which {
                 Target::Tint => self.set_tint(ui::slider_value(r, x) as u32 * 359 / 100, done),
                 Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, done),
+                Target::Opacity => self.set_opacity(ui::slider_value(r, x) as i32, done),
+                Target::Vibrancy => self.set_vibrancy(ui::slider_value(r, x) as i32, done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -935,13 +993,15 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Tint | Target::Blur));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Tint | Target::Blur | Target::Opacity | Target::Vibrancy));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
                         Target::Tint => self.set_tint(ui::slider_value(r, x) as u32 * 359 / 100, false),
                         Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, false),
+                        Target::Opacity => self.set_opacity(ui::slider_value(r, x) as i32, false),
+                        Target::Vibrancy => self.set_vibrancy(ui::slider_value(r, x) as i32, false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
