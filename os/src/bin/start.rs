@@ -644,9 +644,9 @@ impl Ui {
             match *row {
                 Row::Letter(c) => {
                     let mut b = [0u8; 4];
-                    // (the outline shows the blurred wallpaper, under twice a tile's tint: a thin bar needs more to be seen)
+                    // (the outline shows the blurred wallpaper under a tile's tint)
                     for bar in ring(sq) {
-                        let _ = l.fill_round(bar, 0, t.accent, TILE_TINT * 2);
+                        let _ = l.fill_round(bar, 0, t.accent, TILE_TINT);
                     }
                     let s = c.encode_utf8(&mut b);
                     let bb = ui::bounds(FaceId::Title, "a");
