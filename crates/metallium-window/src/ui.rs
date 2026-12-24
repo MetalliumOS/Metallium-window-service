@@ -1,10 +1,9 @@
-//! The MetalliumOS look, for apps (`metallium_window::ui`): what the shell's own screens are made of (the app drawer, the shade, the folders), so that an app looks as they do.
+//! The MetalliumOS look, for apps (`metallium_window::ui`), in the manner of Windows Phone 8.1's dark theme: a black page ([`PAGE`]), white text in a few strengths
+//! ([`Ink`]), square controls, outlined buttons, the user's accent for what is on or pressed. Start and SystemUI are drawn the same way.
 //!
-//! The look is the system's, not the app's: the window service keeps it ([`Theme`], `op::THEME`; the default is MetalliumOS's design) and puts its glass under every app
-//! window itself (the wallpaper, blurred and tinted, as under the drawer and the shade; an app cannot take it away). An app draws on it with a [`Frame`], which has the look
-//! of the moment: text in a few strengths ([`Ink`]), rounded controls in the theme's colours ([`Tone`]), cards. When the look changes, the app is told (a CONFIGURE) and
-//! draws again with the new one: no app has the design's values in its code. The bars of the shell lie over the window's top and bottom: [`Frame::safe`] is the rest, and
-//! [`Frame::content`] that less the screens' side margin.
+//! The look is the system's, not the app's: the window service keeps it ([`Theme`], `op::THEME`: the accent is the user's) and every app draws with a [`Frame`], which
+//! has the look of the moment. When the look changes, the app is told (a CONFIGURE) and draws again with the new one: no app has the design's values in its code. The
+//! bars of the shell lie over the window's top and bottom: [`Frame::safe`] is the rest, and [`Frame::content`] that less the screens' side margin.
 use metallium_draw::{CommandList, FaceId, Measure, Rect};
 use metallium_draw_soft::SoftMeasure;
 pub use crate::scroll::{Scroll, Touch};
@@ -12,6 +11,33 @@ pub use metallium_window_proto::Theme;
 use metallium_window_proto::{GlassSpec, ShadowSpec};
 use alloc::string::String;
 use alloc::vec::Vec;
+
+/// An app's page: black, as 8.1's dark theme.
+pub const PAGE: u32 = 0x000000;
+/// What lies on the page a step above it: a card, a menu, a control's body at rest.
+pub const CHROME: u32 = 0x1F1F1F;
+/// A control's body (a key, a tile), a little lighter than [`CHROME`].
+pub const CONTROL: u32 = 0x333333;
+/// The track of a slider or a switch that is off.
+pub const TRACK: u32 = 0x4D4D4D;
+/// A text box's body at rest and focused, and the text in it (8.1's text boxes are light, their text black).
+pub const FIELD: u32 = 0xBFBFBF;
+pub const FIELD_FOCUSED: u32 = 0xFFFFFF;
+pub const FIELD_INK: u32 = 0x000000;
+pub const FIELD_HINT: u32 = 0x666666;
+
+/// How thick the outline of a button or a switch is on a screen `w` wide (8.1's 2.5 of 480).
+pub fn stroke_w(w: i32) -> i32 {
+    (w / 190).max(2)
+}
+
+/// An outline `w` pixels wide just inside `r` (square), in `color` at `alpha`; the inside left as it is.
+pub fn outline(l: &mut CommandList, r: Rect, w: i32, color: u32, alpha: u32) {
+    let _ = l.fill_round(Rect::new(r.x, r.y, r.w, w), 0, color, alpha);
+    let _ = l.fill_round(Rect::new(r.x, r.y + r.h - w, r.w, w), 0, color, alpha);
+    let _ = l.fill_round(Rect::new(r.x, r.y + w, w, (r.h - 2 * w).max(0)), 0, color, alpha);
+    let _ = l.fill_round(Rect::new(r.x + r.w - w, r.y + w, w, (r.h - 2 * w).max(0)), 0, color, alpha);
+}
 
 /// The shadow under a panel that floats (a folder, a menu): light from the top left.
 pub fn panel_shadow() -> ShadowSpec {
@@ -53,18 +79,14 @@ impl Tone {
     /// Its colour in the look `t`.
     pub fn color(self, t: &Theme) -> u32 {
         match self {
-            Tone::Control => t.vibrant(),
+            Tone::Control => CONTROL,
             Tone::Accent => t.accent,
-            Tone::Card => t.vibrant(),
+            Tone::Card => CHROME,
         }
     }
-    /// How solid it is drawn (of 255): controls and cards are translucent panes of the vibrant tint over the window's glass, the accent is solid.
-    pub fn alpha(self, t: &Theme) -> u32 {
-        match self {
-            Tone::Control => t.control_fill().1,
-            Tone::Accent => 255,
-            Tone::Card => t.card_fill().1,
-        }
+    /// How solid it is drawn (of 255): solid, all of them.
+    pub fn alpha(self, _t: &Theme) -> u32 {
+        255
     }
 }
 
@@ -157,19 +179,18 @@ pub fn measure(face: FaceId, s: &str) -> (i32, i32) {
 /// The body of a text field in `r` drawn into `l` as [`Frame::text_field`] draws it (a control's body; while `focused` with an accent edge): the rectangle its text goes in. Also
 /// what the lock screen's fields are drawn with, so that every text field of the system looks alike.
 pub fn field_body(l: &mut CommandList, t: &Theme, r: Rect, focused: bool) -> Rect {
-    let radius = (r.h / 3).min(t.card_radius as i32 + 8);
-    // a translucent pane of the vibrant tint over the window's blurred glass, as buttons are; focused, an accent outline that leaves the pane seen through
-    let (c, a) = t.control_fill();
-    let _ = l.fill_round(r, radius, c, a);
+    // 8.1's text box: square and light, white while typed in with the accent round it; its text black ([`FIELD_INK`])
+    let _ = l.fill_round(r, 0, if focused { FIELD_FOCUSED } else { FIELD }, 255);
     if focused {
-        round_outline(l, r, radius, 3, t.accent);
+        outline(l, r, stroke_w(r.w.max(r.h * 4)).max(3), t.accent, 255);
     }
-    let pad = (r.h / 3).max(12);
+    let pad = (r.h / 4).max(12);
     Rect::new(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h)
 }
 
 /// An outline `w` pixels wide just inside `r` with corners of `radius`, in a solid colour, the inside left as it is (the straight sides are
 /// rectangles, each corner eight short lines along its arc).
+#[allow(dead_code)]
 fn round_outline(l: &mut CommandList, r: Rect, radius: i32, w: i32, color: u32) {
     let rad = radius.clamp(w, r.w.min(r.h) / 2);
     let _ = l.fill(Rect::new(r.x + rad, r.y, r.w - 2 * rad, w), color);
@@ -193,8 +214,8 @@ fn round_outline(l: &mut CommandList, r: Rect, radius: i32, w: i32, color: u32) 
 }
 
 /// The cursor of a focused text field in `r`, at `x`.
-pub fn field_cursor(l: &mut CommandList, t: &Theme, r: Rect, x: i32) {
-    let _ = l.fill_round(Rect::new(x, r.y + r.h / 5, 4, r.h * 3 / 5), 2, t.accent, 255);
+pub fn field_cursor(l: &mut CommandList, _t: &Theme, r: Rect, x: i32) {
+    let _ = l.fill_round(Rect::new(x, r.y + r.h / 5, 3, r.h * 3 / 5), 0, FIELD_INK, 255);
 }
 
 /// What an app draws for one picture of its window: its size, where the shell's bars are, the system's look, and the drawing.
@@ -295,10 +316,14 @@ impl Frame {
         &self.theme
     }
 
-    /// A tone's colour, lighter while `pressed` (as [`tile`](Self::tile) draws it).
+    /// A tone's colour, as [`tile`](Self::tile) draws it: pressed, the accent (the accent itself a little lighter).
     pub fn color(&self, tone: Tone, pressed: bool) -> u32 {
         let c = tone.color(&self.theme);
-        if pressed { mix(c, 0xFFFFFF, self.theme.pressed as u32) } else { c }
+        match (pressed, tone) {
+            (false, _) => c,
+            (true, Tone::Accent) => mix(c, 0xFFFFFF, 60),
+            (true, _) => self.theme.accent,
+        }
     }
 
     /// What of the frame is drawn: inside [`scrolled`](Self::scrolled)'s `draw`, the part of the content that is (draw only what is in it); elsewhere the whole window.
@@ -333,11 +358,12 @@ impl Frame {
         Rect::new(s.x + m, s.y + m, (s.w - 2 * m).max(0), (s.h - 2 * m).max(0))
     }
 
-    /// A screen's title, at the top of `content` as the drawer's "Apps" is; returns where the content under it starts.
+    /// A page's title, at the top of `content`, large and lowercase as 8.1's are; returns where the content under it starts.
     pub fn title(&mut self, s: &str) -> i32 {
         let c = self.content();
-        let (_, h) = measure(FaceId::Display, s);
-        let _ = self.list.label(c.x, c.y, FaceId::Display, self.theme.ink, Ink::Primary.alpha(&self.theme), s);
+        let s = s.to_lowercase();
+        let (_, h) = measure(FaceId::Display, &s);
+        let _ = self.list.label(c.x, c.y, FaceId::Display, self.theme.ink, Ink::Primary.alpha(&self.theme), &s);
         c.y + h + self.margin()
     }
 
@@ -358,44 +384,65 @@ impl Frame {
         let _ = self.list.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, self.theme.ink, ink.alpha(&self.theme), s);
     }
 
-    /// A control's body: rounded as the shade's tiles are (a third of its height), lighter while `pressed`.
+    /// A control's body (a key, a square): square and solid, the accent while `pressed`.
     pub fn tile(&mut self, r: Rect, tone: Tone, pressed: bool) {
         let c = self.color(tone, pressed);
-        let _ = self.list.fill_round(r, r.w.min(r.h) / 3, c, tone.alpha(&self.theme));
+        let _ = self.list.fill_round(r, 0, c, 255);
     }
 
-    /// A button: a tile with `label` in its middle.
+    /// A button, as 8.1's: a white outline round `label` on the page; pressed, filled with the accent. The accent's button (the one action that matters most) is
+    /// filled with the accent.
     pub fn button(&mut self, r: Rect, tone: Tone, label: &str, pressed: bool) {
-        self.tile(r, tone, pressed);
+        let t = self.theme;
+        match tone {
+            Tone::Accent => {
+                let _ = self.list.fill_round(r, 0, self.color(Tone::Accent, pressed), 255);
+            }
+            _ => {
+                if pressed {
+                    let _ = self.list.fill_round(r, 0, t.accent, 255);
+                }
+                outline(&mut self.list, r, stroke_w(self.size.0), t.ink, if pressed { 255 } else { Ink::Primary.alpha(&t) });
+            }
+        }
         let face = if r.h >= 120 { FaceId::Large } else { FaceId::Title };
         self.text_centered(r, face, Ink::Primary, label);
     }
 
-    /// A card (a group of things, a notification).
+    /// A card (a group of things, a notification): a square a step lighter than the page.
     pub fn card(&mut self, r: Rect) {
-        let (c, a) = self.theme.card_fill();
-        let _ = self.list.fill_round(r, self.theme.card_radius as i32, c, a);
+        let _ = self.list.fill_round(r, 0, CHROME, 255);
     }
 
     /// A slider in `r` (a value from 0 to 100, the shade's brightness slider's look): the bar as a control, the part up to the value in the accent, both rounded as tiles
     /// are. [`slider_value`] turns a finger's x into the value.
     pub fn slider(&mut self, r: Rect, value: u8) {
+        // 8.1's: a thin track, the accent up to the value, a white thumb standing across it
         let t = self.theme;
-        let radius = r.h / 3;
-        let fw = (r.w * value.min(100) as i32 / 100).max(2 * radius);
-        let _ = self.list.fill_round(r, radius, t.control, 255);
-        let _ = self.list.fill_round(Rect::new(r.x, r.y, fw, r.h), radius, t.accent, 255);
+        let th = (r.h / 4).max(4);
+        let y = r.y + (r.h - th) / 2;
+        let fw = r.w * value.min(100) as i32 / 100;
+        let _ = self.list.fill_round(Rect::new(r.x, y, r.w, th), 0, TRACK, 255);
+        let _ = self.list.fill_round(Rect::new(r.x, y, fw, th), 0, t.accent, 255);
+        let tw = (r.h / 4).max(8);
+        let _ = self.list.fill_round(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw), r.y, tw, r.h), 0, t.ink, 255);
     }
 
     /// An on/off switch in `r` (twice as wide as it is high is its shape): a rounded track, the accent when on, with the knob at that end; dimmed when it cannot be used.
     pub fn switch(&mut self, r: Rect, on: bool, enabled: bool) {
+        // 8.1's toggle: a white outline, inside it a gap and then the accent when on; a white bar the switch's height at the end it is at
         let t = self.theme;
         let a = if enabled { 255 } else { Ink::Disabled.alpha(&t) };
-        let _ = self.list.fill_round(r, r.h / 2, if on { t.accent } else { t.control }, a);
-        let k = r.h - r.h / 4;
-        let pad = (r.h - k) / 2;
-        let kx = if on { r.x + r.w - pad - k } else { r.x + pad };
-        let _ = self.list.fill_round(Rect::new(kx, r.y + pad, k, k), k / 2, t.ink, a);
+        let sw = stroke_w(self.size.0);
+        let kw = (r.h * 2 / 5).max(8);
+        let body = Rect::new(r.x, r.y, r.w - kw / 2, r.h);
+        outline(&mut self.list, body, sw, t.ink, a);
+        let gap = sw * 2;
+        if on {
+            let _ = self.list.fill_round(Rect::new(body.x + sw + gap, body.y + sw + gap, body.w - 2 * (sw + gap), body.h - 2 * (sw + gap)), 0, t.accent, a);
+        }
+        let kx = if on { r.x + r.w - kw } else { r.x };
+        let _ = self.list.fill_round(Rect::new(kx, r.y, kw, r.h), 0, t.ink, a);
     }
 
     /// A row of a settings list in `r`: `title`, and under it `summary` (dim) if there is one; at its right `value` (secondary) and, for a row that opens a page, a
@@ -421,7 +468,7 @@ impl Frame {
     fn row_with(&mut self, r: Rect, title: &str, summary: &str, value: &str, chevron: bool, pressed: bool, reserve: i32) {
         let t = self.theme;
         if pressed {
-            let _ = self.list.fill_round(r, (r.h / 5).min(t.card_radius as i32), t.ink, t.pressed as u32 / 2 + 16);
+            let _ = self.list.fill_round(r, 0, CHROME, 255);
         }
         let pad = (r.h / 5).max(12);
         let (_, th) = measure(FaceId::Title, "Ag");
@@ -440,7 +487,8 @@ impl Frame {
         if !value.is_empty() {
             self.text_right(right, r.y + (r.h - sh) / 2, FaceId::Body, Ink::Secondary, value);
         }
-        if chevron {
+        // (8.1's lists have no chevrons: a row that opens a page looks as any other)
+        if chevron && false {
             // (a ">" of two bars, as wide as half a line)
             let (cx, cy, d, w) = (r.x + r.w - pad - th / 4, r.y + r.h / 2, th / 4, 3);
             let (ink, a) = (t.ink, Ink::Dim.alpha(&t));
@@ -456,11 +504,11 @@ impl Frame {
         th + 8 + sh + 2 * (th * 3 / 5).max(16)
     }
 
-    /// A section's heading in a settings list, at (x, y) in the accent, as Android's; returns its height.
+    /// A section's heading in a settings list, at (x, y): lowercase in the accent, as 8.1's group headers; returns its height.
     pub fn section(&mut self, x: i32, y: i32, s: &str) -> i32 {
         let t = self.theme;
-        let _ = self.list.label(x, y, FaceId::Caption, accent_ink(&t), 255, s);
-        measure(FaceId::Caption, "Ag").1
+        let _ = self.list.label(x, y, FaceId::Title, accent_ink(&t), 255, &s.to_lowercase());
+        measure(FaceId::Title, "Ag").1
     }
 
     /// A text field in `r`: its text (or `hint`, dimmed, while it is empty) on a control's body; while it is being typed in, an accent edge and the cursor, and the
@@ -476,12 +524,12 @@ impl Frame {
         let y = r.y + (r.h - th) / 2;
         let _ = self.list.push_clip(inner);
         if field.text.is_empty() {
-            let _ = self.list.label(inner.x, y, face, t.ink, Ink::Dim.alpha(&t), hint);
+            let _ = self.list.label(inner.x, y, face, FIELD_HINT, 255, hint);
         }
         let before = measure(face, &field.text[..field.byte_at(field.cursor)]).0;
         let shift = (before - inner.w + 8).max(0);
         if !field.text.is_empty() {
-            let _ = self.list.label(inner.x - shift, y, face, t.ink, Ink::Primary.alpha(&t), &field.text);
+            let _ = self.list.label(inner.x - shift, y, face, FIELD_INK, 255, &field.text);
         }
         if field.focused {
             field_cursor(&mut self.list, &t, r, inner.x - shift + before);
@@ -760,7 +808,7 @@ pub const MENU_RADIUS: i32 = 40;
 pub fn menu_rect(size: (i32, i32), insets: (i32, i32), at: (i32, i32), m: &Menu) -> Rect {
     let (w, h) = size;
     let side = w / 12;
-    let widest = (0..m.len()).map(|i| measure(MENU_FACE, m.label(i)).0).max().unwrap_or(0);
+    let widest = (0..m.len()).map(|i| measure(FaceId::Large, &m.label(i).to_lowercase()).0).max().unwrap_or(0);
     let mw = (w * 56 / 100).max(widest + 2 * side).min(w - 40);
     let mh = m.len() as i32 * MENU_ITEM_H + 2 * MENU_PAD;
     let x = (at.0 - mw / 2).clamp(20, (w - mw - 20).max(20));
@@ -779,18 +827,21 @@ pub fn menu_item_at(size: (i32, i32), m: &Menu, x: i32, y: i32) -> Option<usize>
     (i < m.len()).then_some(i)
 }
 
-/// A menu's picture (its own coordinates; the glass under it is the window's): its items, `pressed` lit, everything at `shown` (of 255: it fades in and out).
+/// A menu's picture (its own coordinates), 8.1's: a square of [`CHROME`], its items lowercase, the one `pressed` in the accent, everything at `shown` (of 255: it
+/// fades in and out).
 pub fn menu_list(t: &Theme, size: (i32, i32), m: &Menu, pressed: Option<usize>, shown: u32) -> CommandList {
     let mut l = CommandList::new();
     let k = |a: u32| a * shown.min(255) / 255;
+    let _ = l.fill_round(Rect::new(0, 0, size.0, size.1), 0, CHROME, k(255));
     for i in 0..m.len() {
         let y = MENU_PAD + i as i32 * MENU_ITEM_H;
         if pressed == Some(i) && m.enabled(i) {
-            let _ = l.fill_round(Rect::new(MENU_PAD, y, size.0 - 2 * MENU_PAD, MENU_ITEM_H), MENU_RADIUS - MENU_PAD, t.ink, k(t.pressed as u32));
+            let _ = l.fill_round(Rect::new(0, y, size.0, MENU_ITEM_H), 0, t.accent, k(255));
         }
         let ink = if m.enabled(i) { Ink::Primary } else { Ink::Disabled };
-        let b = SoftMeasure.label_bounds(MENU_FACE, 0, 0, m.label(i));
-        let _ = l.label(size.0 / 12, y + (MENU_ITEM_H - b.h) / 2 - b.y, MENU_FACE, t.ink, k(ink.alpha(t)), m.label(i));
+        let label = m.label(i).to_lowercase();
+        let b = SoftMeasure.label_bounds(FaceId::Large, 0, 0, &label);
+        let _ = l.label(size.0 / 12, y + (MENU_ITEM_H - b.h) / 2 - b.y, FaceId::Large, t.ink, k(ink.alpha(t)), &label);
     }
     l
 }
@@ -950,7 +1001,7 @@ mod tests {
         let g = t.glass(0);
         assert_eq!((g.blur, g.tint, g.tint_alpha, g.edge, g.radius), (28, 0x0B1020, 70, 1, 0));
         assert_eq!(t.glass(999).radius, 255);
-        assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (0x3B4660, 0x52307C, 0x2E3850));
+        assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (CONTROL, 0x52307C, CHROME));
         assert_eq!(mix(0x000000, 0xFFFFFF, 255), 0xFFFFFF);
         assert_eq!(mix(0x3B4660, 0xFFFFFF, 0), 0x3B4660);
         assert!(Ink::Primary.alpha(&t) > Ink::Secondary.alpha(&t) && Ink::Secondary.alpha(&t) > Ink::Dim.alpha(&t) && Ink::Dim.alpha(&t) > Ink::Disabled.alpha(&t));

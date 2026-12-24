@@ -1423,8 +1423,8 @@ impl<P: Pages> WindowService<P> {
             if w.kind == Kind::Gesture && fullscreen {
                 state |= crate::proto::STATE_FULLSCREEN;
             }
-            // an app window has the system's glass under all of it (the wallpaper blurred, as under the app drawer), whatever the app draws
-            let sys_glass = (w.kind == Kind::App).then(|| (Rect::new(0, 0, rect.w, rect.h), self.theme.glass(0)));
+            // (an app window has no glass under it: an app's page is black, drawn by the toolkit, and a pane hidden under it would cost a blur every frame)
+            let sys_glass: Option<(Rect, crate::proto::GlassSpec)> = None;
             let cfg = (rect.w, rect.h, state);
             let (id, client, num) = (w.id, w.client, w.num);
             let moved = w.rect != rect;

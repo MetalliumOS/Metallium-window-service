@@ -728,10 +728,10 @@ impl View for SettingsView {
                     for (i, (color, _)) in ACCENTS.iter().enumerate() {
                         let r = Rect::new(x + i as i32 * (s + gap), y, s, s);
                         if th.accent == *color {
-                            let _ = f.list().fill_round(at(r), s / 2, th.ink, 255);
-                            let _ = f.list().fill_round(at(r.inflate(-6)), s / 2 - 6, *color, 255);
+                            let _ = f.list().fill_round(at(r), 0, th.ink, 255);
+                            let _ = f.list().fill_round(at(r.inflate(-6)), 0, *color, 255);
                         } else {
-                            let _ = f.list().fill_round(at(r), s / 2, *color, 255);
+                            let _ = f.list().fill_round(at(r), 0, *color, 255);
                         }
                         hits.push((r, Target::Accent(i)));
                     }
@@ -753,8 +753,7 @@ impl View for SettingsView {
                     if !own {
                         let kx = r.x + r.w * hue as i32 / 359;
                         let kr = r.h / 2;
-                        let _ = f.list().fill_round(at(Rect::new(kx - kr, r.y, 2 * kr, 2 * kr)), kr, th.ink, 255);
-                        let _ = f.list().fill_round(at(Rect::new(kx - kr + 5, r.y + 5, 2 * kr - 10, 2 * kr - 10)), kr - 5, tint_of(hue), 255);
+                        let _ = f.list().fill_round(at(Rect::new(kx - kr / 3, r.y, 2 * kr / 3, 2 * kr)), 0, th.ink, 255);
                     }
                     hits.push((r.inflate(16), Target::Tint));
                     y += r.h + m / 2;

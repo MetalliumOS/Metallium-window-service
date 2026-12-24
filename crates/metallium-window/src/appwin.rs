@@ -252,6 +252,8 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 {
             s.h.dirty.set(false);
             let mut frame = Frame::new(size, s.win.insets(s.w), s.theme).at(ticks()).layered();
+            // (an app's page is black, under whatever it draws)
+            let _ = frame.list().fill(Rect::new(0, 0, size.0 as i32, size.1 as i32), ui::PAGE);
             s.view.draw(&mut frame);
             // (the keyboard is up while a text field drawn is being typed in)
             let input = frame.wants_input();
@@ -526,9 +528,7 @@ impl<V: View> State<V> {
             return;
         }
         m.drawn = t;
-        let (s, g, sh) = ui::menu_step(&self.theme, m.r, m.at, t);
-        let _ = self.win.set_glass(m.win, 0, (0, 0, m.r.w, m.r.h), g);
-        let _ = self.win.set_shadow(m.win, 0, Some(sh));
+        let (s, _, _) = ui::menu_step(&self.theme, m.r, m.at, t);
         let shown = (255 * t / 1000) as u32;
         let _ = self.win.draw(m.win, &ui::menu_list(&self.theme, (m.r.w, m.r.h), &m.menu, m.pressed, shown), false);
         let _ = self.win.set_scale(m.win, if t >= 1000 { None } else { Some((s.x, s.y, s.w as u32, s.h as u32)) });

@@ -146,16 +146,16 @@ impl Lock {
             let mut end = inner.x;
             if text.is_empty() {
                 let hint = ["User name", "Passphrase", "Passphrase again"][i];
-                ui::label_mid(&mut l, inner.x, *r, ui::FIELD_FACE, th.ink, Ink::Dim.alpha(&th), hint);
+                ui::label_mid(&mut l, inner.x, *r, ui::FIELD_FACE, ui::FIELD_HINT, 255, hint);
             } else if i == 0 {
                 let s = core::str::from_utf8(text).unwrap_or("?");
-                ui::label_mid(&mut l, inner.x, *r, ui::FIELD_FACE, th.ink, Ink::Primary.alpha(&th), s);
+                ui::label_mid(&mut l, inner.x, *r, ui::FIELD_FACE, ui::FIELD_INK, 255, s);
                 end = inner.x + ui::measure(ui::FIELD_FACE, s).0;
             } else {
                 let shown = (text.len() as i32).min(cap);
                 for j in 0..shown {
                     let d = Rect::new(inner.x + j * step, r.y + r.h / 2 - 13, 26, 26);
-                    let _ = l.fill_round(d, 13, th.ink, Ink::Primary.alpha(&th));
+                    let _ = l.fill_round(d, 13, ui::FIELD_INK, 255);
                 }
                 end = inner.x + shown * step - 8;
             }

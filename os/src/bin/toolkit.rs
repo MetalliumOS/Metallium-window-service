@@ -310,7 +310,7 @@ impl View for ToolkitView {
             y = heading(f, x, top, y, "The look", m);
             for (name, color) in [("Ink", th.ink), ("Accent", th.accent), ("Control", th.control), ("Card", th.card), ("Glass tint", th.tint)] {
                 let s = line_h(FaceId::Title) + 16;
-                let _ = f.list().fill_round(Rect::new(x, top + y, s, s), s / 4, color, 255);
+                let _ = f.list().fill_round(Rect::new(x, top + y, s, s), 0, color, 255);
                 f.text(x + s + 24, top + y + 8, FaceId::Title, Ink::Primary, name);
                 f.text_right(x + w, top + y + 8, FaceId::Title, Ink::Secondary, &format!("#{:06X}", color & 0xFF_FFFF));
                 y += s + 16;
