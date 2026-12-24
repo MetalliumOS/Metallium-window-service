@@ -1,5 +1,5 @@
 systemui autostart
-home autostart
+start autostart
 calculator
 notepad
 terminal

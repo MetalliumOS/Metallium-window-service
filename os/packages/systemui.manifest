@@ -1,6 +1,6 @@
 id = systemui
 name = System UI
-version = 0.1.0
+version = 0.2.0
 heap_pages = 512
 class = interactive
 role = desktop
