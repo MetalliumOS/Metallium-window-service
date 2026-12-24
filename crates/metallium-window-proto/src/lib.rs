@@ -396,6 +396,12 @@ impl Theme {
     pub fn dock(&self) -> bool {
         self.flags & Self::NO_DOCK == 0
     }
+    /// `flags`: the start screen has six small tiles across instead of four.
+    pub const MORE_TILES: u8 = 2;
+    /// Whether the start screen shows more tiles (six small ones across).
+    pub fn more_tiles(&self) -> bool {
+        self.flags & Self::MORE_TILES != 0
+    }
     /// The glass in this look, with corners of `radius` (0 square, as an app window's).
     pub fn glass(&self, radius: i32) -> GlassSpec {
         GlassSpec { radius: radius.clamp(0, 255) as u8, blur: self.blur, tint: self.tint, tint_alpha: self.tint_alpha, refract: 0, edge: self.edge, dispersion: 0, specular: 0, clarity: 0 }

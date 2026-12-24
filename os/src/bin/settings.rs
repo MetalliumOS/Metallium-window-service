@@ -408,15 +408,15 @@ impl SettingsView {
         }
     }
 
-    /// The home screen's dock on or off (a flag of the look: the home screen follows when the look changes, and SystemUI keeps it for the next boot).
+    /// More tiles on the start screen, on or off (a flag of the look: the home screen follows when the look changes, and SystemUI keeps it for the next boot).
     fn toggle_dock(&mut self) {
         let Some(s) = self.sys else { return };
         let now = s.theme().unwrap_or_default();
-        let t = Theme { flags: now.flags ^ Theme::NO_DOCK, ..now };
+        let t = Theme { flags: now.flags ^ Theme::MORE_TILES, ..now };
         if s.set_theme(&t).is_err() {
-            self.said = String::from("The dock could not be changed");
+            self.said = String::from("The start screen could not be changed");
         } else {
-            println!("[settings] dock {}", if t.dock() { "on" } else { "off" });
+            println!("[settings] more tiles {}", if t.more_tiles() { "on" } else { "off" });
         }
     }
 
@@ -773,7 +773,7 @@ impl View for SettingsView {
                     // the home screen
                     y += f.section(x + pad, top + y, "HOME SCREEN") + m / 2;
                     let r = Rect::new(x, y, w, row_h);
-                    f.switch_row(at(r), "Dock", "The row of apps at the bottom of the home screen", th.dock(), true, pressed == Some(Target::Dock));
+                    f.switch_row(at(r), "More tiles", "Six small tiles across the start screen instead of four", th.more_tiles(), true, pressed == Some(Target::Dock));
                     hits.push((r, Target::Dock));
                     y += r.h + m;
                 }

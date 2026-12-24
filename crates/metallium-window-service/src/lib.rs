@@ -914,9 +914,9 @@ impl<P: Pages> WindowService<P> {
             // (checked by the machine, which has the session service: here there is none)
             op::LOCK_VERIFY | op::LOGIN | op::ADD_USER | op::CREATE_USER => [E_INVAL, 0, 0],
             op::SET_LAYER => {
-                // (the shell's and the launcher's overlays, and an app's own windows over its app window: a part of it that scrolls (the toolkit's `Frame::scrolled`) is
-                // a layer whose picture is drawn once and moved)
-                if !(self.wins[wi].kind == Kind::Overlay || self.wins[wi].kind == Kind::Popup && self.wins[wi].parent.is_some()) {
+                // (the shell's and the launcher's overlays, the launcher's own windows (start's strips, which scroll and slide), and an app's own windows over its app
+                // window: a part of it that scrolls (the toolkit's `Frame::scrolled`) is a layer whose picture is drawn once and moved)
+                if !(matches!(self.wins[wi].kind, Kind::Overlay | Kind::Home) || self.wins[wi].kind == Kind::Popup && self.wins[wi].parent.is_some()) {
                     return [E_INVAL, 0, 0];
                 }
                 self.wins[wi].layer_round = ((arg >> 8) & 0xFF) as i32;

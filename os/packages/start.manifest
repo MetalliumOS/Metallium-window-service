@@ -1,8 +1,8 @@
-id = home
-name = Home
-version = 0.2.0
+id = start
+name = Start
+version = 0.1.0
 heap_pages = 2048
 class = interactive
 role = launcher
-ability = main ui bin/home
+ability = main ui bin/start
 permission = files
