@@ -344,10 +344,8 @@ impl Lock {
         let (w, h) = self.size;
         let th = self.theme;
         let mut l = CommandList::new();
-        // (before anybody is logged in the wallpaper under the glass is the lock screen's own photo; the theme's colour fills only where that is not there)
-        if self.wall.is_none() && (self.login.is_some() || self.volume || self.notice.is_some()) {
-            let _ = l.fill(Rect::new(0, 0, w, h), th.tint);
-        }
+        // (the background is black, whatever is under: no glass, no photo)
+        let _ = l.fill(Rect::new(0, 0, w, h), ui::PAGE);
         self.minute = now / 60_000;
         let s = now / 1000;
         let (hh, mm) = ((s / 3600) % 24, (s / 60) % 60);
@@ -384,6 +382,7 @@ impl Lock {
             return;
         }
         let (name_field, field) = self.fields();
+        self.draw_accounts(&mut l, field);
         let on_name = self.login.as_ref().is_some_and(|l| l.on_name && !l.done);
         let on_again = self.login.as_ref().is_some_and(|l| l.on_again && !l.done);
         // the name: a control-coloured pill with the name in it, the accent round the one typed in
@@ -442,6 +441,46 @@ impl Lock {
         self.dirty = false;
     }
 
+    /// The accounts of this phone as profile pictures in a row, left to right, over the passphrase field: a round picture (a person's head and shoulders on dark grey) with
+    /// the name under it, the one logging in ringed in the accent. Only on the login screen, and only where there is room between the title and the field.
+    fn draw_accounts(&self, l: &mut CommandList, field: Rect) {
+        let Some(lg) = self.login.as_ref().filter(|lg| !lg.setup && !lg.done) else { return };
+        let th = self.theme;
+        let w = self.size.0;
+        let names: Vec<&str> = alloc::vec![OWNER];
+        let selected = core::str::from_utf8(&lg.name).unwrap_or(OWNER);
+        let (_, _, top) = self.header();
+        let name_h = ui::measure(FaceId::Body, "Ag").1;
+        let room = field.y - top - 40 - name_h - 16;
+        let d = room.min(w / 4).min(240);
+        if d < 72 {
+            return;
+        }
+        let gap = d / 3;
+        let n = names.len() as i32;
+        let x0 = (w - (n * d + (n - 1) * gap)) / 2;
+        let y = top + 20;
+        for (i, name) in names.iter().enumerate() {
+            let x = x0 + i as i32 * (d + gap);
+            let r = Rect::new(x, y, d, d);
+            let on = *name == selected;
+            if on {
+                let _ = l.fill_round(r.inflate(8), d / 2 + 8, th.accent, 255);
+                let _ = l.fill_round(r.inflate(4), d / 2 + 4, ui::PAGE, 255);
+            }
+            let _ = l.fill_round(r, d / 2, ui::CONTROL, 255);
+            // the picture: a head, and shoulders as the top half of an ellipse, both inside the circle
+            let (cx, cy, rad) = (x + d / 2, y + d / 2, d / 2);
+            ui::glyph_dot(l, cx, cy - rad * 22 / 100, rad * 27 / 100, th.ink, 230);
+            let (sx, sy, rx, ry) = (cx, cy + rad * 80 / 100, rad * 58 / 100, rad * 50 / 100);
+            const ARC: [(i32, i32); 9] = [(-1000, 0), (-924, -383), (-707, -707), (-383, -924), (0, -1000), (383, -924), (707, -707), (924, -383), (1000, 0)];
+            let pts: Vec<(i32, i32)> = ARC.iter().map(|&(c, s)| (sx + c * rx / 1000, sy + s * ry / 1000)).collect();
+            ui::polygon(l, &pts, th.ink, 230);
+            let r = Rect::new(x - gap / 2, y + d + 16, d + gap, name_h);
+            ui::label_centred(l, r, FaceId::Body, th.ink, Ink::Primary.alpha(&th), name);
+        }
+    }
+
     fn lock(&mut self, t: &mut dyn Transport, now: u64) {
         if self.locked {
             return;
@@ -458,7 +497,7 @@ impl Lock {
         let mut g = self.theme.glass(0);
         // (the user's look: its glass tint and strength, its accent; the wallpaper shows through, blurred at least this much)
         g.blur = g.blur.max(3);
-        let _ = self.conn.set_glass(t, self.w, 0, (0, 0, w, h), g);
+        let _ = g;
         let lw = self.w;
         self.kb_hidden = false;
         if self.notice.is_none() {
@@ -469,10 +508,8 @@ impl Lock {
     }
 
     /// The keyboard on its own glass in window `w`, as SystemUI's is.
-    fn keyboard_glass(&mut self, t: &mut dyn Transport, w: Window) {
-        let k = self.kb_rect();
-        let pad = (k.w / 90).max(4);
-        let _ = self.conn.set_glass(t, w, 1, (k.x - pad, k.y - pad, k.w + 2 * pad, k.h + 2 * pad), self.theme.glass(self.theme.card_radius as i32));
+    fn keyboard_glass(&mut self, _t: &mut dyn Transport, _w: Window) {
+        // (the keyboard is flat now, on its own ground: nothing under it to blur)
     }
 
     /// A finger on the keyboard: the key it lifted from (where it went down), if any.
