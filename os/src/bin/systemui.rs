@@ -11,7 +11,7 @@
 extern crate alloc;
 
 use alloc::{format, string::String, vec::Vec};
-use metallium_draw::{CommandList, FaceId, Rect};
+use metallium_draw::{CommandList, FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::apps::RunningApp;
@@ -27,6 +27,9 @@ use metallium_window::Window;
 struct SystemUi;
 
 /// The page's colour and the text on it (8.1's dark theme), and the grey of a control that is off.
+#[path = "../wallpaper.rs"]
+mod wallpaper;
+
 const BG: u32 = 0x000000;
 const INK: u32 = 0xFFFFFF;
 const OFF: u32 = 0x262626;
@@ -81,6 +84,33 @@ fn frame(l: &mut CommandList, r: Rect, w: i32, color: u32) {
 fn text(l: &mut CommandList, x: i32, y: i32, face: FaceId, color: u32, alpha: u32, s: &str) {
     let b = ui::bounds(face, s);
     let _ = l.label(x - b.x, y - b.y, face, color, alpha, s);
+}
+
+/// `band` filled with `color` except for `holes` (rectangles that do not overlap): the page is dark and the holes stay empty, for glass panes to show through.
+fn fill_except(l: &mut CommandList, band: Rect, holes: &[Rect], color: u32) {
+    let hs: Vec<Rect> = holes.iter().map(|h| h.intersect(&band)).filter(|h| !h.is_empty()).collect();
+    let mut ys: Vec<i32> = alloc::vec![band.y, band.bottom()];
+    for h in &hs {
+        ys.push(h.y);
+        ys.push(h.bottom());
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    for p in ys.windows(2) {
+        let (y0, y1) = (p[0], p[1]);
+        let mut xs: Vec<(i32, i32)> = hs.iter().filter(|h| h.y < y1 && h.bottom() > y0).map(|h| (h.x, h.right())).collect();
+        xs.sort_unstable();
+        let mut x = band.x;
+        for (a, b) in xs {
+            if a > x {
+                let _ = l.fill(Rect::new(x, y0, a - x, y1 - y0), color);
+            }
+            x = x.max(b);
+        }
+        if x < band.right() {
+            let _ = l.fill(Rect::new(x, y0, band.right() - x, y1 - y0), color);
+        }
+    }
 }
 
 fn centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s: &str) {
@@ -273,6 +303,12 @@ struct Ui {
     seen: u32,
     /// What the action center's picture was drawn from has changed since it was drawn.
     dirty: bool,
+    /// The wallpaper photo's file (for the shade's panes), and the blur its picture in the shade window was made with.
+    photo: Option<Vec<u8>>,
+    photo_blur: Option<u8>,
+    /// The blurred picture (made for `photo_blur`), kept to upload to each new shade window, and whether the shade window now has it.
+    photo_img: Vec<u32>,
+    photo_up: bool,
     /// The screen's brightness (percent), and whether a finger is on the slider (it does not pull the shade then).
     bright: u8,
     sliding: bool,
@@ -1211,6 +1247,8 @@ impl Ui {
         if below < 8 {
             if let Some(s) = self.shade.take() {
                 self.win.destroy(s);
+                // (the next shade window is a new one, with no pictures)
+                self.photo_up = false;
                 // the bar comes back
                 self.layout();
             }
@@ -1242,6 +1280,19 @@ impl Ui {
         self.draw_shade(s, below);
     }
 
+    /// The quick actions' squares and the brightness track: where the page is cut out and a glass pane blurs what is behind the shade.
+    fn shade_panes(&self) -> Vec<Rect> {
+        let w = self.size.0;
+        let side = w / 5;
+        let gap = (w - 4 * side) / 5;
+        let ty = self.tiles_y();
+        let mut v: Vec<Rect> = (0..TILES.len()).map(|i| Rect::new(gap + i as i32 * (side + gap), ty, side, side)).collect();
+        let r = self.slider();
+        let th = (r.h / 5).max(6);
+        v.push(Rect::new(r.x, r.y + (r.h - th) / 2, r.w, th));
+        v
+    }
+
     fn draw_shade(&mut self, s: Window, h: i32) {
         let (w, _) = self.size;
         let _ = h;
@@ -1253,7 +1304,16 @@ impl Ui {
         let t = self.theme;
         let fh = self.full();
         let mut l = CommandList::new();
-        let _ = l.fill(Rect::new(0, 0, w, fh), BG);
+        // the page is dark except for the quick actions and the brightness track, which show the blurred wallpaper (the photo, blurred as the tiles' is: not what is behind the shade)
+        self.upload_photo(s);
+        let panes = self.shade_panes();
+        // the wallpaper across the whole picture first, the dark page over all of it but the cut-outs
+        if self.photo_up {
+            let sh = self.size.1;
+            let (iw, ih) = if w * wallpaper::PHOTO_H >= sh * wallpaper::PHOTO_W { (w, w * wallpaper::PHOTO_H / wallpaper::PHOTO_W) } else { (sh * wallpaper::PHOTO_W / wallpaper::PHOTO_H, sh) };
+            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new((w - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
+        }
+        fill_except(&mut l, Rect::new(0, 0, w, fh), &panes, BG);
         let side = w / 5;
         let gap = (w - 4 * side) / 5;
         // the header: the time, large, and the date under it (when the system knows it) at the left; the battery at the right
@@ -1272,7 +1332,8 @@ impl Ui {
         let cap = ui::bounds(FaceId::Caption, "Ag").h;
         for (i, name) in TILES.iter().enumerate() {
             let r = Rect::new(gap + i as i32 * (side + gap), ty, side, side);
-            let _ = l.fill(r, if self.tiles[i] { t.accent } else { OFF });
+            // (the accent's tint when on, a grey one when off, over the blurred backdrop)
+            let _ = l.fill_round(r, 0, if self.tiles[i] { t.accent } else { OFF }, if self.tiles[i] { 170 } else { 90 });
             quick_symbol(&mut l, Rect::new(r.x, r.y, r.w, r.h - cap - 10), i);
             let _ = l.push_clip(Rect::new(r.x + 10, r.y, r.w - 20, r.h));
             text(&mut l, r.x + 14, r.y + side - cap - 16, FaceId::Caption, INK, 255, name);
@@ -1283,8 +1344,8 @@ impl Ui {
         let th = (r.h / 5).max(6);
         let track = Rect::new(r.x, r.y + (r.h - th) / 2, r.w, th);
         let fw = r.w * self.bright as i32 / 100;
-        let _ = l.fill(track, OFF);
-        let _ = l.fill(Rect::new(track.x, track.y, fw, th), t.accent);
+        let _ = l.fill_round(track, 0, OFF, 90);
+        let _ = l.fill_round(Rect::new(track.x, track.y, fw, th), 0, t.accent, 200);
         let tw = (r.h / 4).max(10);
         let _ = l.fill(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.right() - tw), r.y + r.h / 6, tw, r.h * 2 / 3), INK);
         text(&mut l, r.x, r.y - 44, FaceId::Body, INK, DIM, "brightness");
@@ -1313,6 +1374,26 @@ impl Ui {
         // (a line at the bottom edge, as the panel's end)
         let _ = l.fill(Rect::new(0, fh - 4, w, 4), t.accent);
         let _ = self.win.draw(s, &l, false);
+    }
+
+    /// The wallpaper photo, blurred as the look says, in the shade window's pictures (blurred when the blur changes, uploaded to each new shade window).
+    fn upload_photo(&mut self, s: Window) {
+        let blur = self.theme.blur;
+        if self.photo_blur == Some(blur) && self.photo_up {
+            return;
+        }
+        if self.photo_blur != Some(blur) {
+            if self.photo.is_none() {
+                self.photo = wallpaper::photo_bytes();
+            }
+            let Some(px) = self.photo.as_ref() else { return };
+            self.photo_img = wallpaper::blurred(px, blur, self.size.0);
+            self.photo_blur = Some(blur);
+        }
+        self.photo_up = self.win.upload_image(s, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok();
+        if !self.photo_up {
+            println!("[systemui] shade wallpaper not uploaded");
+        }
     }
 
     fn refresh_notes(&mut self) {
@@ -1697,7 +1778,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {

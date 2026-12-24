@@ -1,0 +1,57 @@
+//! The desktop's wallpaper photo as the shell programs show it: the file, and the same photo blurred as Look & feel's glass blur says. Included by `start` and `systemui`
+//! with `#[path = "../wallpaper.rs"] mod wallpaper;`, so the tiles and the shade's panes show exactly the same picture.
+extern crate alloc;
+use alloc::vec::Vec;
+use metallium_programs::fs;
+
+/// The photo, 540 x 1170, three bytes a pixel: a data file of the desktop (`os/share/`), not part of the program.
+pub const PHOTO_PATH: &str = "/system/usr/share/desktop/wallpaper.rgb";
+pub const PHOTO_W: i32 = 540;
+pub const PHOTO_H: i32 = 1170;
+pub const PHOTO_ID: u32 = 1;
+
+/// The photo's file as it is (three bytes a pixel: kept that way, a quarter smaller than as words, while start lives).
+pub fn photo_bytes() -> Option<Vec<u8>> {
+    fs::read(PHOTO_PATH).ok().filter(|b| b.len() == (PHOTO_W * PHOTO_H * 3) as usize)
+}
+
+/// The photo blurred as Look & feel's glass blur says (`blur`, in screen pixels on a screen `screen_w` wide): three box blurs each way, near enough a
+/// gaussian. The tiles show the wallpaper, so this is how blurred they are; done once a look, not every frame.
+pub fn blurred(rgb: &[u8], blur: u8, screen_w: i32) -> Vec<u32> {
+    let (w, h) = (PHOTO_W as usize, PHOTO_H as usize);
+    let r = ((blur as i32 * PHOTO_W as i32 / screen_w.max(1)) / 2).clamp(0, 60) as usize;
+    let mut a: Vec<u32> = rgb.chunks_exact(3).map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+    if r == 0 || a.len() != w * h {
+        return a;
+    }
+    let mut b = alloc::vec![0u32; w * h];
+    // one pass along a line of `n` pixels `step` apart from `start`, from `src` to `dst`: each the mean of the 2r+1 round it (the edge pixel repeated)
+    let pass = |src: &[u32], dst: &mut [u32], start: usize, step: usize, n: usize| {
+        let at = |i: isize| src[start + (i.clamp(0, n as isize - 1) as usize) * step];
+        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+        for i in -(r as isize)..=(r as isize) {
+            let p = at(i);
+            sr += p >> 16 & 255;
+            sg += p >> 8 & 255;
+            sb += p & 255;
+        }
+        let d = (2 * r + 1) as u32;
+        for i in 0..n as isize {
+            dst[start + i as usize * step] = (sr / d) << 16 | (sg / d) << 8 | sb / d;
+            let (o, n2) = (at(i - r as isize), at(i + r as isize + 1));
+            sr = sr + (n2 >> 16 & 255) - (o >> 16 & 255);
+            sg = sg + (n2 >> 8 & 255) - (o >> 8 & 255);
+            sb = sb + (n2 & 255) - (o & 255);
+        }
+    };
+    for _ in 0..3 {
+        for y in 0..h {
+            pass(&a, &mut b, y * w, 1, w);
+        }
+        for x in 0..w {
+            pass(&b, &mut a, x, w, h);
+        }
+    }
+    a
+}
+
