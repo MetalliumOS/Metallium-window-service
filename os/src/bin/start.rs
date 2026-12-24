@@ -371,7 +371,7 @@ struct Ui {
     wall: Window,
     /// The photo as read, and the blur it was last uploaded with (none: not yet).
     photo: Option<Vec<u8>>,
-    photo_blur: Option<(u8, u8)>,
+    photo_blur: Option<(u8, u8, u8, u32)>,
     /// The photo blurred as `photo_base_blur` says, before the vibrancy: kept so that the vibrancy slider does not blur it again.
     photo_base: Vec<u32>,
     photo_base_blur: Option<u8>,
@@ -1301,7 +1301,8 @@ impl Ui {
 
     /// The photo, blurred as the look says, to the wallpaper window: when the blur differs from the one it was sent with.
     fn upload_photo(&mut self) {
-        let blur = (th().blur, th().vibrancy);
+        let t = th();
+        let blur = (t.blur, t.vibrancy, t.style, if t.style == 4 { t.accent } else { 0 });
         if self.photo_blur == Some(blur) {
             return;
         }
@@ -1313,10 +1314,11 @@ impl Ui {
         }
         let mut img = self.photo_base.clone();
         wallpaper::vivid(&mut img, blur.1);
+        wallpaper::styled(&mut img, blur.2, blur.3);
         match self.win.upload_image(self.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &img) {
             Ok(()) => {
                 self.photo_blur = Some(blur);
-                println!("[start] wallpaper blurred {}, vibrancy {} and uploaded in {} ticks", blur.0, blur.1, ticks() - t0);
+                println!("[start] wallpaper blurred {}, vibrancy {}, style {} and uploaded in {} ticks", blur.0, blur.1, blur.2, ticks() - t0);
             }
             Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
         }

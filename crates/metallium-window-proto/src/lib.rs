@@ -311,11 +311,13 @@ pub struct Theme {
     pub tile_alpha: u8,
     /// How vivid the wallpaper shows through those squares, in percent (100 as the photo is, 0 grey, 200 twice as saturated).
     pub vibrancy: u8,
+    /// How the wallpaper is treated in those squares: an index into [`Theme::STYLES`] (0 as the photo is).
+    pub style: u8,
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 28, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY }
+        Theme { blur: 28, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: 0 }
     }
 }
 
@@ -324,7 +326,7 @@ impl Theme {
     pub fn pack(&self) -> [u64; 4] {
         let rgb = |c: u32| (c & 0xFF_FFFF) as u64;
         [
-            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40,
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40 | (self.style as u64) << 48,
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24,
             rgb(self.control) | rgb(self.accent) << 24 | (self.tile_alpha as u64) << 48 | (self.vibrancy as u64) << 56,
             rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | ((self.flags | Self::HAS_SQUARES) as u64) << 40,
@@ -348,8 +350,11 @@ impl Theme {
             // (a look kept before these two existed has neither: the system's own)
             tile_alpha: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 48) as u8 } else { Self::TILE_ALPHA },
             vibrancy: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 56) as u8 } else { Self::VIBRANCY },
+            style: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[0] >> 48) as u8 } else { 0 },
         }
     }
+    /// The treatments of the wallpaper in the squares, by name (the Look & feel page's menu): the photo as it is, lighter, darker, grey, in the accent's colours, sepia, inverted.
+    pub const STYLES: [&'static str; 7] = ["Normal", "Lighten", "Darken", "Grayscale", "Brand", "Sepia", "Invert"];
     /// The squares' opacity and the wallpaper's vibrancy in the system's own look.
     pub const TILE_ALPHA: u8 = 60;
     pub const VIBRANCY: u8 = 100;

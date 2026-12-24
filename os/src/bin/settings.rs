@@ -18,7 +18,7 @@ use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::os::{connect, Windows};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{self, Edit, Frame, Ink, Scroll, TextField, Theme, Tone, Touch};
+use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Theme, Tone, Touch};
 use metallium_window::User;
 use metallium_wifi::page::{self as wp, Failure, State as WState};
 
@@ -78,6 +78,9 @@ const BLUR_MAX: i32 = 80;
 const OPACITY_MIN: i32 = 10;
 const OPACITY_MAX: i32 = 255;
 const VIBRANCY_MAX: i32 = 200;
+
+/// The menu of the wallpaper styles (`menu_chosen`'s tag).
+const MENU_STYLE: u32 = 1;
 
 /// The accents to choose from: the system's own first.
 const ACCENTS: [(u32, &str); 6] = [(0x52307C, "Purple"), (0x2EC4B6, "Teal"), (0x2F6FDE, "Blue"), (0xE07A2F, "Orange"), (0xD6457A, "Pink"), (0x3E9B4F, "Green")];
@@ -140,6 +143,9 @@ enum Target {
     /// The squares' opacity and the wallpaper's vibrancy sliders on the Look page.
     Opacity,
     Vibrancy,
+    /// The wallpaper treatment's button (opens its menu), and the button that puts the whole look back.
+    Style,
+    Reset,
     TintDefault,
     /// Look & feel: the home screen's dock on or off.
     Dock,
@@ -506,6 +512,33 @@ impl SettingsView {
         self.redraw();
     }
 
+    /// The wallpaper treatment `i` (an index into `Theme::STYLES`) from its menu.
+    fn set_style(&mut self, i: usize) {
+        let Some(s) = self.sys else { return };
+        let now = s.theme().unwrap_or_default();
+        if i >= Theme::STYLES.len() || now.style == i as u8 {
+            return;
+        }
+        if s.set_theme(&Theme { style: i as u8, ..now }).is_err() {
+            self.said = String::from("The look could not be changed");
+        } else {
+            println!("[settings] wallpaper style {}", Theme::STYLES[i]);
+        }
+        self.redraw();
+    }
+
+    /// The whole look back to the system's own: accent, glass, blur, squares' opacity, vibrancy and style (the home screen's choices stay).
+    fn reset_look(&mut self) {
+        let Some(s) = self.sys else { return };
+        let now = s.theme().unwrap_or_default();
+        if s.set_theme(&Theme { flags: now.flags, ..Theme::default() }).is_err() {
+            self.said = String::from("The look could not be changed");
+        } else {
+            println!("[settings] the look is back to the system's own");
+        }
+        self.redraw();
+    }
+
     fn wifi_send(&mut self, c: wp::Command) {
         match self.wifi.borrow_mut().as_mut() {
             Some(l) => l.send(c),
@@ -825,11 +858,21 @@ impl View for SettingsView {
                     y += r.h + 12;
                     f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{} %", th.vibrancy));
                     y += line_h(FaceId::Caption) + m;
+                    // how the wallpaper is treated in the squares: a button that opens a menu of the styles
+                    y += f.section(x + pad, top + y, "WALLPAPER STYLE") + m / 2;
+                    let r = Rect::new(x, y, w, row_h * 3 / 4);
+                    f.button(at(r), Tone::Control, &format!("{}   v", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal")), pressed == Some(Target::Style));
+                    hits.push((r, Target::Style));
+                    y += r.h + m;
                     // the home screen
                     y += f.section(x + pad, top + y, "HOME SCREEN") + m / 2;
                     let r = Rect::new(x, y, w, row_h);
                     f.switch_row(at(r), "More tiles", "Six small tiles across the start screen instead of four", th.more_tiles(), true, pressed == Some(Target::Dock));
                     hits.push((r, Target::Dock));
+                    y += r.h + m;
+                    let r = Rect::new(x, y, w, row_h * 3 / 4);
+                    f.button(at(r), Tone::Control, "Reset look to defaults", pressed == Some(Target::Reset));
+                    hits.push((r, Target::Reset));
                     y += r.h + m;
                 }
                 Page::Sound => {
@@ -1011,7 +1054,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::TintDefault | Target::Dock));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::TintDefault | Target::Dock | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1053,6 +1096,17 @@ impl View for SettingsView {
                     }
                     Some(Target::TintDefault) => self.set_tint(u32::MAX, true),
                     Some(Target::Dock) => self.toggle_dock(),
+                    Some(Target::Reset) => self.reset_look(),
+                    Some(Target::Style) => {
+                        let r = self.hits.iter().find(|(_, t)| *t == Target::Style).map(|&(r, _)| Rect::new(r.x, r.y + self.area.y - self.scroll.offset(), r.w, r.h)).unwrap_or_default();
+                        if let Some(w) = self.win.borrow().as_ref() {
+                            let mut menu = Menu::new(MENU_STYLE);
+                            for name in Theme::STYLES {
+                                menu = menu.item(name);
+                            }
+                            w.show_menu((r.x + r.w / 2, r.y + r.h / 2), menu);
+                        }
+                    }
                     Some(Target::App(i)) => {
                         self.app = i as usize;
                         self.open(Page::App);
@@ -1065,6 +1119,13 @@ impl View for SettingsView {
             }
             Touch::None => matches!(phase, Phase::Up | Phase::Cancel) && self.pressed.take().is_some(),
         }
+    }
+
+    fn menu_chosen(&mut self, tag: u32, item: usize) -> bool {
+        if tag == MENU_STYLE {
+            self.set_style(item);
+        }
+        true
     }
 
     fn key(&mut self, code: u32, down: bool, mods: u32) -> bool {

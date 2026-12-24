@@ -310,7 +310,7 @@ struct Ui {
     dirty: bool,
     /// The wallpaper photo's file (for the shade's panes), and the blur its picture in the shade window was made with.
     photo: Option<Vec<u8>>,
-    photo_blur: Option<(u8, u8)>,
+    photo_blur: Option<(u8, u8, u8, u32)>,
     /// The photo blurred as `photo_base_blur` says, before the vibrancy.
     photo_base: Vec<u32>,
     photo_base_blur: Option<u8>,
@@ -1407,7 +1407,7 @@ impl Ui {
 
     /// The wallpaper photo, blurred as the look says, in the shade window's pictures (blurred when the blur changes, uploaded to each new shade window).
     fn upload_photo(&mut self, s: Window) {
-        let blur = (self.theme.blur, self.theme.vibrancy);
+        let blur = (self.theme.blur, self.theme.vibrancy, self.theme.style, if self.theme.style == 4 { self.theme.accent } else { 0 });
         if self.photo_blur == Some(blur) && self.photo_up {
             return;
         }
@@ -1422,6 +1422,7 @@ impl Ui {
             }
             self.photo_img = self.photo_base.clone();
             wallpaper::vivid(&mut self.photo_img, blur.1);
+            wallpaper::styled(&mut self.photo_img, blur.2, blur.3);
             self.photo_blur = Some(blur);
         }
         self.photo_up = self.win.upload_image(s, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok();

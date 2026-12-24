@@ -55,6 +55,29 @@ pub fn blurred(rgb: &[u8], blur: u8, screen_w: i32) -> Vec<u32> {
     a
 }
 
+/// The photo treated as `style` says (an index into the look's `STYLES`: 0 as it is, lighter, darker, grey, in the colours of `accent` (dark to the accent to light), sepia,
+/// inverted).
+pub fn styled(px: &mut [u32], style: u8, accent: u32) {
+    let (ar, ag, ab) = ((accent >> 16 & 255) as i32, (accent >> 8 & 255) as i32, (accent & 255) as i32);
+    for p in px.iter_mut() {
+        let (r, g, b) = ((*p >> 16 & 255) as i32, (*p >> 8 & 255) as i32, (*p & 255) as i32);
+        let l = (r * 299 + g * 587 + b * 114) / 1000;
+        let (r, g, b) = match style {
+            1 => (r + (255 - r) * 35 / 100, g + (255 - g) * 35 / 100, b + (255 - b) * 35 / 100),
+            2 => (r * 60 / 100, g * 60 / 100, b * 60 / 100),
+            3 => (l, l, l),
+            4 => {
+                let duo = |a: i32| if l < 128 { a * l / 128 } else { a + (255 - a) * (l - 128) / 128 };
+                (duo(ar), duo(ag), duo(ab))
+            }
+            5 => ((r * 393 + g * 769 + b * 189) / 1000, (r * 349 + g * 686 + b * 168) / 1000, (r * 272 + g * 534 + b * 131) / 1000),
+            6 => (255 - r, 255 - g, 255 - b),
+            _ => return,
+        };
+        *p = (r.clamp(0, 255) as u32) << 16 | (g.clamp(0, 255) as u32) << 8 | b.clamp(0, 255) as u32;
+    }
+}
+
 /// Every pixel's colour pushed away from its grey (`vibrancy` percent: 100 leaves the photo as it is, 0 makes it grey, 200 doubles the saturation).
 pub fn vivid(px: &mut [u32], vibrancy: u8) {
     if vibrancy == 100 {
