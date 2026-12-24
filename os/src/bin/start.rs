@@ -655,7 +655,7 @@ impl Ui {
         }
     }
 
-    /// The app list's strip `k`: dark, the letters' squares (the accent's outline) and the apps (a small accent square and the name).
+    /// The app list's strip `k`: dark, with the letters' squares and the apps' squares cut out as the tiles are (the blurred wallpaper shows through, under the accent's tint), and the names.
     fn draw_apps_piece(&self, k: i32) -> CommandList {
         let t = th();
         let w = self.size.0;
@@ -664,30 +664,57 @@ impl Ui {
         let side = rh - 2 * (rh / 10);
         let y0 = k * PIECE;
         let mut l = CommandList::new();
-        let _ = l.fill(Rect::new(0, 0, w, PIECE), BG);
+        let square = |y: i32| Rect::new(m, y + (rh - side) / 2, side, side);
+        // a letter's outline: four bars round its square, the inside stays dark
+        let bar = (side / 14).max(4);
+        let ring = |sq: Rect| [Rect::new(sq.x, sq.y, sq.w, bar), Rect::new(sq.x, sq.bottom() - bar, sq.w, bar), Rect::new(sq.x, sq.y + bar, bar, sq.h - 2 * bar), Rect::new(sq.right() - bar, sq.y + bar, bar, sq.h - 2 * bar)];
+        let mut holes: Vec<Rect> = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
             let y = self.rows_top() + i as i32 * rh - y0;
             if y + rh <= 0 || y >= PIECE {
                 continue;
             }
-            let sq = Rect::new(m, y + (rh - side) / 2, side, side);
+            match row {
+                Row::Letter(_) => holes.extend(ring(square(y))),
+                Row::App(_) => holes.push(square(y)),
+            }
+        }
+        fill_except(&mut l, Rect::new(0, 0, w, PIECE), &holes, BG);
+        for (i, row) in self.rows.iter().enumerate() {
+            let y = self.rows_top() + i as i32 * rh - y0;
+            if y + rh <= 0 || y >= PIECE {
+                continue;
+            }
+            let sq = square(y);
             let lit = self.lit == Some(Lit::Row(i));
             let alpha = if lit { 150 } else { 255 };
             match *row {
                 Row::Letter(c) => {
                     let mut b = [0u8; 4];
-                    frame(&mut l, sq, (side / 22).max(3), t.accent, alpha);
+                    // (the outline shows the blurred wallpaper, under twice a tile's tint: a thin bar needs more to be seen)
+                    for bar in ring(sq) {
+                        let _ = l.fill_round(bar, 0, t.accent, TILE_TINT * 2);
+                    }
                     let s = c.encode_utf8(&mut b);
                     let bb = ui::bounds(FaceId::Title, "a");
                     text(&mut l, sq.x + side / 8, sq.y + side - bb.h - side / 8, FaceId::Title, INK, alpha, s);
                 }
                 Row::App(a) => {
-                    let _ = l.fill_round(sq, 0, t.accent, alpha);
+                    let _ = l.fill_round(sq, 0, t.accent, TILE_TINT);
                     let name = app_name(a);
                     let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
                     centred(&mut l, sq, FaceId::Title, INK, 255, &first);
                     let b = ui::bounds(FaceId::Title, name);
                     text(&mut l, m + side + m, y + (rh - b.h) / 2, FaceId::Title, INK, alpha, name);
+                }
+            }
+            if lit {
+                // (pressed: an app's square is closed in by the page's dark, as a tile is; a letter's outline dims)
+                match row {
+                    Row::App(_) => frame(&mut l, sq, (side / 12).max(4), BG, 255),
+                    Row::Letter(_) => ring(sq).iter().for_each(|b| {
+                        let _ = l.fill_blend(*b, BG, 140);
+                    }),
                 }
             }
         }
