@@ -379,6 +379,13 @@ enum Mode {
     Done,
 }
 
+/// Two fingers on a tile: the tile, and the squared distance between the fingers a step was last made at (or they began at).
+#[derive(Clone, Copy, Debug)]
+struct Pinch {
+    tile: usize,
+    d2: i64,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Finger {
     id: u8,
@@ -441,6 +448,9 @@ struct Ui {
     /// Where on the tile the finger holds it (from its top left), and where (view x, content y) the last swap happened.
     grab: (i32, i32),
     swap_at: Option<(i32, i32)>,
+    /// A second finger on start (id and place), and the pinch it makes on a tile: spread grows the tile, squeeze makes it smaller.
+    second: Option<(u8, i32, i32)>,
+    pinch: Option<Pinch>,
     menu: Option<(u8, usize)>,
     letters: bool,
 }
@@ -910,7 +920,11 @@ impl Ui {
         let vr = self.view_rect();
         match phase {
             Phase::Down => {
-                if self.finger.is_some() {
+                if let Some(f) = self.finger {
+                    if page == Page::Start && f.page == Page::Start && f.id != id && self.second.is_none() && !matches!(f.mode, Mode::Slide(_)) && self.page_x(Page::Start) == 0 {
+                        self.begin_pinch(f, id, x, y);
+                        self.sync();
+                    }
                     return;
                 }
                 let mut f = Finger { id, page, sx0: x + self.page_x(page), x0: x, y0: y, x, y, t0: now, mode: Mode::Still };
@@ -932,6 +946,12 @@ impl Ui {
                 self.finger = Some(f);
             }
             Phase::Move => {
+                if let Some((sid, _, _)) = self.second.filter(|s| s.0 == id) {
+                    self.second = Some((sid, x, y));
+                    self.pinch_step();
+                    self.sync();
+                    return;
+                }
                 let Some(mut f) = self.finger.filter(|f| f.id == id) else { return };
                 let (dx, dy) = (x - f.x0, y - f.y0);
                 f.x = x;
@@ -972,10 +992,19 @@ impl Ui {
                     _ => {}
                 }
                 self.finger = Some(f);
+                if self.second.is_some() {
+                    self.pinch_step();
+                }
             }
             Phase::Up | Phase::Cancel => {
+                if self.second.is_some_and(|s| s.0 == id) {
+                    self.end_pinch();
+                    self.sync();
+                    return;
+                }
                 let Some(f) = self.finger.filter(|f| f.id == id) else { return };
                 self.finger = None;
+                self.end_pinch();
                 let lit = self.lit;
                 self.set_lit(page, None);
                 match f.mode {
@@ -1004,6 +1033,68 @@ impl Ui {
             Phase::Hover => {}
         }
         self.sync();
+    }
+
+    /// A second finger came down: a pinch on the tile under both (or under either), the first finger's scroll or drag is over.
+    fn begin_pinch(&mut self, f: Finger, id: u8, x: i32, y: i32) {
+        let vr = self.view_rect();
+        let _ = self.scroll_mut(Page::Start).pointer(vr, f.id, Phase::Cancel, f.x, f.y, ticks());
+        self.set_lit(Page::Start, None);
+        self.held_at = None;
+        self.finger = Some(Finger { mode: Mode::Done, ..f });
+        self.second = Some((id, x, y));
+        let off = self.start_scroll.offset();
+        let tile = [((f.x + x) / 2, (f.y + y) / 2 + off), (f.x, f.y + off), (x, y + off)]
+            .iter()
+            .find_map(|&(px, py)| self.rects.iter().position(|r| r.contains(px, py)))
+            .filter(|&i| i < self.tiles.len());
+        self.pinch = tile.map(|tile| Pinch { tile, d2: self.pinch_dist(f.x, f.y, x, y) });
+    }
+
+    /// The squared distance between the fingers, at least half a cell (so two fingers almost together do not change a tile at the slightest move).
+    fn pinch_dist(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> i64 {
+        let (dx, dy) = ((x0 - x1) as i64, (y0 - y1) as i64);
+        let min = (self.grid().cell / 2) as i64;
+        (dx * dx + dy * dy).max(min * min)
+    }
+
+    /// The fingers moved: a third wider than where the last step was made grows the tile one size, a quarter narrower makes it smaller.
+    fn pinch_step(&mut self) {
+        let (Some(f), Some((_, sx, sy)), Some(p)) = (self.finger, self.second, self.pinch) else { return };
+        if p.tile >= self.tiles.len() {
+            return;
+        }
+        let d2 = self.pinch_dist(f.x, f.y, sx, sy);
+        let (grow, shrink) = (d2 * 100 > p.d2 * 169, d2 * 169 < p.d2 * 100);
+        if !grow && !shrink {
+            return;
+        }
+        self.pinch = Some(Pinch { d2, ..p });
+        let from = self.tiles[p.tile].size;
+        let to = match (from, grow) {
+            (Size::Small, true) => Size::Medium,
+            (Size::Medium, true) => Size::Wide,
+            (Size::Wide, false) => Size::Medium,
+            (Size::Medium, false) => Size::Small,
+            (s, _) => s,
+        };
+        if to == from {
+            return;
+        }
+        self.tiles[p.tile].size = to;
+        self.repack();
+        self.stale(Some(Page::Start));
+        if self.edit == Some(p.tile) {
+            self.draw_held();
+        }
+        let _ = self.win.vibrate(12, 50);
+    }
+
+    fn end_pinch(&mut self) {
+        if self.second.take().is_some() {
+            self.pinch = None;
+            self.save();
+        }
     }
 
     fn drag_to(&mut self, x: i32, y: i32) {
@@ -1258,6 +1349,8 @@ impl Ui {
         self.repack();
         self.edit = None;
         self.held_at = None;
+        self.second = None;
+        self.pinch = None;
         self.slide = if self.slide_to > 0 { self.view().0 } else { 0 };
         self.slide_to = self.slide;
         for pc in &mut self.pieces {
@@ -1429,6 +1522,8 @@ fn setup() -> Option<(Windows, Ui)> {
         held_at: None,
         grab: (0, 0),
         swap_at: None,
+        second: None,
+        pinch: None,
         menu: None,
         letters: false,
     };
