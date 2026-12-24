@@ -158,14 +158,38 @@ pub fn measure(face: FaceId, s: &str) -> (i32, i32) {
 /// what the lock screen's fields are drawn with, so that every text field of the system looks alike.
 pub fn field_body(l: &mut CommandList, t: &Theme, r: Rect, focused: bool) -> Rect {
     let radius = (r.h / 3).min(t.card_radius as i32 + 8);
+    // a translucent pane of the vibrant tint over the window's blurred glass, as buttons are; focused, an accent outline that leaves the pane seen through
+    let (c, a) = t.control_fill();
+    let _ = l.fill_round(r, radius, c, a);
     if focused {
-        let _ = l.fill_round(r, radius, t.accent, 255);
-        let _ = l.fill_round(r.inflate(-3), radius - 3, t.control, 255);
-    } else {
-        let _ = l.fill_round(r, radius, t.control, 255);
+        round_outline(l, r, radius, 3, t.accent);
     }
     let pad = (r.h / 3).max(12);
     Rect::new(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h)
+}
+
+/// An outline `w` pixels wide just inside `r` with corners of `radius`, in a solid colour, the inside left as it is (the straight sides are
+/// rectangles, each corner eight short lines along its arc).
+fn round_outline(l: &mut CommandList, r: Rect, radius: i32, w: i32, color: u32) {
+    let rad = radius.clamp(w, r.w.min(r.h) / 2);
+    let _ = l.fill(Rect::new(r.x + rad, r.y, r.w - 2 * rad, w), color);
+    let _ = l.fill(Rect::new(r.x + rad, r.y + r.h - w, r.w - 2 * rad, w), color);
+    let _ = l.fill(Rect::new(r.x, r.y + rad, w, r.h - 2 * rad), color);
+    let _ = l.fill(Rect::new(r.x + r.w - w, r.y + rad, w, r.h - 2 * rad), color);
+    // cos and sin (of 1000) at every 11.25 degrees of a quarter turn
+    const ARC: [(i32, i32); 9] = [(1000, 0), (981, 195), (924, 383), (831, 556), (707, 707), (556, 831), (383, 924), (195, 981), (0, 1000)];
+    let ra = rad * 16 - w * 8;
+    for (cx, cy, sx, sy) in [
+        (r.x + rad, r.y + rad, -1, -1),
+        (r.x + r.w - rad, r.y + rad, 1, -1),
+        (r.x + rad, r.y + r.h - rad, -1, 1),
+        (r.x + r.w - rad, r.y + r.h - rad, 1, 1),
+    ] {
+        let p = |i: usize| (cx * 16 + sx * ra * ARC[i].0 / 1000, cy * 16 + sy * ra * ARC[i].1 / 1000);
+        for i in 0..8 {
+            let _ = l.line(p(i), p(i + 1), w * 16, color, 255);
+        }
+    }
 }
 
 /// The cursor of a focused text field in `r`, at `x`.
