@@ -293,6 +293,9 @@ struct Ui {
     shade_made: bool,
     /// The shade's window while it is shut: no size, its picture and wallpaper kept.
     parked: Option<Window>,
+    /// How fast the finger that pulls the shade was going when it last moved (pixels a report, down positive, decaying) and when: where the shade settles on release.
+    pull_v: i32,
+    pull_at: u64,
     /// How far down the shade reaches (screen pixels, from the top; at most `full()`), where it is going, and the finger that pulls it: (screen y of the touch, the shade's height then).
     shade_h: i32,
     target: i32,
@@ -1708,6 +1711,7 @@ impl Ui {
                             return;
                         }
                         self.pull = Some((sy, self.shade_h));
+                        self.pull_v = 0;
                         if let Some(s) = self.shade {
                             if window == s.0 {
                                 self.tap_at = Some((x, y));
@@ -1760,6 +1764,8 @@ impl Ui {
                         if let Some((y0, h0)) = self.pull {
                             let h = (h0 + sy - y0).clamp(0, self.full());
                             if h != self.shade_h && (sy - y0).abs() > 6 {
+                                self.pull_v = self.pull_v / 2 + (h - self.shade_h);
+                                self.pull_at = ticks();
                                 self.shade_h = h;
                                 self.target = h;
                                 self.place_shade();
@@ -1775,8 +1781,22 @@ impl Ui {
                         }
                         if let Some((_, h0)) = self.pull.take() {
                             // it settles where the finger was taking it: pulled down opens it, pushed up closes it (a touch that did not move leaves it as it was)
+                            // The way the finger was going when it let go decides (a flick down opens, a flick up closes, so changing your mind half way works); a finger that
+                            // was slow or had stopped lets it settle at the nearer end; a touch that did not move leaves it as it was.
                             let moved = self.shade_h - h0;
-                            self.target = if moved > 0 || (moved == 0 && h0 > 0) { self.full() } else { 0 };
+                            let v = if ticks().saturating_sub(self.pull_at) < 8 { self.pull_v } else { 0 };
+                            self.pull_v = 0;
+                            self.target = if moved == 0 {
+                                if h0 > 0 { self.full() } else { 0 }
+                            } else if v >= 3 {
+                                self.full()
+                            } else if v <= -3 {
+                                0
+                            } else if self.shade_h * 2 >= self.full() {
+                                self.full()
+                            } else {
+                                0
+                            };
                             if self.target == 0 && self.shade_h == 0 {
                                 return;
                             }
@@ -1803,7 +1823,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
