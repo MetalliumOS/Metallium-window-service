@@ -438,6 +438,9 @@ struct Ui {
     edit: Option<usize>,
     /// While a tile picked up is moved: its top left (view coordinates).
     held_at: Option<(i32, i32)>,
+    /// Where on the tile the finger holds it (from its top left), and where (view x, content y) the last swap happened.
+    grab: (i32, i32),
+    swap_at: Option<(i32, i32)>,
     menu: Option<(u8, usize)>,
     letters: bool,
 }
@@ -954,6 +957,11 @@ impl Ui {
                     }
                     Mode::Held if dx.abs() > SLOP || dy.abs() > SLOP => {
                         f.mode = Mode::Drag;
+                        if let Some(e) = self.edit {
+                            let r0 = self.rects[e];
+                            self.grab = (f.x0 - r0.x, f.y0 - (r0.y - self.start_scroll.offset()));
+                        }
+                        self.swap_at = None;
                         self.finger = Some(f);
                         self.drag_to(x, y);
                     }
@@ -999,20 +1007,28 @@ impl Ui {
     }
 
     fn drag_to(&mut self, x: i32, y: i32) {
-        let (Some(e), Some(f)) = (self.edit, self.finger) else { return };
-        let r0 = self.rects[e];
+        let Some(e) = self.edit else { return };
         let off = self.start_scroll.offset();
-        let grab = (f.x0 - r0.x, f.y0 - (r0.y - off));
+        let grab = self.grab;
         self.held_at = Some((x - grab.0, y - grab.1));
         let cy = y + off;
-        if let Some(j) = self.rects.iter().position(|r| r.contains(x, cy)).filter(|&j| j != e) {
+        // After a swap the tiles pack again, so the finger may sit on yet another tile: wait until it has moved on before the next swap.
+        let calm = self.swap_at.is_none_or(|(sx, sy)| {
+            let d = self.grid().cell / 3;
+            (x - sx).abs() > d || (cy - sy).abs() > d
+        });
+        if !calm {
+            return;
+        }
+        // The tile under the middle of the one in hand, so the swap happens as the held tile covers its neighbour.
+        let (px, py) = (x - grab.0 + self.rects[e].w / 2, cy - grab.1 + self.rects[e].h / 2);
+        if let Some(j) = self.rects.iter().position(|r| r.contains(px, py)).filter(|&j| j != e) {
             let t = self.tiles.remove(e);
             self.tiles.insert(j, t);
             self.edit = Some(j);
             self.repack();
             self.stale(Some(Page::Start));
-            let r1 = self.rects[j];
-            self.finger = Some(Finger { mode: Mode::Drag, x, y, x0: r1.x + grab.0, y0: r1.y - off + grab.1, ..f });
+            self.swap_at = Some((x, cy));
         }
     }
 
@@ -1411,6 +1427,8 @@ fn setup() -> Option<(Windows, Ui)> {
         lit: None,
         edit: None,
         held_at: None,
+        grab: (0, 0),
+        swap_at: None,
         menu: None,
         letters: false,
     };
