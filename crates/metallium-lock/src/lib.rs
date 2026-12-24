@@ -187,6 +187,11 @@ impl Lock {
         self.login.as_ref().is_some_and(|l| l.done)
     }
 
+    /// Lock the session now (what the power key does): a window service built again under a session that has the screen does not know whether it was locked, so it asks for the passphrase.
+    pub fn lock_now(&mut self, t: &mut dyn Transport, now: u64) {
+        self.lock(t, now);
+    }
+
     /// The desktop of the session that logged in is on the screen: the login screen goes (it is the lock screen from now on).
     pub fn desktop_ready(&mut self, t: &mut dyn Transport) {
         if self.logged_in() {
@@ -903,9 +908,9 @@ impl Lock {
                 self.switch_asked = true;
                 self.dirty = true;
             }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && self.login.as_ref().is_some_and(|l| !l.done) => {
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && self.login.as_ref().is_none_or(|l| !l.done) => {
                 self.swipe = None;
-                // (a tap on a field of the login screen: type in it)
+                // (a tap on a field of the login screen, or on the lock screen's passphrase field: type in it, and the keyboard comes back if it was put away)
                 let (name, pass) = self.fields();
                 let again = self.again_field();
                 let to = if name.is_some_and(|r| r.contains(x, y)) {
@@ -917,9 +922,11 @@ impl Lock {
                 } else {
                     None
                 };
-                if let (Some((on_name, on_again)), Some(lg)) = (to, self.login.as_mut()) {
-                    lg.on_name = on_name;
-                    lg.on_again = on_again;
+                if let Some((on_name, on_again)) = to {
+                    if let Some(lg) = self.login.as_mut() {
+                        lg.on_name = on_name;
+                        lg.on_again = on_again;
+                    }
                     self.dirty = true;
                     self.show_keyboard(t);
                 }
