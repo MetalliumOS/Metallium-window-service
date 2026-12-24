@@ -433,7 +433,10 @@ impl Lock {
         if !self.kb_hidden {
             let keys = self.keys();
             let pressed: Vec<usize> = self.pressed.into_iter().collect();
-            kbd::draw_into(&mut l, &th, self.layer, &keys, &pressed);
+            // (the system's one keyboard, as SystemUI shows it: its ground across the screen from just above the keys to the bottom edge)
+            let (w, h) = self.size;
+            let top = self.kb_rect().y - (w / 90).max(4);
+            kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top));
         }
         let _ = self.conn.draw(t, self.w, &l, false);
         self.dirty = false;

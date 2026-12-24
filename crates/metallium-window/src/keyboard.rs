@@ -1,12 +1,12 @@
 //! The on-screen keyboard's keys (`metallium_window::keyboard`): where they are, which one a finger is on, what each one sends, and how they look. The window and when it
 //! shows are SystemUI's; the keys go to the app typing as hardware keys do (`op::TYPE`, [`crate::ui::keymap`]).
 //!
-//! Three layers: letters (shift for one capital), symbols, and more symbols: between them every printable ASCII character, so any passphrase can be typed. The keys sit on
-//! the keyboard's glass in the system's look: characters on control tiles, the keys that do something else on card tiles, Enter in the accent.
+//! Three layers: letters (shift for one capital), symbols, and more symbols: between them every printable ASCII character, so any passphrase can be typed. The keys are
+//! flat (Windows Phone 8.1's): dark grey squares on a near-black ground, white letters (lowercase unless shifted), the pressed key and an active shift in the accent.
 //!
 //! It is the system's one keyboard. SystemUI shows it for apps; a program that takes a secret (the lock screen, the login screen) draws these same keys in its own
 //! window instead, so what is typed there never passes through another program.
-use crate::ui::{self, keymap, Ink, Theme};
+use crate::ui::{self, keymap, Theme};
 use alloc::vec::Vec;
 use metallium_draw::{CommandList, FaceId, Rect};
 
@@ -149,70 +149,75 @@ pub fn press(layer: Layer, key: Key) -> (Option<(u32, u32)>, Layer) {
 }
 
 /// The keys drawn (keyboard coordinates), `pressed` lit (several fingers may be down).
+/// The keyboard's ground, and its keys' greys (letters and space; the keys that do something else).
+pub const GROUND: u32 = 0x141414;
+const KEY: u32 = 0x333333;
+const KEY_OTHER: u32 = 0x262626;
+const INK: u32 = 0xFFFFFF;
+
+/// The keys on their ground, as a list of their own.
 pub fn draw(t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) -> CommandList {
     let mut l = CommandList::new();
     draw_into(&mut l, t, layer, keys, pressed);
     l
 }
 
-/// The keys drawn into `l`, after what it has (a window that draws the keyboard with the rest of its picture: the lock screen).
+/// The keys drawn into `l`, after what it has, on a ground just round them.
 pub fn draw_into(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) {
-    let l = &mut *l;
+    let gap = keys.first().map_or(4, |(r, _)| (r.h / 7).max(4));
+    let around = keys.iter().fold(None::<Rect>, |b, (r, _)| Some(b.map_or(*r, |b| b.union(r)))).unwrap_or_default().inflate(gap);
+    draw_on(l, t, layer, keys, pressed, around);
+}
+
+/// The keyboard: `ground` filled with the keyboard's ground, then the keys over it. Every keyboard the system shows draws through here (SystemUI's for the apps, the
+/// lock screen's and the login screen's), so they are one keyboard.
+pub fn draw_on(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize], ground: Rect) {
+    let _ = l.fill(ground, GROUND);
     for (i, &(r, k)) in keys.iter().enumerate() {
-        // (letters in the controls' vibrant pane, the other keys in the fainter card one, Enter and an active Shift in the accent: solid)
-        let (tone, alpha): (u32, u32) = match k {
-            Key::Char(_) | Key::Space => t.control_fill(),
-            Key::Enter => (t.accent, 255),
-            Key::Shift if layer.shift => (t.accent, 255),
-            _ => t.card_fill(),
-        };
-        let c = if pressed.contains(&i) { ui::mix(tone, 0xFFFFFF, t.pressed as u32) } else { tone };
-        let _ = l.fill_round(r, (r.h / 4).min(t.card_radius as i32), c, alpha);
+        let on = pressed.contains(&i) || (k == Key::Shift && layer.shift);
+        let c = if on { t.accent } else if matches!(k, Key::Char(_) | Key::Space) { KEY } else { KEY_OTHER };
+        let _ = l.fill(r, c);
         let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
-        let s = r.h * 2 / 5;
-        let a = Ink::Primary.alpha(t);
+        let s = r.h / 5;
+        let lw = (r.h / 26).max(3);
+        let mut line = |a: (i32, i32), b: (i32, i32)| {
+            let _ = l.line((a.0 * 16, a.1 * 16), (b.0 * 16, b.1 * 16), lw * 16, INK, 255);
+        };
         match k {
             Key::Char(ch) => {
                 let ch = if layer.shift && !layer.symbols { ch.to_ascii_uppercase() } else { ch };
                 let mut b = [0u8; 4];
-                label(l, t, r, FaceId::Large, ch.encode_utf8(&mut b), a);
+                label(l, r, FaceId::Large, ch.encode_utf8(&mut b));
             }
             Key::Space => {}
-            Key::Symbols(true) => label(l, t, r, FaceId::Body, "?123", a),
-            Key::Symbols(false) => label(l, t, r, FaceId::Body, "ABC", a),
-            Key::More(true) => label(l, t, r, FaceId::Body, "=\\<", a),
-            Key::More(false) => label(l, t, r, FaceId::Body, "?123", a),
-            // (the typeface has no arrows: they are glyph shapes, which a recents card would fade as text)
+            Key::Symbols(true) => label(l, r, FaceId::Body, "&123"),
+            Key::Symbols(false) => label(l, r, FaceId::Body, "abcd"),
+            Key::More(true) => label(l, r, FaceId::Body, "1/2"),
+            Key::More(false) => label(l, r, FaceId::Body, "2/2"),
+            // (the typeface has no arrows: they are lines)
             Key::Shift => {
-                let (h, sw) = (s / 2, s / 4);
-                ui::polygon(l, &[(cx, cy - h), (cx + h, cy), (cx + sw, cy), (cx + sw, cy + h), (cx - sw, cy + h), (cx - sw, cy), (cx - h, cy)], t.ink, a);
+                line((cx - s, cy), (cx, cy - s));
+                line((cx, cy - s), (cx + s, cy));
+                line((cx, cy - s), (cx, cy + s));
             }
             Key::Backspace => {
-                let (h, bw) = (s * 2 / 5, s * 3 / 5);
-                ui::polygon(l, &[(cx - bw, cy), (cx - bw / 3, cy - h), (cx + bw, cy - h), (cx + bw, cy + h), (cx - bw / 3, cy + h)], t.ink, a);
-                // (the ×, cut out in the key's colour)
-                let x0 = cx + bw / 4;
-                let k = h / 2;
-                let th = (s / 14).max(2);
-                ui::polygon(l, &[(x0 - k, cy - k + th), (x0 - k + th, cy - k), (x0 + k, cy + k - th), (x0 + k - th, cy + k)], c, 255);
-                ui::polygon(l, &[(x0 + k - th, cy - k), (x0 + k, cy - k + th), (x0 - k + th, cy + k), (x0 - k, cy + k - th)], c, 255);
+                line((cx - s, cy), (cx + s, cy));
+                line((cx - s, cy), (cx - s / 2, cy - s / 2));
+                line((cx - s, cy), (cx - s / 2, cy + s / 2));
             }
             Key::Enter => {
-                // a return arrow: down the right, then left to a head
-                let th = (s / 7).max(3);
-                let (right, left, y) = (cx + s / 2, cx - s / 2, cy + s / 5);
-                ui::polygon(l, &[(right - th, cy - s / 2), (right, cy - s / 2), (right, y + th / 2), (right - th, y + th / 2)], t.ink, a);
-                ui::polygon(l, &[(left + s / 3, y - th / 2), (right, y - th / 2), (right, y + th / 2), (left + s / 3, y + th / 2)], t.ink, a);
-                ui::polygon(l, &[(left, y), (left + s / 3, y - s / 3), (left + s / 3, y + s / 3)], t.ink, a);
+                line((cx + s, cy - s), (cx + s, cy + s / 2));
+                line((cx + s, cy + s / 2), (cx - s, cy + s / 2));
+                line((cx - s, cy + s / 2), (cx - s / 2, cy));
+                line((cx - s, cy + s / 2), (cx - s / 2, cy + s));
             }
         }
     }
 }
 
-fn label(l: &mut CommandList, t: &Theme, r: Rect, face: FaceId, s: &str, alpha: u32) {
-    use metallium_draw::Measure;
-    let b = metallium_draw_soft::SoftMeasure.label_bounds(face, 0, 0, s);
-    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, t.ink, alpha, s);
+fn label(l: &mut CommandList, r: Rect, face: FaceId, s: &str) {
+    let b = ui::bounds(face, s);
+    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, INK, 255, s);
 }
 
 #[cfg(test)]
