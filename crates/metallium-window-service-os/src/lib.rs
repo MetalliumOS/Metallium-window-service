@@ -51,6 +51,10 @@ const R_SEND: u64 = 1;
 const R_MAP_WRITE: u64 = 8 | 16;
 const E_AGAIN: i64 = -10;
 const PRESENT_PATIENCE_TICKS: u64 = 20;
+/// Frame pacing (`render_frame`): the time between presents to aim for, the recent cost of a frame (draw and present), and when the last one was presented (ns).
+const PACE_PERIOD_NS: u64 = 16_000_000;
+static PACE_COST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(8_000_000);
+static PACE_LAST_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Where the screen task's capabilities are (the desktop contract's arguments).
 #[derive(Clone, Copy, Debug)]
@@ -1303,6 +1307,19 @@ impl Os {
 
     fn render_frame(&mut self) {
         let (w, h) = self.service.screen();
+        // Pacing: the panel takes a frame every 16.7 ms, and one presented sooner than that after the last waits for the next refresh and makes the one after it late
+        // (frames 11 ms and then 21 ms apart: judder). While the screen moves, a frame starts only when its presenting would be about 16 ms after the last one's, judging
+        // by what the last frames cost.
+        let start = {
+            use core::sync::atomic::Ordering::Relaxed;
+            let now = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+            let due = PACE_LAST_END.load(Relaxed).saturating_add(PACE_PERIOD_NS).saturating_sub(PACE_COST.load(Relaxed));
+            let moving = now.saturating_sub(PACE_LAST_END.load(Relaxed)) < 60_000_000;
+            if moving && now < due {
+                svc(SLEEP_US, (due - now) / 1000, 0, 0, 0, 0);
+            }
+            svc(CLOCK, 0, 0, 0, 0, 0)[0]
+        };
         loop {
             let f = self.presenter.begin_frame();
             if f.everything {
@@ -1358,6 +1375,28 @@ impl Os {
                 self.front = f.draw as usize & 1;
             }
             self.present_ns += svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0);
+            {
+                use core::sync::atomic::Ordering::Relaxed;
+                let end = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+                let cost = end.saturating_sub(start).min(40_000_000);
+                PACE_COST.store((PACE_COST.load(Relaxed) * 3 + cost) / 4, Relaxed);
+                PACE_LAST_END.store(end, Relaxed);
+            }
+            // (debug: the time between one frame's presenting and the next's, while the screen is moving: in 2 ms buckets)
+            if matches!(outcome, Outcome::Presented) {
+                use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static LAST: AtomicU64 = AtomicU64::new(0);
+                static BUCKETS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+                let now = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+                let gap = now.saturating_sub(LAST.swap(now, Relaxed)) / 1_000_000;
+                if gap < 150 {
+                    BUCKETS[(((gap + 1) / 2) as usize).min(19)].fetch_add(1, Relaxed);
+                    if BUCKETS.iter().map(|b| b.load(Relaxed)).sum::<u64>() >= 100 {
+                        let v: [u64; 20] = core::array::from_fn(|i| BUCKETS[i].swap(0, Relaxed));
+                        metallium_driver_rt::println!("[window-service] frame gaps in ms, rounded to 2 ms (0,2,4,...,36, over): {v:?}");
+                    }
+                }
+            }
             for note in self.presenter.take_notes() {
                 match note {
                     Note::FenceAbandoned => metallium_driver_rt::println!("[window-service] the display driver did not finish a frame: presents are synchronous from now on"),
