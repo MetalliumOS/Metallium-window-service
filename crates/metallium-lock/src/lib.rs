@@ -410,10 +410,10 @@ impl Lock {
             let shown = n.min(cap);
             for i in 0..shown {
                 let d = Rect::new(inner.x + i * step, r.y + r.h / 2 - 13, 26, 26);
-                let _ = l.fill_round(d, 13, ui::FIELD_INK, 255);
+                let _ = l.fill_round(d, 13, ui::field_ink(on), 255);
             }
             if text.is_empty() {
-                ui::label_mid(&mut l, inner.x, r, ui::FIELD_FACE, ui::FIELD_HINT, 255, hint);
+                ui::label_mid(&mut l, inner.x, r, ui::FIELD_FACE, ui::field_hint(on), 255, hint);
             }
             if on {
                 ui::field_cursor(&mut l, &th, r, inner.x + shown * step - 8);
