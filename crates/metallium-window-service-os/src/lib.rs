@@ -1463,7 +1463,7 @@ fn can_log_in(cfg: &Config) -> bool {
 /// The window service started before anybody is logged in: the lock screen is the login screen. Once somebody has logged in, `session` (the screen task's) waits for
 /// the session's program manager and gives what the desktop needs (`[display, manager, power, control]`); the service then goes on as `run` with the same screen, the login screen going when the desktop's
 /// wallpaper is there. Returns false at once, having started nothing, only where there is no session service (`can_log_in`). Otherwise it does not return.
-pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
+pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4], resumed: bool) -> bool {
     if !can_log_in(&cfg) {
         return false;
     }
@@ -1531,6 +1531,14 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4]) -> bool {
             metallium_driver_rt::println!("[window-service] automatic login as {name} (METALLIUM_AUTOLOGIN)");
             os.logged_in = true;
         }
+    }
+    // Built again under a session that has the screen (the kernel restarted the screen task: a crash, or a debugging build pushed a new window service): the passphrase is not asked
+    // for again (the session service would say the user is logged in already); the screen task hands the session over below, as after a login.
+    if resumed && !nobody && !os.logged_in {
+        os.lock = None;
+        os.service.disconnect(LOCK_CLIENT);
+        os.logged_in = true;
+        metallium_driver_rt::println!("[window-service] resumed under the session that has the screen");
     }
     // the login screen, unless that logged in already
     if !os.logged_in {

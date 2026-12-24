@@ -19,10 +19,11 @@ pub fn metallium_desktop_run(display: u64, gpu: u64, input: u64, framebuffer: u6
 /// account yet it is the setup screen, which makes the first user and logs them in. There is no other login screen behind it. It returns false at once, having
 /// started nothing, only where there is no session service (the conductor's test modes). Otherwise somebody logs in, `session` (the screen task's) waits for that
 /// session's program manager and returns `[display, manager, power, control]` as `metallium_desktop_run` takes them, and the service goes on as the desktop with
-/// the same screen: it does not return.
-pub fn metallium_desktop_login(gpu: u64, input: u64, framebuffer: u64, fb_handle: usize, store: u64, sessions: u64, session: fn() -> [u64; 4]) -> bool {
+/// the same screen: it does not return. `resumed`: the kernel built the screen task again while a session had the screen (it crashed, or a debugging build pushed a new window service):
+/// there is no login screen then, the screen task hands the session over as after a login.
+pub fn metallium_desktop_login(gpu: u64, input: u64, framebuffer: u64, fb_handle: usize, store: u64, sessions: u64, session: fn() -> [u64; 4], resumed: bool) -> bool {
     metallium_driver_rt::auto_maps();
     let cfg = Config { display: 0, gpu, input, framebuffer, fb_handle, manager: None, power: None, control: 0, sessions, store };
-    login_then_run(cfg, session)
+    login_then_run(cfg, session, resumed)
 }
 
