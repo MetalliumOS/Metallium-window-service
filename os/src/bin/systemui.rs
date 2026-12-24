@@ -950,7 +950,7 @@ impl Ui {
                 let Some(t) = r.touch.as_mut() else { return };
                 let (dx, dy) = (x - t.x0, y - t.y0);
                 if t.what.is_none() && (dx.abs() > SLOP || dy.abs() > SLOP) {
-                    // (sideways moves the row; down on a card pulls it away)
+                    // (sideways moves the row; up or down on a card pulls it away)
                     t.what = Some(if dx.abs() >= dy.abs() { None } else { Some(((t.x0 - self.size.0 / 22 + r.scroll).div_euclid(step.max(1))) as usize).filter(|&i| i < r.cards.len()) });
                 }
                 match t.what {
@@ -960,7 +960,7 @@ impl Ui {
                         r.scroll_to = r.scroll;
                     }
                     // (the home screen's card is not closed: it stays where it is)
-                    Some(Some(i)) if r.cards[i].app.is_some() => r.lift = Some((i, dy.max(0))),
+                    Some(Some(i)) if r.cards[i].app.is_some() => r.lift = Some((i, dy)),
                     Some(Some(_)) => {}
                     None => {}
                 }
@@ -974,10 +974,10 @@ impl Ui {
                         r.scroll_to = i * step;
                     }
                     Some(Some(i)) if r.cards[i].app.is_some() => {
-                        // (pulled down far enough: away, off the bottom; else it goes back)
-                        let down = r.lift.map_or(0, |l| l.1);
-                        if down > ch / 4 {
-                            r.lift = Some((i, self.size.1));
+                        // (swiped up or down far enough: away, off the top or the bottom; else it goes back)
+                        let d = r.lift.map_or(0, |l| l.1);
+                        if d.abs() > ch / 4 {
+                            r.lift = Some((i, if d < 0 { -self.size.1 } else { self.size.1 }));
                             r.after = After::Closed(i);
                         } else {
                             r.lift = None;
