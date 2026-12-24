@@ -209,8 +209,8 @@ impl Lock {
         }
     }
 
-    /// The top of the screen: whether the time shows, and the tops of the title and of what may go under the header. On a short screen whose fields would not
-    /// fit between the header and the keyboard, the time is left out.
+    /// The top of the screen: whether the content may start a ninth of the way down (there is no clock any more), and the tops of the title and of what may go under the
+    /// header. On a short screen whose fields would not fit between the header and the keyboard, it starts at the top.
     fn header(&self) -> (bool, i32, i32) {
         let (w, h) = self.size;
         let portrait = h > w;
@@ -218,11 +218,23 @@ impl Lock {
         let fh = if portrait { 120 } else { 80 };
         let n = self.field_count();
         let lines = self.subtitle().map_or(0, |t| t.lines().count() as i32);
-        let below = ui::measure(FaceId::Large, "Ag").1 + lines * (12 + ui::measure(FaceId::Body, "Ag").1) + 40;
+        let title_h = if self.title().is_empty() { 0 } else { ui::measure(FaceId::Large, "Ag").1 };
+        let below = title_h + lines * (12 + ui::measure(FaceId::Body, "Ag").1) + 40;
         let need = n * fh + (n - 1) * 30 + 60;
-        let time = ty + 9 * 9 + 24 + below + need <= self.kb_rect().y;
-        let title_y = if time { ty + 9 * 9 + 24 } else { (h / 30).max(12) };
-        (time, title_y, title_y + below)
+        // (no clock: `roomy` is whether the content may start a ninth of the way down, or has to start at the top)
+        let roomy = ty + below + need <= self.kb_rect().y;
+        let title_y = if roomy { ty } else { (h / 30).max(12) };
+        (roomy, title_y, title_y + below)
+    }
+
+    /// The heading: only where it says something (setting up, welcome, a notice); the plain login and lock screens have none.
+    fn title(&self) -> &'static str {
+        match &self.login {
+            _ if self.notice.is_some() => self.notice.map_or("", |n| n.0),
+            Some(lg) if lg.done => "Welcome",
+            Some(lg) if lg.setup => "Set up",
+            Some(_) | None => "",
+        }
     }
 
     /// How many fields show: the passphrase; the name too on the login screen; and the passphrase again while setting up.
@@ -313,10 +325,7 @@ impl Lock {
         if !self.locked {
             return;
         }
-        // (the time moves on; a wait that has run out is not shown any more)
-        if now / 60_000 != self.minute {
-            self.dirty = true;
-        }
+        // (a wait that has run out is not shown any more)
         if self.note.starts_with("Wrong passphrase. Wait") && now >= self.wait_until {
             self.note.clear();
             self.dirty = true;
@@ -347,26 +356,12 @@ impl Lock {
         // (the background is black, whatever is under: no glass, no photo)
         let _ = l.fill(Rect::new(0, 0, w, h), ui::PAGE);
         self.minute = now / 60_000;
-        let s = now / 1000;
-        let (hh, mm) = ((s / 3600) % 24, (s / 60) % 60);
-        let cx = w / 2;
-        let portrait = h > w;
-        let ty = if portrait { h / 9 } else { h / 12 };
-        let (show_time, title_y, _) = self.header();
-        // the time, large (where there is room), and a line under it
-        if show_time {
-            let time = alloc::format!("{hh:02}:{mm:02}");
-            let _ = l.text(cx - 133, ty, 9, th.ink, Ink::Primary.alpha(&th), &time);
+        let (_, title_y, _) = self.header();
+        let title = self.title();
+        let title_h = if title.is_empty() { 0 } else { ui::measure(FaceId::Large, "Ag").1 };
+        if !title.is_empty() {
+            ui::label_centred(&mut l, Rect::new(0, title_y, w, title_h), FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
         }
-        let title = match &self.login {
-            _ if self.notice.is_some() => self.notice.map_or("", |n| n.0),
-            Some(lg) if lg.done => "Welcome",
-            Some(lg) if lg.setup => "Set up",
-            Some(_) => "Log in",
-            None => "Locked",
-        };
-        let title_h = ui::measure(FaceId::Large, "Ag").1;
-        ui::label_centred(&mut l, Rect::new(0, title_y, w, title_h), FaceId::Large, th.ink, Ink::Secondary.alpha(&th), title);
         if let Some(text) = self.subtitle() {
             // (a line each, under the title)
             let bh = ui::measure(FaceId::Body, "Ag").1;
@@ -441,14 +436,13 @@ impl Lock {
         self.dirty = false;
     }
 
-    /// The accounts of this phone as profile pictures in a row, left to right, over the passphrase field: a round picture (a person's head and shoulders on dark grey) with
-    /// the name under it, the one logging in ringed in the accent. Only on the login screen, and only where there is room between the title and the field.
+    /// The accounts of this phone as profile pictures in a row, left to right, over the passphrase field: a square picture (a person's head and shoulders on dark grey) with
+    /// the name under it. Only on the login screen, and only where there is room between the title and the field.
     fn draw_accounts(&self, l: &mut CommandList, field: Rect) {
         let Some(lg) = self.login.as_ref().filter(|lg| !lg.setup && !lg.done) else { return };
         let th = self.theme;
         let w = self.size.0;
         let names: Vec<&str> = alloc::vec![OWNER];
-        let selected = core::str::from_utf8(&lg.name).unwrap_or(OWNER);
         let (_, _, top) = self.header();
         let name_h = ui::measure(FaceId::Body, "Ag").1;
         let room = field.y - top - 40 - name_h - 16;
@@ -463,16 +457,11 @@ impl Lock {
         for (i, name) in names.iter().enumerate() {
             let x = x0 + i as i32 * (d + gap);
             let r = Rect::new(x, y, d, d);
-            let on = *name == selected;
-            if on {
-                let _ = l.fill_round(r.inflate(8), d / 2 + 8, th.accent, 255);
-                let _ = l.fill_round(r.inflate(4), d / 2 + 4, ui::PAGE, 255);
-            }
-            let _ = l.fill_round(r, d / 2, ui::CONTROL, 255);
-            // the picture: a head, and shoulders as the top half of an ellipse, both inside the circle
+            let _ = l.fill_round(r, 0, ui::CONTROL, 255);
+            // the picture: a head, and shoulders as the top half of an ellipse standing on the bottom edge, both inside the square
             let (cx, cy, rad) = (x + d / 2, y + d / 2, d / 2);
             ui::glyph_dot(l, cx, cy - rad * 22 / 100, rad * 27 / 100, th.ink, 230);
-            let (sx, sy, rx, ry) = (cx, cy + rad * 80 / 100, rad * 58 / 100, rad * 50 / 100);
+            let (sx, sy, rx, ry) = (cx, cy + rad, rad * 75 / 100, rad * 62 / 100);
             const ARC: [(i32, i32); 9] = [(-1000, 0), (-924, -383), (-707, -707), (-383, -924), (0, -1000), (383, -924), (707, -707), (924, -383), (1000, 0)];
             let pts: Vec<(i32, i32)> = ARC.iter().map(|&(c, s)| (sx + c * rx / 1000, sy + s * ry / 1000)).collect();
             ui::polygon(l, &pts, th.ink, 230);

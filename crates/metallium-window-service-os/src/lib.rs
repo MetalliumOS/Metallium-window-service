@@ -1535,8 +1535,7 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4], resumed: bool)
     // Built again under a session that has the screen (the kernel restarted the screen task: a crash, or a debugging build pushed a new window service): the passphrase is not asked
     // for again (the session service would say the user is logged in already); the screen task hands the session over below, as after a login.
     if resumed && !nobody && !os.logged_in {
-        os.lock = None;
-        os.service.disconnect(LOCK_CLIENT);
+        // (the lock screen `Os::new` made stays: it is not locked, and what the power key locks)
         os.logged_in = true;
         metallium_driver_rt::println!("[window-service] resumed under the session that has the screen");
     }
