@@ -221,6 +221,8 @@ pub struct WindowService<P: Pages> {
     focus: Option<u32>,
     /// Which window each finger (or the mouse) went down on: its moves and its end go there.
     capture: Vec<(u8, u32)>,
+    /// The window whose shared memory the screen is being copied into (`op::CAPTURE`) and the copy's size.
+    grab: Option<(u32, (u32, u32))>,
     hover: Option<u32>,
     /// The scene path's picture ids in use, and pictures to free before the next scene.
     scene_ids: [bool; SCENE_PICS],
@@ -334,6 +336,7 @@ impl<P: Pages> WindowService<P> {
             anim_at: 0,
             focus: None,
             capture: Vec::new(),
+            grab: None,
             hover: None,
             scene_ids: [false; SCENE_PICS],
             scene_frees: Vec::new(),
@@ -355,6 +358,16 @@ impl<P: Pages> WindowService<P> {
 
     pub fn take_stats(&mut self) -> Stats {
         core::mem::take(&mut self.stats)
+    }
+
+    /// The memory a capture is being copied into (`op::CAPTURE`) and the size of one picture in it.
+    pub fn grab_memory(&mut self) -> Option<(&mut [u32], (u32, u32))> {
+        let (id, size) = self.grab?;
+        self.pages.surface(id).map(|s| (s, size))
+    }
+
+    pub fn grabbing(&self) -> bool {
+        self.grab.is_some()
     }
 
     pub fn screen(&self) -> (i32, i32) {
@@ -1019,6 +1032,33 @@ impl<P: Pages> WindowService<P> {
                 }
                 [0, slot, 0]
             }
+            op::CAPTURE => {
+                if !shell {
+                    return [E_PERM, 0, 0];
+                }
+                let id = self.wins[wi].id;
+                if arg & 1 == 0 {
+                    if self.grab.is_some_and(|g| g.0 == id) {
+                        self.pages.surface_drop(id);
+                        self.grab = None;
+                    }
+                    return [0, 0, 0];
+                }
+                if self.grab.is_some() || self.wins[wi].surface.is_some() {
+                    return [E_EXIST, 0, 0];
+                }
+                let (cw, ch) = ((self.screen.0 / 4) as u32, (self.screen.1 / 4) as u32);
+                if !self.pages.surface_make(id, client, 8 + 2 * (cw * ch) as usize) {
+                    return [E_NOSPC, 0, 0];
+                }
+                let slot = self.pages.surface_slot(id);
+                if (slot as i64) < 0 {
+                    self.pages.surface_drop(id);
+                    return [slot, 0, 0];
+                }
+                self.grab = Some((id, (cw, ch)));
+                [0, slot, size_word(cw, ch)]
+            }
             op::SURFACE_SHOW => {
                 let id = self.wins[wi].id;
                 let Some(size) = self.wins[wi].surface.as_ref().map(|s| s.size) else { return [E_NOENT, 0, 0] };
@@ -1345,6 +1385,10 @@ impl<P: Pages> WindowService<P> {
             for k in kids {
                 self.remove_window(k);
             }
+        }
+        if self.grab.is_some_and(|g| g.0 == id) {
+            self.pages.surface_drop(id);
+            self.grab = None;
         }
         self.capture.retain(|c| c.1 != id);
         if self.hover == Some(id) {

@@ -158,6 +158,12 @@ pub mod op {
     /// [`MAX_VIBRATE_MS`]), `w2` = strength in percent (1 to 100). The window service passes it to the input driver at its next step; a machine without a motor
     /// ignores it. A client without a window is not heard: `E_PERM`.
     pub const VIBRATE: u8 = 42;
+    /// From a shell client, for one of its windows (any kind): `arg` bit 0 set: have the compositor copy what it shows, a sixteenth of the pixels (a quarter of the width and
+    /// height: every 4th pixel of every 4th row; reading the screen's memory is slow), into shared memory (the reply's `w1` is the slot; `w2` the picture size, `size_word`); clear: stop (the memory goes). The memory holds, in
+    /// 32-bit words: `[0]` the number of frames copied so far, `[1]` the time of the last one (milliseconds, wrapping), `[2]` which half it is in (0 or 1), `[3]` width,
+    /// `[4]` height, then from word 8 two pictures of `0x00RRGGBB` one after the other. A frame is copied only when the screen changed, at most every `CAPTURE_MIN_MS`, and
+    /// the last change is always copied in the end. One capture at a time (`E_EXIST`).
+    pub const CAPTURE: u8 = 43;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 4 the Settings app (an app that may also use the settings requests: `BRIGHTNESS`,
@@ -170,6 +176,8 @@ pub mod op {
 
 /// The longest buzz `op::VIBRATE` plays (haptic feedback, not a ring).
 pub const MAX_VIBRATE_MS: u64 = 400;
+/// The least time between two frames of a capture (`op::CAPTURE`).
+pub const CAPTURE_MIN_MS: u64 = 100;
 
 /// The most pixels a surface (`op::SURFACE`) may have: twice a large phone's screen.
 pub const MAX_SURFACE_PIXELS: usize = 6 << 20;

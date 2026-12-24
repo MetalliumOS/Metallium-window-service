@@ -254,6 +254,20 @@ impl Windows {
         }
         Ok(Surface { windows: *self, win: w, size, addr: addr as usize })
     }
+    /// Start copying the screen into shared memory (`op::CAPTURE`, shell clients only), through window `w`: the memory's address (words, see the op) and a picture's size.
+    pub fn capture_on(&self, w: Window) -> Result<(usize, (u32, u32)), Error> {
+        let (slot, size) = self.with(|c, t| c.capture(t, w, true))?;
+        let addr = metallium_programs::map_anywhere(slot, true);
+        if addr <= 0 {
+            let _ = self.with(|c, t| c.capture(t, w, false));
+            return Err(Error(addr));
+        }
+        Ok((addr as usize, size))
+    }
+    /// Stop the screen capture (the memory it was in is not to be read any more).
+    pub fn capture_off(&self, w: Window) -> Result<(), Error> {
+        self.with(|c, t| c.capture(t, w, false)).map(|_| ())
+    }
     /// App window `w`'s surface goes.
     pub fn surface_off(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.surface_off(t, w))

@@ -243,6 +243,8 @@ pub struct Frame {
     parts_seen: u32,
     /// While a part that scrolls is drawn: what of the frame is drawn ([`visible`](Self::visible)).
     visible: Option<Rect>,
+    /// Places the page is not to cover ([`see_through`](Self::see_through)).
+    holes: Vec<Rect>,
 }
 
 /// A piece of a part that scrolls, drawn apart from the frame (see [`Frame::scrolled`]): `list` is the content from `piece * PIECE` down, `PIECE` rows, drawn with that
@@ -262,7 +264,17 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new() }
+    }
+
+    /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
+    pub fn see_through(&mut self, r: Rect) {
+        self.holes.push(r);
+    }
+
+    /// The places marked with [`see_through`](Self::see_through) so far.
+    pub fn holes(&self) -> &[Rect] {
+        &self.holes
     }
 
     /// The same frame, its parts that scroll drawn apart ([`into_parts`](Self::into_parts)) for the window to show as layers that move without being drawn again

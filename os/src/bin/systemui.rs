@@ -163,7 +163,7 @@ fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> Comma
 
 /// The status bar, black: the network at the left (the signal's bars, dim: the phone has no SIM; the Wi-Fi's arcs while `wifi` is on), the battery and the clock
 /// at the right.
-fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool) -> CommandList {
+fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.fill(Rect::new(0, 0, w, h), BG);
     let ((hh, mm), _) = now();
@@ -192,6 +192,13 @@ fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool) -> CommandList {
             stroke(&mut l, (cx, base - d - lw), (cx + d, base - d / 2 - lw), lw, INK);
         }
         let _ = l.fill(Rect::new(cx - lw, base - 2 * lw, 2 * lw, 2 * lw), INK);
+    }
+    // a screen recording: a red dot and the time it has run
+    if let Some(secs) = rec {
+        let x = m + 4 * (bw + bw / 2 + 1) + m / 2 + if wifi { gh + m } else { 0 } + m;
+        let d = (gh * 3 / 5).max(8);
+        let _ = l.fill_round(Rect::new(x, (h - d) / 2, d, d), d / 2, 0xE53935, 255);
+        text(&mut l, x + d + 10, y, FaceId::Body, INK, 255, &format!("{}:{:02}", secs / 60, secs % 60));
     }
     l
 }
@@ -262,17 +269,66 @@ struct Recents {
 const NOTE_IN: u64 = 22;
 const NOTE_OUT: u64 = 16;
 
-const TILES: [&str; 4] = ["wi-fi", "bluetooth", "airplane mode", "lock"];
+const TILES: [&str; 5] = ["wi-fi", "bluetooth", "airplane", "lock", "record"];
+/// The screen recorder's tile: it starts and stops a recording (shown on while one runs).
+const REC_TILE: usize = 4;
+/// Where recordings are kept (the shared media folder, where the Gallery looks): `REC_nnnn_ppp.mrec`, part after part (the file system takes no file over 16 MiB, so a part
+/// ends at about `REC_PART` bytes and the next one goes on from it). A part's first bytes: `MREC2`, 3 zero bytes, the width and height (32 bits each); then per frame the
+/// milliseconds since the first (32 bits), the length of what follows (32 bits), and the frame as what changed since the one before (the first: since black): pairs of
+/// 16 bits, `skip` pixels unchanged and `n` pixels that follow, RGB 5-6-5 each, until all `width * height` are covered. A frame is only there where the screen changed.
+const REC_DIR: &str = "/data/media/Videos";
+const REC_PART: u64 = 12 << 20;
+/// The quick actions' size and the gap between them, for a shade `w` wide.
+fn tile_geom(w: i32) -> (i32, i32) {
+    let n = TILES.len() as i32;
+    let side = w / (n + 1);
+    (side, (w - n * side) / (n + 1))
+}
+
+/// A screen recording being made: the window service copies the screen into shared memory (`Windows::capture_on`), and each new frame is written to the file.
+struct Recorder {
+    mem: usize,
+    size: (u32, u32),
+    file: fs::File,
+    /// The file names' number (`REC_nnnn`), the part being written and how much of it is.
+    number: u32,
+    part: u32,
+    bytes: u64,
+    seen: u32,
+    first: Option<u32>,
+    started: u64,
+    frames: u32,
+    /// The last frame written (RGB 5-6-5), the one being made, and the bytes of the frame record.
+    prev: Vec<u16>,
+    cur: Vec<u16>,
+    out: Vec<u8>,
+    /// Where the time goes (microseconds, summed): making the frame, writing it; and the bytes written in all.
+    t_make: u64,
+    t_write: u64,
+    total: u64,
+}
+
+/// A part's file: its header written.
+fn rec_part_file(number: u32, part: u32, size: (u32, u32)) -> Option<fs::File> {
+    use metallium_programs::io::Write;
+    let mut file = fs::File::create(&format!("{REC_DIR}/REC_{number:04}_{part:03}.mrec")).ok()?;
+    let mut head = [0u8; 16];
+    head[..5].copy_from_slice(b"MREC2");
+    head[8..12].copy_from_slice(&size.0.to_le_bytes());
+    head[12..16].copy_from_slice(&size.1.to_le_bytes());
+    file.write_all(&head).ok()?;
+    Some(file)
+}
 /// The tiles that act once when touched instead of toggling: Lock and Add user.
 const LOCK_TILE: usize = 3;
 /// Tiles a row.
-const ROW: usize = 4;
+const ROW: usize = TILES.len();
 /// The rows of tiles, and how far down one row is from the last (the side, its label and a gap).
 
 /// Where the screen's brightness is kept between boots: the percentage as text (when the data volume is there).
-const BRIGHTNESS_PATH: &str = "/data/systemui-brightness";
+const BRIGHTNESS_PATH: &str = "/data/programdata/systemui/systemui-brightness";
 /// Where the system's look is kept between boots (Settings changes it): `Theme::pack`'s four words in hex, one line.
-const THEME_PATH: &str = "/data/systemui-theme";
+const THEME_PATH: &str = "/data/programdata/systemui/systemui-theme";
 
 /// The look kept from before, if there is one that reads.
 fn kept_theme() -> Option<Theme> {
@@ -303,6 +359,10 @@ struct Ui {
     /// A finger went down on the open shade at a side edge (where it is): a swipe inward is back, which closes the shade (the shade lies over the gesture bar's side strips).
     back_from: Option<i32>,
     tiles: [bool; TILES.len()],
+    /// The screen recording, when it starts (ticks; a moment after the tap, so that the shade has gone from the screen), and the second the bar last showed.
+    rec: Option<Recorder>,
+    rec_at: u64,
+    rec_shown: u32,
     notes: Vec<Entry>,
     board: Option<Shade>,
     seen: u32,
@@ -576,6 +636,149 @@ impl Ui {
     }
 
     /// The action center's header (the date and the battery) is under the status bar's band; the quick actions under it, their names under them.
+    /// How long the recording has run, in seconds (None: none runs).
+    fn rec_secs(&self) -> Option<u32> {
+        self.rec.as_ref().map(|r| ((ticks().saturating_sub(r.started)) / 100) as u32)
+    }
+
+    /// Draw the status bar again (the recording's time changed, or it began or ended).
+    fn redraw_bar(&mut self) {
+        if self.shade.is_none() && !self.hidden {
+            let (w, _) = self.size;
+            let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs()), false);
+        }
+    }
+
+    /// Begin the screen recording: a new file in the shared media folder, and the window service told to copy the screen.
+    fn rec_start(&mut self) {
+        let _ = fs::create_dir("/data/media");
+        let _ = fs::create_dir(REC_DIR);
+        // (the first version's files, one file of at most 16 MiB each, are no use any more)
+        if let Ok(d) = fs::read_dir(REC_DIR) {
+            for e in d.iter().filter(|e| e.name.starts_with("REC_") && e.name.ends_with(".mrec") && e.name.matches('_').count() == 1) {
+                let _ = fs::remove_file(&format!("{REC_DIR}/{}", e.name));
+            }
+        }
+        let last = fs::read_dir(REC_DIR).map(|d| d.into_iter().filter_map(|e| e.name.strip_prefix("REC_")?.split('_').next()?.parse::<u32>().ok()).max().unwrap_or(0)).unwrap_or(0);
+        let number = last + 1;
+        let (mem, size) = match self.win.capture_on(self.bar) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("[systemui] recording: the window service refused ({})", e.0);
+                self.tiles[REC_TILE] = false;
+                return;
+            }
+        };
+        let Some(file) = rec_part_file(number, 0, size) else {
+            println!("[systemui] recording: could not create the file");
+            let _ = self.win.capture_off(self.bar);
+            self.tiles[REC_TILE] = false;
+            return;
+        };
+        let n = (size.0 * size.1) as usize;
+        println!("[systemui] recording to {REC_DIR}/REC_{number:04} ({}x{})", size.0, size.1);
+        // (the memory is zero before the first frame: whatever number comes first is new)
+        self.rec = Some(Recorder { mem, size, file, number, part: 0, bytes: 16, seen: 0, first: None, started: ticks(), frames: 0, prev: alloc::vec![0u16; n], cur: alloc::vec![0u16; n], out: Vec::with_capacity(1 << 20), t_make: 0, t_write: 0, total: 0 });
+        self.rec_shown = u32::MAX;
+        self.redraw_bar();
+    }
+
+    /// End the screen recording (or a start that has not happened yet).
+    fn rec_stop(&mut self) {
+        self.rec_at = 0;
+        self.tiles[REC_TILE] = false;
+        if let Some(r) = self.rec.take() {
+            let _ = self.win.capture_off(self.bar);
+            let secs = ticks().saturating_sub(r.started) / 100;
+            drop(r.file);
+            let _ = fs::sync();
+            println!("[systemui] recording ended: {} frames in {secs} s, {} KiB; making a frame {} ms, writing {} ms on average", r.frames, r.total / 1024, r.t_make / 1000 / r.frames.max(1) as u64, r.t_write / 1000 / r.frames.max(1) as u64);
+            let _ = self.win.vibrate(25, 60);
+        }
+        self.dirty = true;
+        self.redraw_bar();
+    }
+
+    /// Called often: begin a recording that is due, and write the frame the window service has copied since the last call, if there is one.
+    fn rec_poll(&mut self) {
+        use metallium_programs::io::Write;
+        if self.rec_at != 0 && ticks() >= self.rec_at {
+            self.rec_at = 0;
+            self.rec_start();
+        }
+        let Some(r) = self.rec.as_mut() else { return };
+        // SAFETY: `mem` is the capture memory the window service shares (mapped by `capture_on`, 8 header words and two pictures); it stays mapped while the capture runs.
+        let seq = unsafe { core::ptr::read_volatile(r.mem as *const u32) };
+        if seq == r.seen {
+            return;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let (w, h) = (r.size.0 as usize, r.size.1 as usize);
+        // SAFETY: as above; the picture the header names is complete (the service wrote it before it changed the number), and the next one goes in the other half.
+        let (t, px) = unsafe {
+            let m = r.mem as *const u32;
+            let half = (core::ptr::read_volatile(m.add(2)) & 1) as usize;
+            (core::ptr::read_volatile(m.add(1)), core::slice::from_raw_parts(m.add(8 + half * w * h), w * h))
+        };
+        r.seen = seq;
+        let t0 = metallium_programs::time::Instant::now();
+        let first = *r.first.get_or_insert(t);
+        for (o, p) in r.cur.iter_mut().zip(px) {
+            *o = (((p >> 8) & 0xF800) | ((p >> 5) & 0x07E0) | ((p >> 3) & 0x001F)) as u16;
+        }
+        // the frame record: time, length (filled in below), then what changed since the last frame
+        r.out.clear();
+        r.out.extend_from_slice(&t.wrapping_sub(first).to_le_bytes());
+        r.out.extend_from_slice(&[0; 4]);
+        let n = r.cur.len();
+        let mut i = 0;
+        while i < n {
+            let s = i;
+            while i < n && r.cur[i] == r.prev[i] {
+                i += 1;
+            }
+            let mut skip = i - s;
+            while skip > 0xFFFF {
+                r.out.extend_from_slice(&[0xFF, 0xFF, 0, 0]);
+                skip -= 0xFFFF;
+            }
+            let l0 = i;
+            while i < n && r.cur[i] != r.prev[i] && i - l0 < 0xFFFF {
+                i += 1;
+            }
+            r.out.extend_from_slice(&(skip as u16).to_le_bytes());
+            r.out.extend_from_slice(&((i - l0) as u16).to_le_bytes());
+            for v in &r.cur[l0..i] {
+                r.out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let len = (r.out.len() - 8) as u32;
+        r.out[4..8].copy_from_slice(&len.to_le_bytes());
+        core::mem::swap(&mut r.cur, &mut r.prev);
+        let t1 = metallium_programs::time::Instant::now();
+        let mut ok = r.file.write_all(&r.out).is_ok();
+        r.t_make += t1.duration_since(t0).as_micros() as u64;
+        r.t_write += t1.elapsed().as_micros() as u64;
+        r.total += r.out.len() as u64;
+        r.bytes += r.out.len() as u64;
+        r.frames += 1;
+        if ok && r.bytes >= REC_PART {
+            // (the next part goes on from this frame)
+            r.part += 1;
+            match rec_part_file(r.number, r.part, r.size) {
+                Some(f) => {
+                    r.file = f;
+                    r.bytes = 16;
+                }
+                None => ok = false,
+            }
+        }
+        if !ok {
+            println!("[systemui] recording: writing failed after {} frames: the recording ends", r.frames);
+            self.rec_stop();
+        }
+    }
+
     fn tiles_y(&self) -> i32 {
         self.bar_h + self.size.0 / 4
     }
@@ -656,7 +859,7 @@ impl Ui {
         // (the band start leaves for it at the top)
         self.bar_h = (h / 28).max(40);
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
-        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0]), false);
+        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs()), false);
         self.layout_gestures();
         // (no recents from before: a SystemUI started again (pushed, or after a crash) while recents showed would leave the window service showing cards, and the home
         // screen in one gets no touches)
@@ -1312,8 +1515,7 @@ impl Ui {
     /// The quick actions' squares and the brightness track: where the page is cut out and a glass pane blurs what is behind the shade.
     fn shade_panes(&self) -> Vec<Rect> {
         let w = self.size.0;
-        let side = w / 5;
-        let gap = (w - 4 * side) / 5;
+        let (side, gap) = tile_geom(w);
         let ty = self.tiles_y();
         let mut v: Vec<Rect> = (0..TILES.len()).map(|i| Rect::new(gap + i as i32 * (side + gap), ty, side, side)).collect();
         let r = self.slider();
@@ -1343,8 +1545,7 @@ impl Ui {
             let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new((w - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
         }
         fill_except(&mut l, Rect::new(0, 0, w, fh), &panes, BG);
-        let side = w / 5;
-        let gap = (w - 4 * side) / 5;
+        let (side, gap) = tile_geom(w);
         // the header: the time, large, and the date under it (when the system knows it) at the left; the battery at the right
         let ((hh, mm), date) = now();
         let clock = format!("{hh:02}:{mm:02}");
@@ -1724,8 +1925,7 @@ impl Ui {
                                 self.tap_at = Some((x, y));
                                 // a tile toggles when it is touched
                                 let (w, _) = self.size;
-                                let side = w / 5;
-                                let gap = (w - 4 * side) / 5;
+                                let (side, gap) = tile_geom(w);
                                 let ty = self.tiles_y();
                                 let row_h = side + 80;
                                 let hit = (0..TILES.len()).find(|&i| {
@@ -1744,6 +1944,22 @@ impl Ui {
                                         if let Err(e) = r {
                                             println!("[systemui] {} refused: {}", TILES[i], e.0);
                                         }
+                                        return;
+                                    }
+                                    if i == REC_TILE {
+                                        // the screen recorder: the shade goes first, so that the recording does not begin with it, and a moment later the recording starts
+                                        if self.rec.is_some() || self.rec_at != 0 {
+                                            self.rec_stop();
+                                        } else {
+                                            self.rec_at = ticks() + 45;
+                                            self.tiles[REC_TILE] = true;
+                                            let _ = self.win.vibrate(25, 60);
+                                            self.pull = None;
+                                            self.shade_h = 0;
+                                            self.target = 0;
+                                            self.place_shade();
+                                        }
+                                        self.dirty = true;
                                         return;
                                     }
                                     self.tiles[i] = !self.tiles[i];
@@ -1830,7 +2046,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -1873,6 +2089,11 @@ fn quick_symbol(l: &mut CommandList, r: Rect, i: usize) {
             stroke(l, (cx, t), (x1, cy - s / 2), lw, INK);
             stroke(l, (x1, cy - s / 2), (cx - s / 2, cy + s / 2), lw, INK);
         }
+        4 => {
+            // (a record button: a white disc with a red one in it)
+            let _ = l.fill_round(Rect::new(cx - s, cy - s, 2 * s, 2 * s), s, INK, 255);
+            let _ = l.fill_round(Rect::new(cx - s * 3 / 5, cy - s * 3 / 5, s * 6 / 5, s * 6 / 5), s * 3 / 5, 0xE53935, 255);
+        }
         2 => {
             stroke(l, (cx, cy - s), (cx, cy + s), lw * 2, INK);
             stroke(l, (cx - s, cy + s / 4), (cx, cy - s / 4), lw, INK);
@@ -1901,7 +2122,8 @@ impl UIAbility for SystemUi {
             let mut n = 0u32;
             loop {
                 // (short waits while the shade moves, longer ones at rest)
-                let wait = if ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some() { 2 } else { 10 };
+                let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some();
+                let wait = if moving { 2 } else if ui.rec.is_some() || ui.rec_at != 0 { 2 } else { 10 };
                 if let Ok(e) = timeout(wait, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
@@ -1910,8 +2132,15 @@ impl UIAbility for SystemUi {
                 }
                 ui.flush();
                 ui.step();
-                if wait == 10 {
+                if !moving {
                     ui.warm_shade();
+                }
+                ui.rec_poll();
+                if let Some(s) = ui.rec_secs() {
+                    if s != ui.rec_shown {
+                        ui.rec_shown = s;
+                        ui.redraw_bar();
+                    }
                 }
                 ui.step_recents();
                 ui.place_bars();
@@ -1927,7 +2156,7 @@ impl UIAbility for SystemUi {
                 // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
                 if n % 50 == 0 && ui.shade.is_none() && !ui.hidden {
                     let (w, _) = ui.size;
-                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme, ui.tiles[0]), false);
+                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme, ui.tiles[0], ui.rec_secs()), false);
                 }
             }
         });

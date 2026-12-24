@@ -51,6 +51,9 @@ const R_SEND: u64 = 1;
 const R_MAP_WRITE: u64 = 8 | 16;
 const E_AGAIN: i64 = -10;
 const PRESENT_PATIENCE_TICKS: u64 = 20;
+/// The debug recorder (`record_frame`): every REC_SCALE'th pixel each way of the composed frame, and at most REC_FRAMES frames of a gesture.
+const REC_SCALE: usize = 4;
+const REC_FRAMES: usize = 100;
 /// Frame pacing (`render_frame`): the time between presents to aim for, the recent cost of a frame (draw and present), and when the last one was presented (ns).
 const PACE_PERIOD_NS: u64 = 16_000_000;
 static PACE_COST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(8_000_000);
@@ -286,6 +289,15 @@ fn driver_speaks(ep: u64, op: u64, ours: u64) -> Result<(), u64> {
 /// `GPU_PICTURE` and `GPU_SCENE` (the display driver's window pictures and frames: see `docs/gpu-compositor.md`).
 /// The panel's brightness, `w1` percent (the display driver's `GPU_BACKLIGHT`, Metallium-fajita's `user/src/gpu.rs`; it obeys the screen task only).
 const GPU_BACKLIGHT: u64 = 42;
+/// A quarter-size picture of the screen from the display driver, in the memory the kernel shares (slot `SNAP_SLOT`; the Metallium-fajita driver's `GPU_SNAPSHOT`): the capture's source,
+/// where reading the frame buffers from here costs 40 ms (they are write-combining).
+const GPU_SNAPSHOT: u64 = 50;
+const SNAP_SLOT: u64 = 20;
+
+fn map_snapshot() -> Option<usize> {
+    let a = svc(MEM_MAP, SNAP_SLOT, 0, 1, 0, 0)[0] as i64;
+    (a > 0).then_some(a as usize)
+}
 const GPU_PICTURE: u64 = 48;
 const GPU_SCENE: u64 = 49;
 /// The picture id tried at the start, to see whether the display driver keeps pictures (the last one the scenes use).
@@ -444,6 +456,13 @@ pub struct Os {
     /// A recording of a finger the host typed (tracking id 10, `scripts/phone-ctl.py`): the frames put on the screen from its touch down to a moment after it lifts, an eighth of the size, and when the recording ends.
     rec: Vec<(u64, Vec<u16>)>,
     rec_on: bool,
+    /// The screen capture a shell client asked for (`op::CAPTURE`): frames copied so far, when the last was, and whether a change is waiting for its turn.
+    grab_seq: u32,
+    grab_last: u64,
+    grab_pending: bool,
+    grab_on: bool,
+    /// Where the driver's snapshot memory is mapped (read only), if the kernel made one.
+    snap: Option<usize>,
     /// Whether the host's fingers are recorded (toggled by its finger at 40,0).
     rec_enabled: bool,
     rec_end: u64,
@@ -577,7 +596,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
+        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -1177,6 +1196,20 @@ impl Os {
             self.last_squeeze = now;
             self.hibernate_step(now);
         }
+        // (a screen capture: the last change of a moving screen is copied when its turn comes, though nothing is drawn any more)
+        let grabbing = self.service.grabbing();
+        if grabbing && !self.grab_on {
+            self.grab_pending = true; // (a capture has just begun: the screen as it is now is its first frame)
+        }
+        self.grab_on = grabbing;
+        if self.grab_pending {
+            if grabbing {
+                busy = true;
+                self.grab_frame();
+            } else {
+                self.grab_pending = false;
+            }
+        }
         if self.rec_on && self.rec_end != 0 && now_ms() >= self.rec_end {
             self.rec_on = false;
             self.rec_end = 0;
@@ -1267,14 +1300,94 @@ impl Os {
         };
         // (the GPU wrote this memory: what the CPU's caches hold of it is dropped first, or an old picture of the buffer is read)
         metallium_driver_rt::dma::flush(buf.as_ptr() as usize, w * h * 4);
-        let mut f = Vec::with_capacity((w / 8) * (h / 8));
-        for row in 0..h / 8 {
-            for x in 0..w / 8 {
-                let p = buf[row * 8 * w + x * 8];
+        let mut f = Vec::with_capacity((w / REC_SCALE) * (h / REC_SCALE));
+        for row in 0..h / REC_SCALE {
+            for x in 0..w / REC_SCALE {
+                let p = buf[row * REC_SCALE * w + x * REC_SCALE];
                 f.push((((p >> 8) & 0xF800) | ((p >> 5) & 0x07E0) | ((p >> 3) & 0x001F)) as u16);
             }
         }
         self.rec.push((now_ms(), f));
+    }
+
+    /// A frame of the screen capture (`op::CAPTURE`): the picture on the screen, half the size each way (2x2 averaged), into the shared memory, if the least time since the last is up
+    /// (else it stays pending: `step` comes back to it). The frame goes in the half the client is not reading, then the header says which.
+    fn grab_frame(&mut self) {
+        let now = now_ms();
+        if now.saturating_sub(self.grab_last) < metallium_window_proto::CAPTURE_MIN_MS {
+            return;
+        }
+        let t_start = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+        let (w, h) = (self.w as usize, self.service.screen().1 as usize);
+        let buf: &[u32] = match self.fb2.as_deref() {
+            Some(b) if self.front == 1 => b,
+            _ => &*self.fb,
+        };
+        let Some((mem, (cw, ch))) = self.service.grab_memory() else {
+            self.grab_pending = false;
+            return;
+        };
+        let (cw, ch) = (cw as usize, ch as usize);
+        if mem.len() < 8 + 2 * cw * ch || cw * 4 > w || ch * 4 > h || w % 4 != 0 {
+            self.grab_pending = false;
+            return;
+        }
+        let seq = self.grab_seq.wrapping_add(1);
+        let half = (seq & 1) as usize;
+        let out = &mut mem[8 + half * cw * ch..8 + (half + 1) * cw * ch];
+        // the display driver's snapshot (a quarter of the size each way, from its cached view of the scanned-out buffer), if there is one
+        let mut copied = false;
+        if let Some(addr) = self.snap {
+            let (st, reply) = call(self.cfg.gpu, [GPU_SNAPSHOT, 0, 0]);
+            let st = if st == 0 { reply[0] as i64 } else { st };
+            if st == 0 && (cw, ch) == (w / 4, h / 4) {
+                // (what the driver wrote went out to memory; what this CPU's cache holds of the old picture is dropped first)
+                metallium_driver_rt::dma::flush(addr, cw * ch * 4);
+                // SAFETY: the snapshot memory (`OBJ_SNAPSHOT`, mapped at `addr`) holds `W / 4 * H / 4` words, which the driver has just written; `out` is that long.
+                unsafe { core::ptr::copy_nonoverlapping(addr as *const u32, out.as_mut_ptr(), cw * ch) };
+                copied = true;
+            } else {
+                metallium_driver_rt::println!("[window-service] the display driver gave no snapshot (status {st}): the capture reads the screen itself from now on");
+                self.snap = None;
+            }
+        }
+        let t_flushed = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+        if !copied {
+            // (the GPU wrote this memory: what the CPU's caches hold of it is dropped first)
+            metallium_driver_rt::dma::flush(buf.as_ptr() as usize, w * h * 4);
+            // (reading this memory is slow, about 85 ns a word, so a quarter of the size each way takes every 16th pixel, one read each: nothing is averaged)
+            for y in 0..ch {
+                let row = buf[(4 * y + 2) * w..(4 * y + 3) * w].as_ptr();
+                for x in 0..cw {
+                    // SAFETY: `4 * x + 1 < w` (`cw * 4 <= w`), inside the row.
+                    out[y * cw + x] = unsafe { core::ptr::read_volatile(row.add(4 * x + 1)) } & 0x00FF_FFFF;
+                }
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        mem[1] = now as u32;
+        mem[2] = half as u32;
+        mem[3] = cw as u32;
+        mem[4] = ch as u32;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        mem[0] = seq;
+        self.grab_seq = seq;
+        self.grab_last = now;
+        self.grab_pending = false;
+        // where the time goes, every 50 frames: cache flush, copy; average and slowest (microseconds)
+        let t_end = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+        let (fl, cp) = ((t_flushed - t_start) / 1000, (t_end - t_flushed) / 1000);
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static ACC: [AtomicU64; 5] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        ACC[0].fetch_add(1, Relaxed);
+        ACC[1].fetch_add(fl, Relaxed);
+        ACC[2].fetch_add(cp, Relaxed);
+        ACC[3].fetch_max(fl, Relaxed);
+        ACC[4].fetch_max(cp, Relaxed);
+        if ACC[0].load(Relaxed) >= 50 {
+            let n = ACC[0].swap(0, Relaxed).max(1);
+            metallium_driver_rt::println!("[window-service] capture: flush {} us (slowest {}), copy {} us (slowest {}) over {n} frames", ACC[1].swap(0, Relaxed) / n, ACC[3].swap(0, Relaxed), ACC[2].swap(0, Relaxed) / n, ACC[4].swap(0, Relaxed));
+        }
     }
 
     /// The recording into the log: `[shot] begin 3 <w> <h> rec<n>_<ms since the first frame>` per frame, as `screenshot` writes them. Slow (about a second a frame): the screen waits.
@@ -1282,7 +1395,7 @@ impl Os {
         if !SCREEN_DEBUG {
             return;
         }
-        let (w, h) = (self.w as usize / 8, self.service.screen().1 as usize / 8);
+        let (w, h) = (self.w as usize / REC_SCALE, self.service.screen().1 as usize / REC_SCALE);
         let t0 = self.rec.first().map_or(0, |f| f.0);
         let rec = core::mem::take(&mut self.rec);
         metallium_driver_rt::println!("[shot] recording of {} frames", rec.len());
@@ -1406,8 +1519,12 @@ impl Os {
             match outcome {
                 Outcome::Presented => {
                     self.frames_total = self.frames_total.wrapping_add(1);
-                    if self.rec_on && self.rec.len() < 45 {
+                    if self.rec_on && self.rec.len() < REC_FRAMES {
                         self.record_frame();
+                    }
+                    if self.service.grabbing() {
+                        self.grab_pending = true;
+                        self.grab_frame();
                     }
                     return;
                 }

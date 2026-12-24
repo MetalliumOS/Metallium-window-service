@@ -1,8 +1,8 @@
 id = systemui
 name = System UI
 version = 0.2.0
-heap_pages = 4096
+heap_pages = 5120
 class = interactive
 role = desktop
 ability = main ui bin/systemui
-permission = files
+permission = allfiles

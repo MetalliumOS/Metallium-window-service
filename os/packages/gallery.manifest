@@ -1,7 +1,7 @@
 id = gallery
 name = Gallery
 version = 0.1.0
-heap_pages = 1280
+heap_pages = 1536
 class = interactive
 permission = display
 permission = media

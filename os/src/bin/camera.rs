@@ -96,6 +96,7 @@ impl View for CameraView {
             } else {
                 // (the live picture is the window's surface, shown here by the frame loop: nothing drawn over it)
                 sh.vf_dest = Some(at);
+                f.see_through(at);
             }
         }
         if sh.review {

@@ -264,6 +264,12 @@ impl Connection {
         check(t.call([word0(op::SURFACE, w.0, 1), size_word(size.0, size.1), 0])).map(|r| r[1])
     }
 
+    /// Have the window service copy the screen into memory shared with this client, through window `w` (see `op::CAPTURE`; shell clients only) or stop doing so: the slot
+    /// of the memory and the size of one picture in it.
+    pub fn capture(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(u64, (u32, u32)), Error> {
+        check(t.call([word0(op::CAPTURE, w.0, on as u64), 0, 0])).map(|r| (r[1], split_size(r[2])))
+    }
+
     /// App window `w`'s surface goes.
     pub fn surface_off(&mut self, t: &mut dyn Transport, w: Window) -> Result<(), Error> {
         check(t.call([word0(op::SURFACE, w.0, 0), 0, 0])).map(|_| ())

@@ -167,6 +167,8 @@ struct State<V: View> {
     input: bool,
     /// The view's parts that scroll, each a window of its own over the app window: a layer the window service keeps and moves ([`ui::Frame::scrolled`]).
     parts: Vec<Part>,
+    /// The places the view left see-through in its last frame (the page is cut out there; a change is drawn again at once).
+    holes: Vec<Rect>,
 }
 
 /// A part that scrolls, as its window was last given it: what it shows (encoded, to send it again only when it changes), its layer's rectangle and where it shows.
@@ -197,7 +199,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false, parts: Vec::new() };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new() };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.view.animating(ticks());
@@ -253,8 +255,12 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.h.dirty.set(false);
             let mut frame = Frame::new(size, s.win.insets(s.w), s.theme).at(ticks()).layered();
             // (an app's page is black, under whatever it draws)
-            let _ = frame.list().fill(Rect::new(0, 0, size.0 as i32, size.1 as i32), ui::PAGE);
+            fill_page(frame.list(), (size.0 as i32, size.1 as i32), &s.holes);
             s.view.draw(&mut frame);
+            if frame.holes() != s.holes.as_slice() {
+                s.holes = frame.holes().to_vec();
+                s.h.dirty.set(true);
+            }
             // (the keyboard is up while a text field drawn is being typed in)
             let input = frame.wants_input();
             let (list, parts) = frame.into_parts();
@@ -264,6 +270,32 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
                 s.input = input;
                 let _ = s.win.input(s.w, input);
             }
+        }
+    }
+}
+
+/// The page: black over the whole window but `holes`, where what the window service shows under the window's list (a surface) is seen.
+fn fill_page(l: &mut metallium_draw::CommandList, size: (i32, i32), holes: &[Rect]) {
+    let page = ui::PAGE;
+    let mut ys: Vec<i32> = alloc::vec![0, size.1];
+    for h in holes {
+        ys.extend([h.y.clamp(0, size.1), h.bottom().clamp(0, size.1)]);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0], band[1]);
+        let mut xs: Vec<(i32, i32)> = holes.iter().filter(|h| h.y < y1 && h.bottom() > y0).map(|h| (h.x.max(0), h.right().min(size.0))).collect();
+        xs.sort_unstable();
+        let mut x = 0;
+        for (a, b) in xs {
+            if a > x {
+                let _ = l.fill(Rect::new(x, y0, a - x, y1 - y0), page);
+            }
+            x = x.max(b);
+        }
+        if x < size.0 {
+            let _ = l.fill(Rect::new(x, y0, size.0 - x, y1 - y0), page);
         }
     }
 }
