@@ -782,7 +782,7 @@ impl Ui {
             }
             Page::Apps => {
                 let cy = y + self.apps_scroll.offset() - self.rows_top();
-                if cy < 0 {
+                if cy < 0 || x < 0 || x >= self.size.0 {
                     return None;
                 }
                 let i = (cy / self.row_h()) as usize;
@@ -1215,10 +1215,13 @@ impl Ui {
                         self.pointer(Page::Start, id, phase, x + l.0, y + l.1 - top);
                     }
                 } else if let Some(pc) = self.pieces.iter().find(|pc| pc.win.0 == window) {
-                    let (page, l) = (pc.at.map_or(self.front(), |a| a.0), pc.layer);
-                    let page = self.finger.filter(|f| f.id == id).map_or(page, |f| f.page);
-                    let x = x + l.0 - self.page_x(page);
-                    self.pointer(page, id, phase, x, y + l.1 - top);
+                    // (every strip's window has the same rectangle, the view: the service gives a touch to the top one, which may be a strip of the other page,
+                    // parked beside the screen. The page is the one under the finger on the screen, not the strip's)
+                    let l = pc.layer;
+                    let (sx, sy) = (x + l.0, y + l.1);
+                    let under = if sx >= self.page_x(Page::Apps) { Page::Apps } else { Page::Start };
+                    let page = self.finger.filter(|f| f.id == id).map_or(under, |f| f.page);
+                    self.pointer(page, id, phase, sx - self.page_x(page), sy - top);
                 } else if window == self.wall.0 {
                     let page = self.finger.filter(|f| f.id == id).map_or(self.front(), |f| f.page);
                     let x = x - self.page_x(page);
