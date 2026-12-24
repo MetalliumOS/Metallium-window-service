@@ -244,7 +244,7 @@ impl Lock {
 
     /// How many fields show: the passphrase; the name too on the login screen; and the passphrase again while setting up.
     fn field_count(&self) -> i32 {
-        if self.notice.is_some() {
+        if self.notice.is_some() || self.logged_in() {
             return 0;
         }
         match &self.login {
@@ -260,7 +260,7 @@ impl Lock {
         let k = self.kb_rect();
         let (_, _, top) = self.header();
         // (as high as they are meant to be, or, on a short screen, as high as fits between the header and the keys)
-        let n = self.field_count();
+        let n = self.field_count().max(1); // (no fields while a notice or "Welcome" shows: the layout is still worked out for one)
         let gap = if portrait { 30 } else { 16 };
         let fw = if portrait { w * 8 / 10 } else { w / 2 };
         let fh = (if portrait { 120 } else { 80 }).min((k.y - 20 - top - (n - 1) * gap) / n).max(40);
@@ -375,8 +375,8 @@ impl Lock {
                 ui::label_centred(&mut l, r, FaceId::Body, th.ink, Ink::Dim.alpha(&th), line);
             }
         }
-        if self.notice.is_some() {
-            // (nothing to type: no fields, no keys)
+        if self.notice.is_some() || self.logged_in() {
+            // (nothing to type: no fields, no keys. After a login it is "Welcome" alone until the desktop is there: an empty field with a cursor would invite another passphrase)
             let _ = self.conn.draw(t, self.w, &l, false);
             self.dirty = false;
             return;
