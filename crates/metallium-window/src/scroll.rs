@@ -14,6 +14,8 @@ const FRICTION: i32 = 975;
 /// left: quick flicks one after another go further each time.
 const FLING: i32 = 1300;
 const STOP: i32 = 8;
+/// How much of the way to the finger the content goes each tick while it drags (of 1000).
+const FOLLOW: i32 = 550;
 const SPRING_TICKS: u64 = 22;
 const BAR_TICKS: u64 = 60;
 /// How far the content may be pulled beyond an end: what the finger moves past it, times this (of 1000), at most a fifth of the view.
@@ -40,6 +42,9 @@ struct Drag {
     x0: i32,
     off0: i32,
     moved: bool,
+    /// Where the finger wants the content (the offset it would have if it followed exactly): the content eases toward it every tick, so touch reports that
+    /// come unevenly (a gap of 40 ms, then two together) do not make it move unevenly.
+    aim: i32,
     /// Its last places: (tick, y).
     trail: [(u64, i32); 6],
     n: usize,
@@ -154,6 +159,20 @@ impl Scroll {
             }
             return;
         }
+        if let Some(mut d) = self.drag.filter(|d| d.moved) {
+            for _ in 0..steps {
+                let diff = d.aim - self.offset;
+                if diff.abs() <= 2 {
+                    self.offset = d.aim;
+                    break;
+                }
+                self.offset += diff * FOLLOW / 1000;
+            }
+            d.moved = true;
+            self.drag = Some(d);
+            self.moved_at = now;
+            return;
+        }
         if self.v == 0 || self.drag.is_some() {
             return;
         }
@@ -189,7 +208,8 @@ impl Scroll {
                     let k = ((now.saturating_sub(t0)) * 1000 / SPRING_TICKS).min(1000) as i32;
                     self.offset = from + (from.clamp(0, self.max()) - from) * crate::ui::ease_out(k) / 1000;
                 }
-                self.drag = Some(Drag { id, y0: y, x0: x, off0: self.offset, moved: stopped, trail: [(now, y); 6], n: 1 });
+                self.last = now;
+                self.drag = Some(Drag { id, y0: y, x0: x, off0: self.offset, moved: stopped, aim: self.offset, trail: [(now, y); 6], n: 1 });
                 if stopped { Touch::Scrolling } else { Touch::Down(x - r.x, y - r.y + self.offset) }
             }
             Phase::Move => {
@@ -209,7 +229,10 @@ impl Scroll {
                 let want = d.off0 + (d.y0 - y);
                 // (beyond an end it gives less, and only so far)
                 let give = |past: i32| (past * GIVE / 1000).min(self.view / 5);
-                self.offset = if want < 0 { -give(-want) } else if want > self.max() { self.max() + give(want - self.max()) } else { want };
+                let aim = if want < 0 { -give(-want) } else if want > self.max() { self.max() + give(want - self.max()) } else { want };
+                if let Some(d) = self.drag.as_mut() {
+                    d.aim = aim;
+                }
                 self.moved_at = now;
                 Touch::Scrolling
             }
@@ -217,6 +240,10 @@ impl Scroll {
                 let Some(d) = self.drag.filter(|d| d.id == id) else { return Touch::None };
                 self.drag = None;
                 self.last = now;
+                // (the content has the finger's place now: what it still had to catch up is a few pixels)
+                if d.moved {
+                    self.offset = d.aim;
+                }
                 if self.offset < 0 || self.offset > self.max() {
                     self.spring = Some((self.offset, now));
                     return Touch::Scrolling;
@@ -282,6 +309,11 @@ mod tests {
         s.pointer(R, 1, Phase::Down, 50, 800, 20);
         s.pointer(R, 1, Phase::Move, 50, 750, 21);
         assert_eq!(s.pointer(R, 1, Phase::Move, 50, 450, 22), Touch::Scrolling);
+        // (the content eases toward the finger tick by tick: a few ticks and it is there)
+        let early = s.offset();
+        s.update(23);
+        assert!(s.offset() > early && s.offset() < 300, "eases: {} then {}", early, s.offset());
+        s.update(40);
         assert_eq!(s.offset(), 300);
         // held still, then lifted: no flick
         s.pointer(R, 1, Phase::Move, 50, 450, 40);
@@ -357,13 +389,14 @@ mod tests {
         s.pointer(R, 1, Phase::Down, 50, 300, 10);
         s.pointer(R, 1, Phase::Move, 50, 340, 11);
         s.pointer(R, 1, Phase::Move, 50, 840, 12);
+        s.update(20);
         let o = s.offset();
         assert!(o < 0 && o >= -200, "gives, less than the finger and at most a fifth of the view: {o}");
-        s.pointer(R, 1, Phase::Up, 50, 840, 13);
-        assert!(s.moving(13));
-        s.update(13 + SPRING_TICKS / 2);
+        s.pointer(R, 1, Phase::Up, 50, 840, 21);
+        assert!(s.moving(21));
+        s.update(21 + SPRING_TICKS / 2);
         assert!(s.offset() < 0 && s.offset() > o);
-        s.update(13 + SPRING_TICKS);
+        s.update(21 + SPRING_TICKS);
         assert_eq!(s.offset(), 0);
         // nothing to scroll: it still gives and comes back, and shows no bar
         let mut s = Scroll::new();
@@ -372,8 +405,9 @@ mod tests {
         s.pointer(R, 1, Phase::Down, 50, 300, 10);
         s.pointer(R, 1, Phase::Move, 50, 200, 11);
         s.pointer(R, 1, Phase::Move, 50, 100, 12);
+        s.update(20);
         assert!(s.offset() > 0);
-        s.pointer(R, 1, Phase::Up, 50, 100, 13);
+        s.pointer(R, 1, Phase::Up, 50, 100, 21);
         s.update(100);
         assert_eq!(s.offset(), 0);
     }

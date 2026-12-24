@@ -291,6 +291,8 @@ struct Ui {
     bar_h: i32,
     /// The shade's window was just made: the bar is to be emptied before it is shown.
     shade_made: bool,
+    /// The shade's window while it is shut: no size, its picture and wallpaper kept.
+    parked: Option<Window>,
     /// How far down the shade reaches (screen pixels, from the top; at most `full()`), where it is going, and the finger that pulls it: (screen y of the touch, the shade's height then).
     shade_h: i32,
     target: i32,
@@ -1242,15 +1244,42 @@ impl Ui {
         false
     }
 
-    /// The shade's window follows `shade_h`: made when it first reaches below the bar, dropped when it is back above it.
+    /// The shade's window, made once (and drawn: its picture is the whole screen's worth, with the wallpaper in it) and then kept at no size while the shade is
+    /// shut, so a pull neither makes it nor draws it again. It is `None` only if the window service refused it.
+    fn make_shade(&mut self) -> Option<Window> {
+        if let Some(s) = self.parked.take() {
+            return Some(s);
+        }
+        let (w, _) = self.size;
+        let s = self.win.create(Kind::Overlay, (w as u32, 0), None).ok()?;
+        let _ = self.win.set_title(s, "Shade");
+        // the compositor keeps the finished picture: from here on only the window's size changes while the shade moves
+        let _ = self.win.set_layer(s, true);
+        // (the picture is the whole screen's worth, made once; while the shade moves only how much of it shows changes)
+        let _ = self.win.set_layer_rect_round(s, (0, 0, w as u32, self.full() as u32), 0);
+        self.dirty = true;
+        Some(s)
+    }
+
+    /// While the shade is shut and nothing else is going on: have its window made and drawn, so the first pull is as smooth as the rest.
+    fn warm_shade(&mut self) {
+        if self.shade.is_some() || self.parked.is_some() || self.shade_h != 0 || self.pull.is_some() {
+            return;
+        }
+        let Some(s) = self.make_shade() else { return };
+        let _ = self.win.set_rect(s, 0, 0, 0, 0);
+        self.draw_shade(s, 0);
+        self.parked = Some(s);
+    }
+
+    /// The shade's window follows `shade_h`: shown when it first reaches below the bar, parked (no size, picture kept) when it is back above it.
     fn place_shade(&mut self) {
         let (w, _) = self.size;
         let below = self.shade_h;
         if below < 8 {
             if let Some(s) = self.shade.take() {
-                self.win.destroy(s);
-                // (the next shade window is a new one, with no pictures)
-                self.photo_up = false;
+                let _ = self.win.set_rect(s, 0, 0, 0, 0);
+                self.parked = Some(s);
                 // the bar comes back
                 self.layout();
             }
@@ -1258,19 +1287,13 @@ impl Ui {
         }
         let s = match self.shade {
             Some(s) => s,
-            None => match self.win.create(Kind::Overlay, (w as u32, below as u32), None) {
-                Ok(s) => {
-                    let _ = self.win.set_title(s, "Shade");
-                    // the compositor keeps the finished picture: from here on only the window's size changes while the shade moves
-                    let _ = self.win.set_layer(s, true);
-                    // (the picture is the whole screen's worth, made once; while the shade moves only how much of it shows changes)
-                    let _ = self.win.set_layer_rect_round(s, (0, 0, w as u32, self.full() as u32), 0);
+            None => match self.make_shade() {
+                Some(s) => {
                     self.shade = Some(s);
-                    self.dirty = true;
                     self.shade_made = true;
                     s
                 }
-                Err(_) => return,
+                None => return,
             },
         };
         // the action center covers the bar: the bar shows nothing meanwhile
@@ -1780,7 +1803,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -1860,6 +1883,9 @@ impl UIAbility for SystemUi {
                 }
                 ui.flush();
                 ui.step();
+                if wait == 10 {
+                    ui.warm_shade();
+                }
                 ui.step_recents();
                 ui.place_bars();
                 ui.kb_step();
