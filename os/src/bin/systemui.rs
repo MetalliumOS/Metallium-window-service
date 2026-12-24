@@ -278,11 +278,11 @@ const REC_TILE: usize = 4;
 /// 16 bits, `skip` pixels unchanged and `n` pixels that follow, RGB 5-6-5 each, until all `width * height` are covered. A frame is only there where the screen changed.
 const REC_DIR: &str = "/data/media/Videos";
 const REC_PART: u64 = 12 << 20;
-/// The quick actions' size and the gap between them, for a shade `w` wide.
-fn tile_geom(w: i32) -> (i32, i32) {
+/// The quick actions' size, the screen's side margin and the gap between them, for a shade `w` wide: the same margin and gap as the Start screen's tiles (start.rs `grid`).
+fn tile_geom(w: i32) -> (i32, i32, i32) {
     let n = TILES.len() as i32;
-    let side = w / (n + 1);
-    (side, (w - n * side) / (n + 1))
+    let (margin, gap) = (w / 24, (w / 90).max(6));
+    ((w - 2 * margin - (n - 1) * gap) / n, margin, gap)
 }
 
 /// A screen recording being made: the window service copies the screen into shared memory (`Windows::capture_on`), and each new frame is written to the file.
@@ -820,8 +820,8 @@ impl Ui {
     /// The brightness bar (screen coordinates), under the quick actions: its whole width is where a finger sets it.
     fn slider(&self) -> Rect {
         let (w, _) = self.size;
-        let gap = (w - 4 * (w / 5)) / 5;
-        Rect::new(gap, self.tiles_y() + w / 5 + 110, w - 2 * gap, w / 10)
+        let (_, margin, _) = tile_geom(w);
+        Rect::new(margin, self.tiles_y() + w / 5 + 110, w - 2 * margin, w / 10)
     }
 
     /// A finger on the slider at `x`: the brightness follows it.
@@ -1515,9 +1515,9 @@ impl Ui {
     /// The quick actions' squares and the brightness track: where the page is cut out and a glass pane blurs what is behind the shade.
     fn shade_panes(&self) -> Vec<Rect> {
         let w = self.size.0;
-        let (side, gap) = tile_geom(w);
+        let (side, margin, gap) = tile_geom(w);
         let ty = self.tiles_y();
-        let mut v: Vec<Rect> = (0..TILES.len()).map(|i| Rect::new(gap + i as i32 * (side + gap), ty, side, side)).collect();
+        let mut v: Vec<Rect> = (0..TILES.len()).map(|i| Rect::new(margin + i as i32 * (side + gap), ty, side, side)).collect();
         let r = self.slider();
         let th = (r.h / 5).max(6);
         v.push(Rect::new(r.x, r.y + (r.h - th) / 2, r.w, th));
@@ -1545,7 +1545,7 @@ impl Ui {
             let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new((w - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
         }
         fill_except(&mut l, Rect::new(0, 0, w, fh), &panes, BG);
-        let (side, gap) = tile_geom(w);
+        let (side, gap, tile_gap) = tile_geom(w);
         // the header: the time, large, and the date under it (when the system knows it) at the left; the battery at the right
         let ((hh, mm), date) = now();
         let clock = format!("{hh:02}:{mm:02}");
@@ -1561,7 +1561,7 @@ impl Ui {
         let ty = self.tiles_y();
         let cap = ui::bounds(FaceId::Caption, "Ag").h;
         for (i, name) in TILES.iter().enumerate() {
-            let r = Rect::new(gap + i as i32 * (side + gap), ty, side, side);
+            let r = Rect::new(gap + i as i32 * (side + tile_gap), ty, side, side);
             // (the accent's tint when on, a grey one when off, over the blurred backdrop)
             let _ = l.fill_round(r, 0, t.accent, if self.tiles[i] { (t.tile_alpha as u32 + 110).min(255) } else { t.tile_alpha as u32 });
             quick_symbol(&mut l, Rect::new(r.x, r.y, r.w, r.h - cap - 10), i);
@@ -1925,11 +1925,11 @@ impl Ui {
                                 self.tap_at = Some((x, y));
                                 // a tile toggles when it is touched
                                 let (w, _) = self.size;
-                                let (side, gap) = tile_geom(w);
+                                let (side, margin, gap) = tile_geom(w);
                                 let ty = self.tiles_y();
                                 let row_h = side + 80;
                                 let hit = (0..TILES.len()).find(|&i| {
-                                    let (tx, tyi) = (gap + (i % ROW) as i32 * (side + gap), ty + (i / ROW) as i32 * row_h);
+                                    let (tx, tyi) = (margin + (i % ROW) as i32 * (side + gap), ty + (i / ROW) as i32 * row_h);
                                     (tx..tx + side).contains(&x) && (tyi..tyi + side).contains(&y)
                                 });
                                 if let Some(i) = hit {
