@@ -11,7 +11,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use metallium_draw::{FaceId, Rect};
+use metallium_draw::{FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::time::SystemTime;
 use metallium_programs::*;
@@ -21,6 +21,12 @@ use metallium_window::proto::Phase;
 use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Theme, Tone, Touch};
 use metallium_window::User;
 use metallium_wifi::page::{self as wp, Failure, State as WState};
+
+#[path = "../wallpaper.rs"]
+mod wallpaper;
+
+/// The picture number of the look's preview in the page's window.
+const PREVIEW_ID: u32 = 7;
 
 /// The note under what has nothing behind it yet.
 const NOT_YET: &str = "Not implemented yet";
@@ -276,6 +282,11 @@ fn ssid_text(b: &[u8]) -> String {
 
 struct SettingsView {
     win: Rc<RefCell<Option<AppWindow>>>,
+    /// The Look page's preview: the wallpaper shrunk (read once), what the picture in the window was made for (blur, vibrancy, style, accent if the style uses it, width) and its size.
+    preview_src: Option<(Vec<u8>, i32, i32)>,
+    preview_tried: bool,
+    preview_key: Option<(u8, u8, u8, u32, i32)>,
+    preview: Option<(i32, i32)>,
     sys: Option<Windows>,
     page: Page,
     /// The page's scrolling part, how far it is scrolled, and how high its content was last drawn.
@@ -539,6 +550,31 @@ impl SettingsView {
         self.redraw();
     }
 
+    /// The wallpaper in the look as it is now, in the window's pictures, for the preview tiles: made again only when the look's blur, vibrancy or style (or the accent, for the
+    /// brand style) changed, from a small copy of the photo.
+    fn ensure_preview(&mut self, th: &Theme, screen_w: i32) {
+        let key = (th.blur, th.vibrancy, th.style, if th.style == 4 { th.accent } else { 0 }, screen_w);
+        if self.preview_key == Some(key) {
+            return;
+        }
+        if !self.preview_tried {
+            self.preview_tried = true;
+            self.preview_src = wallpaper::photo_bytes().map(|b| wallpaper::shrunk(&b));
+        }
+        let Some((px, w, h)) = self.preview_src.as_ref() else { return };
+        let mut img = wallpaper::blurred_sized(px, *w as usize, *h as usize, th.blur, screen_w);
+        wallpaper::vivid(&mut img, th.vibrancy);
+        wallpaper::styled(&mut img, th.style, th.accent);
+        let up = match (self.win.borrow().as_ref().and_then(|a| a.window()), connect()) {
+            (Some(window), Some(windows)) => windows.upload_image(window, PREVIEW_ID, *w, *h, &img).is_ok(),
+            _ => false,
+        };
+        if up {
+            self.preview_key = Some(key);
+            self.preview = Some((*w, *h));
+        }
+    }
+
     fn wifi_send(&mut self, c: wp::Command) {
         match self.wifi.borrow_mut().as_mut() {
             Some(l) => l.send(c),
@@ -649,6 +685,34 @@ impl View for SettingsView {
         let top = f.title(&title);
         let m = f.margin();
         let safe = f.safe();
+        let mut top = top;
+        // The Look page's preview is a fixed band under the title (the scrolling part below it is drawn in layers that have no pictures of their own, and it stays in view while a
+        // slider below is dragged): a miniature of the home screen's first tiles, 70% across, the wallpaper laid out as on the screen and each tile showing the part behind it.
+        if self.page == Page::Look {
+            let th = *f.theme();
+            let pw = c.w * 70 / 100;
+            self.ensure_preview(&th, c.w);
+            let gap = (pw / 90).max(3);
+            let small = (pw - 3 * gap) / 4;
+            let medium = 2 * small + gap;
+            let (x, y) = (c.x + (c.w - pw) / 2, top + m / 2);
+            if let Some((ipw, iph)) = self.preview {
+                let tiles = [(Rect::new(x, y, medium, medium), "A", true), (Rect::new(x + medium + gap, y, small, small), "B", false), (Rect::new(x + medium + gap + small + gap, y, small, small), "C", false), (Rect::new(x + medium + gap, y + small + gap, small, small), "D", false), (Rect::new(x + medium + gap + small + gap, y + small + gap, small, small), "E", false)];
+                let (sw, sh) = (pw + 2 * gap, (pw + 2 * gap) * iph / ipw);
+                let (iw, ih) = if sw * iph >= sh * ipw { (sw, sw * iph / ipw) } else { (sh * ipw / iph, sh) };
+                let (ix, iy) = (x - gap - (iw - sw) / 2, y - pw / 8 - (ih - sh) / 2);
+                for (r, letter, big) in tiles {
+                    let _ = f.list().push_clip(r);
+                    let _ = f.list().blit_scaled(ImageId(PREVIEW_ID), Rect::new(ix, iy, iw, ih), 0, 255);
+                    let _ = f.list().pop_clip();
+                    let _ = f.list().fill_round(r, 0, th.accent, th.tile_alpha as u32);
+                    let face = if big { FaceId::Large } else { FaceId::Body };
+                    let b = ui::bounds(face, letter);
+                    f.text(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, Ink::Primary, letter);
+                }
+            }
+            top = y + medium + m;
+        }
         self.area = Rect::new(c.x, top, c.w, (safe.y + safe.h - top).max(0));
         let area = self.area;
         let (w, th) = (area.w, *f.theme());
@@ -1177,6 +1241,10 @@ impl UIAbility for Settings {
         let mut view = SettingsView {
             win: slot.clone(),
             sys: None,
+            preview_src: None,
+            preview_tried: false,
+            preview_key: None,
+            preview: None,
             page: Page::Main,
             area: Rect::default(),
             scroll: Scroll::new(),

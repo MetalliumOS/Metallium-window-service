@@ -18,8 +18,30 @@ pub fn photo_bytes() -> Option<Vec<u8>> {
 /// The photo blurred as Look & feel's glass blur says (`blur`, in screen pixels on a screen `screen_w` wide): three box blurs each way, near enough a
 /// gaussian. The tiles show the wallpaper, so this is how blurred they are; done once a look, not every frame.
 pub fn blurred(rgb: &[u8], blur: u8, screen_w: i32) -> Vec<u32> {
-    let (w, h) = (PHOTO_W as usize, PHOTO_H as usize);
-    let r = ((blur as i32 * PHOTO_W as i32 / screen_w.max(1)) / 2).clamp(0, 60) as usize;
+    blurred_sized(rgb, PHOTO_W as usize, PHOTO_H as usize, blur, screen_w)
+}
+
+/// The photo shrunk to a third each way (180 x 390: a small copy for a preview, so that blurring it again for every step of a slider is cheap): its bytes and size.
+pub fn shrunk(rgb: &[u8]) -> (Vec<u8>, i32, i32) {
+    let (w, h) = (PHOTO_W as usize / 3, PHOTO_H as usize / 3);
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..3 {
+                let mut s = 0u32;
+                for (dy, dx) in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)] {
+                    s += rgb[((y * 3 + dy) * PHOTO_W as usize + x * 3 + dx) * 3 + c] as u32;
+                }
+                out.push((s / 9) as u8);
+            }
+        }
+    }
+    (out, w as i32, h as i32)
+}
+
+/// [`blurred`] for a photo of `w` x `h` pixels (a shrunk one's blur is the same in screen pixels).
+pub fn blurred_sized(rgb: &[u8], w: usize, h: usize, blur: u8, screen_w: i32) -> Vec<u32> {
+    let r = ((blur as i32 * w as i32 / screen_w.max(1)) / 2).clamp(0, 60) as usize;
     let mut a: Vec<u32> = rgb.chunks_exact(3).map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
     if r == 0 || a.len() != w * h {
         return a;
