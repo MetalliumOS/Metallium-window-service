@@ -2123,7 +2123,8 @@ impl UIAbility for SystemUi {
             loop {
                 // (short waits while the shade moves, longer ones at rest)
                 let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some();
-                let wait = if moving { 2 } else if ui.rec.is_some() || ui.rec_at != 0 { 2 } else { 10 };
+                // (a recording's frames come at most every CAPTURE_MIN_MS = 100 ms: 20 ms is plenty to find them; the short wait is for the delay before it starts)
+                let wait = if moving || ui.rec_at != 0 { 2 } else if ui.rec.is_some() { 20 } else { 10 };
                 if let Ok(e) = timeout(wait, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
