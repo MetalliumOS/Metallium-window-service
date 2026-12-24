@@ -413,7 +413,7 @@ pub const MAX_PICTURE: i32 = 4096;
 
 /// How wide a card in recents is on a screen `sw` wide (the app drawer's card is too): the screen less a margin of a 22nd of it on each side.
 pub fn recents_card_width(sw: i32) -> i32 {
-    sw - 2 * (sw / 22)
+    sw * 64 / 100
 }
 
 /// From a CONFIGURE's `state` of a window that is in a recents card while the card moves (bit 2: the launcher's overlays in the home card, an app's popups in its

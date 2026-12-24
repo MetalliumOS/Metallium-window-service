@@ -131,8 +131,9 @@ fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> Comma
     l
 }
 
-/// The status bar, black: the network at the left, the battery and the clock at the right, in a small face.
-fn status_bar(w: i32, h: i32, _t: &Theme) -> CommandList {
+/// The status bar, black: the network at the left (the signal's bars, dim: the phone has no SIM; the Wi-Fi's arcs while `wifi` is on), the battery and the clock
+/// at the right.
+fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.fill(Rect::new(0, 0, w, h), BG);
     let ((hh, mm), _) = now();
@@ -141,9 +142,27 @@ fn status_bar(w: i32, h: i32, _t: &Theme) -> CommandList {
     let b = ui::bounds(FaceId::Body, &clock);
     let y = (h - b.h) / 2;
     text(&mut l, w - m - b.w, y, FaceId::Body, INK, 255, &clock);
-    let bh = b.h * 3 / 4;
-    battery(&mut l, w - m - b.w - m - bh * 2 - 6, (h - bh) / 2, bh, INK);
-    text(&mut l, m, y, FaceId::Body, INK, 255, "5G");
+    let bh = b.h * 4 / 5;
+    battery(&mut l, w - m - b.w - m / 2 - bh * 2 - 6, (h - bh) / 2, bh, INK);
+    // the signal: four bars rising, grey (no service)
+    let (gh, bw) = (b.h, (b.h / 5).max(3));
+    let base = (h + gh) / 2;
+    for k in 0..4 {
+        let kh = gh * (k + 1) / 4;
+        let _ = l.fill(Rect::new(m + k * (bw + bw / 2 + 1), base - kh, bw, kh), 0x5A5A5A);
+    }
+    if wifi {
+        // (three chevrons over a dot, as the quick action's symbol)
+        let x0 = m + 4 * (bw + bw / 2 + 1) + m / 2;
+        let s = gh / 2;
+        let (cx, lw) = (x0 + s, (gh / 9).max(2));
+        for k in 1..=3 {
+            let d = s * k / 3;
+            stroke(&mut l, (cx - d, base - d / 2 - lw), (cx, base - d - lw), lw, INK);
+            stroke(&mut l, (cx, base - d - lw), (cx + d, base - d / 2 - lw), lw, INK);
+        }
+        let _ = l.fill(Rect::new(cx - lw, base - 2 * lw, 2 * lw, 2 * lw), INK);
+    }
     l
 }
 
@@ -202,6 +221,8 @@ struct Recents {
     lift: Option<(usize, i32)>,
     after: After,
     touch: Option<RTouch>,
+    /// The names drawn on the overlay: each card's number and where it was.
+    names: Vec<(usize, i32)>,
     /// With no app open: when the note's fade-in began (0: none), and when its fade-out began (recents is over when it is done).
     note_t0: u64,
     leave_t0: Option<u64>,
@@ -242,6 +263,8 @@ struct Ui {
     shade_h: i32,
     target: i32,
     pull: Option<(i32, i32)>,
+    /// Where a finger went down on the action center (its own coordinates), until it lifts.
+    tap_at: Option<(i32, i32)>,
     /// A finger went down on the open shade at a side edge (where it is): a swipe inward is back, which closes the shade (the shade lies over the gesture bar's side strips).
     back_from: Option<i32>,
     tiles: [bool; TILES.len()],
@@ -510,14 +533,48 @@ impl Ui {
 
     /// The action center's header (the date and the battery) is under the status bar's band; the quick actions under it, their names under them.
     fn tiles_y(&self) -> i32 {
-        self.bar_h + self.size.0 / 7
+        self.bar_h + self.size.0 / 4
+    }
+
+    /// Where the notifications' heading is, the first notification's top, and "clear all" (the action center's own coordinates).
+    fn notes_geom(&self) -> (i32, i32, Rect) {
+        let w = self.size.0;
+        let gap = (w - 4 * (w / 5)) / 5;
+        let y0 = self.slider().bottom() + 70;
+        let b = ui::bounds(FaceId::Body, "clear all");
+        (y0, y0 + 110, Rect::new(w - gap - b.w - 40, y0 - 20, b.w + 40, b.h + 60))
+    }
+
+    /// A tap on the action center that was not a pull, at (x, y): on a notification it goes to its app (and the action center closes); on "clear all" every
+    /// notification that can go, goes.
+    fn shade_tap(&mut self, x: i32, y: i32) {
+        use metallium_programs::{ctl::SHELL_CTL_SLOT, notifications};
+        let (_, y1, clear) = self.notes_geom();
+        if clear.contains(x, y) && self.notes.iter().any(|n| !n.ongoing) {
+            for n in self.notes.iter().filter(|n| !n.ongoing) {
+                let _ = notifications::dismiss(SHELL_CTL_SLOT, &n.app, n.id);
+            }
+            println!("[systemui] notifications cleared");
+            return;
+        }
+        if y >= y1 {
+            let i = ((y - y1) / 196) as usize;
+            if (y - y1) % 196 < 180 && i < self.notes.len().min(10) {
+                let n = &self.notes[i];
+                match notifications::tap(SHELL_CTL_SLOT, &n.app, n.id) {
+                    Ok(()) => println!("[systemui] notification of {} opened", n.app),
+                    Err(e) => println!("[systemui] notification of {} not opened ({e:?})", n.app),
+                }
+                self.target = 0;
+            }
+        }
     }
 
     /// The brightness bar (screen coordinates), under the quick actions: its whole width is where a finger sets it.
     fn slider(&self) -> Rect {
         let (w, _) = self.size;
         let gap = (w - 4 * (w / 5)) / 5;
-        Rect::new(gap, self.tiles_y() + w / 5 + 120, w - 2 * gap, w / 10)
+        Rect::new(gap, self.tiles_y() + w / 5 + 110, w - 2 * gap, w / 10)
     }
 
     /// A finger on the slider at `x`: the brightness follows it.
@@ -555,7 +612,7 @@ impl Ui {
         // (the band start leaves for it at the top)
         self.bar_h = (h / 28).max(40);
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
-        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme), false);
+        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0]), false);
         self.layout_gestures();
         // (no recents from before: a SystemUI started again (pushed, or after a crash) while recents showed would leave the window service showing cards, and the home
         // screen in one gets no touches)
@@ -733,20 +790,64 @@ impl Ui {
 
     // ---- recents ----
 
-    /// Where card `i` lies at rest with the row scrolled by `scroll`: the app drawer's card (home's `drawer_card`: a margin of a 22nd of the width round it, under the
-    /// home screen's top bar), the cards side by side a margin apart, the first in the middle.
+    /// Where card `i` lies at rest with the row scrolled by `scroll`: the screen's shape at the system's card width (`recents_card_width`: the window service tells
+    /// the windows in them how far a card has come by it), in the middle between the bars with room over it for the app's name; the cards side by side, the first in
+    /// the middle, the next one's edge in sight.
     fn card_rect(&self, i: usize, scroll: i32) -> Rect {
         let (w, h) = self.size;
-        // (the cards' width is the system's: the window service tells the windows in them how far a card has come by it)
-        let g = (w - metallium_window::proto::recents_card_width(w)) / 2;
-        let top = self.bar_h + g;
-        // (ending above the navigation bar)
-        Rect::new(g + i as i32 * self.card_step() - scroll, top, w - 2 * g, h - self.gest_h - top - g)
+        let cw = metallium_window::proto::recents_card_width(w);
+        let ch = cw * h / w.max(1);
+        let name = self.name_h();
+        let room = h - self.bar_h - self.gest_h;
+        let top = self.bar_h + (room - ch - name).max(0) / 2 + name;
+        Rect::new((w - cw) / 2 + i as i32 * self.card_step() - scroll, top, cw, ch)
     }
 
     fn card_step(&self) -> i32 {
         let w = self.size.0;
-        w - 2 * (w / 22) + w / 22
+        metallium_window::proto::recents_card_width(w) + w / 22
+    }
+
+    /// How high the band over a card is, where its app's name goes.
+    fn name_h(&self) -> i32 {
+        ui::bounds(FaceId::Title, "Ag").h + 36
+    }
+
+    /// The apps' names over their cards, on recents' overlay (its coordinates start under the status bar): drawn again only when a card moved sideways. A card that
+    /// is opening, or pulled away, has no name.
+    fn draw_names(&mut self) {
+        let bar = self.bar_h;
+        let name_h = self.name_h();
+        let rest_w = self.card_rect(0, 0).w;
+        let rest_y = self.card_rect(0, 0).y;
+        let w = self.size.0;
+        let Some(r) = self.recents.as_mut() else { return };
+        let Some(ov) = r.win else { return };
+        if r.cards.is_empty() {
+            return;
+        }
+        let lifted = r.lift.map(|l| l.0);
+        let at: Vec<(usize, i32)> = r
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| r.open.is_none() && lifted != Some(*i) && c.cur.w == rest_w && c.cur.y == rest_y && c.cur.right() > 0 && c.cur.x < w)
+            .map(|(i, c)| (i, c.cur.x))
+            .collect();
+        if r.names == at {
+            return;
+        }
+        let mut l = CommandList::new();
+        for &(i, x) in &at {
+            let Some(app) = r.cards[i].app.as_ref() else { continue };
+            let name = app.name.to_lowercase();
+            let b = ui::bounds(FaceId::Title, &name);
+            let _ = l.push_clip(Rect::new(x, rest_y - bar - name_h, rest_w, name_h));
+            text(&mut l, x, rest_y - bar - 18 - b.h, FaceId::Title, INK, 255, &name);
+            let _ = l.pop_clip();
+        }
+        r.names = at;
+        let _ = self.win.draw(ov, &l, false);
     }
 
     /// Recents comes, from the app in front (`in_app`) or from the home screen: the running apps as cards, the most recent (the one in front) first. With no app open it
@@ -776,7 +877,7 @@ impl Ui {
                 Card { app: Some(app), cur, sent: None }
             })
             .collect();
-        self.recents = Some(Recents { cards, front: 0, from_home: !in_app, scroll: 0, scroll_to: 0, win: None, follow: None, open: None, lift: None, after: After::Nothing, touch: None, note_t0: 0, leave_t0: None });
+        self.recents = Some(Recents { cards, front: 0, from_home: !in_app, scroll: 0, scroll_to: 0, win: None, follow: None, open: None, lift: None, after: After::Nothing, touch: None, names: Vec::new(), note_t0: 0, leave_t0: None });
         // (a swipe from a side edge in recents moves the cards: the back strips are not there meanwhile)
         self.side_strips(false);
     }
@@ -938,6 +1039,7 @@ impl Ui {
     fn recents_touch(&mut self, phase: Phase, x: i32, y: i32) {
         let step = self.card_step();
         let ch = self.card_rect(0, 0).h;
+        let first_x = self.card_rect(0, 0).x;
         // (where the cards are now, for a tap)
         let rects: Vec<Rect> = self.recents.as_ref().map_or(Vec::new(), |r| (0..r.cards.len()).map(|i| self.card_rect(i, r.scroll)).collect());
         let Some(r) = self.recents.as_mut() else { return };
@@ -951,7 +1053,7 @@ impl Ui {
                 let (dx, dy) = (x - t.x0, y - t.y0);
                 if t.what.is_none() && (dx.abs() > SLOP || dy.abs() > SLOP) {
                     // (sideways moves the row; up or down on a card pulls it away)
-                    t.what = Some(if dx.abs() >= dy.abs() { None } else { Some(((t.x0 - self.size.0 / 22 + r.scroll).div_euclid(step.max(1))) as usize).filter(|&i| i < r.cards.len()) });
+                    t.what = Some(if dx.abs() >= dy.abs() { None } else { Some(((t.x0 - first_x + self.size.0 / 44 + r.scroll).div_euclid(step.max(1))) as usize).filter(|&i| i < r.cards.len()) });
                 }
                 match t.what {
                     Some(None) => {
@@ -1060,6 +1162,7 @@ impl Ui {
             }
         }
         self.place_cards();
+        self.draw_names();
         if moving {
             return true;
         }
@@ -1153,24 +1256,27 @@ impl Ui {
         let _ = l.fill(Rect::new(0, 0, w, fh), BG);
         let side = w / 5;
         let gap = (w - 4 * side) / 5;
-        // the header: the date (or the time, with no date known) at the left, the battery at the right
+        // the header: the time, large, and the date under it (when the system knows it) at the left; the battery at the right
         let ((hh, mm), date) = now();
-        let head = match date {
-            Some(d) => date_text(d),
-            None => format!("{hh:02}:{mm:02}"),
-        };
-        let hy = self.bar_h + (self.tiles_y() - self.bar_h) / 2;
-        let b = ui::bounds(FaceId::Title, &head);
-        text(&mut l, gap, hy - b.h / 2, FaceId::Title, INK, 255, &head);
-        let bh = b.h * 2 / 3;
-        battery(&mut l, w - gap - bh * 2 - 6, hy - bh / 2, bh, INK);
-        // the quick actions: squares, the accent when on, grey when off, a symbol in each, the name under it
+        let clock = format!("{hh:02}:{mm:02}");
+        let cb = ui::bounds(FaceId::Display, &clock);
+        let hy = self.bar_h + 30;
+        text(&mut l, gap, hy, FaceId::Display, INK, 255, &clock);
+        if let Some(d) = date {
+            text(&mut l, gap, hy + cb.h + 20, FaceId::Body, INK, DIM, &date_text(d));
+        }
+        let bh = ui::bounds(FaceId::Title, "0").h;
+        battery(&mut l, w - gap - bh * 2 - 6, hy + (cb.h - bh) / 2, bh, INK);
+        // the quick actions: squares, the accent when on, grey when off; a symbol in each and its name along its bottom edge
         let ty = self.tiles_y();
+        let cap = ui::bounds(FaceId::Caption, "Ag").h;
         for (i, name) in TILES.iter().enumerate() {
             let r = Rect::new(gap + i as i32 * (side + gap), ty, side, side);
             let _ = l.fill(r, if self.tiles[i] { t.accent } else { OFF });
-            quick_symbol(&mut l, r, i);
-            text(&mut l, r.x, r.y + side + 18, FaceId::Caption, INK, 230, name);
+            quick_symbol(&mut l, Rect::new(r.x, r.y, r.w, r.h - cap - 10), i);
+            let _ = l.push_clip(Rect::new(r.x + 10, r.y, r.w - 20, r.h));
+            text(&mut l, r.x + 14, r.y + side - cap - 16, FaceId::Caption, INK, 255, name);
+            let _ = l.pop_clip();
         }
         // the brightness: a thin grey track, the accent up to the level, a white thumb
         let r = self.slider();
@@ -1181,11 +1287,14 @@ impl Ui {
         let _ = l.fill(Rect::new(track.x, track.y, fw, th), t.accent);
         let tw = (r.h / 4).max(10);
         let _ = l.fill(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.right() - tw), r.y + r.h / 6, tw, r.h * 2 / 3), INK);
-        text(&mut l, r.x, r.y - 40, FaceId::Caption, INK, DIM, "brightness");
-        // the notifications: a small lowercase heading, each its app in the accent, its title, its text
-        let y0 = r.bottom() + 70;
+        text(&mut l, r.x, r.y - 44, FaceId::Body, INK, DIM, "brightness");
+        // the notifications: a lowercase heading with "clear all" at its right, each its app in the accent, its title, its text
+        let (y0, y1, clear) = self.notes_geom();
         text(&mut l, gap, y0, FaceId::Large, INK, 255, "notifications");
-        let y1 = y0 + 110;
+        if self.notes.iter().any(|n| !n.ongoing) {
+            let b = ui::bounds(FaceId::Body, "clear all");
+            text(&mut l, clear.right() - 20 - b.w, y0 + 14, FaceId::Body, INK, DIM, "clear all");
+        }
         if self.notes.is_empty() {
             text(&mut l, gap, y1, FaceId::Body, INK, DIM, "no new notifications");
         }
@@ -1193,11 +1302,13 @@ impl Ui {
             let y = y1 + i as i32 * 196;
             let _ = l.fill(Rect::new(0, y, w, 180), 0x141414);
             let _ = l.fill(Rect::new(0, y, 6, 180), t.accent);
-            text(&mut l, gap, y + 18, FaceId::Caption, t.accent, 255, &n.app);
+            let _ = l.push_clip(Rect::new(gap, y, w - 2 * gap, 180));
+            text(&mut l, gap, y + 18, FaceId::Caption, ui::accent_ink(&t), 255, &n.app);
             text(&mut l, gap, y + 58, FaceId::Title, INK, 255, &n.title);
             if !n.text.is_empty() {
                 text(&mut l, gap, y + 114, FaceId::Body, INK, DIM, &n.text);
             }
+            let _ = l.pop_clip();
         }
         // (a line at the bottom edge, as the panel's end)
         let _ = l.fill(Rect::new(0, fh - 4, w, 4), t.accent);
@@ -1493,6 +1604,7 @@ impl Ui {
                         self.pull = Some((sy, self.shade_h));
                         if let Some(s) = self.shade {
                             if window == s.0 {
+                                self.tap_at = Some((x, y));
                                 // a tile toggles when it is touched
                                 let (w, _) = self.size;
                                 let side = w / 5;
@@ -1549,6 +1661,12 @@ impl Ui {
                         }
                     }
                     Phase::Up | Phase::Cancel => {
+                        let tap = self.tap_at.take();
+                        if let (Some((tx, ty)), Some((_, h0)), Phase::Up) = (tap, self.pull, phase) {
+                            if self.shade_h == h0 && h0 == self.full() {
+                                self.shade_tap(tx, ty);
+                            }
+                        }
                         if let Some((_, h0)) = self.pull.take() {
                             // it settles where the finger was taking it: pulled down opens it, pushed up closes it (a touch that did not move leaves it as it was)
                             let moved = self.shade_h - h0;
@@ -1579,7 +1697,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false], notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -1673,7 +1791,7 @@ impl UIAbility for SystemUi {
                 // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
                 if n % 50 == 0 && ui.shade.is_none() && !ui.hidden {
                     let (w, _) = ui.size;
-                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme), false);
+                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme, ui.tiles[0]), false);
                 }
             }
         });

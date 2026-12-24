@@ -1285,6 +1285,8 @@ impl<P: Pages> WindowService<P> {
         let top = self.top_app();
         let recents = !self.cards.is_empty();
         match w.kind {
+            // (recents' cards lie on black: the wallpaper is not shown behind them, unless the home screen has a card of its own)
+            Kind::Wallpaper if recents && self.home_card().is_none() => false,
             Kind::App if recents => self.card_of(w).is_some(),
             Kind::App => Some(w.id) == top,
             Kind::Popup => match w.parent {
