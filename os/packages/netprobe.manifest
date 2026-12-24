@@ -1,0 +1,9 @@
+id = netprobe
+name = Net test
+version = 0.1.0
+heap_pages = 1024
+class = interactive
+permission = display
+permission = network
+ability = main ui bin/netprobe
+threads = 2
