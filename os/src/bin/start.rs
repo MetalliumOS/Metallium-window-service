@@ -1548,7 +1548,8 @@ impl UIAbility for Start {
             let mut listed = ticks();
             loop {
                 let busy = ui.busy();
-                if let Ok(e) = timeout(if busy { 1 } else { 10 }, win.next_event()).await {
+                // (at rest an event ends the wait at once; only the list of apps is looked at now and then)
+                if let Ok(e) = timeout(if busy { 1 } else { 25 }, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
                         ui.event(e);

@@ -2151,12 +2151,15 @@ impl UIAbility for SystemUi {
                 }
             };
             println!("[systemui] up on the window service (notification board {})", if ui.board.is_some() { "attached" } else { "not available" });
-            let mut n = 0u32;
+            // (what runs now and then, not on every pass: when it is next due, in ticks)
+            let (mut notes_at, mut ask_at, mut bar_at) = (0u64, 0u64, 0u64);
             loop {
-                // (short waits while the shade moves, longer ones at rest)
+                // (short waits while the shade moves, longer ones at rest; an event ends any wait at once)
                 let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some();
-                // (a recording's frames come at most every CAPTURE_MIN_MS = 100 ms: 20 ms is plenty to find them; the short wait is for the delay before it starts)
-                let wait = if moving || ui.rec_at != 0 { 2 } else if ui.rec.is_some() { 20 } else { 10 };
+                // (the parked shade is made after the last one went: at once, so a pull does not wait for it; the bars hide again when the reveal runs out)
+                let due = (ui.shade.is_none() && ui.parked.is_none()) || (ui.fullscreen && ticks() < ui.reveal_until);
+                // (a recording's frames come at most every CAPTURE_MIN_MS = 100 ms: a look every 50 ms misses none; the short wait is for the delay before it starts)
+                let wait = if moving || ui.rec_at != 0 || due { 2 } else if ui.rec.is_some() { 5 } else { 25 };
                 if let Ok(e) = timeout(wait, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
@@ -2179,15 +2182,18 @@ impl UIAbility for SystemUi {
                 ui.place_bars();
                 ui.kb_step();
                 ui.vol_tick();
-                n += 1;
-                if n % 5 == 0 {
+                let now = ticks();
+                if now >= notes_at {
+                    notes_at = now + 50;
                     ui.refresh_notes();
                 }
-                if n % 20 == 0 {
+                if now >= ask_at {
+                    ask_at = now + 200;
                     ui.poll_ask();
                 }
                 // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
-                if n % 50 == 0 && ui.shade.is_none() && !ui.hidden {
+                if now >= bar_at && ui.shade.is_none() && !ui.hidden {
+                    bar_at = now + 500;
                     let (w, _) = ui.size;
                     let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme, ui.tiles[0], ui.rec_secs()), false);
                 }

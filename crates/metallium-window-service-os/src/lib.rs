@@ -292,6 +292,8 @@ const GPU_BACKLIGHT: u64 = 42;
 /// A quarter-size picture of the screen from the display driver, in the memory the kernel shares (slot `SNAP_SLOT`; the Metallium-fajita driver's `GPU_SNAPSHOT`): the capture's source,
 /// where reading the frame buffers from here costs 40 ms (they are write-combining).
 const GPU_SNAPSHOT: u64 = 50;
+/// How long the idle screen task waits in the input driver for a touch or a key (milliseconds; an event ends it at once). A program's request waits for it, so it is short.
+const IDLE_WAIT_MS: u64 = 40;
 const SNAP_SLOT: u64 = 20;
 
 fn map_snapshot() -> Option<usize> {
@@ -1548,7 +1550,7 @@ impl Os {
         } else {
             // idle for a while: sleep in the input driver, so a key or a touch is seen at once (short, because requests from programs wait meanwhile)
             let t0 = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-            let (st, rep) = call(self.cfg.input, [INPUT_WAIT, 10, 0]);
+            let (st, rep) = call(self.cfg.input, [INPUT_WAIT, IDLE_WAIT_MS, 0]);
             if st == 0 && rep[0] & 0xFF != 0 {
                 self.waiting = rep;
             } else if svc(CLOCK, 0, 0, 0, 0, 0)[0].saturating_sub(t0) < 2_000_000 {
