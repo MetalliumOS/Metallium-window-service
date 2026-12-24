@@ -31,9 +31,49 @@ const PHOTO_W: i32 = 540;
 const PHOTO_H: i32 = 1170;
 const PHOTO_ID: u32 = 1;
 
-fn photo_pixels() -> Option<Vec<u32>> {
-    let bytes = fs::read(PHOTO_PATH).ok().filter(|b| b.len() == (PHOTO_W * PHOTO_H * 3) as usize)?;
-    Some(bytes.chunks_exact(3).map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect())
+/// The photo's file as it is (three bytes a pixel: kept that way, a quarter smaller than as words, while start lives).
+fn photo_bytes() -> Option<Vec<u8>> {
+    fs::read(PHOTO_PATH).ok().filter(|b| b.len() == (PHOTO_W * PHOTO_H * 3) as usize)
+}
+
+/// The photo blurred as Look & feel's glass blur says (`blur`, in screen pixels on a screen `screen_w` wide): three box blurs each way, near enough a
+/// gaussian. The tiles show the wallpaper, so this is how blurred they are; done once a look, not every frame.
+fn blurred(rgb: &[u8], blur: u8, screen_w: i32) -> Vec<u32> {
+    let (w, h) = (PHOTO_W as usize, PHOTO_H as usize);
+    let r = ((blur as i32 * PHOTO_W as i32 / screen_w.max(1)) / 2).clamp(0, 60) as usize;
+    let mut a: Vec<u32> = rgb.chunks_exact(3).map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+    if r == 0 || a.len() != w * h {
+        return a;
+    }
+    let mut b = alloc::vec![0u32; w * h];
+    // one pass along a line of `n` pixels `step` apart from `start`, from `src` to `dst`: each the mean of the 2r+1 round it (the edge pixel repeated)
+    let pass = |src: &[u32], dst: &mut [u32], start: usize, step: usize, n: usize| {
+        let at = |i: isize| src[start + (i.clamp(0, n as isize - 1) as usize) * step];
+        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+        for i in -(r as isize)..=(r as isize) {
+            let p = at(i);
+            sr += p >> 16 & 255;
+            sg += p >> 8 & 255;
+            sb += p & 255;
+        }
+        let d = (2 * r + 1) as u32;
+        for i in 0..n as isize {
+            dst[start + i as usize * step] = (sr / d) << 16 | (sg / d) << 8 | sb / d;
+            let (o, n2) = (at(i - r as isize), at(i + r as isize + 1));
+            sr = sr + (n2 >> 16 & 255) - (o >> 16 & 255);
+            sg = sg + (n2 >> 8 & 255) - (o >> 8 & 255);
+            sb = sb + (n2 & 255) - (o & 255);
+        }
+    };
+    for _ in 0..3 {
+        for y in 0..h {
+            pass(&a, &mut b, y * w, 1, w);
+        }
+        for x in 0..w {
+            pass(&b, &mut a, x, w, h);
+        }
+    }
+    a
 }
 
 /// The page's colour (8.1's dark theme), and the text on it.
@@ -371,6 +411,9 @@ struct Piece {
 struct Ui {
     win: Windows,
     wall: Window,
+    /// The photo as read, and the blur it was last uploaded with (none: not yet).
+    photo: Option<Vec<u8>>,
+    photo_blur: Option<u8>,
     /// Over the strips, drawn empty: every touch on the pages comes to it, in coordinates that stay put (a strip's start at its layer's corner, which moves with
     /// every step of a scroll, and a strip is used again for another part of the page: a touch given in a strip's could be read a whole strip away).
     touch: Window,
@@ -1168,10 +1211,29 @@ impl Ui {
         self.sync();
     }
 
+    /// The photo, blurred as the look says, to the wallpaper window: when the blur differs from the one it was sent with.
+    fn upload_photo(&mut self) {
+        let blur = th().blur;
+        if self.photo_blur == Some(blur) {
+            return;
+        }
+        let Some(px) = self.photo.as_ref() else { return };
+        let t0 = ticks();
+        let img = blurred(px, blur, self.size.0);
+        match self.win.upload_image(self.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &img) {
+            Ok(()) => {
+                self.photo_blur = Some(blur);
+                println!("[start] wallpaper blurred {blur} and uploaded in {} ticks", ticks() - t0);
+            }
+            Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
+        }
+    }
+
     /// Everything again: the size or the look changed.
     fn layout(&mut self) {
         let (w, h) = self.size;
         let _ = self.win.set_rect(self.wall, 0, 0, w as u32, h as u32);
+        self.upload_photo();
         let _ = self.win.draw(self.wall, &wallpaper(w, h), false);
         let (vw, vh) = self.view();
         let _ = self.win.set_rect(self.touch, 0, self.top(), vw as u32, vh as u32);
@@ -1328,6 +1390,8 @@ fn setup() -> Option<(Windows, Ui)> {
     let mut ui = Ui {
         win,
         wall,
+        photo: None,
+        photo_blur: None,
         touch,
         pieces,
         held,
@@ -1372,13 +1436,9 @@ impl UIAbility for Start {
                     None => async_rt::sleep(30).await,
                 }
             };
-            let t0 = ticks();
-            match photo_pixels() {
-                Some(px) => match win.upload_image(ui.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &px) {
-                    Ok(()) => println!("[start] wallpaper uploaded in {} ticks", ticks() - t0),
-                    Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
-                },
-                None => println!("[start] no wallpaper file"),
+            ui.photo = photo_bytes();
+            if ui.photo.is_none() {
+                println!("[start] no wallpaper file");
             }
             ui.layout();
             println!("[start] up; {} tiles; apps: {}", ui.tiles.len(), present_apps().iter().map(|&a| app_id(a)).collect::<Vec<_>>().join(", "));
