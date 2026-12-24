@@ -371,6 +371,9 @@ struct Piece {
 struct Ui {
     win: Windows,
     wall: Window,
+    /// Over the strips, drawn empty: every touch on the pages comes to it, in coordinates that stay put (a strip's start at its layer's corner, which moves with
+    /// every step of a scroll, and a strip is used again for another part of the page: a touch given in a strip's could be read a whole strip away).
+    touch: Window,
     pieces: Vec<Piece>,
     /// The tile picked up, and the letters' grid or the menu: windows over the strips.
     held: Window,
@@ -1170,6 +1173,9 @@ impl Ui {
         let (w, h) = self.size;
         let _ = self.win.set_rect(self.wall, 0, 0, w as u32, h as u32);
         let _ = self.win.draw(self.wall, &wallpaper(w, h), false);
+        let (vw, vh) = self.view();
+        let _ = self.win.set_rect(self.touch, 0, self.top(), vw as u32, vh as u32);
+        let _ = self.win.draw(self.touch, &CommandList::new(), false);
         self.rows = app_rows();
         self.repack();
         self.edit = None;
@@ -1214,6 +1220,10 @@ impl Ui {
                     if let Some(l) = self.held_layer {
                         self.pointer(Page::Start, id, phase, x + l.0, y + l.1 - top);
                     }
+                } else if window == self.touch.0 {
+                    let under = if x >= self.page_x(Page::Apps) { Page::Apps } else { Page::Start };
+                    let page = self.finger.filter(|f| f.id == id).map_or(under, |f| f.page);
+                    self.pointer(page, id, phase, x - self.page_x(page), y);
                 } else if let Some(pc) = self.pieces.iter().find(|pc| pc.win.0 == window) {
                     // (every strip's window has the same rectangle, the view: the service gives a touch to the top one, which may be a strip of the other page,
                     // parked beside the screen. The page is the one under the finger on the screen, not the strip's)
@@ -1289,7 +1299,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let mut made: Vec<Window> = Vec::new();
     let mut ok = true;
     let wall = win.create(Kind::Wallpaper, (0, 0), None).ok()?;
-    for _ in 0..POOL + 2 {
+    for _ in 0..POOL + 3 {
         match win.create(Kind::Home, (sw, PIECE as u32), None) {
             Ok(w) => made.push(w),
             Err(_) => ok = false,
@@ -1307,6 +1317,8 @@ fn setup() -> Option<(Windows, Ui)> {
     }
     let over = made.pop()?;
     let held = made.pop()?;
+    let touch = made.pop()?;
+    let _ = win.set_title(touch, "Start touch");
     let _ = win.set_title(over, "Start menu");
     let _ = win.set_title(held, "Tile in hand");
     for &w in &made {
@@ -1316,6 +1328,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let mut ui = Ui {
         win,
         wall,
+        touch,
         pieces,
         held,
         over,
