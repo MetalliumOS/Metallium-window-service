@@ -33,6 +33,8 @@ mod wallpaper;
 const BG: u32 = 0x000000;
 const INK: u32 = 0xFFFFFF;
 const OFF: u32 = 0x262626;
+/// How much of the accent lies over the wallpaper in an off square (of 255): the same as Start's tiles (`TILE_TINT` there).
+const TILE_TINT: u32 = 60;
 const DIM: u32 = 150;
 
 /// The time of day (hours, minutes) and, when the system knows the date, the date (year, month 1-12, day, weekday 0 = Sunday): from the wall clock (UTC), or the
@@ -1333,7 +1335,7 @@ impl Ui {
         for (i, name) in TILES.iter().enumerate() {
             let r = Rect::new(gap + i as i32 * (side + gap), ty, side, side);
             // (the accent's tint when on, a grey one when off, over the blurred backdrop)
-            let _ = l.fill_round(r, 0, if self.tiles[i] { t.accent } else { OFF }, if self.tiles[i] { 170 } else { 90 });
+            let _ = l.fill_round(r, 0, t.accent, if self.tiles[i] { TILE_TINT + 110 } else { TILE_TINT });
             quick_symbol(&mut l, Rect::new(r.x, r.y, r.w, r.h - cap - 10), i);
             let _ = l.push_clip(Rect::new(r.x + 10, r.y, r.w - 20, r.h));
             text(&mut l, r.x + 14, r.y + side - cap - 16, FaceId::Caption, INK, 255, name);
@@ -1344,7 +1346,7 @@ impl Ui {
         let th = (r.h / 5).max(6);
         let track = Rect::new(r.x, r.y + (r.h - th) / 2, r.w, th);
         let fw = r.w * self.bright as i32 / 100;
-        let _ = l.fill_round(track, 0, OFF, 90);
+        let _ = l.fill_round(track, 0, t.accent, TILE_TINT);
         let _ = l.fill_round(Rect::new(track.x, track.y, fw, th), 0, t.accent, 200);
         let tw = (r.h / 4).max(10);
         let _ = l.fill(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.right() - tw), r.y + r.h / 6, tw, r.h * 2 / 3), INK);
