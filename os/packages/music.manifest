@@ -7,3 +7,4 @@ permission = display
 permission = files
 ability = main ui bin/music
 quota = 400
+handles = share main
