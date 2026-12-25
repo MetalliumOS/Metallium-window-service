@@ -604,6 +604,7 @@ impl SettingsView {
     }
 
     fn wifi_send(&mut self, c: wp::Command) {
+        println!("[settings] Wi-Fi: command {:?}", c.op);
         match self.wifi.borrow_mut().as_mut() {
             Some(l) => l.send(c),
             None => self.said = String::from("No Wi-Fi on this device"),
@@ -810,6 +811,11 @@ impl View for SettingsView {
                             };
                             f.text(x + pad, top + y, FaceId::Body, Ink::Secondary, &line);
                             y += line_h(FaceId::Body) + m / 2;
+                            // (an open network: nothing is encrypted, and a guest network may block everything until a sign-in page is used, which this phone cannot show)
+                            if st.joined.and_then(|i| st.nets().get(i as usize)).is_some_and(|n| !n.protected) {
+                                f.text(x + pad, top + y, FaceId::Caption, Ink::Secondary, "Open network: not encrypted; guest networks may block the internet.");
+                                y += line_h(FaceId::Caption) + m / 2;
+                            }
                         }
                         let failed = failure_line(st.failure);
                         if !failed.is_empty() && st.state == WState::Idle {
@@ -871,6 +877,13 @@ impl View for SettingsView {
                     if let Some(n) = join {
                         f.text(x + pad, top + y, FaceId::Caption, Ink::Dim, &format!("Channel {}, {} dBm{}", n.channel, n.signal, if secured { ", WPA2" } else { ", open" }));
                         y += line_h(FaceId::Caption) + m / 2;
+                        if !secured {
+                            for line in ["This network has no password: others nearby", "can read what the phone sends. Sign-in pages", "(guest networks) are not supported."] {
+                                f.text(x + pad, top + y, FaceId::Caption, Ink::Secondary, line);
+                                y += line_h(FaceId::Caption) + 4;
+                            }
+                            y += m / 2;
+                        }
                     }
                 }
                 Page::Display => {

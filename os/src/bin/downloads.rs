@@ -131,8 +131,10 @@ impl Conn {
 
 /// A file name for the folder: the last part of the path, made of letters, digits and `._-`, at most 16 bytes (the share chooser's limit), keeping the extension, and not one
 /// that is there already.
-fn file_name(path: &str) -> String {
+fn file_name(host: &str, path: &str) -> String {
     let last = path.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    // (an address that ends in a slash is named after the site)
+    let last = if last.is_empty() { host } else { last };
     let clean: String = last.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
     let clean = if clean.trim_matches(['.', '_']).is_empty() { String::from("download") } else { clean };
     let (stem, ext) = match clean.rfind('.') {
@@ -227,7 +229,7 @@ fn fetch(p: &Shared, address: &str) -> Result<(String, u64), String> {
         if total.is_some_and(|t| t > MAX_BYTES) {
             return Err(format!("the file is {} (the most is {})", size_text(total.unwrap_or(0)), size_text(MAX_BYTES)));
         }
-        let name = file_name(&url.path);
+        let name = file_name(&url.host, &url.path);
         let path = format!("/data/{name}");
         let mut file = fs::File::create(&path).map_err(|e| format!("cannot create {name}: {e:?}"))?;
         {
@@ -383,6 +385,7 @@ impl View for DownloadsView {
             };
             f.tile(Rect::new(bar.x, bar.y, frac.clamp(0, bar.w), bar.h), Tone::Accent, false);
             let line = match total {
+                Some(t) if t > 0 => format!("{} of {} ({}%)", size_text(got), size_text(t), got * 100 / t),
                 Some(t) => format!("{} of {}", size_text(got), size_text(t)),
                 None => size_text(got),
             };
