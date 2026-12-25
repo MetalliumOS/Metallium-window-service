@@ -17,6 +17,8 @@ use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Touc
 /// The blob the notes are kept in (one per line, newest first), and how many are kept.
 const FILE: &str = "notes.txt";
 const MAX_NOTES: usize = 50;
+/// The menu tag of the note field's menu (Copy, Paste, Clear); the notes' own are their indexes.
+const FIELD_TAG: u32 = 10_000;
 
 struct NotesView {
     /// Notes shared to this app (a `share` intent: the text of a file the manager copied in), added at the next draw.
@@ -151,6 +153,9 @@ impl View for NotesView {
     }
 
     fn context_menu(&mut self, x: i32, y: i32) -> Option<Menu> {
+        if self.field_at.contains(x, y) {
+            return Some(app::field_menu(FIELD_TAG, &self.field));
+        }
         // (only the part of the list that shows: a card's part under its edge cannot be pressed)
         if !self.list_at.contains(x, y) {
             return None;
@@ -160,7 +165,10 @@ impl View for NotesView {
         Some(Menu::new(i as u32).item("Delete"))
     }
 
-    fn menu_chosen(&mut self, tag: u32, _item: usize) -> bool {
+    fn menu_chosen(&mut self, tag: u32, item: usize) -> bool {
+        if tag == FIELD_TAG {
+            return app::field_menu_chosen(&mut self.field, item);
+        }
         if (tag as usize) < self.notes.len() {
             self.notes.remove(tag as usize);
             self.save();

@@ -168,6 +168,8 @@ enum Target {
     Perm(u8),
     /// A permission the user is asked for (its consent index, `permissions::Permission`).
     Consent(u8),
+    /// The app page's Uninstall button (the first tap asks, the second does it).
+    Remove,
 }
 
 /// The Wi-Fi driver's two pages, mapped (`metallium_wifi::page`): what it says, read every 300 ms by a task of the app, and the page commands are written to.
@@ -324,6 +326,8 @@ struct SettingsView {
     pol: Option<ctl::Policy>,
     /// Its answers to the permissions the user is asked for, and whether it is asked at all.
     consent: Option<([Option<ctl::Consent>; 7], bool)>,
+    /// The Uninstall button was tapped once (the next tap does it).
+    confirm_remove: bool,
 }
 
 impl SettingsView {
@@ -345,6 +349,7 @@ impl SettingsView {
     /// What a page shows is read again when it is opened.
     fn open(&mut self, p: Page) {
         self.page = p;
+        self.confirm_remove = false;
         self.scroll = Scroll::new();
         self.end = 0;
         self.said.clear();
@@ -353,6 +358,7 @@ impl SettingsView {
 
     /// Switch one permission of the app on screen (its stored policy changes; the manager applies it from the app's next start).
     fn toggle(&mut self, i: usize) {
+        self.confirm_remove = false;
         let (Some(p), Some((id, _))) = (self.pol, self.apps_list.get(self.app)) else { return };
         let bit = ctl::PERMISSIONS[i].0;
         if !ctl::set_policy(id, p.off ^ bit) {
@@ -361,8 +367,30 @@ impl SettingsView {
         self.pol = ctl::policy(id);
     }
 
+    /// The app page's Uninstall button: the first tap asks, the second removes the app and its data.
+    fn remove(&mut self) {
+        let Some((id, name)) = self.apps_list.get(self.app).cloned() else { return };
+        if !self.confirm_remove {
+            self.confirm_remove = true;
+            return;
+        }
+        self.confirm_remove = false;
+        if self.pol.is_some_and(|p| p.running) {
+            self.said = String::from("Close the app first (in recents), then try again");
+            return;
+        }
+        if ctl::uninstall(&id) {
+            println!("[settings] uninstalled {id}");
+            self.open(Page::Apps);
+            self.said = alloc::format!("{name} was removed");
+        } else {
+            self.said = String::from("The app could not be removed");
+        }
+    }
+
     /// Allow one asked-for permission of the app on screen, or take it back (a running app that gets or loses the camera, photos or the network starts again).
     fn toggle_consent(&mut self, k: usize) {
+        self.confirm_remove = false;
         let Some((id, _)) = self.apps_list.get(self.app) else { return };
         let on = self.consent.is_some_and(|c| c.0[k] == Some(ctl::Consent::Allowed));
         if !ctl::set_consent(id, k, !on) {
@@ -1035,6 +1063,18 @@ impl View for SettingsView {
                             info(f, &mut y, "No permissions", "This app asks for none", "");
                         }
                         y += m / 2;
+                        // Uninstall: not for the system's own programs (the shell, Settings, the picker)
+                        let system = p.declared & (8 | 32) != 0 || matches!(self.apps_list.get(self.app).map(|a| a.0.as_str()), Some("settings" | "picker" | "start" | "systemui"));
+                        if system {
+                            info(f, &mut y, "A system app", "It cannot be removed", "");
+                        } else {
+                            let r = Rect::new(x, y, w, row_h);
+                            let label = if self.confirm_remove { "Tap again: delete the app and its data" } else { "Uninstall" };
+                            f.button(at(r), if self.confirm_remove { Tone::Accent } else { Tone::Card }, label, pressed == Some(Target::Remove));
+                            hits.push((r, Target::Remove));
+                            y += row_h + m / 2;
+                        }
+                        y += m / 2;
                         let note = if p.running { "A change applies the next time the app starts." } else { "A change applies when the app starts." };
                         f.text(x + pad, top + y, FaceId::Caption, Ink::Dim, note);
                         y += line_h(FaceId::Caption) + m;
@@ -1177,6 +1217,7 @@ impl View for SettingsView {
                     }
                     Some(Target::Perm(i)) => self.toggle(i as usize),
                     Some(Target::Consent(k)) => self.toggle_consent(k as usize),
+                    Some(Target::Remove) => self.remove(),
                     _ => {}
                 }
                 true
@@ -1269,6 +1310,7 @@ impl UIAbility for Settings {
             app: 0,
             pol: None,
             consent: None,
+            confirm_remove: false,
         };
         view.refresh();
         // the Wi-Fi driver's status page, read every 300 ms: the window is drawn again when it says something new

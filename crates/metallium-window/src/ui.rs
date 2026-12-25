@@ -659,6 +659,18 @@ impl TextField {
         self.text = String::from(s);
         self.cursor = self.text.chars().count();
     }
+    /// Insert `s` at the cursor (a paste): line breaks and other control characters become spaces, and what does not fit under `max` is left out.
+    pub fn insert_str(&mut self, s: &str) {
+        for c in s.chars() {
+            if self.max != 0 && self.text.chars().count() >= self.max {
+                break;
+            }
+            let c = if c.is_control() { ' ' } else { c };
+            let b = self.byte_at(self.cursor);
+            self.text.insert(b, c);
+            self.cursor += 1;
+        }
+    }
     pub fn clear(&mut self) {
         self.set_text("");
     }

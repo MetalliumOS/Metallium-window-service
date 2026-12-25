@@ -1,0 +1,8 @@
+id = contacts
+name = Contacts
+version = 0.1.0
+heap_pages = 256
+class = interactive
+permission = display
+permission = contacts
+ability = main ui bin/contacts

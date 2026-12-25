@@ -66,6 +66,35 @@ pub trait View {
     }
 }
 
+/// The context menu of a text field (a long press on it): copy its text to the clipboard, paste the clipboard at the cursor, clear it. `tag` is the view's own name for it;
+/// when the item is chosen the view passes it to [`field_menu_chosen`].
+pub fn field_menu(tag: u32, field: &ui::TextField) -> Menu {
+    let pasteable = metallium_programs::shared::clipboard::get().ok().flatten().is_some();
+    Menu::new(tag).item_if("Copy", !field.text().is_empty()).item_if("Paste", pasteable).item_if("Clear", !field.text().is_empty())
+}
+
+/// Carry out item `item` of a [`field_menu`] on `field`. True: the field changed (draw again).
+pub fn field_menu_chosen(field: &mut ui::TextField, item: usize) -> bool {
+    use metallium_programs::shared::clipboard;
+    match item {
+        0 => {
+            let _ = clipboard::set(field.text());
+            false
+        }
+        1 => {
+            if let Ok(Some(t)) = clipboard::get() {
+                field.insert_str(&t);
+                return true;
+            }
+            false
+        }
+        _ => {
+            field.clear();
+            true
+        }
+    }
+}
+
 /// The app's handle on its main window (cheap to clone, for the ability's callbacks).
 #[derive(Clone)]
 pub struct AppWindow {
