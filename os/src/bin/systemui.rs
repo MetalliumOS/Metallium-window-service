@@ -194,6 +194,13 @@ fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> Comma
 
 /// The status bar, black: the network at the left (the signal's bars, dim: the phone has no SIM; the Wi-Fi's arcs while `wifi` is on), the battery and the clock
 /// at the right.
+/// Whether a program is recording with the microphone (a helper thread asks the audio service: while the microphone starts, that service may take seconds to answer).
+static MIC_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn mic_on() -> bool {
+    MIC_ON.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.fill(Rect::new(0, 0, w, h), BG);
@@ -228,6 +235,12 @@ fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>) -> Comma
         let d = (gh * 3 / 5).max(8);
         let _ = l.disc(((x * 2 + d) * 8, h * 8), d * 8, 0xE53935, 255);
         text(&mut l, x + d + 10, y, FaceId::Body, INK, 255, &format!("{}:{:02}", secs / 60, secs % 60));
+    }
+    // the microphone is on: an orange dot at the clock's left (the privacy indicator: it shows whatever app is recording)
+    if mic_on() {
+        let d = (gh * 3 / 5).max(8);
+        let x = w - m - b.w - m / 2 - bh * 2 - 6 - m - 2 * d;
+        let _ = l.disc(((x + d) * 8, h * 8), d * 8, 0xFF9800, 255);
     }
     l
 }
@@ -392,6 +405,8 @@ struct Ui {
     rec: Option<Recorder>,
     rec_at: u64,
     rec_shown: u32,
+    /// Whether the bar was last drawn with the microphone indicator on.
+    mic_shown: bool,
     notes: Vec<Entry>,
     board: Option<Shade>,
     seen: u32,
@@ -2075,7 +2090,11 @@ fn setup() -> Option<(Windows, Ui)> {
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
     let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
+    let _ = metallium_programs::thread::Builder::new().spawn(|| loop {
+        MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
+        metallium_programs::sleep(30);
+    });
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -2172,6 +2191,10 @@ impl UIAbility for SystemUi {
                     ui.warm_shade();
                 }
                 ui.rec_poll();
+                if mic_on() != ui.mic_shown {
+                    ui.mic_shown = mic_on();
+                    ui.redraw_bar();
+                }
                 if let Some(s) = ui.rec_secs() {
                     if s != ui.rec_shown {
                         ui.rec_shown = s;

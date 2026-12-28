@@ -12,13 +12,11 @@ use core::cell::RefCell;
 use metallium_draw::{FaceId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::fs;
-use metallium_programs::io::{Read, Write};
-use metallium_programs::net::*;
+use metallium_programs::http;
+use metallium_programs::io::Write;
 use metallium_programs::permissions::{self, Answer, Permission};
 use metallium_programs::picker;
 use metallium_programs::sync::Mutex;
-use metallium_programs::time::Duration;
-use metallium_programs::tls::TlsStream;
 use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
@@ -26,7 +24,6 @@ use metallium_window::ui::{self, Frame, Ink, Menu, Scroll, TextField, Tone, Touc
 
 /// The most a file may be (the data store's file limit is 16 MiB).
 const MAX_BYTES: u64 = 15 * 1024 * 1024;
-const MAX_REDIRECTS: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Perm {
@@ -50,84 +47,6 @@ struct Progress {
 }
 
 type Shared = Arc<Mutex<Progress>>;
-
-struct Url {
-    tls: bool,
-    host: String,
-    port: u16,
-    path: String,
-}
-
-fn parse_url(u: &str) -> Result<Url, String> {
-    let u = u.trim();
-    let (tls, rest) = if let Some(r) = u.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = u.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err(String::from("The address must start with http:// or https://"));
-    };
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| String::from("Not a port number"))?),
-        None => (hostport, if tls { 443 } else { 80 }),
-    };
-    if host.is_empty() || host.contains(|c: char| c.is_whitespace()) || path.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return Err(String::from("Not a valid address"));
-    }
-    Ok(Url { tls, host: host.into(), port, path: path.into() })
-}
-
-/// A redirect's target: absolute, or a path on the same host.
-fn redirect(from: &Url, loc: &str) -> Result<Url, String> {
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return parse_url(loc);
-    }
-    if loc.starts_with('/') {
-        return Ok(Url { tls: from.tls, host: from.host.clone(), port: from.port, path: loc.into() });
-    }
-    Err(String::from("A redirect this app cannot follow"))
-}
-
-enum Conn {
-    Tls(TlsStream),
-    Tcp(TcpStream),
-}
-
-impl Conn {
-    fn open(u: &Url) -> Result<Conn, String> {
-        // (the name first, on its own: what went wrong with it is told in full)
-        let addrs = lookup_host(&u.host).map_err(|e| format!("the name {} was not found ({e})", u.host))?;
-        let a = *addrs.first().ok_or_else(|| String::from("no address"))?;
-        println!("[downloads] {} is {a}", u.host);
-        if u.tls {
-            TlsStream::connect(&u.host, u.port, Duration::from_secs(20)).map(Conn::Tls).map_err(|e| format!("{e}"))
-        } else {
-            TcpStream::connect_timeout(SocketAddr::new(a, u.port), Duration::from_secs(10)).map(Conn::Tcp).map_err(|e| format!("connect: {e}"))
-        }
-    }
-    fn write_all(&mut self, b: &[u8]) -> Result<(), String> {
-        match self {
-            Conn::Tls(s) => s.write_all(b).map_err(|e| format!("write: {e}")),
-            Conn::Tcp(s) => s.write_all(b).map_err(|e| format!("write: {e}")),
-        }
-    }
-    fn read(&mut self, b: &mut [u8]) -> Result<usize, String> {
-        match self {
-            Conn::Tls(s) => s.read(b).map_err(|e| format!("{e}")),
-            Conn::Tcp(s) => s.read(b).map_err(|e| format!("{e}")),
-        }
-    }
-    fn timeout(&mut self) {
-        match self {
-            Conn::Tls(s) => s.set_read_timeout(Some(Duration::from_secs(20))),
-            Conn::Tcp(s) => s.set_read_timeout(Some(Duration::from_secs(20))),
-        }
-    }
-}
 
 /// A file name for the folder: the last part of the path, made of letters, digits and `._-`, at most 16 bytes (the share chooser's limit), keeping the extension, and not one
 /// that is there already.
@@ -183,98 +102,54 @@ fn run(p: Shared, address: String) {
 }
 
 fn fetch(p: &Shared, address: &str) -> Result<(String, u64), String> {
-    let mut url = parse_url(address)?;
-    for hop in 0..=MAX_REDIRECTS {
-        set(p, format!("Connecting to {}", url.host));
-        let mut c = Conn::open(&url)?;
-        let request = format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: metallium-os\r\nAccept: */*\r\nConnection: close\r\n\r\n", url.path, url.host);
-        c.write_all(request.as_bytes())?;
-        c.timeout();
-        // the header: up to the blank line
-        let mut head: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 4096];
-        let end = loop {
-            if p.lock().cancel {
-                return Err(String::from("cancelled"));
-            }
-            let n = c.read(&mut buf)?;
-            if n == 0 {
-                return Err(String::from("the server closed the connection"));
-            }
-            head.extend_from_slice(&buf[..n]);
-            if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-                break i;
-            }
-            if head.len() > 16 * 1024 {
-                return Err(String::from("the reply's header is too long"));
-            }
-        };
-        let text = String::from_utf8_lossy(&head[..end]).into_owned();
-        let mut lines = text.lines();
-        let status = lines.next().unwrap_or("");
-        let code: u32 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| format!("not an HTTP reply: {status}"))?;
-        let header = |name: &str| lines.clone().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| String::from(v.trim())));
-        if matches!(code, 301 | 302 | 303 | 307 | 308) {
-            let loc = header("location").ok_or_else(|| String::from("a redirect without a place"))?;
-            if hop == MAX_REDIRECTS {
-                return Err(String::from("too many redirects"));
-            }
-            url = redirect(&url, &loc)?;
-            continue;
+    let mut reply = http::get_following(address, &mut |url| set(p, format!("Connecting to {}", url.host)), &mut || p.lock().cancel)?;
+    let total = reply.head.length;
+    if total.is_some_and(|t| t > MAX_BYTES) {
+        return Err(format!("the file is {} (the most is {})", size_text(total.unwrap_or(0)), size_text(MAX_BYTES)));
+    }
+    let name = file_name(&reply.url.host, &reply.url.path);
+    let path = format!("/data/{name}");
+    let mut file = fs::File::create(&path).map_err(|e| format!("cannot create {name}: {e:?}"))?;
+    {
+        let mut g = p.lock();
+        g.got = 0;
+        g.total = total;
+    }
+    set(p, format!("Downloading {name}"));
+    let mut got = 0u64;
+    let mut buf = [0u8; 4096];
+    let outcome = loop {
+        if p.lock().cancel {
+            break Err(String::from("cancelled"));
         }
-        if code != 200 {
-            return Err(format!("the server said {}", status.trim_start_matches("HTTP/1.0 ").trim_start_matches("HTTP/1.1 ")));
-        }
-        let total = header("content-length").and_then(|v| v.parse::<u64>().ok());
-        if total.is_some_and(|t| t > MAX_BYTES) {
-            return Err(format!("the file is {} (the most is {})", size_text(total.unwrap_or(0)), size_text(MAX_BYTES)));
-        }
-        let name = file_name(&url.host, &url.path);
-        let path = format!("/data/{name}");
-        let mut file = fs::File::create(&path).map_err(|e| format!("cannot create {name}: {e:?}"))?;
-        {
-            let mut g = p.lock();
-            g.got = 0;
-            g.total = total;
-        }
-        set(p, format!("Downloading {name}"));
-        let mut got = 0u64;
-        let mut body = &head[end + 4..];
-        let outcome = loop {
-            if !body.is_empty() {
-                if got + body.len() as u64 > MAX_BYTES {
+        match reply.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                if got + n as u64 > MAX_BYTES {
                     break Err(format!("the file is more than {}", size_text(MAX_BYTES)));
                 }
-                if let Err(e) = file.write_all(body) {
+                if let Err(e) = file.write_all(&buf[..n]) {
                     break Err(format!("cannot write {name}: {e:?}"));
                 }
-                got += body.len() as u64;
+                got += n as u64;
                 p.lock().got = got;
             }
-            if p.lock().cancel {
-                break Err(String::from("cancelled"));
-            }
-            match c.read(&mut buf) {
-                Ok(0) => break Ok(()),
-                Ok(n) => body = &buf[..n],
-                // (a server that closes without a clean end after the data: the file is whole if the length says so)
-                Err(e) => break if total == Some(got) { Ok(()) } else { Err(e) },
-            }
-        };
-        drop(file);
-        return match outcome {
-            Ok(()) if total.is_some_and(|t| t != got) => {
-                let _ = fs::remove_file(&path);
-                Err(format!("only {} of {} arrived", size_text(got), size_text(total.unwrap_or(0))))
-            }
-            Ok(()) => Ok((name, got)),
-            Err(e) => {
-                let _ = fs::remove_file(&path);
-                Err(e)
-            }
-        };
+            // (a server that closes without a clean end after the data: the file is whole if the length says so)
+            Err(e) => break if total == Some(got) { Ok(()) } else { Err(e) },
+        }
+    };
+    drop(file);
+    match outcome {
+        Ok(()) if total.is_some_and(|t| t != got) => {
+            let _ = fs::remove_file(&path);
+            Err(format!("only {} of {} arrived", size_text(got), size_text(total.unwrap_or(0))))
+        }
+        Ok(()) => Ok((name, got)),
+        Err(e) => {
+            let _ = fs::remove_file(&path);
+            Err(e)
+        }
     }
-    Err(String::from("too many redirects"))
 }
 
 fn inside(r: Rect, x: i32, y: i32) -> bool {
@@ -314,8 +189,8 @@ impl DownloadsView {
             return;
         }
         let address = String::from(self.field.text().trim());
-        if let Err(e) = parse_url(&address) {
-            g.status = e;
+        if let Err(e) = http::parse_url(&address) {
+            g.status = format!("{e}");
             return;
         }
         g.active = true;

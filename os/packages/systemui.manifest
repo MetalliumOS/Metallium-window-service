@@ -6,3 +6,4 @@ class = interactive
 role = desktop
 ability = main ui bin/systemui
 permission = allfiles
+threads = 2
