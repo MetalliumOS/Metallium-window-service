@@ -183,12 +183,15 @@ async fn pump(win: AppWindow, sh: Rc<RefCell<Shared>>) {
                 }
             }
             Some(Cmd::Play) if rec.is_none() && !clip.is_empty() => {
+                println!("[recorder] playing {} samples", clip.len());
                 if let Ok(s) = Stream::open(RATE as u32, 1) {
                     play = Some((s, 0));
                     let mut g = sh.borrow_mut();
                     g.st = St::Playing;
                     g.secs = 0;
                     g.note = String::from("Playing");
+                } else {
+                    say(&sh, &win, "Could not open the speaker");
                 }
             }
             Some(Cmd::Play) if clip.is_empty() => say(&sh, &win, "Nothing recorded yet"),
@@ -230,6 +233,8 @@ async fn pump(win: AppWindow, sh: Rc<RefCell<Shared>>) {
         if finished {
             rec = None; // (dropped: the microphone goes off)
             let secs = (clip.len() / RATE) as u32;
+            let peak = clip.iter().map(|v| (*v as i32).abs()).max().unwrap_or(0);
+            println!("[recorder] clip: {} samples, peak {peak}", clip.len());
             let saved = save_wav(&clip);
             let mut g = sh.borrow_mut();
             g.st = St::Idle;
