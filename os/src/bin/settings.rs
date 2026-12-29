@@ -23,6 +23,9 @@ use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Them
 use metallium_window::User;
 use metallium_wifi::page::{self as wp, Failure, State as WState};
 
+#[path = "../wifilink.rs"]
+mod wifilink;
+use wifilink::WifiLink;
 #[path = "../wallpaper.rs"]
 mod wallpaper;
 
@@ -136,80 +139,6 @@ enum Target {
     Consent(u8),
     /// The app page's Uninstall button (the first tap asks, the second does it).
     Remove,
-}
-
-/// The Wi-Fi driver's two pages, mapped (`metallium_wifi::page`): what it says, read every 300 ms by a task of the app, and the page commands are written to.
-struct WifiLink {
-    status: usize,
-    cmd: usize,
-    /// The status page's sequence word as last read, and what it said then.
-    seq: u32,
-    now: wp::Status,
-    /// The last command's number.
-    next: u32,
-}
-
-impl WifiLink {
-    /// The pages from the window service (`None`: no Wi-Fi here, or not yet allowed).
-    fn open(sys: Windows) -> Result<WifiLink, bool> {
-        let (st, cmd) = sys.wifi().map_err(|e| e.0 == metallium_window::proto::E_NOENT as i64)?;
-        let (sv, cv) = (map_anywhere(st, false), map_anywhere(cmd, true));
-        if sv <= 0 || cv <= 0 {
-            println!("[settings] the Wi-Fi pages could not be mapped ({sv}, {cv})");
-            return Err(true);
-        }
-        let mut l = WifiLink { status: sv as usize, cmd: cv as usize, seq: u32::MAX, now: wp::Status::default(), next: 0 };
-        // (the next command's number follows the one on the page: Settings may have been started before)
-        // SAFETY: the command page is mapped at `cmd`; its first word is the last command's number
-        l.next = unsafe { core::ptr::read_volatile(l.cmd as *const u32) };
-        l.read();
-        Ok(l)
-    }
-
-    /// Read the status page again (whole, between two equal even sequence words); true if it changed.
-    fn read(&mut self) -> bool {
-        let mut buf = alloc::vec![0u8; wp::PAGE];
-        for _ in 0..16 {
-            // SAFETY: the status page is mapped at `status`, `wp::PAGE` bytes, read only
-            let seq = |at: usize| unsafe { core::ptr::read_volatile((at + wp::SEQ_AT) as *const u32) };
-            let a = seq(self.status);
-            if a & 1 != 0 {
-                continue;
-            }
-            if a == self.seq {
-                return false;
-            }
-            for (i, chunk) in buf.chunks_exact_mut(8).enumerate() {
-                // SAFETY: as above
-                let v = unsafe { core::ptr::read_volatile((self.status + 8 * i) as *const u64) };
-                chunk.copy_from_slice(&v.to_le_bytes());
-            }
-            if seq(self.status) == a {
-                self.seq = a;
-                if let Some(s) = wp::decode_status(&buf) {
-                    self.now = s;
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Write a command (its number last: the driver takes a new number as a new command). The page's copy of a passphrase is the driver's to wipe.
-    fn send(&mut self, mut c: wp::Command) {
-        self.next = self.next.wrapping_add(1);
-        c.seq = self.next;
-        let mut page = alloc::vec![0u8; wp::PAGE];
-        wp::encode_command(&c, &mut page);
-        for i in (4..wp::NETS_AT + wp::MAX_PASS + 48).rev() {
-            // SAFETY: the command page is mapped writable at `cmd`, `wp::PAGE` bytes
-            unsafe { core::ptr::write_volatile((self.cmd + i) as *mut u8, page[i]) };
-        }
-        // SAFETY: as above; the number last
-        unsafe { core::ptr::write_volatile(self.cmd as *mut u32, c.seq) };
-        page.fill(0);
-        c.wipe();
-    }
 }
 
 /// What the Wi-Fi page says the radio is doing.
@@ -781,7 +710,7 @@ impl View for SettingsView {
                         hits.push((r, Target::Scan));
                         if matches!(st.state, WState::Connected | WState::Connecting) {
                             let r = Rect::new(x + bw + m / 2, y, bw, bh);
-                            f.button(at(r), Tone::Control, "Disconnect", pressed == Some(Target::Disconnect));
+                            f.button(at(r), Tone::Control, "Disconnect and forget", pressed == Some(Target::Disconnect));
                             hits.push((r, Target::Disconnect));
                         }
                         y += bh + m;

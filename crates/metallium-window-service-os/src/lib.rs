@@ -973,8 +973,8 @@ impl Os {
             return self.create_user(sender, (arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
         }
         if o == op::WIFI {
-            // (the Settings app's Wi-Fi page: the pages it reads and writes; this task never touches them)
-            if !self.service.may_set(sender) || self.service.is_shell(sender) {
+            // (the Settings app's Wi-Fi page and the system UI, which joins a saved network again: the pages they read and write; this task never touches them)
+            if !self.service.may_set(sender) {
                 return [E_PERM, 0, 0];
             }
             let st = svc(CAP_GRANT, SL_WIFI_STATUS, sender as u64, R_MAP_ONLY, 0, 0)[0] as i64;

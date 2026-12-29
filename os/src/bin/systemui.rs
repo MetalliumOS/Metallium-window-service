@@ -28,6 +28,8 @@ use metallium_window::Window;
 struct SystemUi;
 
 /// The page's colour and the text on it (8.1's dark theme), and the grey of a control that is off.
+#[path = "../wifilink.rs"]
+mod wifilink;
 #[path = "../wallpaper.rs"]
 mod wallpaper;
 
@@ -392,6 +394,72 @@ const ROW: usize = TILES.len();
 const BRIGHTNESS_PATH: &str = "/data/programdata/systemui/systemui-brightness";
 /// Where the system's look is kept between boots (Settings changes it): `Theme::pack`'s four words in hex, one line.
 const THEME_PATH: &str = "/data/programdata/systemui/systemui-theme";
+
+/// Joining a saved Wi-Fi network again: after a boot, and when the link is lost.
+#[derive(Default)]
+struct Rejoin {
+    link: Option<wifilink::WifiLink>,
+    none: bool,
+    /// Attempts since the last connection and when the next may be made; when the next scan may be made, and how long after that the one after it.
+    tries: u32,
+    at: u64,
+    scan_at: u64,
+    wait: u64,
+}
+
+impl Rejoin {
+    fn step(&mut self, sys: &Windows, now: u64) {
+        use metallium_wifi::page::{self as wp, State};
+        if self.link.is_none() {
+            if self.none {
+                return;
+            }
+            match wifilink::WifiLink::open(*sys) {
+                Ok(l) => self.link = Some(l),
+                Err(absent) => {
+                    self.none = absent;
+                    return;
+                }
+            }
+        }
+        let Some(l) = self.link.as_mut() else { return };
+        l.read();
+        // (before the driver is up, nothing takes a command)
+        if !l.heard {
+            return;
+        }
+        match l.now.state {
+            State::Connected => (self.tries, self.wait, self.scan_at) = (0, 0, 0),
+            State::Idle if now >= self.at => {
+                let saved = wifilink::saved(wifilink::SHELL_FILE);
+                if saved.is_empty() {
+                    return;
+                }
+                let found = saved.iter().find_map(|s| l.now.nets().iter().find(|n| n.ssid() == s.ssid).map(|n| (s, *n)));
+                match found {
+                    // (three tries: a passphrase that has changed is not tried for ever)
+                    Some((s, n)) if self.tries < 3 => {
+                        if let Some(c) = wp::Command::connect(0, n.ssid(), [0; 6], &s.pass) {
+                            println!("[systemui] Wi-Fi: joining a saved network");
+                            l.send(c);
+                            self.tries += 1;
+                            self.at = now + 3000;
+                        }
+                    }
+                    Some(_) => {}
+                    // (not heard: look again, later and later, up to every five minutes; a scan only listens)
+                    None if now >= self.scan_at => {
+                        l.send(wp::Command::new(0, wp::Op::Scan));
+                        self.wait = (self.wait * 2).clamp(3000, 30000);
+                        self.scan_at = now + self.wait;
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// The look kept from before, if there is one that reads.
 fn kept_theme() -> Option<Theme> {
@@ -2283,6 +2351,7 @@ impl UIAbility for SystemUi {
             println!("[systemui] up on the window service (notification board {})", if ui.board.is_some() { "attached" } else { "not available" });
             // (what runs now and then, not on every pass: when it is next due, in ticks)
             let (mut notes_at, mut ask_at, mut bar_at, mut battery_at) = (0u64, 0u64, 0u64, 0u64);
+            let (mut rejoin, mut rejoin_at) = (Rejoin::default(), 0u64);
             loop {
                 // (short waits while the shade moves, longer ones at rest; an event ends any wait at once)
                 let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some();
@@ -2324,6 +2393,10 @@ impl UIAbility for SystemUi {
                 if now >= battery_at {
                     battery_at = now + 200;
                     ui.poll_battery();
+                }
+                if now >= rejoin_at {
+                    rejoin_at = now + 300;
+                    rejoin.step(&ui.win, now);
                 }
                 if now >= ask_at {
                     ask_at = now + 200;
