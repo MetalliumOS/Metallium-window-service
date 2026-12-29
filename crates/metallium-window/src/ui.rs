@@ -539,16 +539,16 @@ impl Frame {
         if self.wallpaper {
             return self.slider_over_wallpaper(r, value);
         }
-        // a thin line, the accent up to the value (lifted so that a dark accent shows on black), a rounded bar of it standing across the line as the thumb
+        // a thin line, the accent up to the value (lifted so that a dark accent shows on black), a square-cornered bar of it standing across the line as the thumb
         let t = self.theme;
         let c = accent_ink(&t);
-        let th = (r.h / 10).max(3);
+        let th = (r.h / 5).max(6);
         let y = r.y + (r.h - th) / 2;
         let fw = r.w * value.min(100) as i32 / 100;
         let _ = self.list.fill_round(Rect::new(r.x, y, r.w, th), 0, PRESSED, 255);
         let _ = self.list.fill_round(Rect::new(r.x, y, fw, th), 0, c, 255);
         let tw = (r.h / 3).max(8);
-        let _ = self.list.fill_round(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw), r.y, tw, r.h), tw / 2, c, 255);
+        let _ = self.list.fill_round(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw), r.y, tw, r.h), 0, c, 255);
     }
 
     /// [`slider`](Self::slider) over the wallpaper: the filled line and the thumb as the accent's buttons are. The hole is all of `r`, whatever the value (so
@@ -559,7 +559,7 @@ impl Frame {
         if !hole.is_empty() {
             self.holes.push(hole);
         }
-        let th = (r.h / 10).max(3);
+        let th = (r.h / 5).max(6);
         let y = r.y + (r.h - th) / 2;
         let tw = (r.h / 3).max(8);
         let fw = r.w * value.min(100) as i32 / 100;
@@ -569,8 +569,7 @@ impl Frame {
         fill_but(&mut self.list, r, &[line, thumb, rest], PAGE);
         let _ = self.list.fill_round(rest, 0, PRESSED, 255);
         let _ = self.list.fill_round(line, 0, t.accent, t.tile_alpha as u32);
-        let _ = self.list.fill_round(thumb, tw / 2, t.accent, t.tile_alpha as u32);
-        round_off(&mut self.list, thumb, tw / 2, PAGE);
+        let _ = self.list.fill_round(thumb, 0, t.accent, t.tile_alpha as u32);
     }
 
     /// An on/off switch in `r` (twice as wide as it is high is its shape): a rounded track, the accent when on, with the knob at that end; dimmed when it cannot be used.
