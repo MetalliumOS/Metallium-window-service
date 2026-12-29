@@ -1,0 +1,6 @@
+id = uikit
+name = Toolkit image
+version = 0.1.0
+heap_pages = 16
+class = background
+ability = image service bin/uikit

@@ -4,6 +4,8 @@
 //! The look is the system's, not the app's: the window service keeps it ([`Theme`], `op::THEME`: the accent is the user's) and every app draws with a [`Frame`], which
 //! has the look of the moment. When the look changes, the app is told (a CONFIGURE) and draws again with the new one: no app has the design's values in its code. The
 //! bars of the shell lie over the window's top and bottom: [`Frame::safe`] is the rest, and [`Frame::content`] that less the screens' side margin.
+use crate::paint;
+use core::ffi::c_void;
 use metallium_draw::{CommandList, FaceId, Measure, Rect};
 use metallium_draw_soft::SoftMeasure;
 pub use crate::scroll::{Scroll, Touch};
@@ -115,16 +117,7 @@ pub fn slider_value(r: Rect, x: i32) -> u8 {
 
 /// The accent as text colour: the accent lifted toward white until it can be read on the glass (a dark accent such as #52307C cannot be, as it is).
 pub fn accent_ink(t: &Theme) -> u32 {
-    let c = t.accent;
-    let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
-    let luma = (r * 299 + g * 587 + b * 114) / 1000;
-    if luma >= 150 {
-        return c & 0xFF_FFFF;
-    }
-    // (mixed with white: the darker it is, the more)
-    let k = 150 - luma; // 0..=150
-    let mix = |v: u32| v + (255 - v) * k / 190;
-    mix(r) << 16 | mix(g) << 8 | mix(b)
+    paint::readable(t.accent)
 }
 
 pub fn polygon(l: &mut CommandList, px: &[(i32, i32)], color: u32, alpha: u32) {
@@ -197,44 +190,6 @@ pub fn field_body(l: &mut CommandList, t: &Theme, r: Rect, focused: bool) -> Rec
     Rect::new(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h)
 }
 
-/// An outline `w` pixels wide just inside `r` with corners of `radius`, in a solid colour, the inside left as it is (the straight sides are
-/// rectangles, each corner eight short lines along its arc).
-fn round_outline(l: &mut CommandList, r: Rect, radius: i32, w: i32, color: u32) {
-    let rad = radius.clamp(w, r.w.min(r.h) / 2);
-    let _ = l.fill(Rect::new(r.x + rad, r.y, r.w - 2 * rad, w), color);
-    let _ = l.fill(Rect::new(r.x + rad, r.y + r.h - w, r.w - 2 * rad, w), color);
-    let _ = l.fill(Rect::new(r.x, r.y + rad, w, r.h - 2 * rad), color);
-    let _ = l.fill(Rect::new(r.x + r.w - w, r.y + rad, w, r.h - 2 * rad), color);
-    // cos and sin (of 1000) at every 11.25 degrees of a quarter turn
-    const ARC: [(i32, i32); 9] = [(1000, 0), (981, 195), (924, 383), (831, 556), (707, 707), (556, 831), (383, 924), (195, 981), (0, 1000)];
-    let ra = rad * 16 - w * 8;
-    for (cx, cy, sx, sy) in [
-        (r.x + rad, r.y + rad, -1, -1),
-        (r.x + r.w - rad, r.y + rad, 1, -1),
-        (r.x + rad, r.y + r.h - rad, -1, 1),
-        (r.x + r.w - rad, r.y + r.h - rad, 1, 1),
-    ] {
-        let p = |i: usize| (cx * 16 + sx * ra * ARC[i].0 / 1000, cy * 16 + sy * ra * ARC[i].1 / 1000);
-        for i in 0..8 {
-            let _ = l.line(p(i), p(i + 1), w * 16, color, 255);
-        }
-    }
-}
-
-/// `color` over what of `r` lies outside its corners of `radius` (a hole cut square made round).
-fn round_off(l: &mut CommandList, r: Rect, radius: i32, color: u32) {
-    let rad = radius.min(r.w.min(r.h) / 2) * 16;
-    // cos and sin (of 1000) at every 11.25 degrees of a quarter turn
-    const ARC: [(i32, i32); 9] = [(1000, 0), (981, 195), (924, 383), (831, 556), (707, 707), (556, 831), (383, 924), (195, 981), (0, 1000)];
-    for (x, y, sx, sy) in [(r.x, r.y, 1, 1), (r.right(), r.y, -1, 1), (r.x, r.bottom(), 1, -1), (r.right(), r.bottom(), -1, -1)] {
-        let (x, y) = (x * 16, y * 16);
-        let (cx, cy) = (x + sx * rad, y + sy * rad);
-        let mut pts = alloc::vec![(x, y)];
-        pts.extend(ARC.iter().map(|&(c, s)| (cx - sx * rad * c / 1000, cy - sy * rad * s / 1000)));
-        let _ = l.poly(&pts, color, 255);
-    }
-}
-
 /// The cursor of a focused text field in `r`, at `x`.
 pub fn field_cursor(l: &mut CommandList, _t: &Theme, r: Rect, x: i32) {
     let _ = l.fill_round(Rect::new(x, r.y + r.h / 5, 3, r.h * 3 / 5), 0, field_ink(true), 255);
@@ -266,6 +221,57 @@ pub struct Frame {
     /// What lies round a switch being drawn (the page, or a pressed row's highlight), and what a row's highlight is to leave open.
     ground: u32,
     cut: Option<Rect>,
+    /// Who draws the controls ([`with_painter`](Self::with_painter)).
+    painter: &'static paint::Painter,
+}
+
+/// What the painters' calls draw into (the `ctx` of their [`paint::Host`]).
+struct Canvas<'a> {
+    visible: Rect,
+    list: &'a mut CommandList,
+    holes: &'a mut Vec<Rect>,
+}
+
+fn area(r: Rect) -> paint::Area {
+    paint::Area { x: r.x, y: r.y, w: r.w, h: r.h }
+}
+
+/// SAFETY: `ctx` is the `Canvas` that [`Frame::painted`] made the host with, which outlives the painter's call, and the painter calls on one thread, one call at a time.
+#[allow(unsafe_code)]
+unsafe fn canvas<'a>(ctx: *mut c_void) -> &'a mut Canvas<'a> {
+    unsafe { &mut *ctx.cast::<Canvas<'a>>() }
+}
+
+#[allow(unsafe_code)]
+extern "C" fn host_fill(ctx: *mut c_void, r: paint::Area, radius: i32, color: u32, alpha: u32) {
+    // SAFETY: see `canvas`.
+    let c = unsafe { canvas(ctx) };
+    let _ = c.list.fill_round(Rect::new(r.x, r.y, r.w, r.h), radius, color, alpha);
+}
+
+#[allow(unsafe_code)]
+extern "C" fn host_line(ctx: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, color: u32) {
+    // SAFETY: see `canvas`.
+    let c = unsafe { canvas(ctx) };
+    let _ = c.list.line((x0, y0), (x1, y1), width, color, 255);
+}
+
+#[allow(unsafe_code)]
+extern "C" fn host_poly(ctx: *mut c_void, points: *const [i32; 2], n: usize, color: u32) {
+    // SAFETY: see `canvas`; the painter's `points` are `n` pairs that live through the call.
+    let (c, p) = unsafe { (canvas(ctx), core::slice::from_raw_parts(points, n)) };
+    let pts: Vec<(i32, i32)> = p.iter().map(|p| (p[0], p[1])).collect();
+    let _ = c.list.poly(&pts, color, 255);
+}
+
+#[allow(unsafe_code)]
+extern "C" fn host_hole(ctx: *mut c_void, r: paint::Area) {
+    // SAFETY: see `canvas`.
+    let c = unsafe { canvas(ctx) };
+    let hole = Rect::new(r.x, r.y, r.w, r.h).intersect(&c.visible);
+    if !hole.is_empty() {
+        c.holes.push(hole);
+    }
 }
 
 /// The page: black over `area` but `holes`, where what the window service shows under the window's list (a surface, the wallpaper) is seen.
@@ -317,7 +323,7 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), wallpaper: false, known: Vec::new(), ground: PAGE, cut: None }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), wallpaper: false, known: Vec::new(), ground: PAGE, cut: None, painter: &paint::BUILT_IN }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -341,6 +347,12 @@ impl Frame {
     /// wallpaper, as Start's tiles are. Without it (a dialog, a panel of the shell's) they are solid: a hole there would show whatever app is under it.
     pub fn over_wallpaper(mut self) -> Frame {
         self.wallpaper = true;
+        self
+    }
+
+    /// The same frame, its controls drawn by `painter` (the toolkit image's, which `os::app` gives).
+    pub fn with_painter(mut self, painter: &'static paint::Painter) -> Frame {
+        self.painter = painter;
         self
     }
 
@@ -383,6 +395,7 @@ impl Frame {
                 let mut sub = Frame::new((f.size.0 as u32, f.size.1 as u32), (f.insets.0 as u32, f.insets.1 as u32), f.theme).at(f.now);
                 sub.visible = Some(Rect::new(r.x, 0, r.w, PIECE));
                 sub.wallpaper = f.wallpaper;
+                sub.painter = f.painter;
                 sub
             };
             let page = Rect::new(0, 0, self.size.0, PIECE);
@@ -503,22 +516,23 @@ impl Frame {
         let _ = self.list.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, self.theme.ink, ink.alpha(&self.theme), s);
     }
 
-    /// A control's body (a key, a square): square and solid, lighter while `pressed`. The accent's, over the wallpaper ([`over_wallpaper`](Self::over_wallpaper)), is as
-    /// Start's tiles are: the blurred wallpaper under the accent at the look's tile opacity, the page closing in round it while `pressed`.
+    /// A control's body (a key, a square): as the toolkit image (or the built-in painter, [`crate::paint`]) draws it.
     pub fn tile(&mut self, r: Rect, tone: Tone, pressed: bool) {
-        if tone == Tone::Accent && self.wallpaper {
-            let hole = r.intersect(&self.visible());
-            if !hole.is_empty() {
-                self.holes.push(hole);
-            }
-            let _ = self.list.fill_round(r, 0, self.theme.accent, self.theme.tile_alpha as u32);
-            if pressed {
-                outline(&mut self.list, r, (r.w.min(r.h) / 20).max(6), PAGE, 255);
-            }
-            return;
-        }
-        let c = self.color(tone, pressed);
-        let _ = self.list.fill_round(r, 0, c, 255);
+        let tone = match tone {
+            Tone::Control => paint::TONE_CONTROL,
+            Tone::Accent => paint::TONE_ACCENT,
+            Tone::Card => paint::TONE_CARD,
+        };
+        self.painted(|p, h, s| (p.tile)(h, s, area(r), tone, pressed as u32));
+    }
+
+    /// Run a painter with this frame as its host: what it draws goes into the list, its holes (what of them shows) into the frame's.
+    fn painted(&mut self, f: impl FnOnce(&paint::Painter, &paint::Host, &paint::Style)) {
+        let t = self.theme;
+        let style = paint::Style { accent: t.accent, ink: t.ink, tile_alpha: t.tile_alpha as u32, disabled: Ink::Disabled.alpha(&t), wallpaper: self.wallpaper as u32, ground: self.ground, width: self.size.0 };
+        let mut canvas = Canvas { visible: self.visible(), list: &mut self.list, holes: &mut self.holes };
+        let host = paint::Host { ctx: (&mut canvas as *mut Canvas).cast(), fill: host_fill, line: host_line, poly: host_poly, hole: host_hole };
+        f(self.painter, &host, &style);
     }
 
     /// A button: a square grey body with `label` in its middle, lighter while pressed; the accent's button (the one action that matters most) in the accent.
@@ -533,68 +547,14 @@ impl Frame {
         let _ = self.list.fill_round(r, 0, CHROME, 255);
     }
 
-    /// A slider in `r` (a value from 0 to 100, the shade's brightness slider's look): the bar as a control, the part up to the value in the accent, both rounded as tiles
-    /// are. [`slider_value`] turns a finger's x into the value.
+    /// A slider in `r` (a value from 0 to 100). [`slider_value`] turns a finger's x into the value.
     pub fn slider(&mut self, r: Rect, value: u8) {
-        if self.wallpaper {
-            return self.slider_over_wallpaper(r, value);
-        }
-        // a thin line, the accent up to the value (lifted so that a dark accent shows on black), a square-cornered bar of it standing across the line as the thumb
-        let t = self.theme;
-        let c = accent_ink(&t);
-        let th = (r.h / 5).max(6);
-        let y = r.y + (r.h - th) / 2;
-        let fw = r.w * value.min(100) as i32 / 100;
-        let _ = self.list.fill_round(Rect::new(r.x, y, r.w, th), 0, PRESSED, 255);
-        let _ = self.list.fill_round(Rect::new(r.x, y, fw, th), 0, c, 255);
-        let tw = (r.h / 3).max(8);
-        let _ = self.list.fill_round(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw), r.y, tw, r.h), 0, c, 255);
+        self.painted(|p, h, s| (p.slider)(h, s, area(r), value as u32));
     }
 
-    /// [`slider`](Self::slider) over the wallpaper: the filled line and the thumb as the accent's buttons are. The hole is all of `r`, whatever the value (so
-    /// that dragging does not move it), and the page is painted back round the two.
-    fn slider_over_wallpaper(&mut self, r: Rect, value: u8) {
-        let t = self.theme;
-        let hole = r.intersect(&self.visible());
-        if !hole.is_empty() {
-            self.holes.push(hole);
-        }
-        let th = (r.h / 5).max(6);
-        let y = r.y + (r.h - th) / 2;
-        let tw = (r.h / 3).max(8);
-        let fw = r.w * value.min(100) as i32 / 100;
-        let thumb = Rect::new((r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw), r.y, tw, r.h);
-        let line = Rect::new(r.x, y, thumb.x - r.x, th);
-        let rest = Rect::new(thumb.right(), y, r.right() - thumb.right(), th);
-        fill_but(&mut self.list, r, &[line, thumb, rest], PAGE);
-        let _ = self.list.fill_round(rest, 0, PRESSED, 255);
-        let _ = self.list.fill_round(line, 0, t.accent, t.tile_alpha as u32);
-        let _ = self.list.fill_round(thumb, 0, t.accent, t.tile_alpha as u32);
-    }
-
-    /// An on/off switch in `r` (twice as wide as it is high is its shape): a rounded track, the accent when on, with the knob at that end; dimmed when it cannot be used.
+    /// An on/off switch in `r` (twice as wide as it is high is its shape); dimmed when it cannot be used.
     pub fn switch(&mut self, r: Rect, on: bool, enabled: bool) {
-        // a pill: off, a white outline with a white dot at its left; on, filled with the accent, the dot at its right
-        let t = self.theme;
-        let a = if enabled { 255 } else { Ink::Disabled.alpha(&t) };
-        let ink = mix(PAGE, t.ink, a);
-        if on && self.wallpaper {
-            // (a hole, as the accent's buttons are, its corners painted back in what lies round the switch: the page, or a pressed row)
-            let hole = r.intersect(&self.visible());
-            if !hole.is_empty() {
-                self.holes.push(hole);
-            }
-            let _ = self.list.fill_round(r, r.h / 2, t.accent, t.tile_alpha as u32 * a / 255);
-            round_off(&mut self.list, r, r.h / 2, self.ground);
-        } else if on {
-            let _ = self.list.fill_round(r, r.h / 2, mix(PAGE, t.accent, a), 255);
-        } else {
-            round_outline(&mut self.list, r, r.h / 2, stroke_w(self.size.0), ink);
-        }
-        let k = r.h / 2;
-        let pad = (r.h - k) / 2;
-        let kx = if on { r.x + r.w - pad - k } else { r.x + pad };
-        let _ = self.list.fill_round(Rect::new(kx, r.y + pad, k, k), k / 2, ink, 255);
+        self.painted(|p, h, s| (p.switch)(h, s, area(r), on as u32, enabled as u32));
     }
 
     /// A row of a settings list in `r`: `title`, and under it `summary` (dim) if there is one; at its right `value` (secondary) and, for a row that opens a page, a
