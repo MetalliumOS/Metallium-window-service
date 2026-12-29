@@ -234,6 +234,8 @@ pub struct WindowService<P: Pages> {
     brightness_new: bool,
     /// A buzz of the vibration motor a client asked for (ms, percent), for the machine to pass on (`take_vibrate`).
     vibrate: Option<(u16, u8)>,
+    /// The battery as the machine last told it (`op::BATTERY`'s two words).
+    battery: [u64; 2],
     /// Something changed since the last frame (the first frame, a window, its place, its glass).
     dirty: bool,
     /// The program whose app is in front, as the program manager last said (`Some(None)`: none, the home screen shows); `None` until it first says (then the app window raised last is).
@@ -344,6 +346,7 @@ impl<P: Pages> WindowService<P> {
             brightness: 100,
             brightness_new: false,
             vibrate: None,
+            battery: [0, 0],
             dirty: true,
             front: None,
             insets: (0, 0),
@@ -482,6 +485,11 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// A buzz a client asked for since the last call (ms, percent): the machine passes it to its vibration motor.
+    /// What the input driver's `POWER_STATUS` answered.
+    pub fn set_battery(&mut self, w: [u64; 3]) {
+        self.battery = [w[0], (w[1] & 0xFFFF_FFFF) | (w[2] & 0xFFFF) << 32];
+    }
+
     pub fn take_vibrate(&mut self) -> Option<(u16, u8)> {
         self.vibrate.take()
     }
@@ -726,6 +734,9 @@ impl<P: Pages> WindowService<P> {
                 self.relayout();
             }
             return [0, 0, 0];
+        }
+        if op == op::BATTERY {
+            return [0, self.battery[0], self.battery[1]];
         }
         if op == op::VIBRATE {
             // (no window: the machine's motor; only a client that has a window, the shell always)

@@ -164,6 +164,9 @@ pub mod op {
     /// `[4]` height, then from word 8 two pictures of `0x00RRGGBB` one after the other. A frame is copied only when the screen changed, at most every `CAPTURE_MIN_MS`, and
     /// the last change is always copied in the end. One capture at a time (`E_EXIST`).
     pub const CAPTURE: u8 = 43;
+    /// Any client, no window: the battery and the charger as the input driver last told the window service (asked every two seconds): `[0, w1, w2]`, read with
+    /// [`Battery::from_words`]; a machine without a battery answers zeros.
+    pub const BATTERY: u8 = 44;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 4 the Settings app (an app that may also use the settings requests: `BRIGHTNESS`,
@@ -172,6 +175,38 @@ pub mod op {
     /// From the manager only: which program's app is in front (`w1` = its task, 0 = none: the home screen shows). Only that program's app windows are shown; until the manager
     /// first says, the app window raised last is.
     pub const MGR_SET_FRONT: u8 = 98;
+}
+
+/// The battery and the charger (`op::BATTERY`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Battery {
+    pub percent: u8,
+    /// A supply is plugged in, and the battery takes charge or is full.
+    pub plugged: bool,
+    pub charging: bool,
+    pub full: bool,
+    pub millivolts: u16,
+    /// Positive: into the battery.
+    pub milliamps: i16,
+    /// Tenths of a degree Celsius.
+    pub temperature: i16,
+}
+
+impl Battery {
+    /// From the reply's words: `w1` as the input driver's `POWER_STATUS` word 0 (bit 0 a battery, bit 1 plugged, bits 4..8 the state, bits 8..16 the percent),
+    /// `w2` millivolts, milliamps and temperature, 16 bits each. `None`: no battery.
+    pub fn from_words(w1: u64, w2: u64) -> Option<Battery> {
+        let state = w1 >> 4 & 0xF;
+        (w1 & 1 != 0).then_some(Battery {
+            percent: (w1 >> 8 & 0xFF).min(100) as u8,
+            plugged: w1 & 2 != 0,
+            charging: state == 1,
+            full: state == 3,
+            millivolts: w2 as u16,
+            milliamps: (w2 >> 16) as u16 as i16,
+            temperature: (w2 >> 32) as u16 as i16,
+        })
+    }
 }
 
 /// The longest buzz `op::VIBRATE` plays (haptic feedback, not a ring).

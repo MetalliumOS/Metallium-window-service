@@ -15,6 +15,7 @@ use metallium_draw::{FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::time::SystemTime;
 use metallium_programs::*;
+use metallium_window::proto::Battery;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::os::{connect, Windows};
 use metallium_window::proto::Phase;
@@ -89,6 +90,16 @@ const VIBRANCY_MAX: i32 = 200;
 const MENU_STYLE: u32 = 1;
 
 /// The accents to choose from: the system's own first.
+/// What the charger is doing, in words.
+fn charge_state(b: &Battery) -> &'static str {
+    match () {
+        _ if b.charging => "Charging",
+        _ if b.full => "Full",
+        _ if b.plugged => "Plugged in, not charging",
+        _ => "On battery",
+    }
+}
+
 const ACCENTS: [(u32, &str); 6] = [(0x52307C, "Purple"), (0x2EC4B6, "Teal"), (0x2F6FDE, "Blue"), (0xE07A2F, "Orange"), (0xD6457A, "Pink"), (0x3E9B4F, "Green")];
 
 
@@ -281,6 +292,8 @@ struct SettingsView {
     consent: Option<([Option<ctl::Consent>; 7], bool)>,
     /// The Uninstall button was tapped once (the next tap does it).
     confirm_remove: bool,
+    /// The battery as last asked.
+    battery: Rc<RefCell<Option<Battery>>>,
 }
 
 impl SettingsView {
@@ -388,6 +401,9 @@ impl SettingsView {
             }
         }
         self.space = fs::Fs::open().ok().and_then(|f| f.space().ok());
+        if let Some(b) = self.sys.and_then(|s| s.battery().ok()) {
+            *self.battery.borrow_mut() = b;
+        }
     }
 
     /// `done`: the finger left the slider (SystemUI is told then, and keeps it).
@@ -581,7 +597,8 @@ impl SettingsView {
                 format!("{accent} accent")
             }
             Page::Sound => format!("Volume {} %", self.volume),
-            Page::Bluetooth | Page::Battery => String::from(NOT_YET),
+            Page::Bluetooth => String::from(NOT_YET),
+            Page::Battery => (*self.battery.borrow()).map_or(String::from("Not available"), |b| format!("{} %, {}", b.percent, charge_state(&b).to_lowercase())),
             Page::Storage => self.space.map_or(String::from("Not available"), |(free, total)| format!("{} free of {}", bytes(free), bytes(total))),
             Page::Users => match self.users.len() {
                 0 => String::from("Not available"),
@@ -694,6 +711,7 @@ impl View for SettingsView {
         let page = self.page;
         let summaries: Vec<String> = SECTIONS.iter().map(|&p| self.summary(p)).collect();
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
+        let power = *self.battery.borrow();
         let wifi = self.wifi.borrow().as_ref().map(|l| l.now);
         let addr = self.addr.borrow().clone();
         let no_wifi = self.no_wifi;
@@ -900,7 +918,19 @@ impl View for SettingsView {
                     y += row_h;
                 }
                 Page::Battery => {
-                    info(f, &mut y, "Charge", NOT_YET, "");
+                    match power {
+                        Some(b) => {
+                            let r = Rect::new(x, y, w, row_h / 3);
+                            f.progress(at(r), b.percent as u32 * 10);
+                            y += r.h + m / 2;
+                            info(f, &mut y, "Charge", "", &format!("{} %", b.percent));
+                            info(f, &mut y, "State", "", charge_state(&b));
+                            info(f, &mut y, "Voltage", "", &format!("{}.{:02} V", b.millivolts / 1000, b.millivolts % 1000 / 10));
+                            info(f, &mut y, "Current", "", &format!("{} mA", b.milliamps));
+                            info(f, &mut y, "Temperature", "", &format!("{}.{} \u{b0}C", b.temperature / 10, (b.temperature % 10).abs()));
+                        }
+                        None => info(f, &mut y, "Charge", "Not available", ""),
+                    }
                     info(f, &mut y, "Battery saver", NOT_YET, "");
                 }
                 Page::Storage => {
@@ -1224,10 +1254,12 @@ impl UIAbility for Settings {
             pol: None,
             consent: None,
             confirm_remove: false,
+            battery: Rc::new(RefCell::new(None)),
         };
         view.refresh();
         // the Wi-Fi driver's status page, read every 300 ms: the window is drawn again when it says something new
         let (link, w2, addr) = (view.wifi.clone(), slot.clone(), view.addr.clone());
+        let (power, sys) = (view.battery.clone(), view.sys);
         ctx.spawn(async move {
             let mut n = 0u32;
             loop {
@@ -1241,6 +1273,15 @@ impl UIAbility for Settings {
                     if *addr.borrow() != now {
                         *addr.borrow_mut() = now;
                         changed = true;
+                    }
+                }
+                // the battery, every three seconds or so
+                if n % 10 == 0 {
+                    if let Some(b) = sys.and_then(|s| s.battery().ok()) {
+                        if *power.borrow() != b {
+                            *power.borrow_mut() = b;
+                            changed = true;
+                        }
                     }
                 }
                 if changed {

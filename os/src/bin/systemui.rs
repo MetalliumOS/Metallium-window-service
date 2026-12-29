@@ -17,6 +17,7 @@ use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::apps::RunningApp;
 use metallium_programs::notifications::{Entry, Shade};
 use metallium_programs::*;
+use metallium_window::proto::Battery;
 use metallium_window::os::Windows;
 use metallium_window::proto::{Event, Kind, Phase};
 use metallium_window::keyboard::{self as kbd, Key, Layer};
@@ -150,14 +151,29 @@ fn centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s
     let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, color, alpha, s);
 }
 
-/// A battery: an outline with its cap, `h` high, its top left at (x, y). The system has no battery reading yet: no level is drawn in it.
-fn battery(l: &mut CommandList, x: i32, y: i32, h: i32, color: u32) {
-    // (an outline with round corners, drawn in 16ths of a pixel, and the pole at its right)
+/// The battery, its right end at `right`, `h` high from `y`: an outline with its cap, filled to the level (green while charging, red when low), and to its left a
+/// bolt while charging and the percentage in `face`. Without a battery (or before it is known) the outline alone.
+fn battery(l: &mut CommandList, right: i32, y: i32, h: i32, face: FaceId, color: u32, b: Option<Battery>) {
+    // (drawn in 16ths of a pixel, the pole at the right)
     let w = h * 2;
     let lw = (h / 8).max(2);
+    let x = right - w - 1 - lw * 2;
     let (x0, y0, x1, y1) = (x * 16 + lw * 8, y * 16 + lw * 8, (x + w) * 16 - lw * 8, (y + h) * 16 - lw * 8);
     path(l, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)], lw * 16, color);
     let _ = l.fill_round(Rect::new(x + w + 1, y + h / 3, lw * 2, h - 2 * (h / 3)), lw, color, 255);
+    let Some(b) = b else { return };
+    let fill = if b.charging || b.full { 0x5CC46B } else if b.percent <= 15 { 0xE5484D } else { color };
+    let inner = w - 4 * lw;
+    let _ = l.fill(Rect::new(x + 2 * lw, y + 2 * lw, inner * b.percent as i32 / 100, h - 4 * lw), fill);
+    let mut left = x - h / 3;
+    if b.charging {
+        let (bx, q) = (left - h / 2, h / 8);
+        ui::polygon(l, &[(bx + 3 * q, y), (bx, y + h / 2 + q), (bx + 2 * q, y + h / 2 + q), (bx + q, y + h), (bx + 4 * q, y + h / 2 - q), (bx + 2 * q, y + h / 2 - q)], fill, 255);
+        left = bx - h / 4;
+    }
+    let pct = format!("{}%", b.percent);
+    let pb = ui::bounds(face, &pct);
+    text(l, left - pb.w, y + (h - pb.h) / 2, face, color, 255, &pct);
 }
 
 /// The navigation bar, `w` x `h`, black: back (an arrow; with the keyboard up, a chevron down that puts it away), start (a square of four tiles' worth: an outline
@@ -201,7 +217,7 @@ fn mic_on() -> bool {
     MIC_ON.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>) -> CommandList {
+fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>, power: Option<Battery>) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.fill(Rect::new(0, 0, w, h), BG);
     let ((hh, mm), _) = now();
@@ -211,7 +227,7 @@ fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>) -> Comma
     let y = (h - b.h) / 2;
     text(&mut l, w - m - b.w, y, FaceId::Body, INK, 255, &clock);
     let bh = b.h * 4 / 5;
-    battery(&mut l, w - m - b.w - m / 2 - bh * 2 - 6, (h - bh) / 2, bh, INK);
+    battery(&mut l, w - m - b.w - m / 2, (h - bh) / 2, bh, FaceId::Caption, INK, power);
     // the signal: four bars rising, grey (no service)
     let (gh, bw) = (b.h, (b.h / 5).max(3));
     let base = (h + gh) / 2;
@@ -431,6 +447,8 @@ struct Ui {
     /// The blurred picture (made for `photo_blur`), kept to upload to each new shade window, and whether the shade window now has it.
     photo_img: Vec<u32>,
     photo_up: bool,
+    /// The battery as last asked.
+    battery: Option<Battery>,
     /// The look whose picture the ledge's window has.
     ledge_photo: Option<(u8, u8, u8, u32)>,
     /// The screen's brightness (percent), and whether a finger is on the slider (it does not pull the shade then).
@@ -697,11 +715,23 @@ impl Ui {
         self.rec.as_ref().map(|r| ((ticks().saturating_sub(r.started)) / 100) as u32)
     }
 
+    /// Ask for the battery; a change shows in the bar and the action center.
+    fn poll_battery(&mut self) {
+        let now = self.win.battery().ok().flatten();
+        // (the percentage and the cable are what shows: the current changes all the time)
+        let shown = |b: Option<Battery>| b.map(|b| (b.percent, b.charging, b.full));
+        if shown(now) != shown(self.battery) {
+            self.battery = now;
+            self.dirty = true;
+            self.redraw_bar();
+        }
+    }
+
     /// Draw the status bar again (the recording's time changed, or it began or ended).
     fn redraw_bar(&mut self) {
         if self.shade.is_none() && !self.hidden {
             let (w, _) = self.size;
-            let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs()), false);
+            let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs(), self.battery), false);
         }
     }
 
@@ -916,7 +946,7 @@ impl Ui {
         // (the band start leaves for it at the top)
         self.bar_h = (h / 28).max(40);
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
-        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs()), false);
+        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs(), self.battery), false);
         self.layout_gestures();
         // (no recents from before: a SystemUI started again (pushed, or after a crash) while recents showed would leave the window service showing cards, and the home
         // screen in one gets no touches)
@@ -1670,7 +1700,7 @@ impl Ui {
             text(&mut l, gap, hy + cb.h + 20, FaceId::Body, INK, DIM, &date_text(d));
         }
         let bh = ui::bounds(FaceId::Title, "0").h;
-        battery(&mut l, w - gap - bh * 2 - 6, hy + (cb.h - bh) / 2, bh, INK);
+        battery(&mut l, w - gap, hy + (cb.h - bh) / 2, bh, FaceId::Body, INK, self.battery);
         // the quick actions: squares, the accent when on, grey when off; a symbol in each and its name along its bottom edge
         let ty = self.tiles_y();
         let cap = ui::bounds(FaceId::Caption, "Ag").h;
@@ -2175,7 +2205,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -2252,7 +2282,7 @@ impl UIAbility for SystemUi {
             };
             println!("[systemui] up on the window service (notification board {})", if ui.board.is_some() { "attached" } else { "not available" });
             // (what runs now and then, not on every pass: when it is next due, in ticks)
-            let (mut notes_at, mut ask_at, mut bar_at) = (0u64, 0u64, 0u64);
+            let (mut notes_at, mut ask_at, mut bar_at, mut battery_at) = (0u64, 0u64, 0u64, 0u64);
             loop {
                 // (short waits while the shade moves, longer ones at rest; an event ends any wait at once)
                 let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some();
@@ -2291,6 +2321,10 @@ impl UIAbility for SystemUi {
                     notes_at = now + 50;
                     ui.refresh_notes();
                 }
+                if now >= battery_at {
+                    battery_at = now + 200;
+                    ui.poll_battery();
+                }
                 if now >= ask_at {
                     ask_at = now + 200;
                     ui.poll_ask();
@@ -2299,7 +2333,7 @@ impl UIAbility for SystemUi {
                 if now >= bar_at && ui.shade.is_none() && !ui.hidden {
                     bar_at = now + 500;
                     let (w, _) = ui.size;
-                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme, ui.tiles[0], ui.rec_secs()), false);
+                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme, ui.tiles[0], ui.rec_secs(), ui.battery), false);
                 }
             }
         });

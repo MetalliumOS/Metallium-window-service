@@ -333,6 +333,11 @@ impl Connection {
         check(t.call([word0(op::SET_INSETS, 0, 0), size_word(top, bottom), 0])).map(|_| ())
     }
 
+    /// The battery and the charger (`None`: the machine has none).
+    pub fn battery(&mut self, t: &mut dyn Transport) -> Result<Option<metallium_window_proto::Battery>, Error> {
+        check(t.call([word0(op::BATTERY, 0, 0), 0, 0])).map(|r| metallium_window_proto::Battery::from_words(r[1], r[2]))
+    }
+
     /// The screen's brightness in percent: set it (`Some`) and/or read it (see `op::BRIGHTNESS`; shell clients only).
     pub fn brightness(&mut self, t: &mut dyn Transport, set: Option<u8>) -> Result<u8, Error> {
         let arg = set.map_or(0, |p| p.min(100) as u64 | 1 << 8);

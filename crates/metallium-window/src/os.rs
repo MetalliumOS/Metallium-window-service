@@ -194,6 +194,9 @@ impl Windows {
     pub fn shift_page(&self, w: Window, dx: Option<i32>) -> Result<(), Error> {
         self.with(|c, t| c.shift_page(t, w, dx))
     }
+    pub fn battery(&self) -> Result<Option<metallium_window_proto::Battery>, Error> {
+        self.with(|c, t| c.battery(t))
+    }
     pub fn brightness(&self, set: Option<u8>) -> Result<u8, Error> {
         self.with(|c, t| c.brightness(t, set))
     }
