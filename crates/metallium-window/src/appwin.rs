@@ -200,8 +200,6 @@ struct State<V: View> {
     holes: Vec<Rect>,
     /// And those of the pieces of its parts that scroll, by their keys ([`ui::Frame::remembering`]).
     piece_holes: Vec<(u32, Vec<Rect>)>,
-    /// Who draws the controls: the toolkit image the program manager loaded, or the built-in painters.
-    painter: &'static crate::paint::Painter,
 }
 
 /// A part that scrolls, as its window was last given it: what it shows (encoded, to send it again only when it changes), its layer's rectangle and where it shows.
@@ -212,32 +210,6 @@ struct Part {
     sent: Vec<u8>,
     layer: (i32, i32, u32, u32),
     at: Rect,
-}
-
-extern "C" {
-    /// The start of this program's image (the linker script's).
-    #[allow(dead_code)]
-    static __image_base: u8;
-}
-
-/// The toolkit image's table, when the program manager loaded one (it says so in `UIKIT`) and it is one this program understands.
-#[allow(unsafe_code)]
-fn toolkit_image() -> &'static crate::paint::Painter {
-    use crate::paint::{Painter, BUILT_IN, MAGIC, OFFSET, VERSION};
-    if metallium_programs::env::var("UIKIT").is_none() {
-        return &BUILT_IN;
-    }
-    // SAFETY: `UIKIT` is set only when the loader put the image at this offset of the program's image window, read-only and executable, before the program
-    // started; it stays for as long as the program. Its first two words are read before it is taken for a table.
-    unsafe {
-        let at = core::ptr::addr_of!(__image_base).add(OFFSET);
-        let head = at.cast::<[u64; 2]>().read();
-        if head == [MAGIC, VERSION] {
-            &*at.cast::<Painter>()
-        } else {
-            &BUILT_IN
-        }
-    }
 }
 
 async fn run<V: View>(h: AppWindow, title: String, view: V) {
@@ -258,7 +230,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), painter: toolkit_image() };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new() };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.view.animating(ticks());
@@ -336,7 +308,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
 impl<V: View> State<V> {
     /// The view drawn into a frame, over a black page with the holes of the last one.
     fn picture(&mut self, size: (u32, u32), insets: (u32, u32), now: u64) -> Frame {
-        let mut frame = Frame::new(size, insets, self.theme).at(now).layered().over_wallpaper().with_painter(self.painter).remembering(self.piece_holes.clone());
+        let mut frame = Frame::new(size, insets, self.theme).at(now).layered().over_wallpaper().remembering(self.piece_holes.clone());
         ui::fill_page(frame.list(), Rect::new(0, 0, size.0 as i32, size.1 as i32), &self.holes);
         self.view.draw(&mut frame);
         frame

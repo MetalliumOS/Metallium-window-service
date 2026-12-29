@@ -183,16 +183,31 @@ pub fn measure(face: FaceId, s: &str) -> (i32, i32) {
 /// The body of a text field in `r` drawn into `l` as [`Frame::text_field`] draws it (a control's body; while `focused` with an accent edge): the rectangle its text goes in. Also
 /// what the lock screen's fields are drawn with, so that every text field of the system looks alike.
 pub fn field_body(l: &mut CommandList, t: &Theme, r: Rect, focused: bool) -> Rect {
-    // square: dark with a grey border; while typed in, white with the accent round it ([`field_ink`] is its text's colour)
-    let _ = l.fill_round(r, 0, if focused { FIELD_FOCUSED } else { FIELD }, 255);
-    outline(l, r, stroke_w(r.w.max(r.h * 4)).max(3), if focused { t.accent } else { FIELD_BORDER }, 255);
-    let pad = (r.h / 4).max(12);
-    Rect::new(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h)
+    let style = style(t, (r.w, r.h), false);
+    let inner = painted(l, &mut Vec::new(), r, |p, h| (p.field_body)(h, &style, area(r), focused as u32));
+    Rect::new(inner.x, inner.y, inner.w, inner.h)
 }
 
 /// The cursor of a focused text field in `r`, at `x`.
 pub fn field_cursor(l: &mut CommandList, _t: &Theme, r: Rect, x: i32) {
     let _ = l.fill_round(Rect::new(x, r.y + r.h / 5, 3, r.h * 3 / 5), 0, field_ink(true), 255);
+}
+
+/// The look as the painters take it, for a window of `size`.
+fn style(t: &Theme, size: (i32, i32), wallpaper: bool) -> paint::Style {
+    paint::Style { accent: t.accent, ink: t.ink, tile_alpha: t.tile_alpha as u32, ink_alpha: t.ink_alpha.map(|a| a as u32), wallpaper: wallpaper as u32, width: size.0, height: size.1 }
+}
+
+/// Run a painter with `list` and `holes` as what it draws into (`visible`: what of its holes counts).
+fn painted<R>(list: &mut CommandList, holes: &mut Vec<Rect>, visible: Rect, f: impl FnOnce(&paint::Painter, &paint::Host) -> R) -> R {
+    let mut canvas = Canvas { visible, list, holes };
+    let host = paint::Host { ctx: (&mut canvas as *mut Canvas).cast(), fill: host_fill, line: host_line, poly: host_poly, hole: host_hole, label: host_label, measure: host_measure, push_clip: host_push_clip, pop_clip: host_pop_clip };
+    f(paint::current(), &host)
+}
+
+/// A painter that only measures.
+fn asked<R>(f: impl FnOnce(&paint::Painter, &paint::Host) -> R) -> R {
+    painted(&mut CommandList::new(), &mut Vec::new(), Rect::default(), f)
 }
 
 /// What an app draws for one picture of its window: its size, where the shell's bars are, the system's look, and the drawing.
@@ -218,11 +233,6 @@ pub struct Frame {
     wallpaper: bool,
     /// The holes of the pieces of parts that scroll, by their keys, as drawn last ([`remembering`](Self::remembering)): their pages are laid before they are drawn.
     known: Vec<(u32, Vec<Rect>)>,
-    /// What lies round a switch being drawn (the page, or a pressed row's highlight), and what a row's highlight is to leave open.
-    ground: u32,
-    cut: Option<Rect>,
-    /// Who draws the controls ([`with_painter`](Self::with_painter)).
-    painter: &'static paint::Painter,
 }
 
 /// What the painters' calls draw into (the `ctx` of their [`paint::Host`]).
@@ -230,6 +240,59 @@ struct Canvas<'a> {
     visible: Rect,
     list: &'a mut CommandList,
     holes: &'a mut Vec<Rect>,
+}
+
+fn tone_of(t: Tone) -> u32 {
+    match t {
+        Tone::Control => paint::TONE_CONTROL,
+        Tone::Accent => paint::TONE_ACCENT,
+        Tone::Card => paint::TONE_CARD,
+    }
+}
+
+fn face_of(n: u32) -> FaceId {
+    match n {
+        paint::CAPTION => FaceId::Caption,
+        paint::BODY => FaceId::Body,
+        paint::TITLE => FaceId::Title,
+        paint::LARGE => FaceId::Large,
+        paint::DISPLAY => FaceId::Display,
+        _ => FaceId::Mono,
+    }
+}
+
+/// SAFETY: `s` was made from a `&str` that lives through the painter's call (or by the painter, of whole characters).
+#[allow(unsafe_code)]
+unsafe fn text_of<'a>(s: paint::Str) -> &'a str {
+    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(s.ptr, s.len)) }
+}
+
+#[allow(unsafe_code)]
+extern "C" fn host_label(ctx: *mut c_void, x: i32, y: i32, face: u32, color: u32, alpha: u32, s: paint::Str) {
+    // SAFETY: see `canvas` and `text_of`.
+    let (c, s) = unsafe { (canvas(ctx), text_of(s)) };
+    let _ = c.list.label(x, y, face_of(face), color, alpha, s);
+}
+
+#[allow(unsafe_code)]
+extern "C" fn host_measure(_ctx: *mut c_void, face: u32, s: paint::Str) -> paint::Area {
+    // SAFETY: see `text_of`.
+    let s = unsafe { text_of(s) };
+    area(bounds(face_of(face), s))
+}
+
+#[allow(unsafe_code)]
+extern "C" fn host_push_clip(ctx: *mut c_void, r: paint::Area) {
+    // SAFETY: see `canvas`.
+    let c = unsafe { canvas(ctx) };
+    let _ = c.list.push_clip(Rect::new(r.x, r.y, r.w, r.h));
+}
+
+#[allow(unsafe_code)]
+extern "C" fn host_pop_clip(ctx: *mut c_void) {
+    // SAFETY: see `canvas`.
+    let c = unsafe { canvas(ctx) };
+    let _ = c.list.pop_clip();
 }
 
 fn area(r: Rect) -> paint::Area {
@@ -323,7 +386,7 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), wallpaper: false, known: Vec::new(), ground: PAGE, cut: None, painter: &paint::BUILT_IN }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -347,12 +410,6 @@ impl Frame {
     /// wallpaper, as Start's tiles are. Without it (a dialog, a panel of the shell's) they are solid: a hole there would show whatever app is under it.
     pub fn over_wallpaper(mut self) -> Frame {
         self.wallpaper = true;
-        self
-    }
-
-    /// The same frame, its controls drawn by `painter` (the toolkit image's, which `os::app` gives).
-    pub fn with_painter(mut self, painter: &'static paint::Painter) -> Frame {
-        self.painter = painter;
         self
     }
 
@@ -395,7 +452,6 @@ impl Frame {
                 let mut sub = Frame::new((f.size.0 as u32, f.size.1 as u32), (f.insets.0 as u32, f.insets.1 as u32), f.theme).at(f.now);
                 sub.visible = Some(Rect::new(r.x, 0, r.w, PIECE));
                 sub.wallpaper = f.wallpaper;
-                sub.painter = f.painter;
                 sub
             };
             let page = Rect::new(0, 0, self.size.0, PIECE);
@@ -482,7 +538,7 @@ impl Frame {
 
     /// The side margin of the shell's screens (the drawer's).
     pub fn margin(&self) -> i32 {
-        self.size.0.min(self.size.1) / 22
+        self.metric(paint::MARGIN)
     }
 
     /// Where an app's content goes: the safe part less the margin all round.
@@ -494,9 +550,7 @@ impl Frame {
     /// A page's title, at the top of `content`, as it is written and of a modest size; returns where the content under it starts.
     pub fn title(&mut self, s: &str) -> i32 {
         let c = self.content();
-        let (_, h) = measure(FaceId::Large, s);
-        let _ = self.list.label(c.x, c.y, FaceId::Large, self.theme.ink, Ink::Primary.alpha(&self.theme), s);
-        c.y + h + self.margin()
+        self.paint(|p, h, st| (p.title)(h, st, area(c), paint::Str::new(s)))
     }
 
     /// Text with its top left at (x, y).
@@ -518,150 +572,86 @@ impl Frame {
 
     /// A control's body (a key, a square): as the toolkit image (or the built-in painter, [`crate::paint`]) draws it.
     pub fn tile(&mut self, r: Rect, tone: Tone, pressed: bool) {
-        let tone = match tone {
-            Tone::Control => paint::TONE_CONTROL,
-            Tone::Accent => paint::TONE_ACCENT,
-            Tone::Card => paint::TONE_CARD,
-        };
-        self.painted(|p, h, s| (p.tile)(h, s, area(r), tone, pressed as u32));
+        let tone = tone_of(tone);
+        self.paint(|p, h, s| (p.tile)(h, s, area(r), tone, pressed as u32));
     }
 
-    /// Run a painter with this frame as its host: what it draws goes into the list, its holes (what of them shows) into the frame's.
-    fn painted(&mut self, f: impl FnOnce(&paint::Painter, &paint::Host, &paint::Style)) {
-        let t = self.theme;
-        let style = paint::Style { accent: t.accent, ink: t.ink, tile_alpha: t.tile_alpha as u32, disabled: Ink::Disabled.alpha(&t), wallpaper: self.wallpaper as u32, ground: self.ground, width: self.size.0 };
-        let mut canvas = Canvas { visible: self.visible(), list: &mut self.list, holes: &mut self.holes };
-        let host = paint::Host { ctx: (&mut canvas as *mut Canvas).cast(), fill: host_fill, line: host_line, poly: host_poly, hole: host_hole };
-        f(self.painter, &host, &style);
+    /// Run a painter with this frame as what it draws into.
+    fn paint<R>(&mut self, f: impl FnOnce(&paint::Painter, &paint::Host, &paint::Style) -> R) -> R {
+        let style = style(&self.theme, self.size, self.wallpaper);
+        let visible = self.visible();
+        painted(&mut self.list, &mut self.holes, visible, |p, h| f(p, h, &style))
     }
 
-    /// A button: a square grey body with `label` in its middle, lighter while pressed; the accent's button (the one action that matters most) in the accent.
+    /// One of the toolkit's measures ([`paint::Painter::metric`]).
+    fn metric(&self, which: u32) -> i32 {
+        let style = style(&self.theme, self.size, self.wallpaper);
+        asked(|p, h| (p.metric)(h, &style, which))
+    }
+
+    /// A button: a square body with `label` in its middle, lighter while pressed; the accent's button (the one action that matters most) in the accent.
     pub fn button(&mut self, r: Rect, tone: Tone, label: &str, pressed: bool) {
-        self.tile(r, tone, pressed);
-        let face = if r.h >= 120 { FaceId::Large } else { FaceId::Title };
-        self.text_centered(r, face, Ink::Primary, label);
+        let tone = tone_of(tone);
+        self.paint(|p, h, s| (p.button)(h, s, area(r), tone, pressed as u32, paint::Str::new(label)));
     }
 
     /// A card (a group of things, a notification): a square a step lighter than the page.
     pub fn card(&mut self, r: Rect) {
-        let _ = self.list.fill_round(r, 0, CHROME, 255);
+        self.paint(|p, h, s| (p.card)(h, s, area(r)));
     }
 
     /// A slider in `r` (a value from 0 to 100). [`slider_value`] turns a finger's x into the value.
     pub fn slider(&mut self, r: Rect, value: u8) {
-        self.painted(|p, h, s| (p.slider)(h, s, area(r), value as u32));
+        self.paint(|p, h, s| (p.slider)(h, s, area(r), value as u32));
     }
 
     /// An on/off switch in `r` (twice as wide as it is high is its shape); dimmed when it cannot be used.
     pub fn switch(&mut self, r: Rect, on: bool, enabled: bool) {
-        self.painted(|p, h, s| (p.switch)(h, s, area(r), on as u32, enabled as u32));
+        self.paint(|p, h, s| (p.switch)(h, s, area(r), on as u32, enabled as u32));
     }
 
-    /// A row of a settings list in `r`: `title`, and under it `summary` (dim) if there is one; at its right `value` (secondary) and, for a row that opens a page, a
-    /// chevron. Lit while `pressed`. Rows sit on the window's glass, one under the other, as Android's settings do.
-    pub fn row(&mut self, r: Rect, title: &str, summary: &str, value: &str, chevron: bool, pressed: bool) {
-        self.row_with(r, title, summary, value, chevron, pressed, 0);
+    /// A row of a settings list in `r`: `title`, and under it `summary` (dim) if there is one; at its right `value` (secondary). Lit while `pressed`. (`chevron`: a row
+    /// that opens a page, which looks as any other.)
+    pub fn row(&mut self, r: Rect, title: &str, summary: &str, value: &str, _chevron: bool, pressed: bool) {
+        self.row_with(r, title, summary, value, 0, false, pressed);
     }
 
     /// A [`row`](Frame::row) with an on/off switch at its right end, its text kept clear of it.
     pub fn switch_row(&mut self, r: Rect, title: &str, summary: &str, on: bool, enabled: bool, pressed: bool) {
-        let (sw, sh) = self.switch_size();
-        let pad = (r.h / 5).max(12);
-        let at = Rect::new(r.x + r.w - pad - sw, r.y + (r.h - sh) / 2, sw, sh);
-        self.cut = (on && self.wallpaper).then_some(at);
-        self.row_with(r, title, summary, "", false, pressed, sw + pad);
-        self.cut = None;
-        if pressed {
-            self.ground = CONTROL;
-        }
-        self.switch(at, on, enabled);
-        self.ground = PAGE;
+        self.row_with(r, title, summary, "", 1 + on as u32, enabled, pressed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row_with(&mut self, r: Rect, title: &str, summary: &str, value: &str, switch: u32, enabled: bool, pressed: bool) {
+        use paint::Str;
+        self.paint(|p, h, s| (p.row)(h, s, area(r), Str::new(title), Str::new(summary), Str::new(value), switch, enabled as u32, pressed as u32));
     }
 
     /// How big a switch is drawn by [`switch_row`](Frame::switch_row): as high as a line of title text, twice as wide as it is high.
     pub fn switch_size(&self) -> (i32, i32) {
-        let h = measure(FaceId::Title, "Ag").1 * 6 / 5;
+        let h = self.metric(paint::SWITCH_HEIGHT);
         (2 * h, h)
-    }
-
-    fn row_with(&mut self, r: Rect, title: &str, summary: &str, value: &str, chevron: bool, pressed: bool, reserve: i32) {
-        let t = self.theme;
-        if pressed {
-            match self.cut {
-                Some(cut) => fill_but(&mut self.list, r, &[cut], CONTROL),
-                None => {
-                    let _ = self.list.fill_round(r, 0, CONTROL, 255);
-                }
-            }
-        }
-        let pad = (r.h / 5).max(12);
-        let (_, th) = measure(FaceId::Title, "Ag");
-        let (_, sh) = measure(FaceId::Body, "Ag");
-        let gap = 8;
-        let y = if summary.is_empty() { r.y + (r.h - th) / 2 } else { r.y + (r.h - th - gap - sh) / 2 };
-        let right = r.x + r.w - pad - if chevron { th / 2 + pad } else { 0 };
-        // (the title and the summary end before the value: cut there, not drawn over it)
-        let vw = if value.is_empty() { reserve } else { measure(FaceId::Body, value).0 + pad };
-        let _ = self.list.push_clip(Rect::new(r.x, r.y, (right - vw - r.x).max(0), r.h));
-        self.text(r.x + pad, y, FaceId::Title, Ink::Primary, title);
-        if !summary.is_empty() {
-            self.text(r.x + pad, y + th + gap, FaceId::Body, Ink::Dim, summary);
-        }
-        let _ = self.list.pop_clip();
-        if !value.is_empty() {
-            self.text_right(right, r.y + (r.h - sh) / 2, FaceId::Body, Ink::Secondary, value);
-        }
-        // (no chevrons: a row that opens a page looks as any other)
-        if chevron && false {
-            // (a ">" of two bars, as wide as half a line)
-            let (cx, cy, d, w) = (r.x + r.w - pad - th / 4, r.y + r.h / 2, th / 4, 3);
-            let (ink, a) = (t.ink, Ink::Dim.alpha(&t));
-            polygon(&mut self.list, &[(cx - d, cy - d - w), (cx + w, cy - w), (cx + w, cy + w), (cx - d, cy - d + w)], ink, a);
-            polygon(&mut self.list, &[(cx - d, cy + d - w), (cx + w, cy - w), (cx + w, cy + w), (cx - d, cy + d + w)], ink, a);
-        }
     }
 
     /// How high a [`row`](Frame::row) is: its title and summary with room around them.
     pub fn row_height(&self) -> i32 {
-        let (_, th) = measure(FaceId::Title, "Ag");
-        let (_, sh) = measure(FaceId::Body, "Ag");
-        th + 8 + sh + 2 * (th * 3 / 5).max(16)
+        self.metric(paint::ROW_HEIGHT)
     }
 
     /// A section's heading in a settings list, at (x, y): white, its first letter a capital and the rest small; returns its height.
     pub fn section(&mut self, x: i32, y: i32, s: &str) -> i32 {
-        let t = self.theme;
-        let low = s.to_lowercase();
-        let mut it = low.chars();
-        let s: String = it.next().map(|c| c.to_uppercase().chain(it).collect()).unwrap_or_default();
-        let _ = self.list.label(x, y, FaceId::Title, t.ink, Ink::Primary.alpha(&t), &s);
-        measure(FaceId::Title, "Ag").1
+        self.paint(|p, h, st| (p.section)(h, st, x, y, paint::Str::new(s)))
     }
 
     /// A text field in `r`: its text (or `hint`, dimmed, while it is empty) on a control's body; while it is being typed in, an accent edge and the cursor, and the
     /// keyboard comes up for it. Longer text than fits scrolls so that the cursor stays in sight.
     pub fn text_field(&mut self, r: Rect, field: &TextField, hint: &str) {
-        let t = self.theme;
+        use paint::Str;
         if field.focused {
             self.input |= field.keyboard;
         }
-        let inner = field_body(&mut self.list, &t, r, field.focused);
-        let face = FIELD_FACE;
-        let (_, th) = measure(face, "Ag");
-        let y = r.y + (r.h - th) / 2;
-        let _ = self.list.push_clip(inner);
-        if field.text.is_empty() {
-            let _ = self.list.label(inner.x, y, face, field_hint(field.focused), 255, hint);
-        }
-        let before = measure(face, &field.text[..field.byte_at(field.cursor)]).0;
-        let shift = (before - inner.w + 8).max(0);
-        if !field.text.is_empty() {
-            let _ = self.list.label(inner.x - shift, y, face, field_ink(field.focused), 255, &field.text);
-        }
-        if field.focused {
-            field_cursor(&mut self.list, &t, r, inner.x - shift + before);
-        }
-        let _ = self.list.pop_clip();
+        let cursor = field.byte_at(field.cursor);
+        self.paint(|p, h, s| (p.field)(h, s, area(r), Str::new(&field.text), cursor, field.focused as u32, Str::new(hint)));
     }
 
     /// Whether a text field drawn into this frame is being typed in.
@@ -934,55 +924,39 @@ impl Menu {
     pub fn enabled(&self, i: usize) -> bool {
         self.items.get(i).is_some_and(|x| x.1)
     }
+    fn painted_items(&self) -> Vec<paint::Item> {
+        self.items.iter().map(|i| paint::Item { label: paint::Str::new(&i.0), enabled: i.1 as u32 }).collect()
+    }
 }
 
 /// How high a menu's item is, the room above the first and below the last, and its corners (the home screen's menus').
 /// A menu's rows (48 dp on the phone, as Android's) and the face of its items (body text, as Android's).
-pub const MENU_ITEM_H: i32 = 126;
+pub const MENU_ITEM_H: i32 = paint::MENU_ITEM_H;
 pub const MENU_FACE: FaceId = FaceId::Body;
-const MENU_PAD: i32 = 12;
 pub const MENU_RADIUS: i32 = 40;
 
 /// Where a menu of `m` opens for a press at `at`, on a screen of `size` whose bars take `insets`: above the finger if it fits, else below it, inside the screen less its bars.
 pub fn menu_rect(size: (i32, i32), insets: (i32, i32), at: (i32, i32), m: &Menu) -> Rect {
-    let (w, h) = size;
-    let side = w / 12;
-    let widest = (0..m.len()).map(|i| measure(MENU_FACE, m.label(i)).0).max().unwrap_or(0);
-    let mw = (w * 56 / 100).max(widest + 2 * side).min(w - 40);
-    let mh = m.len() as i32 * MENU_ITEM_H + 2 * MENU_PAD;
-    let x = (at.0 - mw / 2).clamp(20, (w - mw - 20).max(20));
-    let (top, bottom) = (insets.0 + 10, h - insets.1 - 10);
-    let y = if at.1 - mh - 40 >= top { at.1 - mh - 40 } else { at.1 + 40 };
-    let y = y.min(bottom - mh).max(top);
-    Rect::new(x, y, mw, mh)
+    let items = m.painted_items();
+    let screen = paint::Area { x: 0, y: 0, w: size.0, h: size.1 };
+    let r = asked(|p, h| (p.menu_rect)(h, screen, insets.0, insets.1, at.0, at.1, items.as_ptr(), items.len()));
+    Rect::new(r.x, r.y, r.w, r.h)
 }
 
 /// Which item is at (x, y) of the menu's own window (`size` its size).
 pub fn menu_item_at(size: (i32, i32), m: &Menu, x: i32, y: i32) -> Option<usize> {
-    if x < 0 || x >= size.0 || y < MENU_PAD {
-        return None;
-    }
-    let i = ((y - MENU_PAD) / MENU_ITEM_H) as usize;
-    (i < m.len()).then_some(i)
+    let i = (paint::current().menu_item_at)(size.0, m.len(), x, y);
+    usize::try_from(i).ok()
 }
 
 /// A menu's picture (its own coordinates): a dark grey square with a thin edge, its items as written, the one `pressed` lighter, everything at `shown` (of 255: it
 /// fades in and out).
 pub fn menu_list(t: &Theme, size: (i32, i32), m: &Menu, pressed: Option<usize>, shown: u32) -> CommandList {
     let mut l = CommandList::new();
-    let k = |a: u32| a * shown.min(255) / 255;
-    let all = Rect::new(0, 0, size.0, size.1);
-    let _ = l.fill_round(all, 0, MENU, k(255));
-    outline(&mut l, all, 2, MENU_EDGE, k(255));
-    for i in 0..m.len() {
-        let y = MENU_PAD + i as i32 * MENU_ITEM_H;
-        if pressed == Some(i) && m.enabled(i) {
-            let _ = l.fill_round(Rect::new(2, y, size.0 - 4, MENU_ITEM_H), 0, PRESSED, k(255));
-        }
-        let ink = if m.enabled(i) { Ink::Primary } else { Ink::Disabled };
-        let b = SoftMeasure.label_bounds(MENU_FACE, 0, 0, m.label(i));
-        let _ = l.label(size.0 / 12, y + (MENU_ITEM_H - b.h) / 2 - b.y, MENU_FACE, t.ink, k(ink.alpha(t)), m.label(i));
-    }
+    let items = m.painted_items();
+    let style = style(t, size, false);
+    let pressed = pressed.map_or(-1, |p| p as i32);
+    painted(&mut l, &mut Vec::new(), Rect::new(0, 0, size.0, size.1), |p, h| (p.menu_draw)(h, &style, size.0, size.1, items.as_ptr(), items.len(), pressed, shown));
     l
 }
 

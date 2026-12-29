@@ -34,7 +34,64 @@ pub enum Touch {
     Tap(i32, i32),
 }
 
+/// An `Option` with a layout both the app and the toolkit image agree on.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Opt<T: Copy + Default> {
+    on: bool,
+    v: T,
+}
+
+impl<T: Copy + Default> Opt<T> {
+    fn some(v: T) -> Opt<T> {
+        Opt { on: true, v }
+    }
+    fn none() -> Opt<T> {
+        Opt::default()
+    }
+    fn get(&self) -> Option<T> {
+        self.on.then_some(self.v)
+    }
+    fn is_some(&self) -> bool {
+        self.on
+    }
+    fn is_none(&self) -> bool {
+        !self.on
+    }
+    fn is_some_and(&self, f: impl FnOnce(T) -> bool) -> bool {
+        self.on && f(self.v)
+    }
+    fn take(&mut self) -> Option<T> {
+        let v = self.get();
+        self.on = false;
+        v
+    }
+    fn as_mut(&mut self) -> Option<&mut T> {
+        self.on.then_some(&mut self.v)
+    }
+}
+
+/// A place a dragging finger was: (tick, y).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Trail(u64, i32);
+
+/// Springing back: from what offset, since when.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Spring(i32, u64);
+
+/// A [`Touch`] as it crosses from the toolkit image.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub struct TouchOut {
+    kind: u32,
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Drag {
     id: u8,
     /// Where it went down (the view's coordinates) and the offset then.
@@ -46,11 +103,12 @@ struct Drag {
     /// come unevenly (a gap of 40 ms, then two together) do not make it move unevenly.
     aim: i32,
     /// Its last places: (tick, y).
-    trail: [(u64, i32); 6],
+    trail: [Trail; 6],
     n: usize,
 }
 
 /// A scrolling part's state.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Scroll {
     /// How far the content is moved up (pixels: 0 shows its top), and how far it may be.
@@ -60,11 +118,11 @@ pub struct Scroll {
     /// A flick's speed (sixteenths of a pixel a tick, positive: the content moves up), and when it was last stepped.
     v: i32,
     last: u64,
-    drag: Option<Drag>,
+    drag: Opt<Drag>,
     /// The flick's speed when a finger stopped it (given back if the finger flicks on the same way).
     carry: i32,
     /// Springing back from beyond an end: from what offset, since when.
-    spring: Option<(i32, u64)>,
+    spring: Opt<Spring>,
     /// When the content last moved (the bar shows a while after).
     moved_at: u64,
     /// Kept at the end while content is added (a log, a chat): the end is where it starts, and where it stays while the user is there.
@@ -93,6 +151,10 @@ impl Scroll {
 
     /// The part is `view` high and its content `content` high (called by `Frame::scrolled` each drawing).
     pub fn set_bounds(&mut self, view: i32, content: i32) {
+        (crate::paint::current().scroll_set_bounds)(self, view, content)
+    }
+
+    fn set_bounds_impl(&mut self, view: i32, content: i32) {
         let stick = self.stick_to_end && self.drag.is_none() && self.v == 0 && (self.offset >= self.max() - 2 || self.offset > i32::MAX / 8);
         self.view = view.max(0);
         self.content = content.max(0);
@@ -105,6 +167,10 @@ impl Scroll {
 
     /// Show the content from `y` to `y + h` (a field being typed in, a chosen item), moving as little as needed.
     pub fn reveal(&mut self, y: i32, h: i32) {
+        (crate::paint::current().scroll_reveal)(self, y, h)
+    }
+
+    fn reveal_impl(&mut self, y: i32, h: i32) {
         if y < self.offset {
             self.offset = y.max(0);
         } else if y + h > self.offset + self.view {
@@ -144,22 +210,26 @@ impl Scroll {
 
     /// The part moves on to `now`: a flick slows, content beyond an end springs back.
     pub fn update(&mut self, now: u64) {
+        (crate::paint::current().scroll_update)(self, now)
+    }
+
+    fn update_impl(&mut self, now: u64) {
         if self.last == 0 || now < self.last {
             self.last = now;
         }
         let steps = (now - self.last).min(200);
         self.last = now;
-        if let Some((from, t0)) = self.spring {
+        if let Some(Spring(from, t0)) = self.spring.get() {
             let target = from.clamp(0, self.max());
             let k = ((now.saturating_sub(t0)) * 1000 / SPRING_TICKS).min(1000) as i32;
             self.offset = from + (target - from) * crate::ui::ease_out(k) / 1000;
             self.moved_at = now;
             if k >= 1000 {
-                self.spring = None;
+                self.spring = Opt::none();
             }
             return;
         }
-        if let Some(mut d) = self.drag.filter(|d| d.moved) {
+        if let Some(mut d) = self.drag.get().filter(|d| d.moved) {
             for _ in 0..steps {
                 let diff = d.aim - self.offset;
                 if diff.abs() <= 2 {
@@ -169,7 +239,7 @@ impl Scroll {
                 self.offset += diff * FOLLOW / 1000;
             }
             d.moved = true;
-            self.drag = Some(d);
+            self.drag = Opt::some(d);
             self.moved_at = now;
             return;
         }
@@ -195,6 +265,25 @@ impl Scroll {
     /// A finger (`id`) on the part at `r`, in the view's coordinates (what `View::pointer` has); `now` the tick.
     pub fn pointer(&mut self, r: metallium_draw::Rect, id: u8, phase: metallium_window_proto::Phase, x: i32, y: i32, now: u64) -> Touch {
         use metallium_window_proto::Phase;
+        let phase = match phase {
+            Phase::Down => 0,
+            Phase::Move => 1,
+            Phase::Up => 2,
+            Phase::Cancel => 3,
+            _ => return Touch::None,
+        };
+        let at = crate::paint::Area { x: r.x, y: r.y, w: r.w, h: r.h };
+        let t = (crate::paint::current().scroll_pointer)(self, at, id as u32, phase, x, y, now);
+        match t.kind {
+            1 => Touch::Down(t.x, t.y),
+            2 => Touch::Scrolling,
+            3 => Touch::Tap(t.x, t.y),
+            _ => Touch::None,
+        }
+    }
+
+    fn pointer_impl(&mut self, r: metallium_draw::Rect, id: u8, phase: metallium_window_proto::Phase, x: i32, y: i32, now: u64) -> Touch {
+        use metallium_window_proto::Phase;
         match phase {
             Phase::Down => {
                 if !r.contains(x, y) || self.drag.is_some() {
@@ -204,25 +293,25 @@ impl Scroll {
                 let stopped = self.v != 0;
                 self.carry = self.v;
                 self.v = 0;
-                if let Some((from, t0)) = self.spring.take() {
+                if let Some(Spring(from, t0)) = self.spring.take() {
                     let k = ((now.saturating_sub(t0)) * 1000 / SPRING_TICKS).min(1000) as i32;
                     self.offset = from + (from.clamp(0, self.max()) - from) * crate::ui::ease_out(k) / 1000;
                 }
                 self.last = now;
-                self.drag = Some(Drag { id, y0: y, x0: x, off0: self.offset, moved: stopped, aim: self.offset, trail: [(now, y); 6], n: 1 });
+                self.drag = Opt::some(Drag { id, y0: y, x0: x, off0: self.offset, moved: stopped, aim: self.offset, trail: [Trail(now, y); 6], n: 1 });
                 if stopped { Touch::Scrolling } else { Touch::Down(x - r.x, y - r.y + self.offset) }
             }
             Phase::Move => {
-                let Some(mut d) = self.drag.filter(|d| d.id == id) else { return Touch::None };
+                let Some(mut d) = self.drag.get().filter(|d| d.id == id) else { return Touch::None };
                 if !d.moved && ((y - d.y0).abs() > SLOP || (x - d.x0).abs() > SLOP) {
                     d.moved = true;
                     // (from where it is now: no jump of the slop)
                     d.y0 = y;
                     d.off0 = self.offset;
                 }
-                d.trail[d.n % 6] = (now, y);
+                d.trail[d.n % 6] = Trail(now, y);
                 d.n += 1;
-                self.drag = Some(d);
+                self.drag = Opt::some(d);
                 if !d.moved {
                     return Touch::None;
                 }
@@ -237,15 +326,15 @@ impl Scroll {
                 Touch::Scrolling
             }
             Phase::Up | Phase::Cancel => {
-                let Some(d) = self.drag.filter(|d| d.id == id) else { return Touch::None };
-                self.drag = None;
+                let Some(d) = self.drag.get().filter(|d| d.id == id) else { return Touch::None };
+                self.drag = Opt::none();
                 self.last = now;
                 // (the content has the finger's place now: what it still had to catch up is a few pixels)
                 if d.moved {
                     self.offset = d.aim;
                 }
                 if self.offset < 0 || self.offset > self.max() {
-                    self.spring = Some((self.offset, now));
+                    self.spring = Opt::some(Spring(self.offset, now));
                     return Touch::Scrolling;
                 }
                 if !d.moved {
@@ -255,7 +344,7 @@ impl Scroll {
                 let n = d.n.min(6);
                 let oldest = (0..n).map(|k| d.trail[(d.n - 1 - k) % 6]).filter(|t| now.saturating_sub(t.0) <= 8).last();
                 self.v = match oldest {
-                    Some((t, oy)) if now > t => ((oy - y) * 16 / (now - t) as i32) * FLING / 1000,
+                    Some(Trail(t, oy)) if now > t => ((oy - y) * 16 / (now - t) as i32) * FLING / 1000,
                     _ => 0,
                 };
                 if self.v != 0 && (self.v > 0) == (self.carry > 0) {
@@ -272,6 +361,36 @@ impl Scroll {
             _ => Touch::None,
         }
     }
+}
+
+// The physics as the table has it: these run from the toolkit image.
+pub(crate) extern "C" fn set_bounds(s: &mut Scroll, view: i32, content: i32) {
+    s.set_bounds_impl(view, content)
+}
+
+pub(crate) extern "C" fn reveal(s: &mut Scroll, y: i32, h: i32) {
+    s.reveal_impl(y, h)
+}
+
+pub(crate) extern "C" fn update(s: &mut Scroll, now: u64) {
+    s.update_impl(now)
+}
+
+pub(crate) extern "C" fn pointer(s: &mut Scroll, at: crate::paint::Area, id: u32, phase: u32, x: i32, y: i32, now: u64) -> TouchOut {
+    use metallium_window_proto::Phase;
+    let phase = match phase {
+        0 => Phase::Down,
+        1 => Phase::Move,
+        2 => Phase::Up,
+        _ => Phase::Cancel,
+    };
+    let (kind, x, y) = match s.pointer_impl(metallium_draw::Rect::new(at.x, at.y, at.w, at.h), id as u8, phase, x, y, now) {
+        Touch::None => (0, 0, 0),
+        Touch::Down(x, y) => (1, x, y),
+        Touch::Scrolling => (2, 0, 0),
+        Touch::Tap(x, y) => (3, x, y),
+    };
+    TouchOut { kind, x, y }
 }
 
 #[cfg(test)]
