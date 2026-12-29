@@ -258,7 +258,8 @@ impl View for DownloadsView {
                 Some(t) if t > 0 => ((got * bar.w as u64) / t) as i32,
                 _ => ((got / 20_000) as i32 % bar.w.max(1)).max(8),
             };
-            f.tile(Rect::new(bar.x, bar.y, frac.clamp(0, bar.w), bar.h), Tone::Accent, false);
+            let accent = f.theme().accent;
+            let _ = f.list().fill(Rect::new(bar.x, bar.y, frac.clamp(0, bar.w), bar.h), accent);
             let line = match total {
                 Some(t) if t > 0 => format!("{} of {} ({}%)", size_text(got), size_text(t), got * 100 / t),
                 Some(t) => format!("{} of {}", size_text(got), size_text(t)),

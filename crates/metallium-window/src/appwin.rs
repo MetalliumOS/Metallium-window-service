@@ -198,6 +198,8 @@ struct State<V: View> {
     parts: Vec<Part>,
     /// The places the view left see-through in its last frame (the page is cut out there; a change is drawn again at once).
     holes: Vec<Rect>,
+    /// And those of the pieces of its parts that scroll, by their keys ([`ui::Frame::remembering`]).
+    piece_holes: Vec<(u32, Vec<Rect>)>,
 }
 
 /// A part that scrolls, as its window was last given it: what it shows (encoded, to send it again only when it changes), its layer's rectangle and where it shows.
@@ -228,7 +230,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new() };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new() };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.view.animating(ticks());
@@ -282,17 +284,17 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         let size = s.win.size(s.w);
         if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 {
             s.h.dirty.set(false);
-            let mut frame = Frame::new(size, s.win.insets(s.w), s.theme).at(ticks()).layered();
-            // (an app's page is black, under whatever it draws)
-            fill_page(frame.list(), (size.0 as i32, size.1 as i32), &s.holes);
-            s.view.draw(&mut frame);
+            let (insets, now) = (s.win.insets(s.w), ticks());
+            let mut frame = s.picture(size, insets, now);
+            // (the page goes first and is cut where the view left holes last time: if they are elsewhere now, it is drawn again before anything is shown)
             if frame.holes() != s.holes.as_slice() {
                 s.holes = frame.holes().to_vec();
-                s.h.dirty.set(true);
+                frame = s.picture(size, insets, now);
             }
             // (the keyboard is up while a text field drawn is being typed in)
             let input = frame.wants_input();
             let (list, parts) = frame.into_parts();
+            s.piece_holes = parts.iter().map(|p| (p.key, p.holes.clone())).collect();
             s.place_parts(size.0, parts);
             let _ = s.win.draw(s.w, &list, false);
             if input != s.input {
@@ -303,33 +305,15 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     }
 }
 
-/// The page: black over the whole window but `holes`, where what the window service shows under the window's list (a surface) is seen.
-fn fill_page(l: &mut metallium_draw::CommandList, size: (i32, i32), holes: &[Rect]) {
-    let page = ui::PAGE;
-    let mut ys: Vec<i32> = alloc::vec![0, size.1];
-    for h in holes {
-        ys.extend([h.y.clamp(0, size.1), h.bottom().clamp(0, size.1)]);
-    }
-    ys.sort_unstable();
-    ys.dedup();
-    for band in ys.windows(2) {
-        let (y0, y1) = (band[0], band[1]);
-        let mut xs: Vec<(i32, i32)> = holes.iter().filter(|h| h.y < y1 && h.bottom() > y0).map(|h| (h.x.max(0), h.right().min(size.0))).collect();
-        xs.sort_unstable();
-        let mut x = 0;
-        for (a, b) in xs {
-            if a > x {
-                let _ = l.fill(Rect::new(x, y0, a - x, y1 - y0), page);
-            }
-            x = x.max(b);
-        }
-        if x < size.0 {
-            let _ = l.fill(Rect::new(x, y0, size.0 - x, y1 - y0), page);
-        }
-    }
-}
-
 impl<V: View> State<V> {
+    /// The view drawn into a frame, over a black page with the holes of the last one.
+    fn picture(&mut self, size: (u32, u32), insets: (u32, u32), now: u64) -> Frame {
+        let mut frame = Frame::new(size, insets, self.theme).at(now).layered().over_wallpaper().remembering(self.piece_holes.clone());
+        ui::fill_page(frame.list(), Rect::new(0, 0, size.0 as i32, size.1 as i32), &self.holes);
+        self.view.draw(&mut frame);
+        frame
+    }
+
     /// The pieces of the view's parts that scroll into their windows: a piece's picture is sent only when it changed (a window that had another piece is given
     /// this one), and otherwise only its layer moves (as far as the content is scrolled), which the window service shows without drawing anything again.
     fn place_parts(&mut self, sw: u32, parts: Vec<ui::Scrolled>) {

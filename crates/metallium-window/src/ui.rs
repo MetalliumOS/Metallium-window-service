@@ -245,6 +245,35 @@ pub struct Frame {
     visible: Option<Rect>,
     /// Places the page is not to cover ([`see_through`](Self::see_through)).
     holes: Vec<Rect>,
+    /// The wallpaper is what lies under the page ([`over_wallpaper`](Self::over_wallpaper)).
+    wallpaper: bool,
+    /// The holes of the pieces of parts that scroll, by their keys, as drawn last ([`remembering`](Self::remembering)): their pages are laid before they are drawn.
+    known: Vec<(u32, Vec<Rect>)>,
+}
+
+/// The page: black over `area` but `holes`, where what the window service shows under the window's list (a surface, the wallpaper) is seen.
+pub(crate) fn fill_page(l: &mut CommandList, area: Rect, holes: &[Rect]) {
+    let mut ys: Vec<i32> = alloc::vec![area.y, area.bottom()];
+    for h in holes {
+        ys.extend([h.y.clamp(area.y, area.bottom()), h.bottom().clamp(area.y, area.bottom())]);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0], band[1]);
+        let mut xs: Vec<(i32, i32)> = holes.iter().filter(|h| h.y < y1 && h.bottom() > y0).map(|h| (h.x.max(area.x), h.right().min(area.right()))).collect();
+        xs.sort_unstable();
+        let mut x = area.x;
+        for (a, b) in xs {
+            if a > x {
+                let _ = l.fill(Rect::new(x, y0, a - x, y1 - y0), PAGE);
+            }
+            x = x.max(b);
+        }
+        if x < area.right() {
+            let _ = l.fill(Rect::new(x, y0, area.right() - x, y1 - y0), PAGE);
+        }
+    }
 }
 
 /// A piece of a part that scrolls, drawn apart from the frame (see [`Frame::scrolled`]): `list` is the content from `piece * PIECE` down, `PIECE` rows, drawn with that
@@ -256,6 +285,8 @@ pub struct Scrolled {
     pub top: i32,
     pub key: u32,
     pub list: CommandList,
+    /// Where its page is cut out (the piece's coordinates).
+    pub holes: Vec<Rect>,
 }
 
 /// How many rows of a part's content one piece holds (a picture the window service keeps: a piece coming into view is the only drawing scrolling costs).
@@ -264,7 +295,7 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new() }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -281,6 +312,19 @@ impl Frame {
     /// (`os::app` does this).
     pub fn layered(mut self) -> Frame {
         self.layered = true;
+        self
+    }
+
+    /// The same frame, its window lying over the wallpaper (an app's, from `os::app`): the accent's controls are then holes in the page with the accent's tint over the
+    /// wallpaper, as Start's tiles are. Without it (a dialog, a panel of the shell's) they are solid: a hole there would show whatever app is under it.
+    pub fn over_wallpaper(mut self) -> Frame {
+        self.wallpaper = true;
+        self
+    }
+
+    /// The same frame, told where the last one's pieces had holes (each piece's key and holes), so that each is drawn once.
+    pub fn remembering(mut self, known: Vec<(u32, Vec<Rect>)>) -> Frame {
+        self.known = known;
         self
     }
 
@@ -313,12 +357,46 @@ impl Frame {
             // (the part's number in this frame, for the keys)
             let part = self.parts_seen;
             self.parts_seen += 1;
-            for k in first..=end {
-                let mut sub = Frame::new((self.size.0 as u32, self.size.1 as u32), (self.insets.0 as u32, self.insets.1 as u32), self.theme).at(self.now);
+            let blank = |f: &Frame| {
+                let mut sub = Frame::new((f.size.0 as u32, f.size.1 as u32), (f.insets.0 as u32, f.insets.1 as u32), f.theme).at(f.now);
                 sub.visible = Some(Rect::new(r.x, 0, r.w, PIECE));
+                sub.wallpaper = f.wallpaper;
+                sub
+            };
+            let page = Rect::new(0, 0, self.size.0, PIECE);
+            // (a piece with holes: the page under the whole part is cut out, and every piece brings its own page, holes and all, which moves with it over the
+            // wallpaper. The page goes first, so it is laid where the holes were last time; a piece whose holes are elsewhere is drawn again)
+            let known: Vec<(u32, Vec<Rect>)> = self.known.iter().filter(|p| p.0 >> 16 == part).cloned().collect();
+            let paged = known.iter().any(|p| !p.1.is_empty());
+            let holes_of = |k: i32| known.iter().find(|p| p.0 == part << 16 | k as u32).map_or(&[][..], |p| &p.1[..]);
+            let mut with_page = |f: &Frame, k: i32, holes: Option<&[Rect]>| {
+                let mut sub = blank(f);
+                if let Some(h) = holes {
+                    fill_page(&mut sub.list, page, h);
+                }
                 draw(&mut sub, -k * PIECE);
+                sub
+            };
+            let mut pieces: Vec<(i32, Frame)> = (first..=end).map(|k| (k, with_page(self, k, paged.then(|| holes_of(k))))).collect();
+            let now_paged = pieces.iter().any(|p| !p.1.holes.is_empty());
+            for (k, sub) in &mut pieces {
+                if now_paged != paged || (now_paged && sub.holes != holes_of(*k)) {
+                    let holes = sub.holes.clone();
+                    *sub = with_page(self, *k, now_paged.then_some(&holes[..]));
+                }
+            }
+            if now_paged {
+                self.holes.push(r);
+                // (pulled beyond an end, a page with nothing on it shows there: before the first piece, after the last)
+                for k in [(first == 0).then_some(-1), (end == last).then_some(last + 1)].into_iter().flatten() {
+                    let mut sub = blank(self);
+                    fill_page(&mut sub.list, page, &[]);
+                    pieces.push((k, sub));
+                }
+            }
+            for (k, sub) in pieces {
                 self.input |= sub.input;
-                self.subs.push(Scrolled { at: r, top: r.y + k * PIECE - off, key: part << 16 | k as u32, list: sub.list });
+                self.subs.push(Scrolled { at: r, top: r.y + k * PIECE - off, key: part << 16 | (k as u32 & 0xFFFF), list: sub.list, holes: sub.holes });
             }
             let _ = self.list.push_clip(r);
         } else {
@@ -403,8 +481,20 @@ impl Frame {
         let _ = self.list.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, self.theme.ink, ink.alpha(&self.theme), s);
     }
 
-    /// A control's body (a key, a square): square and solid, lighter while `pressed`.
+    /// A control's body (a key, a square): square and solid, lighter while `pressed`. The accent's, over the wallpaper ([`over_wallpaper`](Self::over_wallpaper)), is as
+    /// Start's tiles are: the blurred wallpaper under the accent at the look's tile opacity, the page closing in round it while `pressed`.
     pub fn tile(&mut self, r: Rect, tone: Tone, pressed: bool) {
+        if tone == Tone::Accent && self.wallpaper {
+            let hole = r.intersect(&self.visible());
+            if !hole.is_empty() {
+                self.holes.push(hole);
+            }
+            let _ = self.list.fill_round(r, 0, self.theme.accent, self.theme.tile_alpha as u32);
+            if pressed {
+                outline(&mut self.list, r, (r.w.min(r.h) / 20).max(6), PAGE, 255);
+            }
+            return;
+        }
         let c = self.color(tone, pressed);
         let _ = self.list.fill_round(r, 0, c, 255);
     }
@@ -890,6 +980,45 @@ pub fn ease_out(t: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_accent_control_is_a_hole_only_over_the_wallpaper() {
+        let t = Theme::default();
+        let r = Rect::new(100, 300, 400, 120);
+        let alpha = |f: &mut Frame| match f.list().commands()[0] {
+            metallium_draw::Cmd::FillRound { alpha, .. } => alpha,
+            ref c => panic!("{c:?}"),
+        };
+        let mut f = Frame::new((1080, 2340), (0, 0), t);
+        f.button(r, Tone::Accent, "Go", false);
+        assert_eq!(alpha(&mut f), 255, "a dialog's stays solid");
+        assert!(f.holes().is_empty());
+        let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
+        f.button(r, Tone::Accent, "Go", false);
+        assert_eq!(alpha(&mut f), t.tile_alpha as u32);
+        assert_eq!(f.holes(), &[r]);
+        // in a part that scrolls, drawn apart: the page is cut out under the part, and the piece brings its own with the hole
+        let area = Rect::new(0, 200, 1080, 1000);
+        let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper().layered();
+        let mut s = Scroll::new();
+        f.scrolled(area, &mut s, 800, |f, top| f.button(Rect::new(100, top + 50, 400, 120), Tone::Accent, "Go", false));
+        assert_eq!(f.holes(), &[Rect::new(0, 200, 1080, 1000)]);
+        let (_, parts) = f.into_parts();
+        assert!(matches!(parts[0].list.commands()[0], metallium_draw::Cmd::FillRound { .. } | metallium_draw::Cmd::Fill { .. }));
+        assert!(parts[0].list.commands().len() > 3);
+        // told the holes, the next frame draws each piece once, the same; pulled past the top, a bare page is there above the first
+        let known: Vec<_> = parts.iter().map(|p| (p.key, p.holes.clone())).collect();
+        let mut drawn = 0;
+        let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper().layered().remembering(known);
+        f.scrolled(area, &mut s, 800, |f, top| {
+            drawn += 1;
+            f.button(Rect::new(100, top + 50, 400, 120), Tone::Accent, "Go", false)
+        });
+        let (_, again) = f.into_parts();
+        assert_eq!(drawn, 2, "two pieces cover the part, each drawn once");
+        assert_eq!((again[0].holes.clone(), again.len()), (parts[0].holes.clone(), parts.len()));
+        assert_eq!(again.iter().filter(|p| p.top < area.y).count(), 1);
+    }
 
     #[test]
     fn safe_area_and_content_keep_clear_of_the_bars() {
