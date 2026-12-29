@@ -75,6 +75,9 @@ pub struct Lock {
     pressed: Option<usize>,
     /// The lock screen's own wallpaper window (for the login screen, where the launcher has none yet), if the service gave it.
     wall: Option<Window>,
+    /// The wallpaper photo's bytes (for the keyboard's lit keys), and the look its blurred copy in the lock window was made with.
+    photo: Option<Vec<u8>>,
+    photo_up: Option<(u8, u8, u8, u32)>,
     /// Backspace held: its repeat is armed (the next step sets the time) and when it repeats next (milliseconds since boot).
     repeat_arm: bool,
     /// The keyboard is put away (a swipe down on it); a tap on a field brings it back. Where a finger went down on the keyboard, and whether it has turned into a swipe.
@@ -118,6 +121,8 @@ impl Lock {
             conn,
             w,
             wall,
+            photo: None,
+            photo_up: None,
             size: (sw as i32, sh as i32),
             locked: false,
             text: Vec::new(),
@@ -430,15 +435,34 @@ impl Lock {
         }
         // the keys: the system's keyboard
         if !self.kb_hidden {
+            let backdrop = self.backdrop(t);
             let keys = self.keys();
             let pressed: Vec<usize> = self.pressed.into_iter().collect();
             // (the system's one keyboard, as SystemUI shows it: its ground across the screen from just above the keys to the bottom edge)
             let (w, h) = self.size;
             let top = self.kb_rect().y - (w / 90).max(4);
-            kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top));
+            kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
         }
         let _ = self.conn.draw(t, self.w, &l, false);
         self.dirty = false;
+    }
+
+    /// The blurred wallpaper for the keyboard's lit keys, in the lock window's pictures (made again when the look changes): the image and where it lies on the screen.
+    fn backdrop(&mut self, t: &mut dyn Transport) -> Option<(metallium_draw::ImageId, Rect)> {
+        use metallium_window::photo;
+        let px = self.photo.as_ref()?;
+        let th = self.theme;
+        let key = (th.blur, th.vibrancy, th.style, if th.style == 4 { th.accent } else { 0 });
+        if self.photo_up != Some(key) {
+            let mut img = photo::blurred(px, th.blur, self.size.0);
+            photo::vivid(&mut img, th.vibrancy);
+            photo::styled(&mut img, th.style, th.accent);
+            self.conn.upload_image(t, self.w, 2, photo::W, photo::H, &img).ok()?;
+            self.photo_up = Some(key);
+        }
+        let (sw, sh) = self.size;
+        let (iw, ih) = if sw * photo::H >= sh * photo::W { (sw, sw * photo::H / photo::W) } else { (sh * photo::W / photo::H, sh) };
+        Some((metallium_draw::ImageId(2), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih)))
     }
 
     /// The accounts of this phone as profile pictures in a row, left to right, over the passphrase field: a square picture (a person's head and shoulders on dark grey) with
@@ -508,7 +532,8 @@ impl Lock {
 
     /// A finger on the keyboard: the key it lifted from (where it went down), if any.
     fn key_pointer(&mut self, t: &mut dyn Transport, phase: Phase, x: i32, y: i32) -> Option<Key> {
-        if self.kb_hidden {
+        // (no keys are drawn over a notice or the welcome, so none are felt either)
+        if self.kb_hidden || self.notice.is_some() || self.logged_in() {
             return None;
         }
         let k = self.kb_rect();
@@ -587,6 +612,10 @@ impl Lock {
 
     /// The photo wallpaper (`w` x `h`, raw 24-bit RGB) behind the login screen: scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
     pub fn set_photo(&mut self, t: &mut dyn Transport, w: i32, h: i32, rgb: &[u8]) -> Result<(), i64> {
+        if (w, h) == (metallium_window::photo::W, metallium_window::photo::H) && rgb.len() == (w * h * 3) as usize {
+            self.photo = Some(rgb.to_vec());
+            self.photo_up = None;
+        }
         let Some(wall) = self.wall else { return Err(-1000) };
         self.conn.upload_image_rgb(t, wall, 1, w, h, rgb).map_err(|e| e.0)?;
         let (sw, sh) = self.size;

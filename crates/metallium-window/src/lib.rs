@@ -24,6 +24,7 @@ use metallium_window_proto::*;
 pub mod os;
 pub mod keyboard;
 pub mod paint;
+pub mod photo;
 pub mod scroll;
 pub mod ui;
 

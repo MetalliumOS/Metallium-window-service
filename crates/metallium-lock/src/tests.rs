@@ -377,3 +377,28 @@ fn a_notice_says_its_piece_and_takes_no_input() {
     l.step(&mut h, 2000);
     assert!(l.text.is_empty() && l.is_locked() && h.s.is_locked() && h.tries == 0, "nothing typed, nothing checked");
 }
+
+#[test]
+fn the_welcome_after_a_login_feels_no_keys() {
+    let (mut h, _) = host(9);
+    h.s.disconnect(9);
+    h.s.unlock();
+    assert!(h.s.connect(11, false));
+    h.s.set_lockscreen(11, true);
+    h.id = 11;
+    let mut l = Lock::start_login(&mut h, 0).unwrap();
+    h.made.push((OWNER.as_bytes().to_vec(), PASS.to_vec()));
+    let (r, _) = l.keys().into_iter().find(|k| k.1 == Key::Char('g')).unwrap();
+    let tap = |h: &mut Host, l: &mut Lock| {
+        h.s.pointer(1, Phase::Down, r.x + r.w / 2, r.y + r.h / 2);
+        h.s.pointer(1, Phase::Up, r.x + r.w / 2, r.y + r.h / 2);
+        l.step(h, 20);
+    };
+    tap(&mut h, &mut l);
+    assert!(h.s.take_vibrate().is_some(), "a key buzzes while there is a keyboard");
+    h.s.key(keymap::BACKSPACE, true, 0);
+    type_str(&mut h, &mut l, PASS, 30);
+    assert!(l.logged_in(), "the welcome shows");
+    tap(&mut h, &mut l);
+    assert!(h.s.take_vibrate().is_none() && l.pressed.is_none());
+}

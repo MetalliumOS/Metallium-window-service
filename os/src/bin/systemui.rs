@@ -578,6 +578,8 @@ struct Ask {
 
 /// The on-screen keyboard: a window at the bottom (above the handle's strip, which stays under it for the home swipe), slid up while an app types (`Event::Input`).
 struct Keyboard {
+    /// The look its window's copy of the blurred wallpaper was made with.
+    photo: Option<(u8, u8, u8, u32)>,
     win: Window,
     /// Whether an app types now, how far up the keyboard is (pixels shown, 0 hidden), where it was when it last started moving and when.
     on: bool,
@@ -648,7 +650,15 @@ impl Ui {
             let pressed: Vec<usize> = self.kb.down.iter().map(|d| d.1).collect();
             // (the system's one keyboard, `keyboard::draw_on`: the lock screen's is the same; its ground the whole window, the handle's strip under the keys too)
             let mut l = CommandList::new();
-            kbd::draw_on(&mut l, &self.theme, self.kb.layer, &self.kb.keys, &pressed, Rect::new(0, 0, w, full));
+            // (the lit keys show the wallpaper where it lies on the screen, the keyboard fully up)
+            self.make_photo();
+            let key = self.photo_blur;
+            if key.is_some() && self.kb.photo != key && self.win.upload_image(self.kb.win, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok() {
+                self.kb.photo = key;
+            }
+            let at = self.photo_at();
+            let backdrop = (key.is_some() && self.kb.photo == key).then(|| (ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - (h - full), at.w, at.h)));
+            kbd::draw_on(&mut l, &self.theme, self.kb.layer, &self.kb.keys, &pressed, Rect::new(0, 0, w, full), backdrop);
             let _ = self.win.draw(self.kb.win, &l, false);
         }
         let target = if self.kb.on { full } else { 0 };
@@ -2267,7 +2277,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let gest = [win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?];
     // (the keyboard's height as it is made is what the apps are told it takes: its keys and the handle's strip, as `layout_gestures` reckons it)
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
-    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true };
+    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true, photo: None };
     let _ = win.set_title(kb.win, "Keyboard");
     let _ = metallium_programs::thread::Builder::new().spawn(|| loop {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);

@@ -8,7 +8,7 @@
 //! window instead, so what is typed there never passes through another program.
 use crate::ui::{self, keymap, Theme};
 use alloc::vec::Vec;
-use metallium_draw::{CommandList, FaceId, Rect};
+use metallium_draw::{CommandList, FaceId, Rect, ImageId};
 
 /// A key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -166,17 +166,28 @@ pub fn draw(t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) ->
 pub fn draw_into(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) {
     let gap = keys.first().map_or(4, |(r, _)| (r.h / 7).max(4));
     let around = keys.iter().fold(None::<Rect>, |b, (r, _)| Some(b.map_or(*r, |b| b.union(r)))).unwrap_or_default().inflate(gap);
-    draw_on(l, t, layer, keys, pressed, around);
+    draw_on(l, t, layer, keys, pressed, around, None);
 }
 
 /// The keyboard: `ground` filled with the keyboard's ground, then the keys over it. Every keyboard the system shows draws through here (SystemUI's for the apps, the
-/// lock screen's and the login screen's), so they are one keyboard.
-pub fn draw_on(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize], ground: Rect) {
+/// lock screen's and the login screen's), so they are one keyboard. `backdrop`: the blurred wallpaper as the window holds it and where it lies in the window; a lit key
+/// then shows it under the accent's tint, as the toolkit's accent controls do, and is the solid accent without it.
+pub fn draw_on(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize], ground: Rect, backdrop: Option<(ImageId, Rect)>) {
     let _ = l.fill(ground, GROUND);
     for (i, &(r, k)) in keys.iter().enumerate() {
         let on = pressed.contains(&i) || (k == Key::Shift && layer.shift);
-        let c = if on { t.accent } else if matches!(k, Key::Char(_) | Key::Space) { KEY } else { KEY_OTHER };
-        let _ = l.fill(r, c);
+        match backdrop {
+            Some((id, at)) if on => {
+                let _ = l.push_clip(r);
+                let _ = l.blit_scaled(id, at, 0, 255);
+                let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
+                let _ = l.pop_clip();
+            }
+            _ => {
+                let c = if on { t.accent } else if matches!(k, Key::Char(_) | Key::Space) { KEY } else { KEY_OTHER };
+                let _ = l.fill(r, c);
+            }
+        }
         let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
         let s = r.h / 5;
         let lw = (r.h / 26).max(3);
