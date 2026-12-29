@@ -734,6 +734,7 @@ impl View for SettingsView {
                     let _ = f.list().push_clip(r);
                     let _ = f.list().blit_scaled(ImageId(PREVIEW_ID), Rect::new(ix, iy, iw, ih), 0, 255);
                     let _ = f.list().pop_clip();
+                    // own drawing: a preview of the home screen's tiles over the wallpaper
                     let _ = f.list().fill_round(r, 0, th.accent, th.tile_alpha as u32);
                     let face = if big { FaceId::Large } else { FaceId::Body };
                     let b = ui::bounds(face, letter);
@@ -905,12 +906,7 @@ impl View for SettingsView {
                     let s = ((w - (n - 1) * gap) / n).min(row_h);
                     for (i, (color, _)) in ACCENTS.iter().enumerate() {
                         let r = Rect::new(x + i as i32 * (s + gap), y, s, s);
-                        if th.accent == *color {
-                            let _ = f.list().fill_round(at(r), 0, th.ink, 255);
-                            let _ = f.list().fill_round(at(r.inflate(-6)), 0, *color, 255);
-                        } else {
-                            let _ = f.list().fill_round(at(r), 0, *color, 255);
-                        }
+                        f.swatch(at(r), *color, th.accent == *color);
                         hits.push((r, Target::Accent(i)));
                     }
                     y += s + m;
@@ -919,20 +915,13 @@ impl View for SettingsView {
                     let hue = hue_of(th.tint);
                     y += f.section(x + pad, top + y, &format!("GLASS TINT  {}", if own { "DEFAULT" } else { hue_name(hue) }.to_uppercase())) + m / 2;
                     let r = Rect::new(x, y, w, row_h / 2);
-                    let steps = 48;
-                    for k in 0..steps {
-                        let (x0, x1) = (r.x + r.w * k / steps, r.x + r.w * (k + 1) / steps);
-                        let c = tint_of((k * 360 / steps) as u32);
-                        // (brighter than the tint itself, so that the hues can be told apart on the slider)
-                        let lift = |v: u32| (v * 3).min(255);
-                        let c = lift((c >> 16) & 0xFF) << 16 | lift((c >> 8) & 0xFF) << 8 | lift(c & 0xFF);
-                        let _ = f.list().fill(at(Rect::new(x0, r.y + r.h / 4, x1 - x0, r.h / 2)), c);
-                    }
-                    if !own {
-                        let kx = r.x + r.w * hue as i32 / 359;
-                        let kr = r.h / 2;
-                        let _ = f.list().fill_round(at(Rect::new(kx - kr / 3, r.y, 2 * kr / 3, 2 * kr)), 0, th.ink, 255);
-                    }
+                    // (brighter than the tint itself, so that the hues can be told apart on the slider)
+                    let lift = |v: u32| (v * 3).min(255);
+                    let hues: [u32; 48] = core::array::from_fn(|k| {
+                        let c = tint_of((k * 360 / 48) as u32);
+                        lift((c >> 16) & 0xFF) << 16 | lift((c >> 8) & 0xFF) << 8 | lift(c & 0xFF)
+                    });
+                    f.color_slider(at(r), &hues, (!own).then_some((hue * 100 / 359).min(100) as u8));
                     hits.push((r.inflate(16), Target::Tint));
                     y += r.h + m / 2;
                     let r = Rect::new(x, y, w, row_h * 3 / 4);

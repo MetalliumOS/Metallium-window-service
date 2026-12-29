@@ -875,7 +875,7 @@ impl Ui {
     fn slider(&self) -> Rect {
         let (w, _) = self.size;
         let (_, margin, _) = tile_geom(w);
-        Rect::new(margin, self.tiles_y() + w / 5 + 110, w - 2 * margin, w / 10)
+        Rect::new(margin, self.tiles_y() + w / 5 + 110, w - 2 * margin, ui::slider_height())
     }
 
     /// A finger on the slider at `x`: the brightness follows it.
@@ -1577,7 +1577,9 @@ impl Ui {
         let w = self.size.0;
         let (side, margin, gap) = tile_geom(w);
         let ty = self.tiles_y();
-        (0..TILES.len()).map(|i| Rect::new(margin + i as i32 * (side + gap), ty, side, side)).collect()
+        let mut panes: Vec<Rect> = (0..TILES.len()).map(|i| Rect::new(margin + i as i32 * (side + gap), ty, side, side)).collect();
+        panes.push(self.slider());
+        panes
     }
 
     /// The ledge: its own small window at the shade's lower edge (moved with it, so it rides the edge all the way down). An accent strip with the grip, two short lines, in
@@ -1663,7 +1665,10 @@ impl Ui {
             text(&mut l, r.x + 14, r.y + side - cap - 16, FaceId::Caption, INK, 255, name);
             let _ = l.pop_clip();
         }
-        // the brightness: the toolkit's slider
+        // the brightness: the toolkit's slider, as apps have it: a hole to the photo, which is under this picture
+        if self.photo_up {
+            f = f.over_wallpaper();
+        }
         let r = self.slider();
         f.slider(r, self.bright);
         let mut l = f.list();
@@ -1858,7 +1863,7 @@ impl Ui {
             let _ = self.win.set_title(win, "Volume");
             let _ = self.win.set_rect(win, 0, 0, w as u32, bh as u32);
             let m = w / 20;
-            let track = Rect::new(m, bh * 3 / 5, w - 2 * m, bh / 4);
+            let track = Rect::new(m, bh * 3 / 5, w - 2 * m, ui::slider_height());
             self.vol = Some(Vol { win, level, until: 0, track, touching: false });
         }
         let Some(v) = self.vol.as_mut() else { return };
@@ -1986,7 +1991,7 @@ impl Ui {
                 match phase {
                     Phase::Down => {
                         // (on the slider, a finger sets the brightness and does not move the shade)
-                        if self.shade.is_some_and(|s| s.0 == window) && self.shade_h >= self.full() && self.slider().inflate(16).contains(x, y) {
+                        if self.shade.is_some_and(|s| s.0 == window) && self.shade_h >= self.full() && self.slider().inflate(32).contains(x, y) {
                             self.sliding = true;
                             self.pull = None;
                             self.slide_to(x);

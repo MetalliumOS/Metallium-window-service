@@ -454,11 +454,11 @@ impl View for MusicView {
         f.text(c.x + gap, y, FaceId::Body, Ink::Dim, &if sh.note.is_empty() { format!("{state}   {} / {}", clock(sh.at), clock(sh.len)) } else { sh.note.clone() });
         y += 70;
         // the progress bar (touch it to seek)
-        let bar = Rect::new(c.x + gap, y, w, 40);
+        let bar = Rect::new(c.x + gap, y, w, f.slider_height());
         f.slider(bar, if sh.len == 0 { 0 } else { (sh.at * 100 / sh.len).min(100) as u8 });
         self.bar = bar;
         self.keys.push((bar.inflate(20), K::Bar));
-        y += 40 + gap * 2;
+        y += bar.h + gap * 2;
         // previous, play or pause, next
         let bh = ((c.h - 14 * gap) / 9).clamp(90, 170);
         let third = (w - 2 * gap) / 3;

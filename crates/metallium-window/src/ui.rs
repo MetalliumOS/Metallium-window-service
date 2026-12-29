@@ -115,6 +115,12 @@ pub fn slider_value(r: Rect, x: i32) -> u8 {
     ((x - r.x) * 100 / r.w.max(1)).clamp(0, 100) as u8
 }
 
+/// [`Frame::slider_height`] without a frame: for where a finger is looked for.
+pub fn slider_height() -> i32 {
+    let style = style(&Theme::default(), (0, 0), false);
+    asked(|p, h| (p.metric)(h, &style, paint::SLIDER_HEIGHT))
+}
+
 /// The accent as text colour: the accent lifted toward white until it can be read on the glass (a dark accent such as #52307C cannot be, as it is).
 pub fn accent_ink(t: &Theme) -> u32 {
     paint::readable(t.accent)
@@ -605,6 +611,26 @@ impl Frame {
         self.paint(|p, h, s| (p.slider)(h, s, area(r), value as u32));
     }
 
+    /// How high every slider is drawn (in the middle of the rectangle given to it): lay sliders out this high.
+    pub fn slider_height(&self) -> i32 {
+        self.metric(paint::SLIDER_HEIGHT)
+    }
+
+    /// A slider over a row of colours (a hue), its thumb at `value` (0 to 100) if there is one.
+    pub fn color_slider(&mut self, r: Rect, colors: &[u32], value: Option<u8>) {
+        self.paint(|p, h, s| (p.color_slider)(h, s, area(r), colors.as_ptr(), colors.len(), value.map_or(-1, |v| v as i32)));
+    }
+
+    /// A colour to choose from, framed when `chosen`.
+    pub fn swatch(&mut self, r: Rect, color: u32, chosen: bool) {
+        self.paint(|p, h, s| (p.swatch)(h, s, area(r), color, chosen as u32));
+    }
+
+    /// A progress bar, `done` of 1000.
+    pub fn progress(&mut self, r: Rect, done: u32) {
+        self.paint(|p, h, s| (p.progress)(h, s, area(r), done));
+    }
+
     /// An on/off switch in `r` (twice as wide as it is high is its shape); dimmed when it cannot be used.
     pub fn switch(&mut self, r: Rect, on: bool, enabled: bool) {
         self.paint(|p, h, s| (p.switch)(h, s, area(r), on as u32, enabled as u32));
@@ -1029,7 +1055,9 @@ mod tests {
             f.slider(r, value);
             f.holes().to_vec()
         };
-        assert_eq!((holes(0), holes(60), holes(100)), (alloc::vec![r], alloc::vec![r], alloc::vec![r]), "dragging does not move the hole");
+        // (the slider is the toolkit's height in the middle of what the app gave it)
+        let own = Rect::new(r.x, r.y + (r.h - slider_height()) / 2, r.w, slider_height());
+        assert_eq!((holes(0), holes(60), holes(100)), (alloc::vec![own], alloc::vec![own], alloc::vec![own]), "dragging does not move the hole");
         let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
         f.switch(Rect::new(0, 0, 120, 60), false, true);
         assert!(f.holes().is_empty(), "off: an outline, as before");

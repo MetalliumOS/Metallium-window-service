@@ -15,7 +15,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"MTLUIKIT");
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 /// Where the image is put, from the start of the application's image (the loader's window is 8 MiB; an app is far smaller).
 pub const OFFSET: usize = 7 << 20;
 
@@ -113,6 +113,7 @@ pub const MARGIN: u32 = 0;
 pub const ROW_HEIGHT: u32 = 1;
 pub const SWITCH_HEIGHT: u32 = 2;
 pub const MENU_ITEM: u32 = 3;
+pub const SLIDER_HEIGHT: u32 = 4;
 
 /// The tones of [`Painter::tile`].
 pub const TONE_CONTROL: u32 = 0;
@@ -150,6 +151,12 @@ pub struct Painter {
     pub scroll_reveal: extern "C" fn(&mut Scroll, y: i32, h: i32),
     pub scroll_update: extern "C" fn(&mut Scroll, now: u64),
     pub scroll_pointer: extern "C" fn(&mut Scroll, at: Area, id: u32, phase: u32, x: i32, y: i32, now: u64) -> TouchOut,
+    /// A slider whose line is a row of `n` colours, its thumb at `value` (of 100), or none (-1).
+    pub color_slider: extern "C" fn(&Host, &Style, Area, colors: *const u32, n: usize, value: i32),
+    /// A colour to choose from, framed when it is the one chosen.
+    pub swatch: extern "C" fn(&Host, &Style, Area, color: u32, chosen: u32),
+    /// How far something is, of 1000.
+    pub progress: extern "C" fn(&Host, &Style, Area, done: u32),
 }
 
 /// The painters as built into this program.
@@ -175,6 +182,9 @@ pub const BUILT_IN: Painter = Painter {
     scroll_reveal: crate::scroll::reveal,
     scroll_update: crate::scroll::update,
     scroll_pointer: crate::scroll::pointer,
+    color_slider,
+    swatch,
+    progress,
 };
 
 static CURRENT: AtomicPtr<Painter> = AtomicPtr::new(core::ptr::null_mut());
@@ -301,6 +311,7 @@ pub extern "C" fn switch(h: &Host, s: &Style, r: Area, on: u32, enabled: u32) {
 /// A slider (0 to 100): a line, the accent up to the value, and a square thumb standing across it. Over the wallpaper the hole is all of `r`, whatever the value (so
 /// that dragging does not move it), and the page is painted back round the line and the thumb.
 pub extern "C" fn slider(h: &Host, s: &Style, r: Area, value: u32) {
+    let r = slider_area(h, r);
     let th = (r.h / 5).max(6);
     let y = r.y + (r.h - th) / 2;
     let tw = (r.h / 3).max(8);
@@ -370,6 +381,7 @@ pub extern "C" fn metric(h: &Host, s: &Style, which: u32) -> i32 {
         ROW_HEIGHT => row_height(h),
         SWITCH_HEIGHT => switch_height(h),
         MENU_ITEM => MENU_ITEM_H,
+        SLIDER_HEIGHT => slider_height(h),
         _ => 0,
     }
 }
@@ -515,4 +527,44 @@ pub extern "C" fn menu_draw(h: &Host, s: &Style, w: i32, hh: i32, list: *const I
         let b = h.measure(BODY, item.label);
         h.label(w / 12, y + (MENU_ITEM_H - b.h) / 2 - b.y, BODY, s.ink, k(strength), item.label);
     }
+}
+
+/// Every slider is this high, whatever the app asks: its thumb and line go by it.
+fn slider_height(h: &Host) -> i32 {
+    row_height(h) / 2
+}
+
+/// The slider's own place in the middle of `r`.
+fn slider_area(h: &Host, r: Area) -> Area {
+    let sh = slider_height(h);
+    area(r.x, r.y + (r.h - sh) / 2, r.w, sh)
+}
+
+pub extern "C" fn color_slider(h: &Host, _s: &Style, r: Area, colors: *const u32, n: usize, value: i32) {
+    let r = slider_area(h, r);
+    // SAFETY: the app passes `n` colours that live through the call.
+    let colors = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(colors, n) } };
+    for (k, color) in colors.iter().enumerate() {
+        let (x0, x1) = (r.x + r.w * k as i32 / n as i32, r.x + r.w * (k as i32 + 1) / n as i32);
+        h.fill(area(x0, r.y + r.h / 4, x1 - x0, r.h / 2), 0, *color, 255);
+    }
+    if value >= 0 {
+        let tw = (r.h / 3).max(8);
+        let tx = (r.x + r.w * value.min(100) / 100 - tw / 2).clamp(r.x, r.x + r.w - tw);
+        h.fill(area(tx, r.y, tw, r.h), 0, 0xFFFFFF, 255);
+    }
+}
+
+pub extern "C" fn swatch(h: &Host, s: &Style, r: Area, color: u32, chosen: u32) {
+    if chosen != 0 {
+        h.fill(r, 0, s.ink, 255);
+        h.fill(area(r.x + 6, r.y + 6, r.w - 12, r.h - 12), 0, color, 255);
+    } else {
+        h.fill(r, 0, color, 255);
+    }
+}
+
+pub extern "C" fn progress(h: &Host, s: &Style, r: Area, done: u32) {
+    h.fill(r, 0, CHROME, 255);
+    h.fill(area(r.x, r.y, (r.w as i64 * done.min(1000) as i64 / 1000) as i32, r.h), 0, readable(s.accent), 255);
 }
