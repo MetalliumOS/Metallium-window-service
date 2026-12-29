@@ -431,6 +431,8 @@ struct Ui {
     /// The blurred picture (made for `photo_blur`), kept to upload to each new shade window, and whether the shade window now has it.
     photo_img: Vec<u32>,
     photo_up: bool,
+    /// The look whose picture the ledge's window has.
+    ledge_photo: Option<(u8, u8, u8, u32)>,
     /// The screen's brightness (percent), and whether a finger is on the slider (it does not pull the shade then).
     bright: u8,
     sliding: bool,
@@ -1594,8 +1596,13 @@ impl Ui {
             self.draw_ledge();
         }
         let Some(l) = self.ledge else { return };
+        let was = self.ledge_y;
         self.ledge_y = (below - lh).max(0);
         let _ = self.win.set_rect(l, 0, self.ledge_y, w as u32, lh as u32);
+        // (the wallpaper in it stays where it is on the screen, so it is drawn again where it moved to)
+        if self.ledge_y != was {
+            self.draw_ledge();
+        }
     }
 
     fn draw_ledge(&mut self) {
@@ -1603,7 +1610,20 @@ impl Ui {
         let (w, _) = self.size;
         let lh = ledge_h(w);
         let mut c = CommandList::new();
-        let _ = c.fill(Rect::new(0, 0, w, lh), self.theme.accent);
+        // as the toolkit's accent controls: the blurred wallpaper, where it is on the screen, under the accent's tint; without it, solid
+        self.make_photo();
+        let key = self.photo_blur;
+        if key.is_some() && self.ledge_photo != key && self.win.upload_image(l, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok() {
+            self.ledge_photo = key;
+        }
+        let t = self.theme;
+        if key.is_some() && self.ledge_photo == key {
+            let at = self.photo_at();
+            let _ = c.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - self.ledge_y, at.w, at.h), 0, 255);
+            let _ = c.fill_round(Rect::new(0, 0, w, lh), 0, t.accent, t.tile_alpha as u32);
+        } else {
+            let _ = c.fill(Rect::new(0, 0, w, lh), t.accent);
+        }
         let (gw, gt) = (lh * 3 / 2 + 12, 3);
         let gx = (w - gw) / 2;
         let _ = c.fill(Rect::new(gx, lh / 2 - gt - 1, gw, gt), INK);
@@ -1636,9 +1656,7 @@ impl Ui {
         let panes = self.shade_panes();
         // the wallpaper across the whole picture first, the dark page over all of it but the cut-outs
         if self.photo_up {
-            let sh = self.size.1;
-            let (iw, ih) = if w * wallpaper::PHOTO_H >= sh * wallpaper::PHOTO_W { (w, w * wallpaper::PHOTO_H / wallpaper::PHOTO_W) } else { (sh * wallpaper::PHOTO_W / wallpaper::PHOTO_H, sh) };
-            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new((w - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
+            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), self.photo_at(), 0, 255);
         }
         fill_except(&mut l, Rect::new(0, 0, w, fh), &panes, BG);
         let (side, gap, tile_gap) = tile_geom(w);
@@ -1701,15 +1719,33 @@ impl Ui {
 
     /// The wallpaper photo, blurred as the look says, in the shade window's pictures (blurred when the blur changes, uploaded to each new shade window).
     fn upload_photo(&mut self, s: Window) {
-        let blur = (self.theme.blur, self.theme.vibrancy, self.theme.style, if self.theme.style == 4 { self.theme.accent } else { 0 });
-        if self.photo_blur == Some(blur) && self.photo_up {
+        if self.make_photo() {
+            self.photo_up = false;
+        }
+        if self.photo_up || self.photo_blur.is_none() {
             return;
         }
+        self.photo_up = self.win.upload_image(s, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok();
+        if !self.photo_up {
+            println!("[systemui] shade wallpaper not uploaded");
+        }
+    }
+
+    /// Where the wallpaper lies on the screen (covering it).
+    fn photo_at(&self) -> Rect {
+        let (w, sh) = self.size;
+        let (iw, ih) = if w * wallpaper::PHOTO_H >= sh * wallpaper::PHOTO_W { (w, w * wallpaper::PHOTO_H / wallpaper::PHOTO_W) } else { (sh * wallpaper::PHOTO_W / wallpaper::PHOTO_H, sh) };
+        Rect::new((w - iw) / 2, (sh - ih) / 2, iw, ih)
+    }
+
+    /// The blurred picture for the look as it is now; true if it was made anew (the windows that have the old one need it again).
+    fn make_photo(&mut self) -> bool {
+        let blur = (self.theme.blur, self.theme.vibrancy, self.theme.style, if self.theme.style == 4 { self.theme.accent } else { 0 });
         if self.photo_blur != Some(blur) {
             if self.photo.is_none() {
                 self.photo = wallpaper::photo_bytes();
             }
-            let Some(px) = self.photo.as_ref() else { return };
+            let Some(px) = self.photo.as_ref() else { return false };
             if self.photo_base_blur != Some(blur.0) {
                 self.photo_base = wallpaper::blurred(px, blur.0, self.size.0);
                 self.photo_base_blur = Some(blur.0);
@@ -1718,11 +1754,9 @@ impl Ui {
             wallpaper::vivid(&mut self.photo_img, blur.1);
             wallpaper::styled(&mut self.photo_img, blur.2, blur.3);
             self.photo_blur = Some(blur);
+            return true;
         }
-        self.photo_up = self.win.upload_image(s, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok();
-        if !self.photo_up {
-            println!("[systemui] shade wallpaper not uploaded");
-        }
+        false
     }
 
     fn refresh_notes(&mut self) {
@@ -2141,7 +2175,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {

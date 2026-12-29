@@ -616,11 +616,6 @@ impl Frame {
         self.metric(paint::SLIDER_HEIGHT)
     }
 
-    /// A slider over a row of colours (a hue), its thumb at `value` (0 to 100) if there is one.
-    pub fn color_slider(&mut self, r: Rect, colors: &[u32], value: Option<u8>) {
-        self.paint(|p, h, s| (p.color_slider)(h, s, area(r), colors.as_ptr(), colors.len(), value.map_or(-1, |v| v as i32)));
-    }
-
     /// A colour to choose from, framed when `chosen`.
     pub fn swatch(&mut self, r: Rect, color: u32, chosen: bool) {
         self.paint(|p, h, s| (p.swatch)(h, s, area(r), color, chosen as u32));
@@ -1060,7 +1055,10 @@ mod tests {
         assert_eq!((holes(0), holes(60), holes(100)), (alloc::vec![own], alloc::vec![own], alloc::vec![own]), "dragging does not move the hole");
         let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
         f.switch(Rect::new(0, 0, 120, 60), false, true);
-        assert!(f.holes().is_empty(), "off: an outline, as before");
+        assert_eq!(f.holes(), &[Rect::new(0, 0, 120, 60)], "off: the backdrop too");
+        let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
+        f.switch(Rect::new(0, 0, 120, 60), false, false);
+        assert!(f.holes().is_empty(), "off and disabled: an outline, as before");
         f.switch(Rect::new(0, 100, 120, 60), true, true);
         assert_eq!(f.holes(), &[Rect::new(0, 100, 120, 60)]);
         let mut f = Frame::new((1080, 2340), (0, 0), t);

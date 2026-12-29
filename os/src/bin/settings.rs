@@ -91,48 +91,6 @@ const MENU_STYLE: u32 = 1;
 /// The accents to choose from: the system's own first.
 const ACCENTS: [(u32, &str); 6] = [(0x52307C, "Purple"), (0x2EC4B6, "Teal"), (0x2F6FDE, "Blue"), (0xE07A2F, "Orange"), (0xD6457A, "Pink"), (0x3E9B4F, "Green")];
 
-/// The glass tint for a hue (degrees): a deep colour, dark enough that white text on the glass stays easy to read, bright enough that the colour shows through the blur.
-fn tint_of(hue: u32) -> u32 {
-    let (s, v) = (200u32, 80u32); // (saturation and value of 255)
-    let h = hue % 360;
-    let (i, f) = (h / 60, (h % 60) * 255 / 60);
-    let (p, q, t) = (v * (255 - s) / 255, v * (255 - s * f / 255) / 255, v * (255 - s * (255 - f) / 255) / 255);
-    let (r, g, b) = match i {
-        0 => (v, t, p),
-        1 => (q, v, p),
-        2 => (p, v, t),
-        3 => (p, q, v),
-        4 => (t, p, v),
-        _ => (v, p, q),
-    };
-    r << 16 | g << 8 | b
-}
-
-/// The hue (degrees) of colour `c`.
-fn hue_of(c: u32) -> u32 {
-    let (r, g, b) = (((c >> 16) & 0xFF) as i32, ((c >> 8) & 0xFF) as i32, (c & 0xFF) as i32);
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    let d = max - min;
-    if d == 0 {
-        return 0;
-    }
-    let h = if max == r { 60 * (g - b) / d } else if max == g { 120 + 60 * (b - r) / d } else { 240 + 60 * (r - g) / d };
-    h.rem_euclid(360) as u32
-}
-
-/// A colour's name, near enough, for a hue.
-fn hue_name(h: u32) -> &'static str {
-    match h % 360 {
-        0..=14 | 345..=359 => "Red",
-        15..=44 => "Orange",
-        45..=69 => "Yellow",
-        70..=159 => "Green",
-        160..=199 => "Teal",
-        200..=249 => "Blue",
-        250..=289 => "Violet",
-        _ => "Pink",
-    }
-}
 
 /// What can be touched.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,8 +100,6 @@ enum Target {
     /// The system volume's slider (Sound).
     Volume,
     Accent(usize),
-    /// The glass tint's colour slider, and its button back to the system's own tint.
-    Tint,
     /// The glass's blur (how many passes: its strength) slider on the Look page.
     Blur,
     /// The squares' opacity and the wallpaper's vibrancy sliders on the Look page.
@@ -152,7 +108,6 @@ enum Target {
     /// The wallpaper treatment's button (opens its menu), and the button that puts the whole look back.
     Style,
     Reset,
-    TintDefault,
     /// Look & feel: the home screen's dock on or off.
     Dock,
     /// A network of the Wi-Fi page's list (its index on the status page).
@@ -301,10 +256,8 @@ struct SettingsView {
     bright: u8,
     /// The system volume (percent), as the audio service has it.
     volume: u8,
-    /// A finger on a slider: its id, and which slider (the brightness, the volume or the glass tint).
+    /// A finger on a slider: its id, and which slider (the brightness, the volume, ...).
     sliding: Option<(u8, Target)>,
-    /// The tint's hue last sent while the finger moves (sent again only when it has moved a few degrees, since each new look is saved by SystemUI).
-    tint_sent: u32,
     users: Vec<User>,
     /// The data partition: (free, total) bytes.
     space: Option<(u64, u64)>,
@@ -483,25 +436,6 @@ impl SettingsView {
         }
     }
 
-    /// The glass tint from the colour slider (a hue in degrees); `done`: the finger left it (always sent then). `None`-like `u32::MAX`: the system's own tint.
-    fn set_tint(&mut self, hue: u32, done: bool) {
-        let Some(s) = self.sys else { return };
-        if !done && self.tint_sent != u32::MAX && hue.abs_diff(self.tint_sent) < 4 {
-            return;
-        }
-        let now = s.theme().unwrap_or_default();
-        let tint = if hue == u32::MAX { Theme::default().tint } else { tint_of(hue) };
-        if now.tint == tint {
-            return;
-        }
-        self.tint_sent = hue;
-        if s.set_theme(&Theme { tint, ..now }).is_err() {
-            self.said = String::from("The glass could not be changed");
-        } else if done {
-            println!("[settings] glass tint {:06x}", tint);
-        }
-        self.redraw();
-    }
 
     /// The glass's blur from its slider (`pct` 0 to 100: from `BLUR_MIN` to `BLUR_MAX`, the look's own `blur` value, which sets how many times the backdrop is shrunk and blurred).
     fn set_blur(&mut self, pct: i32, done: bool) {
@@ -644,8 +578,7 @@ impl SettingsView {
             Page::Look => {
                 let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
                 let accent = ACCENTS.iter().find(|a| a.0 == t.accent).map_or(String::from("own"), |a| a.1.to_lowercase());
-                let glass = if t.tint == Theme::default().tint { String::from("default") } else { hue_name(hue_of(t.tint)).to_lowercase() };
-                format!("{accent} accent, {glass} glass")
+                format!("{accent} accent")
             }
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth | Page::Battery => String::from(NOT_YET),
@@ -910,26 +843,8 @@ impl View for SettingsView {
                         hits.push((r, Target::Accent(i)));
                     }
                     y += s + m;
-                    // the glass's tint: a colour slider (the hues in a row), and the system's own
-                    let own = th.tint == Theme::default().tint;
-                    let hue = hue_of(th.tint);
-                    y += f.section(x + pad, top + y, &format!("GLASS TINT  {}", if own { "DEFAULT" } else { hue_name(hue) }.to_uppercase())) + m / 2;
-                    let r = Rect::new(x, y, w, row_h / 2);
-                    // (brighter than the tint itself, so that the hues can be told apart on the slider)
-                    let lift = |v: u32| (v * 3).min(255);
-                    let hues: [u32; 48] = core::array::from_fn(|k| {
-                        let c = tint_of((k * 360 / 48) as u32);
-                        lift((c >> 16) & 0xFF) << 16 | lift((c >> 8) & 0xFF) << 8 | lift(c & 0xFF)
-                    });
-                    f.color_slider(at(r), &hues, (!own).then_some((hue * 100 / 359).min(100) as u8));
-                    hits.push((r.inflate(16), Target::Tint));
-                    y += r.h + m / 2;
-                    let r = Rect::new(x, y, w, row_h * 3 / 4);
-                    f.button(at(r), Tone::Control, "Default glass", pressed == Some(Target::TintDefault));
-                    hits.push((r, Target::TintDefault));
-                    y += r.h + m;
                     // how strongly the glass blurs what is behind it
-                    y += f.section(x + pad, top + y, "GLASS BLUR") + m / 2;
+                    y += f.section(x + pad, top + y, "BLUR") + m / 2;
                     let r = Rect::new(x, y, w, row_h / 2);
                     f.slider(at(r), ((th.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8);
                     hits.push((r.inflate(16), Target::Blur));
@@ -1121,14 +1036,13 @@ impl View for SettingsView {
     }
 
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
-        // (a finger on the brightness or the tint slider sets it, and does not scroll the page)
+        // (a finger on a slider sets it, and does not scroll the page)
         let track = |hits: &[(Rect, Target)], t: Target| hits.iter().find(|(_, h)| *h == t).map(|&(r, _)| r.inflate(-16)).unwrap_or_default();
         if let Some((sid, which)) = self.sliding.filter(|s| s.0 == id) {
             let _ = sid;
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
-                Target::Tint => self.set_tint(ui::slider_value(r, x) as u32 * 359 / 100, done),
                 Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, done),
                 Target::Opacity => self.set_opacity(ui::slider_value(r, x) as i32, done),
                 Target::Vibrancy => self.set_vibrancy(ui::slider_value(r, x) as i32, done),
@@ -1142,12 +1056,11 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Tint | Target::Blur | Target::Opacity | Target::Vibrancy));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Blur | Target::Opacity | Target::Vibrancy));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
-                        Target::Tint => self.set_tint(ui::slider_value(r, x) as u32 * 359 / 100, false),
                         Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, false),
                         Target::Opacity => self.set_opacity(ui::slider_value(r, x) as i32, false),
                         Target::Vibrancy => self.set_vibrancy(ui::slider_value(r, x) as i32, false),
@@ -1160,7 +1073,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::TintDefault | Target::Dock | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::Dock | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1200,7 +1113,6 @@ impl View for SettingsView {
                         let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
                         self.set_accent(i, &t);
                     }
-                    Some(Target::TintDefault) => self.set_tint(u32::MAX, true),
                     Some(Target::Dock) => self.toggle_dock(),
                     Some(Target::Reset) => self.reset_look(),
                     Some(Target::Style) => {
@@ -1297,7 +1209,6 @@ impl UIAbility for Settings {
             bright: 100,
             volume: 60,
             sliding: None,
-            tint_sent: u32::MAX,
             users: Vec::new(),
             space: None,
             said: String::new(),

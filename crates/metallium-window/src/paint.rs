@@ -15,7 +15,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"MTLUIKIT");
-pub const VERSION: u64 = 3;
+pub const VERSION: u64 = 4;
 /// Where the image is put, from the start of the application's image (the loader's window is 8 MiB; an app is far smaller).
 pub const OFFSET: usize = 7 << 20;
 
@@ -151,8 +151,6 @@ pub struct Painter {
     pub scroll_reveal: extern "C" fn(&mut Scroll, y: i32, h: i32),
     pub scroll_update: extern "C" fn(&mut Scroll, now: u64),
     pub scroll_pointer: extern "C" fn(&mut Scroll, at: Area, id: u32, phase: u32, x: i32, y: i32, now: u64) -> TouchOut,
-    /// A slider whose line is a row of `n` colours, its thumb at `value` (of 100), or none (-1).
-    pub color_slider: extern "C" fn(&Host, &Style, Area, colors: *const u32, n: usize, value: i32),
     /// A colour to choose from, framed when it is the one chosen.
     pub swatch: extern "C" fn(&Host, &Style, Area, color: u32, chosen: u32),
     /// How far something is, of 1000.
@@ -182,7 +180,6 @@ pub const BUILT_IN: Painter = Painter {
     scroll_reveal: crate::scroll::reveal,
     scroll_update: crate::scroll::update,
     scroll_pointer: crate::scroll::pointer,
-    color_slider,
     swatch,
     progress,
 };
@@ -299,13 +296,28 @@ pub extern "C" fn switch(h: &Host, s: &Style, r: Area, on: u32, enabled: u32) {
         h.fill(r, 0, s.accent, s.tile_alpha * a / 255);
     } else if on {
         h.fill(r, 0, mix(PAGE, s.accent, a), 255);
+    } else if enabled != 0 && s.wallpaper != 0 {
+        // (off: an outline of the blurred wallpaper under the accent's tint, as strong as on's, black in the middle)
+        let w = (r.h / 8).max(3);
+        h.hole(r);
+        h.fill(r, 0, s.accent, s.tile_alpha);
+        // (the black goes round the square, which is the same wallpaper and tint as the outline)
+        let k = r.h / 2;
+        let pad = (r.h - k) / 2;
+        let (x, y, right, bottom) = (r.x + pad, r.y + pad, r.x + r.w - w, r.y + r.h - w);
+        h.fill(area(r.x + w, r.y + w, r.w - 2 * w, y - r.y - w), 0, PAGE, 255);
+        h.fill(area(r.x + w, y + k, r.w - 2 * w, bottom - y - k), 0, PAGE, 255);
+        h.fill(area(r.x + w, y, x - r.x - w, k), 0, PAGE, 255);
+        h.fill(area(x + k, y, right - x - k, k), 0, PAGE, 255);
+        return;
     } else {
         outline(h, r, (s.width / 190).max(2), ink);
     }
     let k = r.h / 2;
     let pad = (r.h - k) / 2;
     let kx = if on { r.x + r.w - pad - k } else { r.x + pad };
-    h.fill(area(kx, r.y + pad, k, k), 0, ink, 255);
+    let knob = if on && enabled != 0 { PAGE } else { ink };
+    h.fill(area(kx, r.y + pad, k, k), 0, knob, 255);
 }
 
 /// A slider (0 to 100): a line, the accent up to the value, and a square thumb standing across it. Over the wallpaper the hole is all of `r`, whatever the value (so
@@ -393,7 +405,7 @@ pub extern "C" fn row(h: &Host, s: &Style, r: Area, title: Str, summary: Str, va
     let at = area(r.x + r.w - pad - 2 * sh_h, r.y + (r.h - sh_h) / 2, 2 * sh_h, sh_h);
     let pressed = pressed != 0;
     if pressed {
-        if toggle == 2 && s.wallpaper != 0 {
+        if (toggle == 2 || (toggle == 1 && enabled != 0)) && s.wallpaper != 0 {
             // (the highlight goes round a switch that is a hole)
             h.fill(area(r.x, r.y, r.w, at.y - r.y), 0, CONTROL, 255);
             h.fill(area(r.x, at.y + at.h, r.w, r.y + r.h - at.y - at.h), 0, CONTROL, 255);
@@ -538,21 +550,6 @@ fn slider_height(h: &Host) -> i32 {
 fn slider_area(h: &Host, r: Area) -> Area {
     let sh = slider_height(h);
     area(r.x, r.y + (r.h - sh) / 2, r.w, sh)
-}
-
-pub extern "C" fn color_slider(h: &Host, _s: &Style, r: Area, colors: *const u32, n: usize, value: i32) {
-    let r = slider_area(h, r);
-    // SAFETY: the app passes `n` colours that live through the call.
-    let colors = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(colors, n) } };
-    for (k, color) in colors.iter().enumerate() {
-        let (x0, x1) = (r.x + r.w * k as i32 / n as i32, r.x + r.w * (k as i32 + 1) / n as i32);
-        h.fill(area(x0, r.y + r.h / 4, x1 - x0, r.h / 2), 0, *color, 255);
-    }
-    if value >= 0 {
-        let tw = (r.h / 3).max(8);
-        let tx = (r.x + r.w * value.min(100) / 100 - tw / 2).clamp(r.x, r.x + r.w - tw);
-        h.fill(area(tx, r.y, tw, r.h), 0, 0xFFFFFF, 255);
-    }
 }
 
 pub extern "C" fn swatch(h: &Host, s: &Style, r: Area, color: u32, chosen: u32) {
