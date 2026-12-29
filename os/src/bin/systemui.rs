@@ -320,6 +320,11 @@ const REC_TILE: usize = 4;
 /// 16 bits, `skip` pixels unchanged and `n` pixels that follow, RGB 5-6-5 each, until all `width * height` are covered. A frame is only there where the screen changed.
 const REC_DIR: &str = "/data/media/Videos";
 const REC_PART: u64 = 12 << 20;
+/// The action center's ledge at the bottom: its height (42 px on a 1080 px wide screen).
+fn ledge_h(w: i32) -> i32 {
+    (w * 42 / 1080).max(24)
+}
+
 /// The quick actions' size, the screen's side margin and the gap between them, for a shade `w` wide: the same margin and gap as the Start screen's tiles (start.rs `grid`).
 fn tile_geom(w: i32) -> (i32, i32, i32) {
     let n = TILES.len() as i32;
@@ -387,6 +392,11 @@ struct Ui {
     bar_h: i32,
     /// The shade's window was just made: the bar is to be emptied before it is shown.
     shade_made: bool,
+    /// The action center's ledge window (made with the first pull) and where it is on the screen.
+    ledge: Option<Window>,
+    /// The shade's window has its picture (drawn once, kept by the compositor).
+    shade_pic: bool,
+    ledge_y: i32,
     /// The shade's window while it is shut: no size, its picture and wallpaper kept.
     parked: Option<Window>,
     /// How fast the finger that pulls the shade was going when it last moved (pixels a report, down positive, decaying) and when: where the shade settles on release.
@@ -895,7 +905,8 @@ impl Ui {
 
     /// How far down the shade reaches when it is open: the whole screen (its window starts under the status bar).
     fn full(&self) -> i32 {
-        self.size.1
+        // (it ends above the navigation bar, which stays as it is: the ledge is its bottom edge)
+        (self.size.1 - self.gest_h).max(self.size.1 / 2)
     }
 
     fn layout(&mut self) {
@@ -1509,6 +1520,7 @@ impl Ui {
         // (the picture is the whole screen's worth, made once; while the shade moves only how much of it shows changes)
         let _ = self.win.set_layer_rect_round(s, (0, 0, w as u32, self.full() as u32), 0);
         self.dirty = true;
+        self.shade_pic = false;
         Some(s)
     }
 
@@ -1530,6 +1542,9 @@ impl Ui {
         if below < 8 {
             if let Some(s) = self.shade.take() {
                 let _ = self.win.set_rect(s, 0, 0, 0, 0);
+                if let Some(l) = self.ledge {
+                    let _ = self.win.set_rect(l, 0, 0, 0, 0);
+                }
                 self.parked = Some(s);
                 // the bar comes back
                 self.layout();
@@ -1554,6 +1569,7 @@ impl Ui {
         }
         let _ = self.win.set_rect(s, 0, 0, w as u32, below as u32);
         self.draw_shade(s, below);
+        self.place_ledge(below);
     }
 
     /// The quick actions' squares and the brightness track: where the page is cut out and a glass pane blurs what is behind the shade.
@@ -1561,11 +1577,36 @@ impl Ui {
         let w = self.size.0;
         let (side, margin, gap) = tile_geom(w);
         let ty = self.tiles_y();
-        let mut v: Vec<Rect> = (0..TILES.len()).map(|i| Rect::new(margin + i as i32 * (side + gap), ty, side, side)).collect();
-        let r = self.slider();
-        let th = (r.h / 5).max(6);
-        v.push(Rect::new(r.x, r.y + (r.h - th) / 2, r.w, th));
-        v
+        (0..TILES.len()).map(|i| Rect::new(margin + i as i32 * (side + gap), ty, side, side)).collect()
+    }
+
+    /// The ledge: its own small window at the shade's lower edge (moved with it, so it rides the edge all the way down). An accent strip with the grip, two short lines, in
+    /// its middle; a tap on it closes the action center, a drag on it pulls the shade like any other.
+    fn place_ledge(&mut self, below: i32) {
+        let (w, _) = self.size;
+        let lh = ledge_h(w);
+        if self.ledge.is_none() {
+            let Ok(l) = self.win.create(Kind::Overlay, (w as u32, lh as u32), None) else { return };
+            let _ = self.win.set_title(l, "Ledge");
+            self.ledge = Some(l);
+            self.draw_ledge();
+        }
+        let Some(l) = self.ledge else { return };
+        self.ledge_y = (below - lh).max(0);
+        let _ = self.win.set_rect(l, 0, self.ledge_y, w as u32, lh as u32);
+    }
+
+    fn draw_ledge(&mut self) {
+        let Some(l) = self.ledge else { return };
+        let (w, _) = self.size;
+        let lh = ledge_h(w);
+        let mut c = CommandList::new();
+        let _ = c.fill(Rect::new(0, 0, w, lh), self.theme.accent);
+        let (gw, gt) = (lh * 3 / 2 + 12, 3);
+        let gx = (w - gw) / 2;
+        let _ = c.fill(Rect::new(gx, lh / 2 - gt - 1, gw, gt), INK);
+        let _ = c.fill(Rect::new(gx, lh / 2 + 2, gw, gt), INK);
+        let _ = self.win.draw(l, &c, false);
     }
 
     fn draw_shade(&mut self, s: Window, h: i32) {
@@ -1575,10 +1616,19 @@ impl Ui {
         if !self.dirty {
             return;
         }
+        // (a picture the window already has is not drawn again while the finger or the animation moves the shade: that is a whole screen of pixels for the GPU in the middle
+        // of the pull, and a notification that changed meanwhile can wait the few frames until it stops)
+        if self.shade_pic && (self.pull.is_some() || self.shade_h != self.target) {
+            return;
+        }
+        let t0 = ticks();
         self.dirty = false;
+        self.shade_pic = true;
         let t = self.theme;
         let fh = self.full();
-        let mut l = CommandList::new();
+        // (the toolkit's frame: the slider and the cards below are the toolkit's, as the apps have them)
+        let mut f = ui::Frame::new((w as u32, fh as u32), (0, 0), t);
+        let mut l = f.list();
         // the page is dark except for the quick actions and the brightness track, which show the blurred wallpaper (the photo, blurred as the tiles' is: not what is behind the shade)
         self.upload_photo(s);
         let panes = self.shade_panes();
@@ -1613,15 +1663,10 @@ impl Ui {
             text(&mut l, r.x + 14, r.y + side - cap - 16, FaceId::Caption, INK, 255, name);
             let _ = l.pop_clip();
         }
-        // the brightness: a thin grey track, the accent up to the level, a white thumb
+        // the brightness: the toolkit's slider
         let r = self.slider();
-        let th = (r.h / 5).max(6);
-        let track = Rect::new(r.x, r.y + (r.h - th) / 2, r.w, th);
-        let fw = r.w * self.bright as i32 / 100;
-        let _ = l.fill_round(track, 0, t.accent, t.tile_alpha as u32);
-        let _ = l.fill_round(Rect::new(track.x, track.y, fw, th), 0, t.accent, 200);
-        let tw = (r.h / 4).max(10);
-        let _ = l.fill(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.right() - tw), r.y + r.h / 6, tw, r.h * 2 / 3), INK);
+        f.slider(r, self.bright);
+        let mut l = f.list();
         text(&mut l, r.x, r.y - 44, FaceId::Body, INK, DIM, "brightness");
         // the notifications: a lowercase heading with "clear all" at its right, each its app in the accent, its title, its text
         let (y0, y1, clear) = self.notes_geom();
@@ -1635,8 +1680,8 @@ impl Ui {
         }
         for (i, n) in self.notes.iter().take(10).enumerate() {
             let y = y1 + i as i32 * 196;
-            let _ = l.fill(Rect::new(0, y, w, 180), 0x141414);
-            let _ = l.fill(Rect::new(0, y, 6, 180), t.accent);
+            f.card(Rect::new(0, y, w, 180));
+            let mut l = f.list();
             let _ = l.push_clip(Rect::new(gap, y, w - 2 * gap, 180));
             text(&mut l, gap, y + 18, FaceId::Caption, ui::accent_ink(&t), 255, &n.app);
             text(&mut l, gap, y + 58, FaceId::Title, INK, 255, &n.title);
@@ -1645,9 +1690,8 @@ impl Ui {
             }
             let _ = l.pop_clip();
         }
-        // (a line at the bottom edge, as the panel's end)
-        let _ = l.fill(Rect::new(0, fh - 4, w, 4), t.accent);
-        let _ = self.win.draw(s, &l, false);
+        let _ = self.win.draw(s, &f.into_list(), false);
+        println!("[systemui] shade picture drawn in {} ticks (shade {} of {}, {} notifications)", ticks() - t0, self.shade_h, self.full(), self.notes.len());
     }
 
     /// The wallpaper photo, blurred as the look says, in the shade window's pictures (blurred when the blur changes, uploaded to each new shade window).
@@ -1683,7 +1727,8 @@ impl Ui {
             self.seen = seq;
             self.notes = b.snapshot();
             self.dirty = true;
-            if let Some(s) = self.shade {
+            // (shut, its picture is brought up to date now, not in the middle of the next pull)
+            if let Some(s) = self.shade.or(self.parked) {
                 let h = self.shade_h;
                 self.draw_shade(s, h);
             }
@@ -1735,22 +1780,19 @@ impl Ui {
         let Some(a) = self.ask.as_ref() else { return };
         let t = self.theme;
         let (w, h) = self.size;
-        let mut l = CommandList::new();
-        let _ = l.fill_blend(Rect::new(0, 0, w, h), BG, 170);
+        let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), t);
+        let _ = f.list().fill_blend(Rect::new(0, 0, w, h), BG, 170);
         let [no, yes] = a.buttons;
         let (m, card) = (w / 20, a.card);
-        let _ = l.fill(card, 0x1F1F1F);
-        text(&mut l, m, card.y + m, FaceId::Large, INK, 255, &a.lines[0]);
-        text(&mut l, m, card.y + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
-        // (8.1's buttons: a white outline; pressed, filled with the accent)
+        f.card(card);
+        text(f.list(), m, card.y + m, FaceId::Large, INK, 255, &a.lines[0]);
+        text(f.list(), m, card.y + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
+        // (the toolkit's buttons: the grey control, the accent's while pressed)
         for (i, (r, s)) in [(no, "don't allow"), (yes, "allow")].into_iter().enumerate() {
-            if a.down == Some(i) {
-                let _ = l.fill(r, t.accent);
-            }
-            frame(&mut l, r, 4, INK);
-            centred(&mut l, r, FaceId::Title, INK, 255, s);
+            let down = a.down == Some(i);
+            f.button(r, if down { ui::Tone::Accent } else { ui::Tone::Control }, s, down);
         }
-        let _ = self.win.draw(a.win, &l, false);
+        let _ = self.win.draw(a.win, &f.into_list(), false);
     }
 
     fn ask_touch(&mut self, phase: Phase, x: i32, y: i32) {
@@ -1831,22 +1873,16 @@ impl Ui {
         let (w, h) = self.size;
         let bh = (h / 9).max(200);
         let m = w / 20;
-        let mut l = CommandList::new();
-        let _ = l.fill(Rect::new(0, 0, w, bh), 0x1F1F1F);
+        let mut f = ui::Frame::new((w as u32, bh as u32), (0, 0), t);
+        f.card(Rect::new(0, 0, w, bh));
+        let mut l = f.list();
         let _ = l.fill(Rect::new(0, bh - 4, w, 4), t.accent);
-        text(&mut l, m, m / 2, FaceId::Title, INK, 255, "volume");
+        text(l, m, m / 2, FaceId::Title, INK, 255, "volume");
         let n = format!("{}", v.level);
         let b = ui::bounds(FaceId::Title, &n);
-        text(&mut l, w - m - b.w, m / 2, FaceId::Title, INK, 255, &n);
-        let tr = v.track;
-        let th = (tr.h / 3).max(6);
-        let y = tr.y + (tr.h - th) / 2;
-        let fw = tr.w * v.level as i32 / 100;
-        let _ = l.fill(Rect::new(tr.x, y, tr.w, th), OFF);
-        let _ = l.fill(Rect::new(tr.x, y, fw, th), t.accent);
-        let tw = (tr.h / 3).max(10);
-        let _ = l.fill(Rect::new((tr.x + fw - tw / 2).clamp(tr.x, tr.right() - tw), tr.y, tw, tr.h), INK);
-        let _ = self.win.draw(v.win, &l, false);
+        text(l, w - m - b.w, m / 2, FaceId::Title, INK, 255, &n);
+        f.slider(v.track, v.level);
+        let _ = self.win.draw(v.win, &f.into_list(), false);
     }
 
     fn vol_touch(&mut self, phase: Phase, x: i32) {
@@ -1939,12 +1975,14 @@ impl Ui {
                             let h = self.shade_h;
                             self.draw_shade(sh, h);
                         }
+                        self.draw_ledge();
                     }
                 }
             }
-            Event::Pointer { window, phase, x, y, .. } if window == self.bar.0 || self.shade.is_some_and(|s| s.0 == window) => {
-                // (the shade covers the screen from the top, the bar too, so a window's y is the screen's)
-                let sy = y;
+            Event::Pointer { window, phase, x, y, .. } if window == self.bar.0 || self.shade.is_some_and(|s| s.0 == window) || self.ledge.is_some_and(|l| l.0 == window) => {
+                // (the shade covers the screen from the top, the bar too, so a window's y is the screen's; the ledge's is counted from its own top)
+                let on_ledge = self.ledge.is_some_and(|l| l.0 == window);
+                let sy = if on_ledge { self.ledge_y + y } else { y };
                 match phase {
                     Phase::Down => {
                         // (on the slider, a finger sets the brightness and does not move the shade)
@@ -2046,6 +2084,7 @@ impl Ui {
                                 self.shade_tap(tx, ty);
                             }
                         }
+                        let ledge_tap = on_ledge && phase == Phase::Up && self.pull.is_some_and(|(_, h0)| h0 > 0 && self.shade_h == h0);
                         if let Some((_, h0)) = self.pull.take() {
                             // it settles where the finger was taking it: pulled down opens it, pushed up closes it (a touch that did not move leaves it as it was)
                             // The way the finger was going when it let go decides (a flick down opens, a flick up closes, so changing your mind half way works); a finger that
@@ -2064,6 +2103,9 @@ impl Ui {
                             } else {
                                 0
                             };
+                            if ledge_tap {
+                                self.target = 0; // (a tap on the ledge closes it)
+                            }
                             if self.target == 0 && self.shade_h == 0 {
                                 return;
                             }
@@ -2094,7 +2136,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
