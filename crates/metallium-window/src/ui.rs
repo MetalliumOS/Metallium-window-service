@@ -221,6 +221,20 @@ fn round_outline(l: &mut CommandList, r: Rect, radius: i32, w: i32, color: u32) 
     }
 }
 
+/// `color` over what of `r` lies outside its corners of `radius` (a hole cut square made round).
+fn round_off(l: &mut CommandList, r: Rect, radius: i32, color: u32) {
+    let rad = radius.min(r.w.min(r.h) / 2) * 16;
+    // cos and sin (of 1000) at every 11.25 degrees of a quarter turn
+    const ARC: [(i32, i32); 9] = [(1000, 0), (981, 195), (924, 383), (831, 556), (707, 707), (556, 831), (383, 924), (195, 981), (0, 1000)];
+    for (x, y, sx, sy) in [(r.x, r.y, 1, 1), (r.right(), r.y, -1, 1), (r.x, r.bottom(), 1, -1), (r.right(), r.bottom(), -1, -1)] {
+        let (x, y) = (x * 16, y * 16);
+        let (cx, cy) = (x + sx * rad, y + sy * rad);
+        let mut pts = alloc::vec![(x, y)];
+        pts.extend(ARC.iter().map(|&(c, s)| (cx - sx * rad * c / 1000, cy - sy * rad * s / 1000)));
+        let _ = l.poly(&pts, color, 255);
+    }
+}
+
 /// The cursor of a focused text field in `r`, at `x`.
 pub fn field_cursor(l: &mut CommandList, _t: &Theme, r: Rect, x: i32) {
     let _ = l.fill_round(Rect::new(x, r.y + r.h / 5, 3, r.h * 3 / 5), 0, field_ink(true), 255);
@@ -249,10 +263,18 @@ pub struct Frame {
     wallpaper: bool,
     /// The holes of the pieces of parts that scroll, by their keys, as drawn last ([`remembering`](Self::remembering)): their pages are laid before they are drawn.
     known: Vec<(u32, Vec<Rect>)>,
+    /// What lies round a switch being drawn (the page, or a pressed row's highlight), and what a row's highlight is to leave open.
+    ground: u32,
+    cut: Option<Rect>,
 }
 
 /// The page: black over `area` but `holes`, where what the window service shows under the window's list (a surface, the wallpaper) is seen.
 pub(crate) fn fill_page(l: &mut CommandList, area: Rect, holes: &[Rect]) {
+    fill_but(l, area, holes, PAGE);
+}
+
+/// `color` over `area` but `holes`.
+fn fill_but(l: &mut CommandList, area: Rect, holes: &[Rect], color: u32) {
     let mut ys: Vec<i32> = alloc::vec![area.y, area.bottom()];
     for h in holes {
         ys.extend([h.y.clamp(area.y, area.bottom()), h.bottom().clamp(area.y, area.bottom())]);
@@ -266,12 +288,12 @@ pub(crate) fn fill_page(l: &mut CommandList, area: Rect, holes: &[Rect]) {
         let mut x = area.x;
         for (a, b) in xs {
             if a > x {
-                let _ = l.fill(Rect::new(x, y0, a - x, y1 - y0), PAGE);
+                let _ = l.fill(Rect::new(x, y0, a - x, y1 - y0), color);
             }
             x = x.max(b);
         }
         if x < area.right() {
-            let _ = l.fill(Rect::new(x, y0, area.right() - x, y1 - y0), PAGE);
+            let _ = l.fill(Rect::new(x, y0, area.right() - x, y1 - y0), color);
         }
     }
 }
@@ -295,7 +317,7 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), wallpaper: false, known: Vec::new() }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), wallpaper: false, known: Vec::new(), ground: PAGE, cut: None }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -514,6 +536,9 @@ impl Frame {
     /// A slider in `r` (a value from 0 to 100, the shade's brightness slider's look): the bar as a control, the part up to the value in the accent, both rounded as tiles
     /// are. [`slider_value`] turns a finger's x into the value.
     pub fn slider(&mut self, r: Rect, value: u8) {
+        if self.wallpaper {
+            return self.slider_over_wallpaper(r, value);
+        }
         // a thin line, the accent up to the value (lifted so that a dark accent shows on black), a rounded bar of it standing across the line as the thumb
         let t = self.theme;
         let c = accent_ink(&t);
@@ -526,13 +551,43 @@ impl Frame {
         let _ = self.list.fill_round(Rect::new((r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw), r.y, tw, r.h), tw / 2, c, 255);
     }
 
+    /// [`slider`](Self::slider) over the wallpaper: the filled line and the thumb as the accent's buttons are. The hole is all of `r`, whatever the value (so
+    /// that dragging does not move it), and the page is painted back round the two.
+    fn slider_over_wallpaper(&mut self, r: Rect, value: u8) {
+        let t = self.theme;
+        let hole = r.intersect(&self.visible());
+        if !hole.is_empty() {
+            self.holes.push(hole);
+        }
+        let th = (r.h / 10).max(3);
+        let y = r.y + (r.h - th) / 2;
+        let tw = (r.h / 3).max(8);
+        let fw = r.w * value.min(100) as i32 / 100;
+        let thumb = Rect::new((r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw), r.y, tw, r.h);
+        let line = Rect::new(r.x, y, thumb.x - r.x, th);
+        let rest = Rect::new(thumb.right(), y, r.right() - thumb.right(), th);
+        fill_but(&mut self.list, r, &[line, thumb, rest], PAGE);
+        let _ = self.list.fill_round(rest, 0, PRESSED, 255);
+        let _ = self.list.fill_round(line, 0, t.accent, t.tile_alpha as u32);
+        let _ = self.list.fill_round(thumb, tw / 2, t.accent, t.tile_alpha as u32);
+        round_off(&mut self.list, thumb, tw / 2, PAGE);
+    }
+
     /// An on/off switch in `r` (twice as wide as it is high is its shape): a rounded track, the accent when on, with the knob at that end; dimmed when it cannot be used.
     pub fn switch(&mut self, r: Rect, on: bool, enabled: bool) {
         // a pill: off, a white outline with a white dot at its left; on, filled with the accent, the dot at its right
         let t = self.theme;
         let a = if enabled { 255 } else { Ink::Disabled.alpha(&t) };
         let ink = mix(PAGE, t.ink, a);
-        if on {
+        if on && self.wallpaper {
+            // (a hole, as the accent's buttons are, its corners painted back in what lies round the switch: the page, or a pressed row)
+            let hole = r.intersect(&self.visible());
+            if !hole.is_empty() {
+                self.holes.push(hole);
+            }
+            let _ = self.list.fill_round(r, r.h / 2, t.accent, t.tile_alpha as u32 * a / 255);
+            round_off(&mut self.list, r, r.h / 2, self.ground);
+        } else if on {
             let _ = self.list.fill_round(r, r.h / 2, mix(PAGE, t.accent, a), 255);
         } else {
             round_outline(&mut self.list, r, r.h / 2, stroke_w(self.size.0), ink);
@@ -553,8 +608,15 @@ impl Frame {
     pub fn switch_row(&mut self, r: Rect, title: &str, summary: &str, on: bool, enabled: bool, pressed: bool) {
         let (sw, sh) = self.switch_size();
         let pad = (r.h / 5).max(12);
+        let at = Rect::new(r.x + r.w - pad - sw, r.y + (r.h - sh) / 2, sw, sh);
+        self.cut = (on && self.wallpaper).then_some(at);
         self.row_with(r, title, summary, "", false, pressed, sw + pad);
-        self.switch(Rect::new(r.x + r.w - pad - sw, r.y + (r.h - sh) / 2, sw, sh), on, enabled);
+        self.cut = None;
+        if pressed {
+            self.ground = CONTROL;
+        }
+        self.switch(at, on, enabled);
+        self.ground = PAGE;
     }
 
     /// How big a switch is drawn by [`switch_row`](Frame::switch_row): as high as a line of title text, twice as wide as it is high.
@@ -566,7 +628,12 @@ impl Frame {
     fn row_with(&mut self, r: Rect, title: &str, summary: &str, value: &str, chevron: bool, pressed: bool, reserve: i32) {
         let t = self.theme;
         if pressed {
-            let _ = self.list.fill_round(r, 0, CONTROL, 255);
+            match self.cut {
+                Some(cut) => fill_but(&mut self.list, r, &[cut], CONTROL),
+                None => {
+                    let _ = self.list.fill_round(r, 0, CONTROL, 255);
+                }
+            }
         }
         let pad = (r.h / 5).max(12);
         let (_, th) = measure(FaceId::Title, "Ag");
@@ -1018,6 +1085,27 @@ mod tests {
         assert_eq!(drawn, 2, "two pieces cover the part, each drawn once");
         assert_eq!((again[0].holes.clone(), again.len()), (parts[0].holes.clone(), parts.len()));
         assert_eq!(again.iter().filter(|p| p.top < area.y).count(), 1);
+    }
+
+    #[test]
+    fn switches_and_sliders_are_holes_over_the_wallpaper() {
+        let t = Theme::default();
+        let r = Rect::new(100, 300, 600, 90);
+        let holes = |value: u8| {
+            let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
+            f.slider(r, value);
+            f.holes().to_vec()
+        };
+        assert_eq!((holes(0), holes(60), holes(100)), (alloc::vec![r], alloc::vec![r], alloc::vec![r]), "dragging does not move the hole");
+        let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
+        f.switch(Rect::new(0, 0, 120, 60), false, true);
+        assert!(f.holes().is_empty(), "off: an outline, as before");
+        f.switch(Rect::new(0, 100, 120, 60), true, true);
+        assert_eq!(f.holes(), &[Rect::new(0, 100, 120, 60)]);
+        let mut f = Frame::new((1080, 2340), (0, 0), t);
+        f.slider(r, 50);
+        f.switch(r, true, true);
+        assert!(f.holes().is_empty(), "the shell's own stay solid");
     }
 
     #[test]
