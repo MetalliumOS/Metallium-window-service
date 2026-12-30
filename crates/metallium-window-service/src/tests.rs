@@ -1667,3 +1667,58 @@ fn the_home_screen_stays_until_the_app_has_drawn_and_a_late_step_does_not_jump()
     t.compose();
     assert_eq!(t.px(5, 5), 0xAA0000);
 }
+
+#[test]
+fn from_one_app_to_another_there_is_no_fade() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xAA0000));
+    t.s.set_front(Some(1));
+    t.s.animate(1000);
+    // the other app's window is there with nothing in it: the first stays, whole
+    t.create(2, 0, Kind::App, 0, 0);
+    t.s.set_front(Some(2));
+    for now in [1016, 1032] {
+        t.s.animate(now);
+        t.compose();
+        assert_eq!(t.px(5, 5), 0xAA0000, "the first app, whole, at {now}");
+    }
+    t.draw(2, 0, &list_fill(SW, SH, 0x0000AA));
+    t.s.animate(1048);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0x0000AA, "the second app, at once");
+    assert!(!t.s.animate(1064));
+    // and back, both drawn
+    t.s.set_front(Some(1));
+    t.s.animate(1080);
+    t.compose();
+    assert_eq!(t.px(5, 5), 0xAA0000);
+}
+
+#[test]
+fn the_card_being_opened_grows_over_the_other_cards() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.create(2, 0, Kind::App, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0x222222));
+    // (the second app's scrolled part, over its window)
+    t.req(2, op::CREATE, 1, Kind::Popup as u64, size_word(SW as u32, SH as u32), 1);
+    t.req(2, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(2, 1, &list_fill(SW, SH, 0x333333));
+    t.s.set_front(Some(2));
+    let card = |task: u64, r: (i32, i32, u32, u32)| (1 | 20 << 8 | task << 16, pos_word(r.0, r.1), size_word(r.2, r.3));
+    let (a, w1, w2) = card(2, (10, 50, 80, 120));
+    assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+    // the other card, tapped, on its way to the whole screen: over the first one's
+    let (a, w1, w2) = card(1, (0, 0, SW as u32, SH as u32));
+    assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+    t.s.set_front(Some(1));
+    t.compose();
+    assert_eq!(t.px(50, 110), 0x111111);
+}

@@ -388,7 +388,8 @@ impl<P: Pages> WindowService<P> {
     /// Apps and the home screen open and close with a fade: call this about every frame with the time in milliseconds. A window that comes into sight fades in over
     /// [`FADE_MS`], one that goes out of sight fades out (still drawn, not touchable); one that goes into or comes out of a recents card does not fade (the cards move).
     /// What comes in only starts once it has drawn something, and what it replaces stays whole until it is half there, so the wallpaper does not flash between the two.
-    /// The home screen comes back at twice the speed, under the app that is fading out. Whether something is still fading (the next frame is wanted).
+    /// The home screen comes back at twice the speed, under the app that is fading out. From one app to another there is no fade (two apps' pages over each other can
+    /// not be read): the one replaces the other as soon as it has drawn. Whether something is still fading (the next frame is wanted).
     pub fn animate(&mut self, now_ms: u64) -> bool {
         let first = self.anim_at == 0;
         let dt = if first { 0 } else { now_ms.saturating_sub(self.anim_at).min(FADE_STEP_MS) };
@@ -400,6 +401,10 @@ impl<P: Pages> WindowService<P> {
         }
         // the app coming in is not half there yet (or has drawn nothing): what it replaces waits
         let wait = self.cards.is_empty() && self.top_app().and_then(|t| self.wins.iter().find(|w| w.id == t)).is_some_and(|w| w.veil >= 128);
+        // from one app straight to another (recents, a launch over an app): no fade
+        let top = self.top_app().filter(|_| self.cards.is_empty());
+        let drawn = top.is_some_and(|t| self.wins.iter().any(|w| w.id == t && w.frame.is_some()));
+        let switching = top.is_some_and(|t| self.wins.iter().any(|w| w.kind == Kind::App && w.id != t && w.vstate == 1 && !self.is_shown(w)));
         let mut moving = false;
         for i in 0..self.wins.len() {
             let w = &self.wins[i];
@@ -414,12 +419,19 @@ impl<P: Pages> WindowService<P> {
                 0
             };
             let (prev, v) = (w.vstate, w.veil);
+            let app = switching && w.kind == Kind::App;
+            // (the one going stays until the one coming has something to show)
+            if app && cur == 0 && prev == 1 && !drawn {
+                continue;
+            }
             let nv = match (cur, prev) {
                 // (windows there from the start, and any move to or from a card: at once)
                 _ if first => if cur == 0 { 255 } else { 0 },
                 (2, _) | (1, 2) => 0,
                 (0, 2) => 255,
                 (1, _) if w.frame.is_none() => v,
+                (1, _) if app => 0,
+                (0, 1) if app => 255,
                 (1, _) => v.saturating_sub(if w.kind == Kind::Home { step.saturating_mul(2) } else { step }),
                 _ if wait => v,
                 _ => v.saturating_add(step),
@@ -1561,7 +1573,15 @@ impl<P: Pages> WindowService<P> {
             Kind::Gesture => 6,
             Kind::Lock => 7,
         };
-        v.sort_by_key(|&i| (rank(self.wins[i].kind), self.wins[i].stamp));
+        // (of the app windows the front program's is on top, however long ago it was raised: in recents the card being opened grows over the others, not under
+        // the card of the app come from)
+        // the card of the app come from. An app's popups (its parts that scroll, its menus) lie with their app, not over every app)
+        v.sort_by_key(|&i| {
+            let w = &self.wins[i];
+            let (base, over) = self.app_under(w).map_or((w, false), |a| (a, true));
+            let front = base.kind == Kind::App && self.front == Some(Some(base.client));
+            (rank(base.kind), front, base.stamp, over, w.stamp)
+        });
         v
     }
 

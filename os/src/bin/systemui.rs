@@ -1387,6 +1387,16 @@ impl Ui {
             }
         }
         self.drop_overlay();
+        // the other cards go at once: the opening app's see-through controls (glass) would show them through itself while it grows over them
+        let mut others = Vec::new();
+        if let Some(r) = self.recents.as_mut().filter(|r| i < r.cards.len()) {
+            let c = r.cards.remove(i);
+            others = core::mem::replace(&mut r.cards, alloc::vec![c]);
+            (r.open, r.front) = (Some(0), 0);
+        }
+        for c in others {
+            let _ = self.win.show_app(c.task(), None, 0, 0);
+        }
     }
 
     /// Recents is left without choosing a card: back to the app it came from, or home if it came from the home screen.
