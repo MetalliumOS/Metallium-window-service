@@ -114,6 +114,8 @@ pub struct Lock {
     /// The wallpaper photo's bytes (for the keyboard's lit keys), and the look its blurred copy in the lock window was made with.
     photo: Option<Vec<u8>>,
     photo_up: Option<(u8, u8, u8, u32)>,
+    /// The same for the add form's window: a window draws only from its own pictures.
+    form_photo_up: Option<(u8, u8, u8, u32)>,
     /// Backspace held: its repeat is armed (the next step sets the time) and when it repeats next (milliseconds since boot).
     repeat_arm: bool,
     /// The keyboard is put away (a swipe down on it); a tap on a field brings it back. Where a finger went down on the keyboard, and whether it has turned into a swipe.
@@ -134,6 +136,8 @@ pub struct Lock {
     switch_asked: bool,
     /// The Add user form, while it shows, and its window (made the first time).
     adding: Option<form::AddUser>,
+    /// The form on its way in or out: whether it is going, and when it set off (set at the first step).
+    form_move: Option<(bool, Option<u64>)>,
     form: Option<Window>,
     /// Asking for the data volume's passphrase.
     volume: bool,
@@ -159,6 +163,7 @@ impl Lock {
             wall,
             photo: None,
             photo_up: None,
+            form_photo_up: None,
             size: (sw as i32, sh as i32),
             locked: false,
             text: Vec::new(),
@@ -186,6 +191,7 @@ impl Lock {
             switch_shown: false,
             switch_asked: false,
             adding: None,
+            form_move: None,
             form: None,
             volume: false,
             notice: None,
@@ -503,9 +509,11 @@ impl Lock {
         }
         self.repeat_step(t, now);
         if self.adding.is_some() {
-            if self.dirty {
+            // (a form that is going keeps its last picture)
+            if self.dirty && !self.form_going() {
                 self.draw_form(t);
             }
+            self.move_form(t, now);
             return;
         }
         if !self.locked {
@@ -631,7 +639,7 @@ impl Lock {
         let mut l = f.into_list();
         // the keys: the system's keyboard
         if !self.kb_hidden {
-            let backdrop = self.backdrop(t);
+            let backdrop = self.backdrop(t, self.w);
             let keys = self.keys();
             let pressed: Vec<usize> = self.pressed.into_iter().collect();
             // (the system's one keyboard, as SystemUI shows it: its ground across the screen from just above the keys to the bottom edge)
@@ -642,17 +650,18 @@ impl Lock {
     }
 
     /// The blurred wallpaper for the keyboard's lit keys, in the lock window's pictures (made again when the look changes): the image and where it lies on the screen.
-    fn backdrop(&mut self, t: &mut dyn Transport) -> Option<(metallium_draw::ImageId, Rect)> {
+    fn backdrop(&mut self, t: &mut dyn Transport, window: Window) -> Option<(metallium_draw::ImageId, Rect)> {
         use metallium_window::photo;
         let px = self.photo.as_ref()?;
         let th = self.theme;
         let key = (th.blur, th.vibrancy, th.style, if th.style == 4 { th.accent } else { 0 });
-        if self.photo_up != Some(key) {
+        let form = window != self.w;
+        if (if form { self.form_photo_up } else { self.photo_up }) != Some(key) {
             let mut img = photo::blurred(px, th.blur, self.size.0);
             photo::vivid(&mut img, th.vibrancy);
             photo::styled(&mut img, th.style, th.accent);
-            self.conn.upload_image(t, self.w, 2, photo::W, photo::H, &img).ok()?;
-            self.photo_up = Some(key);
+            self.conn.upload_image(t, window, 2, photo::W, photo::H, &img).ok()?;
+            *(if form { &mut self.form_photo_up } else { &mut self.photo_up }) = Some(key);
         }
         let (sw, sh) = self.size;
         let (iw, ih) = if sw * photo::H >= sh * photo::W { (sw, sw * photo::H / photo::W) } else { (sh * photo::W / photo::H, sh) };
@@ -776,6 +785,7 @@ impl Lock {
         if (w, h) == (metallium_window::photo::W, metallium_window::photo::H) && rgb.len() == (w * h * 3) as usize {
             self.photo = Some(rgb.to_vec());
             self.photo_up = None;
+            self.form_photo_up = None;
         }
         let Some(wall) = self.wall else { return Err(-1000) };
         self.conn.upload_image_rgb(t, wall, 1, w, h, rgb).map_err(|e| e.0)?;
@@ -1076,12 +1086,14 @@ impl Lock {
             // the Add user form's window
             // (the bars' sizes; and back, home or recents, which close it)
             Event::Configure { window, state, .. } if Some(window) == form => {
-                self.bars = (((state >> 8) & 0xFFF) as i32, ((state >> 20) & 0xFFF) as i32);
-                self.dirty = true;
+                // (told again as it moves: only a change of the bars is a change of the picture)
+                let bars = (((state >> 8) & 0xFFF) as i32, ((state >> 20) & 0xFFF) as i32);
+                self.dirty |= bars != self.bars;
+                self.bars = bars;
             }
-            Event::Close { window } if Some(window) == form => self.close_form(t),
-            Event::Pointer { window, phase, x, y, .. } if self.adding.is_some() && Some(window) == form => self.form_pointer(t, phase, x, y),
-            Event::Key { window, code, down: true, mods } if self.adding.is_some() && Some(window) == form => match code {
+            Event::Close { window } if Some(window) == form => self.leave_form(),
+            Event::Pointer { window, phase, x, y, .. } if self.adding_user() && Some(window) == form => self.form_pointer(t, phase, x, y),
+            Event::Key { window, code, down: true, mods } if self.adding_user() && Some(window) == form => match code {
                 keymap::ENTER => self.form_key(t, Key::Enter),
                 keymap::BACKSPACE => self.form_key(t, Key::Backspace),
                 c => {

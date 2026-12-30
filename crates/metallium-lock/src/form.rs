@@ -4,6 +4,25 @@
 
 use super::*;
 
+/// How long the form takes to come in or go (milliseconds), and how far it rises: this part of the screen's height.
+const FORM_MS: u64 = 350;
+const FORM_RISE: i32 = 12;
+
+/// The wallpaper, blurred, under the accent's tint over `r`, as the accent's squares and buttons are in Settings; solid accent where there is no wallpaper.
+fn accent_glass(l: &mut CommandList, th: &Theme, r: Rect, backdrop: Option<(metallium_draw::ImageId, Rect)>) {
+    match backdrop {
+        Some((id, at)) => {
+            let _ = l.push_clip(r);
+            let _ = l.blit_scaled(id, at, 0, 255);
+            let _ = l.fill_round(r, 0, th.accent, th.tile_alpha as u32);
+            let _ = l.pop_clip();
+        }
+        None => {
+            let _ = l.fill(r, th.accent);
+        }
+    }
+}
+
 /// The form's state: what was typed in its three fields, which one is typed in, what it says under them, and, once the account is made, its name and recovery key.
 #[derive(Default)]
 pub(crate) struct AddUser {
@@ -31,9 +50,11 @@ pub(crate) fn valid_name(n: &[u8]) -> bool {
 impl Lock {
     /// SystemUI's Add user: show the form (not while locked: the lock is in front then).
     pub fn open_add_user(&mut self, t: &mut dyn Transport) {
-        if self.locked || self.adding.is_some() {
+        if self.locked || self.adding_user() {
             return;
         }
+        // (one that is still going is gone at once)
+        self.close_form(t);
         let (w, h) = self.size;
         let form = match self.form {
             Some(f) => f,
@@ -53,12 +74,56 @@ impl Lock {
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
         self.keyboard_glass(t, form);
         self.draw_form(t);
-        let _ = self.conn.set_rect(t, form, 0, 0, w as u32, h as u32);
+        // (not yet to be seen: the first step brings it in)
+        self.form_move = Some((false, None));
+        let _ = self.conn.set_fade(t, form, 255);
+        let _ = self.conn.set_rect(t, form, 0, h / FORM_RISE, w as u32, h as u32);
     }
 
     /// Whether the Add user form shows.
     pub fn adding_user(&self) -> bool {
-        self.adding.is_some()
+        self.adding.is_some() && !self.form_going()
+    }
+
+    pub(crate) fn form_going(&self) -> bool {
+        self.form_move.is_some_and(|m| m.0)
+    }
+
+    /// Cancel, Done, back and home: what was typed is cleared now, and the form leaves; [`move_form`](Self::move_form) takes it down when it is gone.
+    pub(crate) fn leave_form(&mut self) {
+        if !self.adding_user() {
+            return;
+        }
+        if let Some(a) = self.adding.as_mut() {
+            a.forget();
+        }
+        self.pressed = None;
+        self.form_move = Some((true, None));
+    }
+
+    /// The form's next step in or out: it rises a little way as it fades in, and sinks as it goes.
+    pub(crate) fn move_form(&mut self, t: &mut dyn Transport, now: u64) {
+        let (Some((going, start)), Some(form)) = (self.form_move, self.form) else { return };
+        // (the clock starts a step later: `now` of this one was read before the form's picture was made, which takes long enough to eat the whole move)
+        let start = match start {
+            None => {
+                self.form_move = Some((going, Some(u64::MAX)));
+                return;
+            }
+            Some(u64::MAX) => now,
+            Some(s) => s,
+        };
+        let p = (now.saturating_sub(start) * 256 / FORM_MS).min(256) as i32;
+        if p == 256 && going {
+            return self.close_form(t);
+        }
+        // (slow at both ends, so that the whole of it is seen)
+        let eased = p * p * (768 - 2 * p) / 65536;
+        let away = if going { eased } else { 256 - eased };
+        let (w, h) = self.size;
+        let _ = self.conn.set_fade(t, form, (away * 255 / 256) as u8);
+        let _ = self.conn.set_rect(t, form, 0, h / FORM_RISE * away / 256, w as u32, h as u32);
+        self.form_move = (p < 256).then_some((going, Some(start)));
     }
 
     /// The form goes (Cancel, Done, or the screen locks): what was typed is cleared first.
@@ -66,6 +131,7 @@ impl Lock {
         let Some(mut a) = self.adding.take() else { return };
         a.forget();
         self.pressed = None;
+        self.form_move = None;
         if let Some(f) = self.form {
             let _ = self.conn.set_rect(t, f, 0, 0, 0, 0);
             let _ = self.conn.clear_glass(t, f, 0);
@@ -105,13 +171,14 @@ impl Lock {
 
     pub(crate) fn draw_form(&mut self, t: &mut dyn Transport) {
         let Some(form) = self.form.filter(|_| self.adding.is_some()) else { return };
-        let l = self.form_picture();
+        let backdrop = self.backdrop(t, form);
+        let l = self.form_picture(backdrop);
         let _ = self.conn.draw(t, form, &l, false);
         self.dirty = false;
     }
 
     /// The form as it looks now.
-    pub(crate) fn form_picture(&self) -> CommandList {
+    pub(crate) fn form_picture(&self, backdrop: Option<(metallium_draw::ImageId, Rect)>) -> CommandList {
         let Some(a) = self.adding.as_ref() else { return CommandList::new() };
         let th = self.theme;
         let (w, h) = self.size;
@@ -121,7 +188,7 @@ impl Lock {
         let mut ui_f = ui::Frame::new((w as u32, h as u32), (0, 0), th);
         let _ = ui_f.list().fill(Rect::new(0, 0, w, h), ui::PAGE);
         let sq = Rect::new(x, y0, side, side);
-        ui_f.tile(sq, Tone::Accent, false);
+        accent_glass(ui_f.list(), &th, sq, backdrop);
         let inset = side / 5;
         ui_f.icon(Rect::new(x + inset, y0 + inset, side - 2 * inset, side - 2 * inset), Icon::User, Ink::Primary);
         let title = if a.made.is_some() { "Account added" } else { "Add child account" };
@@ -147,7 +214,8 @@ impl Lock {
                 ui_f.text(x, y, FaceId::Body, Ink::Secondary, line);
                 y += bh + 8;
             }
-            ui_f.button(add, Tone::Accent, "Done", false);
+            accent_glass(ui_f.list(), &th, add, backdrop);
+            ui::label_centred(ui_f.list(), add, FaceId::Title, th.ink, Ink::Primary.alpha(&th), "Done");
             return ui_f.into_list();
         }
         for (i, r) in f.iter().enumerate() {
@@ -178,7 +246,8 @@ impl Lock {
             }
         }
         ui_f.button(cancel, Tone::Control, "Cancel", false);
-        ui_f.button(add, Tone::Accent, "Add", false);
+        accent_glass(ui_f.list(), &th, add, backdrop);
+        ui::label_centred(ui_f.list(), add, FaceId::Title, th.ink, Ink::Primary.alpha(&th), "Add");
         let k = self.kb_rect();
         let mut l = ui_f.into_list();
         if !a.note.is_empty() {
@@ -192,7 +261,7 @@ impl Lock {
             let keys = self.keys();
             let pressed: Vec<usize> = self.pressed.into_iter().collect();
             let top = k.y - (w / 90).max(4);
-            kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), None);
+            kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
         }
         l
     }
@@ -205,12 +274,12 @@ impl Lock {
             self.swipe = None;
             if made {
                 if add.contains(x, y) {
-                    self.close_form(t);
+                    self.leave_form();
                 }
                 return;
             }
             if cancel.contains(x, y) {
-                return self.close_form(t);
+                return self.leave_form();
             }
             if add.contains(x, y) {
                 return self.submit_form(t);

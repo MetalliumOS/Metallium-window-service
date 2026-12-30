@@ -315,10 +315,14 @@ fn add_user_takes_a_name_and_the_passphrase_twice_then_shows_the_recovery_key_on
     l.step(&mut h, 0);
     l.open_add_user(&mut h);
     assert!(l.adding_user());
+    // (it has arrived)
+    for now in [0, 1, 500] {
+        l.step(&mut h, now);
+    }
     let tap = |h: &mut Host, l: &mut Lock, x: i32, y: i32| {
         h.s.pointer(1, Phase::Down, x, y);
         h.s.pointer(1, Phase::Up, x, y);
-        l.step(h, 10);
+        l.step(h, 500);
     };
     let tap_key = |h: &mut Host, l: &mut Lock, want: Key| {
         let (r, _) = l.keys().into_iter().find(|k| k.1 == want).unwrap();
@@ -506,10 +510,13 @@ fn back_home_and_recents_close_the_add_form_and_its_keys_stay_above_the_navigati
     assert_eq!(s.request(5, [word0(op::SET_INSETS, 0, 0), metallium_window::proto::size_word(80, 132), 0])[0], 0);
     let mut h = Host { s, id: 9, tries: 0, made: Vec::new(), removed: false };
     let mut l = Lock::start(&mut h).unwrap();
+    let (pw, ph) = (metallium_window::photo::W, metallium_window::photo::H);
+    l.set_photo(&mut h, pw, ph, &vec![0x40; (pw * ph * 3) as usize]).unwrap();
     for leave in 0..2 {
         l.open_add_user(&mut h);
         l.step(&mut h, 0);
         assert!(l.adding_user());
+        assert!(l.form_photo_up.is_some(), "the add form's lit keys show the wallpaper, as the other keyboards' do");
         assert!(l.kb_rect().bottom() <= SH - l.bars.1, "keys above the bar: {:?} {:?}", l.kb_rect(), l.bars);
         assert!(l.bars.1 > 0 && l.form_fields()[0].y > l.bars.0);
         match leave {
@@ -518,6 +525,13 @@ fn back_home_and_recents_close_the_add_form_and_its_keys_stay_above_the_navigati
         }
         l.step(&mut h, 10);
         assert!(!l.adding_user(), "way {leave} closes it");
+        // it goes over a moment, not at once, and is then gone
+        assert!(l.adding.is_some() && l.form_going());
+        l.step(&mut h, 100);
+        l.step(&mut h, 300);
+        assert!(l.adding.is_some());
+        l.step(&mut h, 500);
+        assert!(l.adding.is_none() && l.form_move.is_none(), "way {leave} takes it down");
     }
 }
 
@@ -611,7 +625,7 @@ fn preview() {
             l.form_key(&mut h, Key::Char(c as char));
         }
         // (the form is another window's picture: what the service was given for it)
-        let list = l.form_picture();
+        let list = l.form_picture(None);
         save_list(&std::format!("child{tag}"), list, size);
         // setting up, the storage's passphrase, a notice
         let mut h = fresh(size);
