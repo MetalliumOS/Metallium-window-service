@@ -136,7 +136,7 @@ pub enum Transition {
     Back,
     /// A dialog, or something brought up over the page: from below.
     Rise,
-    /// A page brought up from outside the app (no page of its own to move on from): it fades in.
+    /// A page brought up from outside the app (no page of its own to move on from): it fades in, rising a little.
     Fade,
 }
 

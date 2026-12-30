@@ -179,7 +179,7 @@ impl<P: Pages> WindowService<P> {
             // (the opening and closing fade and the client's own, together: what is left of one, scaled by what is left of the other)
             // a page on its way in: black (a page's own colour) where it has not reached yet, not the wallpaper under it
             let (dx, dy) = self.slide_offset(i);
-            if self.wins[i].kind == Kind::App && (dx, dy) != (0, 0) {
+            if self.wins[i].kind == Kind::App && (dx, dy) != (0, 0) && !self.fading(i) {
                 let (sw, sh) = self.screen;
                 let bare = if dx > 0 { Rect::new(0, 0, dx, sh) } else if dx < 0 { Rect::new(sw + dx, 0, -dx, sh) } else { Rect::new(0, 0, sw, dy) };
                 entries.push(Entry::fill(0, bare));

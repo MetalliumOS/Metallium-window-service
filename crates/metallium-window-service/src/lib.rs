@@ -339,8 +339,8 @@ const FADE_STEP_MS: u64 = 32;
 
 /// How long a page takes to move in (`op::TRANSITION`).
 const SLIDE_MS: u64 = 250;
-/// How long a page takes to fade in (`TRANSITION_FADE`): longer than a move, which the eye follows from its first frame.
-const PAGE_FADE_MS: u64 = 500;
+/// How long a page takes to fade in while it rises into place (`TRANSITION_FADE`).
+const PAGE_FADE_MS: u64 = 300;
 /// The longest an app is held back for the picture it said it would fade in with.
 const PAGE_WAIT_MS: u64 = 1500;
 
@@ -530,14 +530,23 @@ impl<P: Pages> WindowService<P> {
         let app = if w.kind == Kind::App { Some(w) } else { self.app_under(w) };
         let Some(s) = app.and_then(|a| a.slide).filter(|s| !s.waiting && self.cards.is_empty()) else { return (0, 0) };
         // (quick at first, gentle as it arrives: what is left of the way, squared)
-        let left = SLIDE_MS.saturating_sub(s.ms) as i64;
-        let part = |way: i32| (way as i64 * left * left / (SLIDE_MS * SLIDE_MS) as i64) as i32;
+        let whole = if s.kind == op::TRANSITION_FADE { PAGE_FADE_MS } else { SLIDE_MS };
+        let left = whole.saturating_sub(s.ms) as i64;
+        let part = |way: i32| (way as i64 * left * left / (whole * whole) as i64) as i32;
         match s.kind {
             op::TRANSITION_FORWARD => (part(self.screen.0 / 4), 0),
             op::TRANSITION_BACK => (-part(self.screen.0 / 4), 0),
-            op::TRANSITION_FADE => (0, 0),
+            // (it rises a little as it fades in)
+            op::TRANSITION_FADE => (0, part(self.screen.1 / 24)),
             _ => (0, part(self.screen.1 / 8)),
         }
+    }
+
+    /// Whether window `i`'s page (or its app's) comes with `TRANSITION_FADE`: over what was there, so nothing is put behind it.
+    pub(crate) fn fading(&self, i: usize) -> bool {
+        let w = &self.wins[i];
+        let app = if w.kind == Kind::App { Some(w) } else { self.app_under(w) };
+        app.and_then(|a| a.slide).is_some_and(|s| s.kind == op::TRANSITION_FADE)
     }
 
     /// How much of window `i` is still to fade in (out of 255), its page (or its app's) coming with `TRANSITION_FADE`.
