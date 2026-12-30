@@ -396,6 +396,12 @@ impl Connection {
         check(t.call([word0(op::USB_CONTROL, 0, arg), 0, 0])).map(|r| (r[1] != op::USB_NONE as u64).then_some(r[1] == 1))
     }
 
+    /// Access to the user's files from a computer on the cable: set it (`Some`) and/or read it (`None` back: the machine has no such thing; the Settings app only).
+    pub fn usb_files(&mut self, t: &mut dyn Transport, set: Option<bool>) -> Result<Option<bool>, Error> {
+        let arg = set.map_or(5, |on| 3 + on as u64);
+        check(t.call([word0(op::USB_CONTROL, 0, arg), 0, 0])).map(|r| (r[1] != op::USB_NONE as u64).then_some(r[1] == 1))
+    }
+
     /// The screen's brightness in percent: set it (`Some`) and/or read it (see `op::BRIGHTNESS`; shell clients only).
     pub fn brightness(&mut self, t: &mut dyn Transport, set: Option<u8>) -> Result<u8, Error> {
         let arg = set.map_or(0, |p| p.min(100) as u64 | 1 << 8);

@@ -99,6 +99,7 @@ const SS_USERS: u64 = 13;
 const SS_THEME_SET: u64 = 14;
 const SS_THEME_GET: u64 = 15;
 const SS_USB_SET: u64 = 16;
+const SS_FILES: u64 = 17;
 /// The screen task's slots for the Wi-Fi driver's pages (the board's platform grants them where there is Wi-Fi; Metallium-fajita): its status page and its command
 /// page, both with the right to give them on, to the Settings app only.
 const SL_WIFI_STATUS: u64 = 27;
@@ -479,6 +480,10 @@ pub struct Os {
     lock: Option<metallium_lock::Lock>,
     /// Started before anybody was logged in (`login_then_run`): whether somebody has logged in since (the session is then asked of the screen task).
     logged_in: bool,
+    /// What the machine was last told about file access over the cable.
+    files_told: Option<bool>,
+    /// The logged-in user's kept switch has been read.
+    files_loaded: bool,
     /// The look the session service has kept for the login screen (`SS_THEME_SET`): what it holds, so that a change is sent once.
     theme_kept: Option<[u64; 4]>,
     /// When (ms) the lock screen last asked whether there is a session to switch to.
@@ -605,7 +610,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, remove_armed: false, remove_target: [0, 0], copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, battery_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
+        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, remove_armed: false, remove_target: [0, 0], copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, battery_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0, files_told: None, files_loaded: false };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -1250,6 +1255,33 @@ impl Os {
             if want.is_some() || now.saturating_sub(self.battery_checked) >= 2000 {
                 let r = svc(SYS_POWER, power, 3, 2, 0, 0)[0] as i64;
                 self.service.set_usb_control((r >= 0).then_some(r == 1));
+            }
+        }
+        // access to the user's files over the cable (`POWER` op 3, 4 off and 5 on): only while somebody is logged in and the session is not locked
+        if let Some(power) = self.cfg.power {
+            // (the session service remembers the switch for each account)
+            if !self.logged_in {
+                self.service.end_usb_files();
+                self.files_loaded = false;
+            } else if self.cfg.sessions != 0 {
+                if !self.files_loaded {
+                    if let (0, r) = call(self.cfg.sessions, [SS_FILES | 2 << 8, 0, 0]) {
+                        if r[0] == SS_OK {
+                            self.files_loaded = true;
+                            self.service.load_usb_files(r[1] == 1);
+                        }
+                    }
+                }
+                if let Some(on) = self.service.take_usb_files() {
+                    if !matches!(call(self.cfg.sessions, [SS_FILES | (on as u64) << 8, 0, 0]), (0, r) if r[0] == SS_OK) {
+                        metallium_driver_rt::println!("[window-service] the session service did not keep the storage access switch");
+                    }
+                }
+            }
+            let allowed = self.service.usb_files_allowed();
+            if self.files_told != Some(allowed) {
+                self.files_told = Some(allowed);
+                svc(SYS_POWER, power, 3, 4 + allowed as u64, 0, 0);
             }
         }
         // the battery, for `op::BATTERY` (the input driver answers from what it last read)

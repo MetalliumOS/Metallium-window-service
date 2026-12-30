@@ -212,6 +212,7 @@ enum Target {
     Scan,
     /// Developer options: the "USB control" switch.
     UsbControl,
+    UsbFiles,
     /// Users: delete this account (the window service's own screen asks for the passphrase).
     DeleteAccount,
     /// Users: add a child's account; delete one (by its uid); sign out, to sign in as another.
@@ -319,6 +320,7 @@ struct SettingsView {
     from_developer: bool,
     /// The "USB control" switch, read on the Developer page (`None`: the machine has none).
     usb: Option<bool>,
+    usb_files: Option<bool>,
     app: usize,
     pol: Option<ctl::Policy>,
     /// Its answers to the permissions the user is asked for, and whether it is asked at all.
@@ -430,6 +432,7 @@ impl SettingsView {
             }
             if self.page == Page::Developer {
                 self.usb = s.usb_control(None).unwrap_or(None);
+                self.usb_files = s.usb_files(None).unwrap_or(None);
             }
             if self.wifi.borrow().is_none() && !self.no_wifi {
                 match WifiLink::open(s) {
@@ -745,6 +748,7 @@ impl View for SettingsView {
         }
         let apps = (!self.apps_list.is_empty()).then_some(self.apps_list.len());
         let usb = self.usb;
+        let usb_files = self.usb_files;
         let running: Vec<(usize, String, ctl::State)> = self.running.iter().filter_map(|&(i, s)| self.apps_list.get(i).map(|a| (i, a.1.clone(), s))).collect();
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
         let drag = self.drag;
@@ -1114,6 +1118,17 @@ impl View for SettingsView {
                         hits.push((r, Target::UsbControl));
                     }
                     y += r.h + m;
+                    let r = Rect::new(x, y, w, row_h);
+                    let why = match usb_files {
+                        Some(true) => "A computer on the cable sees your files",
+                        Some(false) => "Your files are hidden from the cable",
+                        None => "Not available on this device",
+                    };
+                    f.switch_row(at(r), "Internal storage access", why, usb_files == Some(true), usb_files.is_some(), pressed == Some(Target::UsbFiles));
+                    if usb_files.is_some() {
+                        hits.push((r, Target::UsbFiles));
+                    }
+                    y += r.h + m;
                     group(f, &mut y, "Running programs");
                     if running.is_empty() {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer");
@@ -1201,7 +1216,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1284,6 +1299,14 @@ impl View for SettingsView {
                             match s.usb_control(Some(!on)) {
                                 Ok(v) => self.usb = v,
                                 Err(_) => self.said = String::from("USB control could not be changed"),
+                            }
+                        }
+                    }
+                    Some(Target::UsbFiles) => {
+                        if let (Some(s), Some(on)) = (self.sys, self.usb_files) {
+                            match s.usb_files(Some(!on)) {
+                                Ok(v) => self.usb_files = v,
+                                Err(_) => self.said = String::from("Storage access could not be changed"),
                             }
                         }
                     }
@@ -1391,6 +1414,7 @@ impl UIAbility for Settings {
             running: Vec::new(),
             from_developer: false,
             usb: None,
+            usb_files: None,
             app: 0,
             pol: None,
             consent: None,

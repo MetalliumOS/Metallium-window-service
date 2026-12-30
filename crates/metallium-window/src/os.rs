@@ -209,6 +209,10 @@ impl Windows {
     pub fn sign_out(&self) -> Result<(), Error> {
         self.with(|c, t| c.sign_out(t))
     }
+    pub fn usb_files(&self, set: Option<bool>) -> Result<Option<bool>, Error> {
+        self.with(|c, t| c.usb_files(t, set))
+    }
+
     pub fn usb_control(&self, set: Option<bool>) -> Result<Option<bool>, Error> {
         self.with(|c, t| c.usb_control(t, set))
     }

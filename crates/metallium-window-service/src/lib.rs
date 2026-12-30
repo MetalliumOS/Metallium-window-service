@@ -243,6 +243,10 @@ pub struct WindowService<P: Pages> {
     /// The "USB control" switch as the machine last told it (`op::USB_CONTROL`'s state), and a change it has yet to be given.
     usb: u8,
     usb_want: Option<bool>,
+    /// The "Internal storage access" switch (a computer on the cable may see the user's files).
+    usb_files: bool,
+    /// A change of it that is yet to be kept.
+    usb_files_want: Option<bool>,
     /// The Settings app asked to delete the user's account (`op::REMOVE_USER`): not yet taken by the OS side.
     remove_want: Option<u32>,
     /// The Settings app asked to sign out (`op::SIGN_OUT`): not yet taken by the OS side.
@@ -381,6 +385,8 @@ impl<P: Pages> WindowService<P> {
             vibrate: None,
             usb: op::USB_NONE,
             usb_want: None,
+            usb_files: false,
+            usb_files_want: None,
             remove_want: None,
             sign_out_want: false,
             battery: [0, 0],
@@ -573,6 +579,26 @@ impl<P: Pages> WindowService<P> {
     /// The Settings app asked to sign out (once).
     pub fn take_sign_out(&mut self) -> bool {
         core::mem::take(&mut self.sign_out_want)
+    }
+
+    /// Whether a computer on the cable may see the user's files now: the switch is on and the session is not locked.
+    pub fn usb_files_allowed(&self) -> bool {
+        self.usb_files && !self.session_locked
+    }
+
+    /// Nobody is logged in: the switch is off again.
+    pub fn end_usb_files(&mut self) {
+        self.usb_files = false;
+        self.usb_files_want = None;
+    }
+
+    /// The switch as it was kept for the user who logged in.
+    pub fn load_usb_files(&mut self, on: bool) {
+        self.usb_files = on;
+    }
+
+    pub fn take_usb_files(&mut self) -> Option<bool> {
+        self.usb_files_want.take()
     }
 
     pub fn take_usb_control(&mut self) -> Option<bool> {
@@ -884,6 +910,17 @@ impl<P: Pages> WindowService<P> {
             // (the Settings app alone: not the shell, no other app)
             if !self.clients[ci].settings {
                 return [E_PERM, 0, 0];
+            }
+            if (3..=5).contains(&arg) {
+                if self.usb == op::USB_NONE {
+                    return [0, op::USB_NONE as u64, 0];
+                }
+                // (not turned on behind a lock)
+                if arg < 5 && !self.session_locked {
+                    self.usb_files = arg == 4;
+                    self.usb_files_want = Some(self.usb_files);
+                }
+                return [0, self.usb_files as u64, 0];
             }
             if arg < 2 && self.usb != op::USB_NONE {
                 self.usb = arg as u8;
