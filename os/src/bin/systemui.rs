@@ -21,7 +21,7 @@ use metallium_window::proto::Battery;
 use metallium_window::os::Windows;
 use metallium_window::proto::{Event, Kind, Phase};
 use metallium_window::keyboard::{self as kbd, Key, Layer};
-use metallium_window::ui::{self, Theme};
+use metallium_window::ui::{self, Icon, Ink, Theme};
 use metallium_window::Window;
 
 #[derive(Default)]
@@ -66,9 +66,10 @@ fn now() -> ((i64, i64), Option<(i64, u32, u32, u32)>) {
 }
 
 fn date_text(d: (i64, u32, u32, u32)) -> String {
-    const DAYS: [&str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
-    const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
-    format!("{}, {} {}", DAYS[d.3 as usize % 7], MONTHS[(d.1 as usize + 11) % 12], d.2)
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    // (the day before the month, as Settings writes a date)
+    format!("{}, {} {}", DAYS[d.3 as usize % 7], d.2, MONTHS[(d.1 as usize + 11) % 12])
 }
 
 /// A line in whole pixels.
@@ -219,9 +220,17 @@ fn mic_on() -> bool {
     MIC_ON.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>, power: Option<Battery>) -> CommandList {
-    let mut l = CommandList::new();
-    let _ = l.fill(Rect::new(0, 0, w, h), BG);
+fn status_bar(w: i32, h: i32, t: &Theme, wifi: bool, rec: Option<u32>, power: Option<Battery>) -> CommandList {
+    let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), *t);
+    let _ = f.list().fill(Rect::new(0, 0, w, h), BG);
+    if wifi {
+        // (the toolkit's symbol, as the quick action and Settings show it, after the signal's bars)
+        let gh = ui::bounds(FaceId::Body, "00:00").h;
+        let (m, bw) = (w / 24, (gh / 5).max(3));
+        let side = gh * 13 / 10;
+        f.icon(Rect::new(m + 4 * (bw + bw / 2 + 1) + m / 2, (h - side) / 2 - gh / 10, side, side), Icon::Wifi(0), Ink::Primary);
+    }
+    let mut l = f.into_list();
     let ((hh, mm), _) = now();
     let clock = format!("{hh:02}:{mm:02}");
     let m = w / 24;
@@ -236,16 +245,6 @@ fn status_bar(w: i32, h: i32, _t: &Theme, wifi: bool, rec: Option<u32>, power: O
     for k in 0..4 {
         let kh = gh * (k + 1) / 4;
         let _ = l.fill_round(Rect::new(m + k * (bw + bw / 2 + 1), base - kh, bw, kh), bw / 2, 0x5A5A5A, 255);
-    }
-    if wifi {
-        // (three arcs over a dot, as the quick action's symbol; in 16ths of a pixel)
-        let x0 = m + 4 * (bw + bw / 2 + 1) + m / 2;
-        let lw = (gh / 10).max(2) * 16;
-        let o = ((x0 + gh * 6 / 10) * 16, base * 16 - lw);
-        for k in 1..=3 {
-            path(&mut l, &arc_pts(o, gh * 16 * 85 / 100 * k / 3, 45, 135), lw, INK);
-        }
-        let _ = l.disc(o, lw * 9 / 10, INK, 255);
     }
     // a screen recording: a red dot and the time it has run
     if let Some(secs) = rec {
@@ -330,6 +329,11 @@ const NOTE_IN: u64 = 22;
 const NOTE_OUT: u64 = 16;
 
 const TILES: [&str; 5] = ["wi-fi", "bluetooth", "airplane", "lock", "record"];
+/// The quick actions as the shade shows them: the name under the symbol, and the symbol (the toolkit's, as Settings' rows have them).
+const TILE_LOOKS: [(&str, Icon); 5] = [("Wi-Fi", Icon::Wifi(0)), ("Bluetooth", Icon::Bluetooth), ("Airplane", Icon::Airplane), ("Lock", Icon::Lock), ("Record", Icon::Record)];
+/// A notification's card and the room under it.
+const NOTE_H: i32 = 180;
+const NOTE_STEP: i32 = NOTE_H + 12;
 /// The screen recorder's tile: it starts and stops a recording (shown on while one runs).
 const REC_TILE: usize = 4;
 /// Where recordings are kept (the shared media folder, where the Gallery looks): `REC_nnnn_ppp.mrec`, part after part (the file system takes no file over 16 MiB, so a part
@@ -951,9 +955,11 @@ impl Ui {
     fn notes_geom(&self) -> (i32, i32, Rect) {
         let w = self.size.0;
         let gap = (w - 4 * (w / 5)) / 5;
-        let y0 = self.slider().bottom() + 70;
-        let b = ui::bounds(FaceId::Body, "clear all");
-        (y0, y0 + 110, Rect::new(w - gap - b.w - 40, y0 - 20, b.w + 40, b.h + 60))
+        let _ = gap;
+        let (_, margin, _) = tile_geom(w);
+        let y0 = self.slider().bottom() + 64;
+        let b = ui::bounds(FaceId::Body, "Clear all");
+        (y0, y0 + b.h + 40, Rect::new(w - margin - b.w - 30, y0 - 30, b.w + 60, b.h + 60))
     }
 
     /// A tap on the action center that was not a pull, at (x, y): on a notification it goes to its app (and the action center closes); on "clear all" every
@@ -969,8 +975,8 @@ impl Ui {
             return;
         }
         if y >= y1 {
-            let i = ((y - y1) / 196) as usize;
-            if (y - y1) % 196 < 180 && i < self.notes.len().min(10) {
+            let i = ((y - y1) / NOTE_STEP) as usize;
+            if (y - y1) % NOTE_STEP < NOTE_H && i < self.notes.len().min(10) {
                 let n = &self.notes[i];
                 match notifications::tap(SHELL_CTL_SLOT, &n.app, n.id) {
                     Ok(()) => println!("[systemui] notification of {} opened", n.app),
@@ -985,7 +991,7 @@ impl Ui {
     fn slider(&self) -> Rect {
         let (w, _) = self.size;
         let (_, margin, _) = tile_geom(w);
-        Rect::new(margin, self.tiles_y() + w / 5 + 110, w - 2 * margin, ui::slider_height())
+        Rect::new(margin, self.tiles_y() + w / 5 + 130, w - 2 * margin, ui::slider_height())
     }
 
     /// A finger on the slider at `x`: the brightness follows it.
@@ -1252,7 +1258,7 @@ impl Ui {
         let mut l = CommandList::new();
         for &(i, x) in &at {
             let Some(app) = r.cards[i].app.as_ref() else { continue };
-            let name = app.name.to_lowercase();
+            let name = app.name.clone();
             let b = ui::bounds(FaceId::Title, &name);
             let _ = l.push_clip(Rect::new(x, rest_y - bar - name_h, rest_w, name_h));
             text(&mut l, x, rest_y - bar - 18 - b.h, FaceId::Title, INK, 255, &name);
@@ -1348,7 +1354,7 @@ impl Ui {
             let (nw, nh) = (w * 3 / 5, 200);
             let note = Rect::new((w - nw) / 2, (h - self.bar_h - nh) / 2, nw, nh);
             let _ = l.fill(note, OFF);
-            centred(&mut l, note, FaceId::Body, INK, 255, "no recent apps");
+            centred(&mut l, note, FaceId::Body, INK, 255, "No recent apps");
             // (it fades in: invisible until the first step)
             let _ = self.win.set_fade(ov, 255);
             if let Some(r) = self.recents.as_mut() {
@@ -1783,53 +1789,54 @@ impl Ui {
         let clock = format!("{hh:02}:{mm:02}");
         let cb = ui::bounds(FaceId::Display, &clock);
         let hy = self.bar_h + 30;
-        text(&mut l, gap, hy, FaceId::Display, INK, 255, &clock);
-        if let Some(d) = date {
-            text(&mut l, gap, hy + cb.h + 20, FaceId::Body, INK, DIM, &date_text(d));
-        }
+        f.hero(gap, hy, &clock, &date.map(date_text).unwrap_or_default());
         let bh = ui::bounds(FaceId::Title, "0").h;
-        battery(&mut l, w - gap, hy + (cb.h - bh) / 2, bh, FaceId::Body, INK, self.battery);
-        // the quick actions: squares, the accent when on, grey when off; a symbol in each and its name along its bottom edge
+        battery(f.list(), w - gap, hy + (cb.h - bh) / 2, bh, FaceId::Body, INK, self.battery);
+        // the quick actions: squares, the accent when on, a fainter one when off; the toolkit's symbol in each and its name along its bottom edge
         let ty = self.tiles_y();
         let cap = ui::bounds(FaceId::Caption, "Ag").h;
-        for (i, name) in TILES.iter().enumerate() {
+        for (i, (name, icon)) in TILE_LOOKS.iter().enumerate() {
             let r = Rect::new(gap + i as i32 * (side + tile_gap), ty, side, side);
-            // (the accent's tint when on, a grey one when off, over the blurred backdrop)
-            let _ = l.fill_round(r, 0, t.accent, if self.tiles[i] { (t.tile_alpha as u32 + 110).min(255) } else { t.tile_alpha as u32 });
-            quick_symbol(&mut l, Rect::new(r.x, r.y, r.w, r.h - cap - 10), i);
-            let _ = l.push_clip(Rect::new(r.x + 10, r.y, r.w - 20, r.h));
-            text(&mut l, r.x + 14, r.y + side - cap - 16, FaceId::Caption, INK, 255, name);
+            // (the accent's tint when on, a fainter one when off, over the blurred backdrop)
+            let on = self.tiles[i];
+            let _ = f.list().fill_round(r, 0, t.accent, if on { (t.tile_alpha as u32 + 110).min(255) } else { t.tile_alpha as u32 });
+            let is = side * 2 / 5;
+            f.icon(Rect::new(r.x + (side - is) / 2, r.y + (side - cap - 16 - is) / 2 + 4, is, is), *icon, if on { Ink::Primary } else { Ink::Secondary });
+            let l = f.list();
+            let _ = l.push_clip(Rect::new(r.x + 8, r.y, r.w - 16, r.h));
+            let b = ui::bounds(FaceId::Caption, name);
+            text(l, r.x + ((side - b.w) / 2).max(10), r.y + side - cap - 16, FaceId::Caption, INK, if on { 255 } else { 190 }, name);
             let _ = l.pop_clip();
         }
-        // the brightness: the toolkit's slider, as apps have it: a hole to the photo, which is under this picture
+        // the brightness, as a slider in Settings: its name at the left, the value at the right, the toolkit's slider under them (a hole to the photo, which is under this picture)
         if self.photo_up {
             f = f.over_wallpaper();
         }
         let r = self.slider();
+        let (th, body) = (ui::bounds(FaceId::Title, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
+        f.text(r.x, r.y - th - 28, FaceId::Title, Ink::Primary, "Brightness");
+        f.text_right(r.right(), r.y - th - 28 + (th - body) * 2 / 3, FaceId::Body, Ink::Secondary, &format!("{} %", self.bright));
         f.slider(r, self.bright);
-        let mut l = f.list();
-        text(&mut l, r.x, r.y - 44, FaceId::Body, INK, DIM, "brightness");
-        // the notifications: a lowercase heading with "clear all" at its right, each its app in the accent, its title, its text
+        // the notifications: a group's heading as Settings has them, "Clear all" at its right; each a card: its app (small, in the accent), its title, its text
         let (y0, y1, clear) = self.notes_geom();
-        text(&mut l, gap, y0, FaceId::Large, INK, 255, "notifications");
+        f.heading(gap, y0, "Notifications");
         if self.notes.iter().any(|n| !n.ongoing) {
-            let b = ui::bounds(FaceId::Body, "clear all");
-            text(&mut l, clear.right() - 20 - b.w, y0 + 14, FaceId::Body, INK, DIM, "clear all");
+            f.text_right(clear.right() - 30, y0, FaceId::Body, Ink::Secondary, "Clear all");
         }
         if self.notes.is_empty() {
-            text(&mut l, gap, y1, FaceId::Body, INK, DIM, "no new notifications");
+            f.text(gap, y1 + 8, FaceId::Body, Ink::Dim, "No new notifications");
         }
         for (i, n) in self.notes.iter().take(10).enumerate() {
-            let y = y1 + i as i32 * 196;
-            f.card(Rect::new(0, y, w, 180));
-            let mut l = f.list();
-            let _ = l.push_clip(Rect::new(gap, y, w - 2 * gap, 180));
-            text(&mut l, gap, y + 18, FaceId::Caption, ui::accent_ink(&t), 255, &n.app);
-            text(&mut l, gap, y + 58, FaceId::Title, INK, 255, &n.title);
+            let y = y1 + i as i32 * NOTE_STEP;
+            f.card(Rect::new(gap, y, w - 2 * gap, NOTE_H));
+            let x = gap + 24;
+            let _ = f.list().push_clip(Rect::new(x, y, w - 2 * x, NOTE_H));
+            f.heading(x, y + 16, &n.app);
+            f.text(x, y + 58, FaceId::Title, Ink::Primary, &n.title);
             if !n.text.is_empty() {
-                text(&mut l, gap, y + 114, FaceId::Body, INK, DIM, &n.text);
+                f.text(x, y + 116, FaceId::Body, Ink::Secondary, &n.text);
             }
-            let _ = l.pop_clip();
+            let _ = f.list().pop_clip();
         }
         let _ = self.win.draw(s, &f.into_list(), false);
         println!("[systemui] shade picture drawn in {} ticks (shade {} of {}, {} notifications)", ticks() - t0, self.shade_h, self.full(), self.notes.len());
@@ -1945,7 +1952,7 @@ impl Ui {
         text(f.list(), m, card.y + m, FaceId::Large, INK, 255, &a.lines[0]);
         text(f.list(), m, card.y + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
         // (the toolkit's buttons: the grey control, the accent's while pressed)
-        for (i, (r, s)) in [(no, "don't allow"), (yes, "allow")].into_iter().enumerate() {
+        for (i, (r, s)) in [(no, "Don't allow"), (yes, "Allow")].into_iter().enumerate() {
             let down = a.down == Some(i);
             f.button(r, if down { ui::Tone::Accent } else { ui::Tone::Control }, s, down);
         }
@@ -2032,12 +2039,11 @@ impl Ui {
         let m = w / 20;
         let mut f = ui::Frame::new((w as u32, bh as u32), (0, 0), t);
         f.card(Rect::new(0, 0, w, bh));
-        let mut l = f.list();
-        let _ = l.fill(Rect::new(0, bh - 4, w, 4), t.accent);
-        text(l, m, m / 2, FaceId::Title, INK, 255, "volume");
-        let n = format!("{}", v.level);
-        let b = ui::bounds(FaceId::Title, &n);
-        text(l, w - m - b.w, m / 2, FaceId::Title, INK, 255, &n);
+        // (as a slider in Settings: what it sets at the left, its value at the right, the slider under them)
+        let (th, bh2) = (ui::bounds(FaceId::Title, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
+        let y = v.track.y - th - 28;
+        f.text(m, y, FaceId::Title, Ink::Primary, "Volume");
+        f.text_right(w - m, y + (th - bh2) * 2 / 3, FaceId::Body, Ink::Secondary, &format!("{} %", v.level));
         f.slider(v.track, v.level);
         let _ = self.win.draw(v.win, &f.into_list(), false);
     }
@@ -2314,50 +2320,6 @@ fn setup() -> Option<(Windows, Ui)> {
     Some((win, ui))
 }
 
-/// A quick action's symbol in the middle of its square: Wi-Fi (three rising chevrons), Bluetooth (its rune), airplane mode (a plane from above), lock (a padlock).
-fn quick_symbol(l: &mut CommandList, r: Rect, i: usize) {
-    // (drawn in 16ths of a pixel: `s` is half the icon's size, `lw` its line's width)
-    let (cx, cy) = ((r.x + r.w / 2) * 16, (r.y + r.h / 2) * 16);
-    let s = r.w / 5 * 16;
-    let lw = (r.w / 44).max(3) * 16;
-    let at = |x: i32, y: i32| (cx + s * x / 100, cy + s * y / 100);
-    match i {
-        // Wi-Fi: three arcs over a dot
-        0 => {
-            let o = at(0, 70);
-            for k in 1..=3 {
-                path(l, &arc_pts(o, s * 55 * k / 100, 45, 135), lw, INK);
-            }
-            let _ = l.disc(o, lw * 9 / 10, INK, 255);
-        }
-        // Bluetooth: its rune
-        1 => path(l, &[at(-50, -50), at(50, 50), at(0, 100), at(0, -100), at(50, -50), at(-50, 50)], lw, INK),
-        // aeroplane mode: an aeroplane seen from above, flying up
-        2 => {
-            let _ = l.line(at(0, -85), at(0, 80), s * 26 / 100, INK, 255);
-            let _ = l.disc(at(0, -85), s * 13 / 100, INK, 255);
-            let _ = l.disc(at(0, 80), s * 13 / 100, INK, 255);
-            for m in [-1, 1] {
-                let _ = l.poly(&[at(0, -40), at(100 * m, 25), at(100 * m, 48), at(0, 15)], INK, 255);
-                let _ = l.poly(&[at(0, 50), at(45 * m, 82), at(45 * m, 98), at(0, 80)], INK, 255);
-            }
-        }
-        // screen recording: a ring with a red disc in it
-        4 => {
-            path(l, &arc_pts((cx, cy), s * 92 / 100, 0, 360), lw, INK);
-            let _ = l.disc((cx, cy), s * 50 / 100, 0xE53935, 255);
-        }
-        // lock: a padlock
-        _ => {
-            let mut p = alloc::vec![at(42, -5)];
-            p.extend(arc_pts(at(0, -45), s * 42 / 100, 0, 180));
-            p.push(at(-42, -5));
-            path(l, &p, lw, INK);
-            let (bx, by) = at(-70, -8);
-            let _ = l.fill_round(Rect::new(bx / 16, by / 16, s * 140 / 100 / 16, s * 105 / 100 / 16), s / 16 / 8, INK, 255);
-        }
-    }
-}
 
 impl UIAbility for SystemUi {
     fn on_create(&mut self, ctx: &AppContext) {

@@ -234,6 +234,8 @@ pub enum Icon {
     Lock,
     Chevron,
     Check,
+    Airplane,
+    Record,
     /// The row's title's first letter (in a [`Frame::list_row`]).
     Letter,
 }
@@ -255,6 +257,8 @@ impl Icon {
             Icon::Lock => paint::ICON_LOCK,
             Icon::Chevron => paint::ICON_CHEVRON,
             Icon::Check => paint::ICON_CHECK,
+            Icon::Airplane => paint::ICON_AIRPLANE,
+            Icon::Record => paint::ICON_RECORD,
             Icon::Letter => paint::ICON_LETTER,
         }
     }

@@ -595,6 +595,10 @@ pub const ICON_CHEVRON: u32 = 13;
 pub const ICON_CHECK: u32 = 14;
 /// In a [`list_row`] only: the title's first letter.
 pub const ICON_LETTER: u32 = 15;
+/// An aeroplane seen from above (aeroplane mode).
+pub const ICON_AIRPLANE: u32 = 16;
+/// A ring round a disc (recording).
+pub const ICON_RECORD: u32 = 17;
 
 /// The flags of [`list_row`]: an arrow at the right (the row opens something); dimmed (not to be used); a thin line under it; the symbol as it is, with no square under it.
 pub const ROW_CHEVRON: u32 = 1;
@@ -798,6 +802,17 @@ pub extern "C" fn icon(h: &Host, _s: &Style, r: Area, which: u32, color: u32) {
         ICON_CHECK => {
             p.stroke(g(4), g(12), g(10), g(18), t);
             p.stroke(g(10), g(18), g(20), g(6), t);
+        }
+        ICON_AIRPLANE => {
+            p.stroke(g(12), g(4), g(12), g(20), g(3));
+            for m in [-1, 1] {
+                p.poly(&[p.at(g(12), g(8)), p.at(g(12 + 10 * m), g(14)), p.at(g(12 + 10 * m), g(16)), p.at(g(12), g(14))]);
+                p.poly(&[p.at(g(12), g(17)), p.at(g(12 + 5 * m), g(20)), p.at(g(12 + 5 * m), g(22)), p.at(g(12), g(20))]);
+            }
+        }
+        ICON_RECORD => {
+            p.ring(g(12), g(12), g(8), g(10), 0, 48);
+            p.disc(g(12), g(12), g(5));
         }
         _ => {}
     }

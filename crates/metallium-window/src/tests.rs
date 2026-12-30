@@ -211,7 +211,7 @@ fn preview() {
     let mut f = Frame::new((w as u32, h as u32), (80, 150), Theme::default());
     let c = f.content();
     let mut y = f.title("Symbols");
-    let icons = [Icon::Wifi(0), Icon::Wifi(1), Icon::Wifi(2), Icon::Wifi(3), Icon::Bluetooth, Icon::Display, Icon::Look, Icon::Sound, Icon::Battery, Icon::Storage, Icon::Apps, Icon::User, Icon::Time, Icon::About, Icon::Lock, Icon::Chevron, Icon::Check];
+    let icons = [Icon::Wifi(0), Icon::Wifi(1), Icon::Wifi(2), Icon::Wifi(3), Icon::Bluetooth, Icon::Display, Icon::Look, Icon::Sound, Icon::Battery, Icon::Storage, Icon::Apps, Icon::User, Icon::Time, Icon::About, Icon::Lock, Icon::Chevron, Icon::Check, Icon::Airplane, Icon::Record];
     for (i, icon) in icons.iter().enumerate() {
         let (col, line) = (i as i32 % 4, i as i32 / 4);
         f.icon(Rect::new(c.x + col * 250, y + line * 250, 200, 200), *icon, Ink::Primary);
