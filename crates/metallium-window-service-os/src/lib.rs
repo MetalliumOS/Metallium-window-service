@@ -448,6 +448,8 @@ pub struct Os {
     verify_after: u64,
     /// The Delete account screen was shown (Settings asked): only then is a `REMOVE_CONFIRM` passed on.
     remove_armed: bool,
+    /// The account that screen deletes (its name in two words; zeros: the user's own).
+    remove_target: [u64; 2],
     /// Time spent drawing scenes (ns) since the last report: the pictures brought up to date and the scene drawn (and, by the CPU, copied to the screen).
     copy_ns: u64,
     /// Of `copy_ns`, handing pictures to the display driver; and the slowest frame's drawing (ns).
@@ -603,7 +605,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, remove_armed: false, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, battery_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
+        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, remove_armed: false, remove_target: [0, 0], copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, battery_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -672,8 +674,22 @@ impl Os {
             l.open_add_user(&mut InProc { os: self });
         }
         // Delete account (asked for in Settings): the screen that says what goes and asks for the passphrase; cancelled, the session is as it was
-        if self.service.take_remove_user() && self.logged_in && self.volume == 0 {
-            self.remove_armed = l.ask_remove(&mut InProc { os: self }, now);
+        if let Some(uid) = self.service.take_remove_user().filter(|_| self.logged_in && self.volume == 0) {
+            let other = (uid != 0).then(|| self.account_name(uid)).flatten();
+            if uid == 0 || other.is_some() {
+                let raw = other.unwrap_or([0; 16]);
+                self.remove_target = [u64::from_le_bytes(raw[..8].try_into().unwrap_or([0; 8])), u64::from_le_bytes(raw[8..].try_into().unwrap_or([0; 8]))];
+                let name = core::str::from_utf8(&raw).unwrap_or("").trim_end_matches('\0');
+                let shown: alloc::string::String = name.chars().enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c }).collect();
+                self.remove_armed = l.ask_remove(&mut InProc { os: self }, now, (uid != 0).then_some(shown.as_str()));
+            }
+        }
+        // Switch account: the session ends with a restart, and the sign-in screen offers the accounts
+        if self.service.take_sign_out() && self.logged_in {
+            if let Some(power) = self.cfg.power {
+                metallium_driver_rt::println!("[window-service] signing out: the machine restarts");
+                svc(SYS_POWER, power, 1, 0, 0, 0);
+            }
         }
         l.step(&mut InProc { os: self }, now);
         if l.take_remove_cancel() {
@@ -694,6 +710,24 @@ impl Os {
             }
         }
         self.lock = Some(l);
+    }
+
+    /// The name of the account `uid`, as the session service has it.
+    fn account_name(&self, uid: u32) -> Option<[u8; 16]> {
+        for i in 0..64u64 {
+            match call(self.cfg.sessions, [SS_USERS | i << 8, 0, 0]) {
+                (0, r) if r[0] & 0xFF == SS_OK => {
+                    if ((r[0] >> 8) & 0xFF) as u32 == uid {
+                        let mut raw = [0u8; 16];
+                        raw[..8].copy_from_slice(&r[1].to_le_bytes());
+                        raw[8..].copy_from_slice(&r[2].to_le_bytes());
+                        return Some(raw);
+                    }
+                }
+                _ => break,
+            }
+        }
+        None
     }
 
     /// Bring tty `to` to the front (`INPUT_SWITCH`'s `w1`: 0 the next, 1 + n tty n, `SWITCH_BACK` the one before).
@@ -836,7 +870,7 @@ impl Os {
             return [if verdict == 1 { E_LOGIN } else { E_INVAL }, wait, 0];
         }
         // BEGIN names the action (the user is the session's own), then the secret follows in chunks of 16 bytes
-        let mut ok = matches!(call(self.cfg.sessions, [1 | if remove { ACT_REMOVE } else { ACT_VERIFY } << 8, 0, 0]), (0, r) if r[0] == OK);
+        let mut ok = matches!(call(self.cfg.sessions, if remove { [1 | ACT_REMOVE << 8, self.remove_target[0], self.remove_target[1]] } else { [1 | ACT_VERIFY << 8, 0, 0] }), (0, r) if r[0] == OK);
         let mut verdict = !OK;
         if ok {
             let mut off = 0;
@@ -861,8 +895,8 @@ impl Os {
             self.verify_fails = 0;
             self.verify_after = 0;
             if remove {
-                // (the screen stays: the session service restarts the machine)
-                metallium_driver_rt::println!("[window-service] the account was deleted: the machine restarts");
+                // (the screen stays. The user's own account: the session service restarts the machine; a child's: the lock screen then goes back to Settings)
+                metallium_driver_rt::println!("[window-service] the account was deleted");
                 return [0, 0, 0];
             }
             self.service.unlock();
@@ -934,7 +968,9 @@ impl Os {
         if got != nl + pl {
             return [E_INVAL, 0, 0];
         }
-        let r = session_call(self.cfg.sessions, SS_ACT_CREATE, &both[..nl], &both[nl..nl + pl]);
+        // (an account added from a session is a child's: role 2; the first, made at set-up, is the administrator's)
+        let role = if self.logged_in { 2 << 8 } else { 0 };
+        let r = session_call(self.cfg.sessions, SS_ACT_CREATE | role, &both[..nl], &both[nl..nl + pl]);
         both.iter_mut().for_each(|b| *b = 0);
         match r[0] & 0xFF {
             SS_OK => {
@@ -1016,10 +1052,12 @@ impl Os {
         }
         if o == op::USERS {
             // (the accounts for Settings: names and roles only, asked of the session service as the task that logged this tty's session in)
-            if !self.service.may_set(sender) {
+            // (and of the lock screen, before anybody is logged in: it offers them)
+            let lock = self.service.is_lockscreen(sender);
+            if !lock && !self.service.may_set(sender) {
                 return [E_PERM, 0, 0];
             }
-            if self.cfg.sessions == 0 || !self.logged_in {
+            if self.cfg.sessions == 0 || !lock && !self.logged_in {
                 return [E_INVAL, 0, 0];
             }
             return match call(self.cfg.sessions, [SS_USERS | (arg & 0xFF) << 8, 0, 0]) {

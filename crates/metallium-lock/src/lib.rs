@@ -32,7 +32,7 @@ use metallium_draw::{CommandList, FaceId, Rect};
 use metallium_window::keyboard::{self as kbd, Key, Layer};
 use metallium_window::proto::{Event, Kind, Phase};
 use metallium_window::ui::{self, keymap, Icon, Ink, Theme, Tone};
-use metallium_window::{Connection, Error, Transport, Verdict, Window};
+use metallium_window::{Connection, Error, Transport, Verdict, Window, User};
 
 mod form;
 mod recovery;
@@ -71,6 +71,8 @@ struct Plan {
 pub const OWNER: &str = "computer";
 /// What the screen calls that account: it is the first one made, so the phone's administrator.
 const OWNER_SHOWN: &str = "Administrator";
+/// The most accounts the login screen offers.
+const MAX_SHOWN: usize = 6;
 
 /// The login screen's state: the name typed, whether it is the field being typed in, and whether the login is done (the desktop is starting). Setting up (no
 /// account yet), the passphrase is asked for twice: `again`, and whether that is the field being typed in.
@@ -101,6 +103,12 @@ pub struct Lock {
     removed: bool,
     remove_cancel: bool,
     cancel_down: bool,
+    /// What the status and navigation bars take over the form's window (top, bottom).
+    bars: (i32, i32),
+    /// The accounts, as the window service last gave them (the login screen's choice when there is more than one; the names shown).
+    accounts: Vec<User>,
+    /// The Delete account screen is for another account (a child's, asked by the administrator), named here as it is shown; `None`: the user's own.
+    remove_other: Option<String>,
     /// The lock screen's own wallpaper window (for the login screen, where the launcher has none yet), if the service gave it.
     wall: Option<Window>,
     /// The wallpaper photo's bytes (for the keyboard's lit keys), and the look its blurred copy in the lock window was made with.
@@ -162,6 +170,9 @@ impl Lock {
             removed: false,
             remove_cancel: false,
             cancel_down: false,
+            bars: (0, 0),
+            accounts: Vec::new(),
+            remove_other: None,
             repeat_arm: false,
             kb_hidden: false,
             swipe: None,
@@ -185,6 +196,10 @@ impl Lock {
     pub fn start_login(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
         let mut l = Lock::start(t)?;
         l.login = Some(Login { name: OWNER.as_bytes().to_vec(), on_name: false, done: false, setup: false, again: Vec::new(), on_again: false });
+        l.read_accounts(t);
+        if let (Some(first), Some(lg)) = (l.accounts.first(), l.login.as_mut()) {
+            lg.name = first.name.as_bytes().to_vec();
+        }
         l.lock(t, now);
         Ok(l)
     }
@@ -211,6 +226,45 @@ impl Lock {
         l.login = Some(Login { name: OWNER.as_bytes().to_vec(), on_name: false, done: false, setup: true, again: Vec::new(), on_again: false });
         l.lock(t, now);
         Ok(l)
+    }
+
+    fn read_accounts(&mut self, t: &mut dyn Transport) {
+        let mut v = Vec::new();
+        while v.len() < MAX_SHOWN {
+            match self.conn.user(t, v.len() as u8) {
+                Ok(Some(u)) => v.push(u),
+                _ => break,
+            }
+        }
+        if !v.is_empty() {
+            self.accounts = v;
+        }
+    }
+
+    /// The account this screen is about: the one chosen at the login screen, or the session's.
+    fn account(&self) -> Option<&User> {
+        match &self.login {
+            Some(lg) => self.accounts.iter().find(|u| u.name.as_bytes() == &lg.name[..]),
+            None => self.accounts.iter().find(|u| u.you),
+        }
+    }
+
+    fn account_shown(&self) -> String {
+        self.account().map_or_else(|| String::from(OWNER_SHOWN), User::shown_name)
+    }
+
+    /// Where the accounts to choose from are: a button for each, three to a row, over the passphrase (the login screen, where there is more than one).
+    fn choices(&self) -> usize {
+        match &self.login {
+            Some(lg) if !lg.setup && !lg.done && !self.volume && self.notice.is_none() && self.accounts.len() > 1 => self.accounts.len(),
+            _ => 0,
+        }
+    }
+
+    fn choice_rect(&self, i: usize) -> Rect {
+        let p = self.plan();
+        let w = (p.w - 2 * p.gap) / 3;
+        Rect::new(p.x + (i % 3) as i32 * (w + p.gap), p.top + (i / 3) as i32 * (p.fh + p.gap), w, p.fh)
     }
 
     /// The setup screen's second field, the passphrase again (under the passphrase), while setting up.
@@ -240,11 +294,13 @@ impl Lock {
 
     /// The Delete account screen: what goes is said, and the passphrase asked for; typed right, the account is deleted and the machine restarts. `false` where
     /// it cannot be shown (a login screen, a screen that is locked already).
-    pub fn ask_remove(&mut self, t: &mut dyn Transport, now: u64) -> bool {
+    /// `other`: the name of another account to delete (the administrator, a child's); `None`: the user's own.
+    pub fn ask_remove(&mut self, t: &mut dyn Transport, now: u64, other: Option<&str>) -> bool {
         if self.locked || self.login.is_some() || self.volume || self.notice.is_some() {
             return false;
         }
         (self.remove, self.removed, self.remove_cancel) = (true, false, false);
+        self.remove_other = other.map(String::from);
         self.lock(t, now);
         true
     }
@@ -262,35 +318,39 @@ impl Lock {
     }
 
     /// The line under the heading: who the account is, or what the screen asks for.
-    fn subtitle(&self) -> Option<&'static str> {
+    fn subtitle(&self) -> Option<String> {
+        let fixed = |s: &str| Some(String::from(s));
         if self.removed {
-            Some("The phone restarts")
+            fixed("The phone restarts")
         } else if self.remove {
-            Some("Everything in this account is erased\nfor good. The phone then restarts.")
+            match &self.remove_other {
+                Some(name) => Some(alloc::format!("Everything in {name}'s account is erased\nfor good. Type your passphrase.")),
+                None => fixed("Everything in this account is erased\nfor good. The phone then restarts."),
+            }
         } else if let Some((_, line)) = self.notice {
-            Some(line)
+            fixed(line)
         } else if self.volume {
-            Some("Locked. Type its passphrase")
+            fixed("Locked. Type its passphrase")
         } else if self.logged_in() {
-            Some(OWNER_SHOWN)
+            Some(self.account_shown())
         } else if self.login.as_ref().is_some_and(|lg| lg.setup) {
-            Some("Make the first user of this phone")
+            fixed("Make the first user of this phone")
         } else {
-            Some("Enter your passphrase")
+            fixed("Enter your passphrase")
         }
     }
 
     /// The heading: the account (the login and lock screens), or what the screen is (setting up, the storage's lock, welcome, a notice).
-    fn title(&self) -> &'static str {
-        match &self.login {
+    fn title(&self) -> String {
+        String::from(match &self.login {
             _ if self.removed => "Account deleted",
             _ if self.remove => "Delete account",
             _ if self.notice.is_some() => self.notice.map_or("", |n| n.0),
             _ if self.volume => "Storage",
             Some(lg) if lg.done => "Welcome",
             Some(lg) if lg.setup => "Set up",
-            Some(_) | None => OWNER_SHOWN,
-        }
+            Some(_) | None => return self.account_shown(),
+        })
     }
 
     /// The symbol on the heading's square.
@@ -323,7 +383,9 @@ impl Lock {
         let (m, row_h) = (f.margin(), f.row_height());
         let pad = (row_h / 5).max(12);
         let k = self.kb_rect();
-        let n = self.field_count().max(1); // (no fields while a notice or "Welcome" shows: the layout is still worked out for one)
+        // (no fields while a notice or "Welcome" shows: the layout is still worked out for one)
+        let rows = self.choices().div_ceil(3) as i32;
+        let n = self.field_count().max(1) + rows;
         let lines = self.subtitle().map_or(0, |t| t.lines().count() as i32);
         let body_h = ui::measure(FaceId::Body, "Ag").1;
         let head = |roomy: bool| {
@@ -366,7 +428,8 @@ impl Lock {
     /// The fields: the name (none: the phone has one user) and the passphrase.
     fn fields(&self) -> (Option<Rect>, Rect) {
         let p = self.plan();
-        (None, Rect::new(p.x, p.top, p.w, p.fh))
+        let rows = self.choices().div_ceil(3) as i32;
+        (None, Rect::new(p.x, p.top + rows * (p.fh + p.gap), p.w, p.fh))
     }
 
     /// The button under the fields (Unlock, Sign in, Create account: what Enter does), where there is room for it over the keyboard.
@@ -463,7 +526,9 @@ impl Lock {
         let (w, h) = self.size;
         let kw = kbd::width_on(w, h);
         let kh = kbd::keys_height(kw);
-        Rect::new((w - kw) / 2, h - kh - (h / 40).max(24), kw, kh)
+        // (over the add form the navigation bar lies across the bottom: the keys go above it)
+        let under = if self.adding.is_some() { self.bars.1 + 8 } else { 0 };
+        Rect::new((w - kw) / 2, h - kh - (h / 40).max(24).max(under), kw, kh)
     }
 
     /// The keys of the layer that shows, in screen coordinates.
@@ -501,12 +566,13 @@ impl Lock {
         let inset = p.side / 5;
         f.icon(Rect::new(sq.x + inset, sq.y + inset, p.side - 2 * inset, p.side - 2 * inset), self.symbol(), Ink::Primary);
         let title_h = ui::measure(p.face, "Ag").1;
-        let lines: Vec<&str> = self.subtitle().map(|s| s.lines().collect()).unwrap_or_default();
+        let subtitle = self.subtitle().unwrap_or_default();
+        let lines: Vec<&str> = subtitle.lines().collect();
         let text_h = title_h + lines.len() as i32 * (8 + body_h);
         let tx = sq.right() + (p.side / 4).max(20);
         let ty = p.y0 + (p.head_h - text_h) / 2;
         let _ = f.list().push_clip(Rect::new(tx, p.y0, (p.x + p.w - tx).max(0), p.head_h.max(text_h) + body_h / 2));
-        f.text(tx, ty, p.face, Ink::Primary, self.title());
+        f.text(tx, ty, p.face, Ink::Primary, &self.title());
         if typing && !note_below && !self.note.is_empty() {
             let _ = f.list().label(tx, ty + title_h + 8, FaceId::Body, NOTE, 255, &self.note);
         } else {
@@ -544,6 +610,11 @@ impl Lock {
             if on {
                 ui::field_cursor(l, &th, r, inner.x + shown * step - (step - dot) / 2);
             }
+        }
+        for i in 0..self.choices() {
+            let u = &self.accounts[i];
+            let chosen = self.account().is_some_and(|c| c.uid == u.uid);
+            f.button(self.choice_rect(i), if chosen { Tone::Accent } else { Tone::Control }, &u.shown_name(), false);
         }
         if let Some(b) = self.go_rect() {
             f.button(b, Tone::Accent, self.go_label(), self.go_down);
@@ -595,6 +666,7 @@ impl Lock {
         // (the Add user form goes, with what was typed in it)
         self.close_form(t);
         self.locked = true;
+        self.read_accounts(t);
         self.clear_input();
         self.note.clear();
         self.layer = Layer::default();
@@ -800,6 +872,8 @@ impl Lock {
         let verdict = if self.remove { self.conn.remove_confirm(t, self.w, &self.text) } else { self.conn.lock_verify(t, self.w, &self.text) };
         self.clear_input();
         match verdict {
+            // (another account's is gone: back to where the user was, as after Cancel)
+            Ok(()) if self.remove && self.remove_other.is_some() => self.remove_cancel = true,
             // (deleted: this screen says so until the machine restarts)
             Ok(()) if self.remove => {
                 self.removed = true;
@@ -1000,6 +1074,12 @@ impl Lock {
         let form = self.form.map(|f| f.0);
         match e {
             // the Add user form's window
+            // (the bars' sizes; and back, home or recents, which close it)
+            Event::Configure { window, state, .. } if Some(window) == form => {
+                self.bars = (((state >> 8) & 0xFFF) as i32, ((state >> 20) & 0xFFF) as i32);
+                self.dirty = true;
+            }
+            Event::Close { window } if Some(window) == form => self.close_form(t),
             Event::Pointer { window, phase, x, y, .. } if self.adding.is_some() && Some(window) == form => self.form_pointer(t, phase, x, y),
             Event::Key { window, code, down: true, mods } if self.adding.is_some() && Some(window) == form => match code {
                 keymap::ENTER => self.form_key(t, Key::Enter),
@@ -1061,6 +1141,20 @@ impl Lock {
                     _ => {}
                 }
                 self.dirty = true;
+            }
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && (0..self.choices()).any(|i| self.choice_rect(i).contains(x, y)) => {
+                // another account chosen: what was typed goes
+                self.swipe = None;
+                if let Some(u) = (0..self.choices()).find(|&i| self.choice_rect(i).contains(x, y)).and_then(|i| self.accounts.get(i)) {
+                    let name = u.name.as_bytes().to_vec();
+                    self.clear_input();
+                    self.note.clear();
+                    if let Some(lg) = self.login.as_mut() {
+                        lg.name = name;
+                    }
+                    self.dirty = true;
+                    self.show_keyboard(t);
+                }
             }
             Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
                 // Switch user: what was typed goes, and the caller brings the next user's screen to the front (this one stays locked behind it)

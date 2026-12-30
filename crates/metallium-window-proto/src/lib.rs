@@ -180,10 +180,13 @@ pub mod op {
     pub const USB_NONE: u8 = 2;
     /// From the Settings app only, in a session that is not locked: the user asks to delete their account. Nothing is deleted by this: the window service shows
     /// its own screen (the lock screen's), which says what goes and asks for the passphrase, and can be cancelled. Reply `[0, 0, 0]`.
+    /// `arg` 0: the user's own account; else the uid of another to delete (an administrator's request, for a child's).
     pub const REMOVE_USER: u8 = 48;
     /// From the lock screen only: the passphrase typed at that screen (in the scratch page, `arg` its length, as `LOCK_VERIFY`). Right, the session service deletes
     /// the account of this session (its files, its key, its name) and restarts the machine. Reply as `LOCK_VERIFY`.
     pub const REMOVE_CONFIRM: u8 = 49;
+    /// From the Settings app only, in a session that is not locked: end it and go to the sign-in screen (the machine restarts). Reply `[0, 0, 0]`.
+    pub const SIGN_OUT: u8 = 50;
     pub const MAX_HOLD_MS: u64 = 400;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;

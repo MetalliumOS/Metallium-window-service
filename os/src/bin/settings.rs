@@ -167,6 +167,10 @@ enum Target {
     UsbControl,
     /// Users: delete this account (the window service's own screen asks for the passphrase).
     DeleteAccount,
+    /// Users: add a child's account; delete one (by its uid); sign out, to sign in as another.
+    AddChild,
+    DeleteChild(u8),
+    SwitchAccount,
     Disconnect,
     /// The Wi-Fi switch (the radio's use on or off).
     WifiSwitch,
@@ -776,14 +780,16 @@ impl View for SettingsView {
                     // who is logged in
                     if let Some(u) = users.iter().find(|u| u.you) {
                         let r = Rect::new(x, y, w, row_h);
-                        let role = if u.first() { "This phone's owner" } else if u.admin { "Administrator" } else { "User" };
-                        f.list_row(at(r), Some(Icon::Letter), u.shown_name(), role, "", opens, pressed == Some(Target::Account));
+                        let role = if u.first() { "This phone's owner" } else if u.admin { "Administrator" } else if u.child { "Child" } else { "User" };
+                        f.list_row(at(r), Some(Icon::Letter), &u.shown_name(), role, "", opens, pressed == Some(Target::Account));
                         hits.push((r, Target::Account));
                         y += row_h;
                     }
                     for (name, pages) in GROUPS {
                         group(f, &mut y, name);
-                        for &p in pages {
+                        // (Developer options, with USB control, is not a child's)
+                        let child = users.iter().any(|u| u.you && u.child);
+                        for &p in pages.iter().filter(|&&p| !(child && p == Page::Developer)) {
                             let r = Rect::new(x, y, w, row_h);
                             f.list_row(at(r), Some(p.icon()), p.title(), sum(p), "", opens, pressed == Some(Target::Open(p)));
                             hits.push((r, Target::Open(p)));
@@ -964,16 +970,41 @@ impl View for SettingsView {
                 }
                 Page::Users => {
                     for u in &users {
-                        let role = if u.first() { "Cannot be deleted" } else if u.admin { "Administrator" } else { "User" };
+                        let role = if u.first() { "Cannot be deleted" } else if u.admin { "Administrator" } else if u.child { "Child" } else { "User" };
                         let state = if u.you { "You" } else if u.logged_in { "Logged in" } else { "" };
-                        f.list_row(at(Rect::new(x, y, w, row_h)), Some(Icon::Letter), u.shown_name(), role, state, look, false);
+                        f.list_row(at(Rect::new(x, y, w, row_h)), Some(Icon::Letter), &u.shown_name(), role, state, look, false);
                         y += row_h;
                     }
                     if users.is_empty() {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The session service is not running");
                     }
                     later(f, &mut y, &["Recovery key", "Change passphrase"]);
-                    if users.iter().any(|u| u.you && !u.first()) {
+                    if users.iter().any(|u| u.you && u.admin) {
+                        group(f, &mut y, "Children");
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "A child cannot add or delete accounts.");
+                        y += m / 2;
+                        let r = Rect::new(bx, y, bw, bh);
+                        f.button(at(r), Tone::Accent, "Add child account", pressed == Some(Target::AddChild));
+                        hits.push((r, Target::AddChild));
+                        y += bh + m / 2;
+                        for u in users.iter().filter(|u| u.child) {
+                            let r = Rect::new(bx, y, bw, bh);
+                            let t = Target::DeleteChild(u.uid as u8);
+                            f.button(at(r), Tone::Control, &format!("Delete {}'s account", u.shown_name()), pressed == Some(t));
+                            hits.push((r, t));
+                            y += bh + m / 2;
+                        }
+                    }
+                    if users.len() > 1 {
+                        group(f, &mut y, "Switch account");
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "Restarts the phone to the sign-in screen.");
+                        y += m / 2;
+                        let r = Rect::new(bx, y, bw, bh);
+                        f.button(at(r), Tone::Control, "Switch account", pressed == Some(Target::SwitchAccount));
+                        hits.push((r, Target::SwitchAccount));
+                        y += bh;
+                    }
+                    if users.iter().any(|u| u.you && !u.first() && !u.child) {
                         group(f, &mut y, "This account");
                         note(f, &mut y, FaceId::Body, Ink::Dim, "Deleting it erases everything in it for good.");
                         note(f, &mut y, FaceId::Body, Ink::Dim, "You are asked for your passphrase first.");
@@ -1153,7 +1184,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::DeleteAccount | Target::Connect | Target::Dock | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1208,8 +1239,30 @@ impl View for SettingsView {
                     }
                     Some(Target::DeleteAccount) => {
                         if let Some(s) = self.sys {
-                            if s.remove_user().is_err() {
+                            if s.remove_user(0).is_err() {
                                 self.said = String::from("The account cannot be deleted here");
+                            }
+                        }
+                    }
+                    Some(Target::DeleteChild(uid)) => {
+                        if let Some(s) = self.sys {
+                            if s.remove_user(uid).is_err() {
+                                self.said = String::from("The account cannot be deleted here");
+                            }
+                        }
+                    }
+                    Some(Target::AddChild) => {
+                        let w = self.win.borrow().as_ref().and_then(|a| a.window());
+                        if let (Some(s), Some(w)) = (self.sys, w) {
+                            if s.add_user(w).is_err() {
+                                self.said = String::from("An account cannot be added here");
+                            }
+                        }
+                    }
+                    Some(Target::SwitchAccount) => {
+                        if let Some(s) = self.sys {
+                            if s.sign_out().is_err() {
+                                self.said = String::from("Cannot sign out here");
                             }
                         }
                     }

@@ -39,7 +39,7 @@ impl Lock {
             Some(f) => f,
             None => match self.conn.create(t, Kind::Overlay, (w as u32, h as u32), None) {
                 Ok(f) => {
-                    let _ = self.conn.set_title(t, f, "Add user");
+                    let _ = self.conn.set_title(t, f, "Add child account");
                     self.form = Some(f);
                     f
                 }
@@ -51,9 +51,6 @@ impl Lock {
         self.pressed = None;
         self.kb_hidden = false;
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
-        let mut g = self.theme.glass(0);
-        g.blur = g.blur.max(3);
-        let _ = self.conn.set_glass(t, form, 0, (0, 0, w, h), g);
         self.keyboard_glass(t, form);
         self.draw_form(t);
         let _ = self.conn.set_rect(t, form, 0, 0, w as u32, h as u32);
@@ -77,104 +74,127 @@ impl Lock {
         }
     }
 
+    /// Where the form's parts go: laid out as the login screen is, the heading a row's size at the top. The left edge, the width, the heading's top and side,
+    /// the fields' top, a field's height and the space between.
+    fn form_plan(&self) -> (i32, i32, i32, i32, i32, i32, i32) {
+        let (w, h) = self.size;
+        let f = ui::Frame::new((w as u32, h as u32), (0, 0), self.theme);
+        let (m, row_h) = (f.margin(), f.row_height());
+        let pad = (row_h / 5).max(12);
+        let (y0, side, gap) = ((h / 30).max(self.bars.0 + 16), row_h * 11 / 20, 16);
+        let top = y0 + side + 24;
+        // (three fields and the buttons over the keyboard, on a short screen too)
+        let fh = (row_h * 3 / 4).min((self.kb_rect().y - 12 - top - 3 * gap) / 4).max(40);
+        (m + pad, w - 2 * (m + pad), y0, side, top, fh, gap)
+    }
+
     /// The form's fields (name, passphrase, the passphrase again).
     pub(crate) fn form_fields(&self) -> [Rect; 3] {
-        let (w, h) = self.size;
-        let portrait = h > w;
-        let (fw, fh) = (if portrait { w * 8 / 10 } else { w / 2 }, if portrait { 120 } else { 80 });
-        let y0 = if portrait { h / 12 + 150 } else { h / 12 + 90 };
-        let step = fh + if portrait { 40 } else { 24 };
-        core::array::from_fn(|i| Rect::new(w / 2 - fw / 2, y0 + i as i32 * step, fw, fh))
+        let (x, w, _, _, top, fh, gap) = self.form_plan();
+        core::array::from_fn(|i| Rect::new(x, top + i as i32 * (fh + gap), w, fh))
     }
 
     /// The buttons under the fields: Cancel and Add (once the account is made, one: Done).
     pub(crate) fn form_buttons(&self) -> (Rect, Rect) {
-        let f = self.form_fields();
-        let (x, fw) = (f[0].x, f[0].w);
+        let (x, w, _, _, _, fh, gap) = self.form_plan();
         let made = self.adding.as_ref().is_some_and(|a| a.made.is_some());
-        let y = if made { self.size.1 / 2 } else { (f[2].bottom() + 110).min(self.kb_rect().y - 140) };
-        let bw = (fw - 40) / 2;
-        (Rect::new(x, y, bw, 110), Rect::new(x + fw - bw, y, bw, 110))
+        let y = if made { self.size.1 * 2 / 3 } else { self.form_fields()[2].bottom() + gap };
+        let bw = (w - gap) / 2;
+        (Rect::new(x, y, bw, fh), Rect::new(x + w - bw, y, bw, fh))
     }
 
     pub(crate) fn draw_form(&mut self, t: &mut dyn Transport) {
-        let (Some(a), Some(form)) = (self.adding.as_ref(), self.form) else { return };
+        let Some(form) = self.form.filter(|_| self.adding.is_some()) else { return };
+        let l = self.form_picture();
+        let _ = self.conn.draw(t, form, &l, false);
+        self.dirty = false;
+    }
+
+    /// The form as it looks now.
+    pub(crate) fn form_picture(&self) -> CommandList {
+        let Some(a) = self.adding.as_ref() else { return CommandList::new() };
         let th = self.theme;
-        let mut l = CommandList::new();
+        let (w, h) = self.size;
+        let (x, fw, y0, side, _, _, gap) = self.form_plan();
         let f = self.form_fields();
-        let x = f[0].x;
-        let ty = self.size.1 / 12;
         let (cancel, add) = self.form_buttons();
-        let button = |l: &mut CommandList, r: Rect, label: &str, main: bool| {
-            let (bc, ba) = if main { (th.accent, 255) } else { th.control_fill() };
-            let _ = l.fill_round(r, r.h / 2, bc, ba);
-            ui::label_centred(l, r, FaceId::Title, th.ink, Ink::Primary.alpha(&th), label);
-        };
+        let mut ui_f = ui::Frame::new((w as u32, h as u32), (0, 0), th);
+        let _ = ui_f.list().fill(Rect::new(0, 0, w, h), ui::PAGE);
+        let sq = Rect::new(x, y0, side, side);
+        ui_f.tile(sq, Tone::Accent, false);
+        let inset = side / 5;
+        ui_f.icon(Rect::new(x + inset, y0 + inset, side - 2 * inset, side - 2 * inset), Icon::User, Ink::Primary);
+        let title = if a.made.is_some() { "Account added" } else { "Add child account" };
+        ui_f.text(sq.right() + (side / 4).max(20), y0 + (side - ui::measure(FaceId::Title, "Ag").1) / 2, FaceId::Title, Ink::Primary, title);
+        let bh = ui::measure(FaceId::Body, "Ag").1;
         if let Some((name, key)) = &a.made {
             // made: the recovery key, once
-            // (the screen's title; what it means as body text; the key, big, in the accent)
-            let (bh, kh) = (ui::measure(FaceId::Body, "Ag").1, ui::measure(FaceId::Large, "Ag").1);
-            let _ = l.label(x, ty, FaceId::Display, th.ink, Ink::Primary.alpha(&th), "User added");
-            let mut y = ty + ui::measure(FaceId::Display, "Ag").1 + 30;
-            for line in [&*alloc::format!("{name} can log in now."), "Their recovery key:"] {
-                let _ = l.label(x, y, FaceId::Body, th.ink, Ink::Secondary.alpha(&th), line);
-                y += bh + 6;
+            let kh = ui::measure(FaceId::Large, "Ag").1;
+            let mut y = y0 + side + 40;
+            for line in [&*alloc::format!("{name} can sign in now."), "The recovery key for this account:"] {
+                ui_f.text(x, y, FaceId::Body, Ink::Secondary, line);
+                y += bh + 8;
             }
             y += 24;
             // (26 characters in groups of four: two lines)
             let (one, two) = key.split_at(key.len().min(19));
             for line in [one, two.trim_start_matches('-')] {
-                let _ = l.label(x, y, FaceId::Large, th.accent, 255, line);
+                let _ = ui_f.list().label(x, y, FaceId::Large, th.accent, 255, line);
                 y += kh + 10;
             }
             y += 30;
             for line in ["Write it down: it is shown only now.", "It replaces a forgotten passphrase."] {
-                let _ = l.label(x, y, FaceId::Body, th.ink, Ink::Secondary.alpha(&th), line);
-                y += bh + 6;
+                ui_f.text(x, y, FaceId::Body, Ink::Secondary, line);
+                y += bh + 8;
             }
-            button(&mut l, add, "Done", true);
-            let _ = self.conn.draw(t, form, &l, false);
-            self.dirty = false;
-            return;
+            ui_f.button(add, Tone::Accent, "Done", false);
+            return ui_f.into_list();
         }
-        let _ = l.label(x, ty, FaceId::Display, th.ink, Ink::Primary.alpha(&th), "Add user");
         for (i, r) in f.iter().enumerate() {
             // (as every text field of the system: the toolkit's body, accent edge on the one typed in, and the cursor)
-            let inner = ui::field_body(&mut l, &th, *r, a.field == i);
+            let l = ui_f.list();
+            let on = a.field == i;
+            let inner = ui::field_body(l, &th, *r, on);
             let text = [&a.name, &a.pass, &a.again][i];
-            let (step, cap) = (44, (inner.w / 44).max(1));
             let mut end = inner.x;
             if text.is_empty() {
-                let hint = ["User name", "Passphrase", "Passphrase again"][i];
-                ui::label_mid(&mut l, inner.x, *r, ui::FIELD_FACE, ui::field_hint(a.field == i), 255, hint);
+                ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, ui::field_hint(on), 255, ["Name", "Passphrase", "Passphrase again"][i]);
             } else if i == 0 {
                 let s = core::str::from_utf8(text).unwrap_or("?");
-                ui::label_mid(&mut l, inner.x, *r, ui::FIELD_FACE, ui::field_ink(a.field == i), 255, s);
+                ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, ui::field_ink(on), 255, s);
                 end = inner.x + ui::measure(ui::FIELD_FACE, s).0;
             } else {
-                let shown = (text.len() as i32).min(cap);
+                let dot = (r.h / 4).clamp(14, 26);
+                let step = dot * 17 / 10;
+                let shown = (text.len() as i32).min((inner.w / step).max(1));
                 for j in 0..shown {
-                    let d = Rect::new(inner.x + j * step, r.y + r.h / 2 - 13, 26, 26);
-                    let _ = l.fill_round(d, 13, ui::field_ink(a.field == i), 255);
+                    let d = Rect::new(inner.x + j * step, r.y + (r.h - dot) / 2, dot, dot);
+                    let _ = l.fill_round(d, dot / 2, ui::field_ink(on), 255);
                 }
-                end = inner.x + shown * step - 8;
+                end = inner.x + shown * step - (step - dot) / 2;
             }
-            if a.field == i {
-                ui::field_cursor(&mut l, &th, *r, end);
+            if on {
+                ui::field_cursor(l, &th, *r, end);
             }
         }
+        ui_f.button(cancel, Tone::Control, "Cancel", false);
+        ui_f.button(add, Tone::Accent, "Add", false);
+        let k = self.kb_rect();
+        let mut l = ui_f.into_list();
         if !a.note.is_empty() {
-            let _ = l.label(x, f[2].bottom() + 30, FaceId::Body, 0xFF9A90, 255, &a.note);
+            // (under the buttons; where the keyboard is in the way, under the heading)
+            let under = add.bottom() + gap;
+            let y = if self.kb_hidden || under + bh + 8 <= k.y { under } else { y0 + side + 2 };
+            let _ = l.label(x, y, FaceId::Body, NOTE, 255, &a.note);
         }
-        button(&mut l, cancel, "Cancel", false);
-        button(&mut l, add, "Add", true);
+        let _ = fw;
         if !self.kb_hidden {
             let keys = self.keys();
             let pressed: Vec<usize> = self.pressed.into_iter().collect();
-            kbd::draw_into(&mut l, &th, self.layer, &keys, &pressed);
+            let top = k.y - (w / 90).max(4);
+            kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), None);
         }
-        let _ = self.conn.draw(t, form, &l, false);
-        self.dirty = false;
+        l
     }
 
     /// A finger on the form: the keys, the fields and the buttons.
@@ -283,9 +303,9 @@ impl Lock {
             Err(e) => {
                 a.note = String::from(match e {
                     x if x == metallium_window::proto::E_EXIST => "That name is taken",
-                    x if x == metallium_window::proto::E_PERM => "Only an administrator can add users",
+                    x if x == metallium_window::proto::E_PERM => "Only an administrator can add accounts",
                     x if x == metallium_window::proto::E_INVAL => "That name is not allowed",
-                    _ => "The user could not be added",
+                    _ => "The account could not be added",
                 });
                 a.field = 0;
             }

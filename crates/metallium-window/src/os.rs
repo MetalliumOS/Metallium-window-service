@@ -203,8 +203,11 @@ impl Windows {
     pub fn battery(&self) -> Result<Option<metallium_window_proto::Battery>, Error> {
         self.with(|c, t| c.battery(t))
     }
-    pub fn remove_user(&self) -> Result<(), Error> {
-        self.with(|c, t| c.remove_user(t))
+    pub fn remove_user(&self, uid: u8) -> Result<(), Error> {
+        self.with(|c, t| c.remove_user(t, uid))
+    }
+    pub fn sign_out(&self) -> Result<(), Error> {
+        self.with(|c, t| c.sign_out(t))
     }
     pub fn usb_control(&self, set: Option<bool>) -> Result<Option<bool>, Error> {
         self.with(|c, t| c.usb_control(t, set))

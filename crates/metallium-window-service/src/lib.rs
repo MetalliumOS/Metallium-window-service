@@ -242,7 +242,9 @@ pub struct WindowService<P: Pages> {
     usb: u8,
     usb_want: Option<bool>,
     /// The Settings app asked to delete the user's account (`op::REMOVE_USER`): not yet taken by the OS side.
-    remove_want: bool,
+    remove_want: Option<u32>,
+    /// The Settings app asked to sign out (`op::SIGN_OUT`): not yet taken by the OS side.
+    sign_out_want: bool,
     /// The battery as the machine last told it (`op::BATTERY`'s two words).
     battery: [u64; 2],
     /// Something changed since the last frame (the first frame, a window, its place, its glass).
@@ -365,7 +367,8 @@ impl<P: Pages> WindowService<P> {
             vibrate: None,
             usb: op::USB_NONE,
             usb_want: None,
-            remove_want: false,
+            remove_want: None,
+            sign_out_want: false,
             battery: [0, 0],
             dirty: true,
             front: None,
@@ -518,8 +521,13 @@ impl<P: Pages> WindowService<P> {
 
     /// A change of the "USB control" switch the Settings app asked for, for the machine to make.
     /// The Settings app asked to delete the user's account (once: taking it clears it).
-    pub fn take_remove_user(&mut self) -> bool {
-        core::mem::take(&mut self.remove_want)
+    pub fn take_remove_user(&mut self) -> Option<u32> {
+        self.remove_want.take()
+    }
+
+    /// The Settings app asked to sign out (once).
+    pub fn take_sign_out(&mut self) -> bool {
+        core::mem::take(&mut self.sign_out_want)
     }
 
     pub fn take_usb_control(&mut self) -> Option<bool> {
@@ -610,8 +618,21 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
+    /// Ask the lock screen to close the form it shows over the session, if it shows one (`true`).
+    fn close_forms(&mut self) -> bool {
+        let shown: Vec<(u32, u8)> = self.wins.iter().filter(|w| w.kind == Kind::Overlay && self.is_lockscreen(w.client) && !w.rect.is_empty()).map(|w| (w.client, w.num)).collect();
+        for &(client, window) in &shown {
+            self.push_event(client, Event::Close { window });
+        }
+        !shown.is_empty()
+    }
+
     /// The program manager says which program's app is in front (`None`: none, the home screen shows). Only its app windows are shown from now on, and its window raised last has the keys.
     pub fn set_front(&mut self, client: Option<u32>) {
+        // (going somewhere else, home say, leaves the lock screen's form)
+        if self.front != Some(client) {
+            self.close_forms();
+        }
         self.front = Some(client);
         self.dismissed.retain(|&c| Some(c) != client);
         self.focus = None; // (the old front's window, still there but hidden, must not keep the keys: relayout gives them to the new one)
@@ -713,6 +734,10 @@ impl<P: Pages> WindowService<P> {
             if !shell {
                 return [E_PERM, 0, 0];
             }
+            // (the lock screen's form, Add child account, lies over everything: back closes it)
+            if self.close_forms() {
+                return [0, 0, 0];
+            }
             // (no app in front: back is the home screen's, which closes what is open over it, the app drawer)
             let Some(top) = self.top_app().or_else(|| self.wins.iter().find(|w| w.kind == Kind::Home && self.is_launcher(w.client)).map(|w| w.id)) else { return [E_NOENT, 0, 0] };
             let Some((c, n)) = self.wins.iter().find(|w| w.id == top).map(|w| (w.client, w.num)) else { return [E_NOENT, 0, 0] };
@@ -762,6 +787,8 @@ impl<P: Pages> WindowService<P> {
                     self.cards.retain(|c| c.0 != task);
                 }
             } else {
+                // (recents opens: the form goes)
+                self.close_forms();
                 let (x, y) = split_pos(w[1]);
                 let (cw, ch) = split_size(w[2]);
                 if task == 0 || cw == 0 || ch == 0 {
@@ -813,12 +840,16 @@ impl<P: Pages> WindowService<P> {
             }
             return [0, self.usb as u64, 0];
         }
-        if op == op::REMOVE_USER {
+        if op == op::REMOVE_USER || op == op::SIGN_OUT {
             // (the Settings app alone, and not behind a lock: the screen that asks for the passphrase is shown by the OS side)
             if !self.clients[ci].settings || self.session_locked {
                 return [E_PERM, 0, 0];
             }
-            self.remove_want = true;
+            if op == op::SIGN_OUT {
+                self.sign_out_want = true;
+            } else {
+                self.remove_want = Some(arg as u32);
+            }
             return [0, 0, 0];
         }
         if op == op::BATTERY {
@@ -1610,6 +1641,10 @@ impl<P: Pages> WindowService<P> {
             if w.kind == Kind::App {
                 let (t, b) = if w.fullscreen && fullscreen { (0, kb) } else { app_insets };
                 state = with_insets(state, t as u32, b as u32);
+            }
+            // (the lock screen's form over an app is told what the bars take, as an app is: they lie over it)
+            if w.kind == Kind::Overlay && self.is_lockscreen(w.client) {
+                state = with_insets(state, self.insets.0 as u32, self.insets.1 as u32);
             }
             if w.kind == Kind::Gesture && fullscreen {
                 state |= crate::proto::STATE_FULLSCREEN;

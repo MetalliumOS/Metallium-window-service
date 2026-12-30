@@ -162,8 +162,8 @@ fn the_button_under_the_field_does_what_enter_does() {
 fn delete_account_asks_for_the_passphrase_and_can_be_cancelled() {
     let (mut h, mut l) = host(9);
     l.step(&mut h, 0);
-    assert!(l.ask_remove(&mut h, 0) && l.is_locked() && h.s.is_locked(), "the screen covers everything");
-    assert_eq!((l.title(), l.go_label()), ("Delete account", "Delete account"));
+    assert!(l.ask_remove(&mut h, 0, None) && l.is_locked() && h.s.is_locked(), "the screen covers everything");
+    assert_eq!((l.title().as_str(), l.go_label()), ("Delete account", "Delete account"));
     let (go, cancel) = (l.go_rect().unwrap(), l.cancel_rect().unwrap());
     assert!(go.intersect(&cancel).is_empty() && go.y == cancel.y && cancel.x < go.x);
     let tap = |h: &mut Host, l: &mut Lock, r: Rect, now: u64| {
@@ -185,14 +185,14 @@ fn delete_account_asks_for_the_passphrase_and_can_be_cancelled() {
     l.end_remove(&mut h);
     assert!(!l.is_locked() && !h.s.is_locked() && !h.removed);
     // asked again; the power key makes it the plain lock screen, whose passphrase only unlocks
-    assert!(l.ask_remove(&mut h, 30));
+    assert!(l.ask_remove(&mut h, 30, None));
     h.s.key(KEY_POWER, true, 0);
     l.step(&mut h, 40);
     assert!(l.is_locked() && l.cancel_rect().is_none() && l.go_label() == "Unlock");
     type_str(&mut h, &mut l, PASS, 50);
     assert!(!l.is_locked() && !h.removed);
     // asked again, the right passphrase: deleted, and the screen says so and takes nothing more
-    assert!(l.ask_remove(&mut h, 60));
+    assert!(l.ask_remove(&mut h, 60, None));
     type_str(&mut h, &mut l, PASS, 70);
     assert!(h.removed && l.is_locked() && l.title() == "Account deleted" && l.go_rect().is_none() && l.cancel_rect().is_none());
     // not from a login screen
@@ -201,7 +201,7 @@ fn delete_account_asks_for_the_passphrase_and_can_be_cancelled() {
     s.set_lockscreen(9, true);
     let mut h = Host { s, id: 9, tries: 0, made: Vec::new(), removed: false };
     let mut l = Lock::start_login(&mut h, 0).unwrap();
-    assert!(!l.ask_remove(&mut h, 0));
+    assert!(!l.ask_remove(&mut h, 0, None));
 }
 
 #[test]
@@ -497,11 +497,65 @@ fn the_welcome_after_a_login_feels_no_keys() {
 
 /// Pictures of the screens, to look at while designing (not a check): `PREVIEW=/some/dir cargo test -p metallium-lock preview -- --ignored`.
 #[test]
+fn back_home_and_recents_close_the_add_form_and_its_keys_stay_above_the_navigation_bar() {
+    let mut s = WindowService::new(SW, SH, HeapPages::default());
+    assert!(s.connect(9, false) && s.connect(5, true));
+    s.set_lockscreen(9, true);
+    s.set_shell(5, true);
+    assert_eq!(s.request(5, [word0(op::HELLO, 0, VERSION as u64), 0, 0])[0], 0);
+    assert_eq!(s.request(5, [word0(op::SET_INSETS, 0, 0), metallium_window::proto::size_word(80, 132), 0])[0], 0);
+    let mut h = Host { s, id: 9, tries: 0, made: Vec::new(), removed: false };
+    let mut l = Lock::start(&mut h).unwrap();
+    for leave in 0..2 {
+        l.open_add_user(&mut h);
+        l.step(&mut h, 0);
+        assert!(l.adding_user());
+        assert!(l.kb_rect().bottom() <= SH - l.bars.1, "keys above the bar: {:?} {:?}", l.kb_rect(), l.bars);
+        assert!(l.bars.1 > 0 && l.form_fields()[0].y > l.bars.0);
+        match leave {
+            0 => assert_eq!(h.s.request(5, [word0(op::BACK, 0, 0), 0, 0])[0], 0),
+            _ => h.s.set_front(Some(77)),
+        }
+        l.step(&mut h, 10);
+        assert!(!l.adding_user(), "way {leave} closes it");
+    }
+}
+
+fn two_accounts() -> std::vec::Vec<User> {
+    [(1, "computer", true, false), (2, "sam", false, true)]
+        .map(|(uid, name, admin, child)| User { uid, name: name.into(), admin, child, logged_in: false, you: false })
+        .to_vec()
+}
+
+#[test]
+fn the_login_screen_offers_the_accounts_when_there_is_more_than_one() {
+    let mut s = WindowService::new(SW, SH, HeapPages::default());
+    assert!(s.connect(9, false));
+    s.set_lockscreen(9, true);
+    let mut h = Host { s, id: 9, tries: 0, made: Vec::new(), removed: false };
+    let mut l = Lock::start_login(&mut h, 0).unwrap();
+    let alone = l.fields().1;
+    assert_eq!(l.choices(), 0);
+    l.accounts = two_accounts();
+    l.login.as_mut().unwrap().name = b"computer".to_vec();
+    assert_eq!((l.choices(), l.title().as_str()), (2, "Administrator"));
+    assert!(l.fields().1.y > l.choice_rect(1).bottom() && l.fields().1.y > alone.y);
+    assert!(l.go_rect().is_some(), "the button still fits over the keyboard");
+    let r = l.choice_rect(1);
+    h.s.pointer(1, Phase::Down, r.x + r.w / 2, r.y + r.h / 2);
+    h.s.pointer(1, Phase::Up, r.x + r.w / 2, r.y + r.h / 2);
+    l.step(&mut h, 10);
+    assert_eq!((l.login.as_ref().unwrap().name.as_slice(), l.title().as_str()), (&b"sam"[..], "Sam"));
+    h.made.push((b"sam".to_vec(), PASS.to_vec()));
+    type_str(&mut h, &mut l, PASS, 20);
+    assert!(l.logged_in());
+}
+
+#[test]
 #[ignore]
 fn preview() {
     let Ok(dir) = std::env::var("PREVIEW") else { return };
-    let save = |name: &str, h: &mut Host, l: &mut Lock, (w, hh): (i32, i32)| {
-        let list = l.picture(h, 0);
+    let save_list = |name: &str, list: metallium_draw::CommandList, (w, hh): (i32, i32)| {
         let mut buf = vec![0u32; (w * hh) as usize];
         let mut c = metallium_gfx::Canvas::new(&mut buf, w, hh, w);
         metallium_draw_soft::render(&list, &metallium_draw::NoImages, &mut c);
@@ -510,6 +564,10 @@ fn preview() {
             out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
         }
         std::fs::write(std::format!("{dir}/{name}.ppm"), out).unwrap();
+    };
+    let save = |name: &str, h: &mut Host, l: &mut Lock, (w, hh): (i32, i32)| {
+        let list = l.picture(h, 0);
+        save_list(name, list, (w, hh));
     };
     for (tag, size) in [("", (SW, SH)), ("-wide", (1280, 720))] {
         let fresh = |size: (i32, i32)| {
@@ -540,6 +598,21 @@ fn preview() {
         h.made.push((OWNER.as_bytes().to_vec(), PASS.to_vec()));
         type_str(&mut h, &mut l, PASS, 30);
         save(&std::format!("welcome{tag}"), &mut h, &mut l, size);
+        // two accounts to choose from, and the form that adds a child's
+        let mut h = fresh(size);
+        let mut l = Lock::start_login(&mut h, 0).unwrap();
+        l.accounts = two_accounts();
+        l.login.as_mut().unwrap().name = l.accounts[0].name.as_bytes().to_vec();
+        save(&std::format!("choose{tag}"), &mut h, &mut l, size);
+        let mut h = fresh(size);
+        let mut l = Lock::start(&mut h).unwrap();
+        l.open_add_user(&mut h);
+        for &c in b"sam" {
+            l.form_key(&mut h, Key::Char(c as char));
+        }
+        // (the form is another window's picture: what the service was given for it)
+        let list = l.form_picture();
+        save_list(&std::format!("child{tag}"), list, size);
         // setting up, the storage's passphrase, a notice
         let mut h = fresh(size);
         let mut l = Lock::start_setup(&mut h, 0).unwrap();
@@ -550,7 +623,7 @@ fn preview() {
         // Delete account, and after it
         let mut h = fresh(size);
         let mut l = Lock::start(&mut h).unwrap();
-        l.ask_remove(&mut h, 0);
+        l.ask_remove(&mut h, 0, None);
         save(&std::format!("remove{tag}"), &mut h, &mut l, size);
         type_str(&mut h, &mut l, PASS, 10);
         save(&std::format!("removed{tag}"), &mut h, &mut l, size);

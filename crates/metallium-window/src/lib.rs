@@ -14,7 +14,7 @@
 #![no_std]
 extern crate alloc;
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use metallium_draw::{wire, CommandList};
 pub use metallium_window_proto as proto;
@@ -68,6 +68,8 @@ pub struct User {
     pub logged_in: bool,
     /// The user whose session asked.
     pub you: bool,
+    /// A child's account: it adds and deletes no accounts.
+    pub child: bool,
 }
 
 impl User {
@@ -77,8 +79,13 @@ impl User {
     }
 
     /// The name to show: the first account is "Administrator", whatever its account name is.
-    pub fn shown_name(&self) -> &str {
-        if self.first() { "Administrator" } else { &self.name }
+    pub fn shown_name(&self) -> String {
+        if self.first() {
+            return String::from("Administrator");
+        }
+        // (account names are lower case; a name reads with a capital)
+        let mut c = self.name.chars();
+        c.next().map_or_else(String::new, |f| f.to_ascii_uppercase().to_string() + c.as_str())
     }
 }
 
@@ -434,8 +441,13 @@ impl Connection {
     }
 
     /// The Settings app asks to delete the user's account (`op::REMOVE_USER`): the window service's own screen takes it from there.
-    pub fn remove_user(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
-        check(t.call([word0(op::REMOVE_USER, 0, 0), 0, 0])).map(|_| ())
+    pub fn remove_user(&mut self, t: &mut dyn Transport, uid: u8) -> Result<(), Error> {
+        check(t.call([word0(op::REMOVE_USER, 0, uid as u64), 0, 0])).map(|_| ())
+    }
+
+    /// End the session and go to the sign-in screen (the Settings app; see `op::SIGN_OUT`).
+    pub fn sign_out(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
+        check(t.call([word0(op::SIGN_OUT, 0, 0), 0, 0])).map(|_| ())
     }
 
     /// The lock screen logs `name` in with `passphrase` (`op::LOGIN`): `Ok(())` logged in, `Err(Verdict::Wrong(wait_ms))` not, `Err(Verdict::LoggedIn)` that user has a session
@@ -476,7 +488,7 @@ impl Connection {
         raw[8..].copy_from_slice(&r[2].to_le_bytes());
         let n = raw.iter().position(|&b| b == 0).unwrap_or(16);
         let flags = r[0] >> 16;
-        Ok(Some(User { uid: (r[0] >> 8 & 0xFF) as u32, name: String::from_utf8_lossy(&raw[..n]).into_owned(), admin: flags & 1 != 0, logged_in: flags & 2 != 0, you: flags & 4 != 0 }))
+        Ok(Some(User { uid: (r[0] >> 8 & 0xFF) as u32, name: String::from_utf8_lossy(&raw[..n]).into_owned(), admin: flags & 1 != 0, logged_in: flags & 2 != 0, you: flags & 4 != 0, child: flags & 8 != 0 }))
     }
 
     /// The Wi-Fi driver's pages for the Settings app (see `op::WIFI`): the slots of its status page and its command page.
