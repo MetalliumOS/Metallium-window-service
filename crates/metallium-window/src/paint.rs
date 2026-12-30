@@ -339,7 +339,7 @@ pub extern "C" fn switch(h: &Host, s: &Style, r: Area, on: u32, enabled: u32) {
 /// that dragging does not move it), and the page is painted back round the line and the thumb.
 pub extern "C" fn slider(h: &Host, s: &Style, r: Area, value: u32) {
     let r = slider_area(h, r);
-    let th = (r.h / 5).max(6);
+    let th = line_height(r.h);
     let y = r.y + (r.h - th) / 2;
     let tw = (r.h / 3).max(8);
     let fw = r.w * value.min(100) as i32 / 100;
@@ -390,7 +390,7 @@ pub extern "C" fn magic_slider(h: &Host, _s: &Style, r: Area, value: u32) {
     // (narrow strips, close enough in colour to read as one fade)
     const STRIPS: i32 = 120;
     let r = slider_area(h, r);
-    let th = (r.h * 2 / 5).max(10);
+    let th = line_height(r.h);
     let y = r.y + (r.h - th) / 2;
     for i in 0..STRIPS {
         let (x0, x1) = (r.x + r.w * i / STRIPS, r.x + r.w * (i + 1) / STRIPS);
@@ -597,6 +597,11 @@ pub extern "C" fn menu_draw(h: &Host, s: &Style, w: i32, hh: i32, list: *const I
 /// Every slider is this high, whatever the app asks: its thumb and line go by it.
 fn slider_height(h: &Host) -> i32 {
     row_height(h) / 2
+}
+
+/// How thick the line of a slider `h` high is, whichever slider.
+fn line_height(h: i32) -> i32 {
+    (h * 2 / 5).max(10)
 }
 
 /// The slider's own place in the middle of `r`.
