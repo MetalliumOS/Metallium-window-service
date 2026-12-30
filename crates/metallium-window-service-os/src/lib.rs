@@ -23,6 +23,7 @@ use metallium_window_proto::{op, ring, session, Phase, Theme, E_EXIST, E_INVAL, 
 use metallium_window_service::{Pages, SceneGpu, SoftFrame, SoftScene, WindowService};
 
 const SHM_CREATE: u64 = 37;
+const SYS_POWER: u64 = 42;
 /// The lock screen's client id: the window service's own client (`metallium-lock`), run in this task. No task has this id, so no program can be it; it alone has
 /// the lock-screen role.
 const LOCK_CLIENT: u32 = 0xFFFF_FF00;
@@ -97,6 +98,7 @@ const SS_FROM: u64 = 6;
 const SS_USERS: u64 = 13;
 const SS_THEME_SET: u64 = 14;
 const SS_THEME_GET: u64 = 15;
+const SS_USB_SET: u64 = 16;
 /// The screen task's slots for the Wi-Fi driver's pages (the board's platform grants them where there is Wi-Fi; Metallium-fajita): its status page and its command
 /// page, both with the right to give them on, to the Settings app only.
 const SL_WIFI_STATUS: u64 = 27;
@@ -1171,6 +1173,21 @@ impl Os {
         // the brightness a shell client set (the display driver's `GPU_BACKLIGHT`: it obeys the screen task, which this is), the latest of a step's only
         if let Some(p) = self.service.take_brightness() {
             let _ = call(self.cfg.gpu, [GPU_BACKLIGHT, p as u64, 0]);
+        }
+        // the "USB control" switch: the kernel holds it (`POWER` op 3, with the power right); told what the Settings app asked, then read back
+        if let Some(power) = self.cfg.power {
+            let want = self.service.take_usb_control();
+            if let Some(on) = want {
+                svc(SYS_POWER, power, 3, on as u64, 0, 0);
+                // the session service remembers it over restarts
+                if !matches!(call(self.cfg.sessions, [SS_USB_SET | (on as u64) << 8, 0, 0]), (0, r) if r[0] == SS_OK) {
+                    metallium_driver_rt::println!("[window-service] the session service did not keep the USB control switch");
+                }
+            }
+            if want.is_some() || now.saturating_sub(self.battery_checked) >= 2000 {
+                let r = svc(SYS_POWER, power, 3, 2, 0, 0)[0] as i64;
+                self.service.set_usb_control((r >= 0).then_some(r == 1));
+            }
         }
         // the battery, for `op::BATTERY` (the input driver answers from what it last read)
         if now.saturating_sub(self.battery_checked) >= 2000 {

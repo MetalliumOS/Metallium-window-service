@@ -238,6 +238,9 @@ pub struct WindowService<P: Pages> {
     brightness_new: bool,
     /// A buzz of the vibration motor a client asked for (ms, percent), for the machine to pass on (`take_vibrate`).
     vibrate: Option<(u16, u8)>,
+    /// The "USB control" switch as the machine last told it (`op::USB_CONTROL`'s state), and a change it has yet to be given.
+    usb: u8,
+    usb_want: Option<bool>,
     /// The battery as the machine last told it (`op::BATTERY`'s two words).
     battery: [u64; 2],
     /// Something changed since the last frame (the first frame, a window, its place, its glass).
@@ -358,6 +361,8 @@ impl<P: Pages> WindowService<P> {
             brightness: 100,
             brightness_new: false,
             vibrate: None,
+            usb: op::USB_NONE,
+            usb_want: None,
             battery: [0, 0],
             dirty: true,
             front: None,
@@ -506,6 +511,16 @@ impl<P: Pages> WindowService<P> {
     /// The system's look as `Theme::pack`'s words (what the session service keeps for the login screen).
     pub fn theme_words(&self) -> [u64; 4] {
         self.theme.pack()
+    }
+
+    /// A change of the "USB control" switch the Settings app asked for, for the machine to make.
+    pub fn take_usb_control(&mut self) -> Option<bool> {
+        self.usb_want.take()
+    }
+
+    /// What the machine says of its "USB control" switch (`None`: it has none).
+    pub fn set_usb_control(&mut self, on: Option<bool>) {
+        self.usb = on.map_or(op::USB_NONE, |v| v as u8);
     }
 
     /// Take a look kept from before (the login screen shows it before anybody has set one).
@@ -778,6 +793,17 @@ impl<P: Pages> WindowService<P> {
                 self.relayout();
             }
             return [0, 0, 0];
+        }
+        if op == op::USB_CONTROL {
+            // (the Settings app alone: not the shell, no other app)
+            if !self.clients[ci].settings {
+                return [E_PERM, 0, 0];
+            }
+            if arg < 2 && self.usb != op::USB_NONE {
+                self.usb = arg as u8;
+                self.usb_want = Some(arg == 1);
+            }
+            return [0, self.usb as u64, 0];
         }
         if op == op::BATTERY {
             return [0, self.battery[0], self.battery[1]];

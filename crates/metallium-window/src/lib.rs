@@ -366,6 +366,12 @@ impl Connection {
         check(t.call([word0(op::BATTERY, 0, 0), 0, 0])).map(|r| metallium_window_proto::Battery::from_words(r[1], r[2]))
     }
 
+    /// The machine's "USB control" switch: set it (`Some`) and/or read it (`None` back: the machine has none; the Settings app only, see `op::USB_CONTROL`).
+    pub fn usb_control(&mut self, t: &mut dyn Transport, set: Option<bool>) -> Result<Option<bool>, Error> {
+        let arg = set.map_or(2, |on| on as u64);
+        check(t.call([word0(op::USB_CONTROL, 0, arg), 0, 0])).map(|r| (r[1] != op::USB_NONE as u64).then_some(r[1] == 1))
+    }
+
     /// The screen's brightness in percent: set it (`Some`) and/or read it (see `op::BRIGHTNESS`; shell clients only).
     pub fn brightness(&mut self, t: &mut dyn Transport, set: Option<u8>) -> Result<u8, Error> {
         let arg = set.map_or(0, |p| p.min(100) as u64 | 1 << 8);

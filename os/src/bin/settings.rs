@@ -163,6 +163,8 @@ enum Target {
     /// A network of the Wi-Fi page's list (its index on the status page).
     Network(u8),
     Scan,
+    /// Developer options: the "USB control" switch.
+    UsbControl,
     Disconnect,
     /// The Wi-Fi switch (the radio's use on or off).
     WifiSwitch,
@@ -257,6 +259,8 @@ struct SettingsView {
     running: Vec<(usize, ctl::State)>,
     /// The App page was opened from the Developer page: back goes there.
     from_developer: bool,
+    /// The "USB control" switch, read on the Developer page (`None`: the machine has none).
+    usb: Option<bool>,
     app: usize,
     pol: Option<ctl::Policy>,
     /// Its answers to the permissions the user is asked for, and whether it is asked at all.
@@ -362,6 +366,9 @@ impl SettingsView {
         if let Some(s) = self.sys {
             if let Ok(b) = s.brightness(None) {
                 self.bright = b;
+            }
+            if self.page == Page::Developer {
+                self.usb = s.usb_control(None).unwrap_or(None);
             }
             if self.wifi.borrow().is_none() && !self.no_wifi {
                 match WifiLink::open(s) {
@@ -706,6 +713,7 @@ impl View for SettingsView {
             }
         }
         let apps = (!self.apps_list.is_empty()).then_some(self.apps_list.len());
+        let usb = self.usb;
         let running: Vec<(usize, String, ctl::State)> = self.running.iter().filter_map(|&(i, s)| self.apps_list.get(i).map(|a| (i, a.1.clone(), s))).collect();
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
         let power = *self.battery.borrow();
@@ -1029,6 +1037,18 @@ impl View for SettingsView {
                     }
                 },
                 Page::Developer => {
+                    group(f, &mut y, "Computer");
+                    let r = Rect::new(x, y, w, row_h);
+                    let why = match usb {
+                        Some(true) => "A computer on the cable can control the phone",
+                        Some(false) => "The cable is shut",
+                        None => "Not available on this device",
+                    };
+                    f.switch_row(at(r), "USB control", why, usb == Some(true), usb.is_some(), pressed == Some(Target::UsbControl));
+                    if usb.is_some() {
+                        hits.push((r, Target::UsbControl));
+                    }
+                    y += r.h + m;
                     group(f, &mut y, "Running programs");
                     if running.is_empty() {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer");
@@ -1043,7 +1063,7 @@ impl View for SettingsView {
                         hits.push((r, Target::App(*i as u8)));
                         y += row_h;
                     }
-                    later(f, &mut y, &["USB control", "Show touches", "Allow unsigned apps"]);
+                    later(f, &mut y, &["Show touches", "Allow unsigned apps"]);
                 }
                 Page::Time => {
                     let (d, t) = clock().unwrap_or((String::from("Not set"), String::from("--:--")));
@@ -1120,7 +1140,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::Dock | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::Connect | Target::Dock | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1171,6 +1191,14 @@ impl View for SettingsView {
                                 menu = menu.item(name);
                             }
                             w.show_menu((r.x + r.w / 2, r.y + r.h / 2), menu);
+                        }
+                    }
+                    Some(Target::UsbControl) => {
+                        if let (Some(s), Some(on)) = (self.sys, self.usb) {
+                            match s.usb_control(Some(!on)) {
+                                Ok(v) => self.usb = v,
+                                Err(_) => self.said = String::from("USB control could not be changed"),
+                            }
                         }
                     }
                     Some(Target::App(i)) => {
@@ -1272,6 +1300,7 @@ impl UIAbility for Settings {
             apps_list: Vec::new(),
             running: Vec::new(),
             from_developer: false,
+            usb: None,
             app: 0,
             pol: None,
             consent: None,

@@ -174,6 +174,10 @@ pub mod op {
     /// From the app in front only: `arg` = 1: the screen keeps the picture it shows until the app releases it (`arg` = 0) or `MAX_HOLD_MS` have passed, so that a change made
     /// of several requests (a new page: its title and the parts that scroll) is seen all at once.
     pub const HOLD: u8 = 46;
+    /// From the Settings app only: the machine's "USB control" switch (what a computer on the cable may do). `arg` 0 off, 1 on, 2 asks. Reply: `[0, state, 0]`,
+    /// state 0 off, 1 on, `USB_NONE` where the machine has no such switch.
+    pub const USB_CONTROL: u8 = 47;
+    pub const USB_NONE: u8 = 2;
     pub const MAX_HOLD_MS: u64 = 400;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
