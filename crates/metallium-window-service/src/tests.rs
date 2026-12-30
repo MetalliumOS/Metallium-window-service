@@ -1057,6 +1057,26 @@ fn an_app_is_placed_between_the_shells_bars() {
     assert!(t.events(1).contains(&Event::Pointer { window: 0, id: 1, phase: Phase::Down, x: 10, y: 40 }));
 }
 
+/// The shell makes the dropdown early and keeps it hidden; recents' overlay, made later, must not lie over it when it is shown.
+#[test]
+fn a_hidden_shell_overlay_shown_again_comes_on_top() {
+    let mut t = T::new();
+    t.client(3, true);
+    let full = |t: &mut T, win: u8, colour: u32| {
+        t.create(3, win, Kind::Overlay, SW as u32, SH as u32);
+        t.req(3, op::SET_RECT, win, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+        t.draw(3, win, &list_fill(SW, SH, colour));
+    };
+    full(&mut t, 0, 0x111111);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(0, 0));
+    full(&mut t, 1, 0x222222);
+    t.compose();
+    assert_eq!(t.px(50, 50), 0x222222);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.compose();
+    assert_eq!(t.px(50, 50), 0x111111);
+}
+
 #[test]
 fn recents_shows_the_apps_as_cards_and_gives_them_back() {
     let mut t = T::new();

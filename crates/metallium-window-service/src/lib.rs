@@ -878,6 +878,12 @@ impl<P: Pages> WindowService<P> {
                         self.session_locked = true;
                     }
                 }
+                // (one of the shell's overlays hidden at no size and shown again comes on top: the dropdown is made early and kept, and recents' overlay, made
+                // later, would else lie over it)
+                if shell && self.wins[wi].kind == Kind::Overlay && self.wins[wi].asked.is_some_and(|a| a.is_empty()) && !r.is_empty() {
+                    self.stamp += 1;
+                    self.wins[wi].stamp = self.stamp;
+                }
                 self.wins[wi].asked = Some(r);
                 self.relayout();
                 [0, 0, 0]
