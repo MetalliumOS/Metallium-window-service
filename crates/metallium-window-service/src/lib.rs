@@ -1416,8 +1416,9 @@ impl<P: Pages> WindowService<P> {
         };
         let new = Frame::new(list, &self.wins[wi].pics, &SoftMeasure);
         let win = &mut self.wins[wi];
-        // (what of its picture changed, in its own coordinates: only that is drawn again)
-        let local: Option<Vec<Rect>> = win.frame.as_ref().map(|old| old.diff(&new).into_iter().map(|r| Rect::new(r.x, r.y, r.w, r.h)).collect());
+        // (what of its picture changed, in its own coordinates: only that is drawn again. An image uploaded or dropped has the whole picture drawn again by itself
+        // (`redraw_window`), so a list over a large picture need not be)
+        let local: Option<Vec<Rect>> = win.frame.as_ref().map(|old| old.diff_images_kept(&new).into_iter().map(|r| Rect::new(r.x, r.y, r.w, r.h)).collect());
         match local {
             Some(v) => {
                 self.dirty |= !v.is_empty();

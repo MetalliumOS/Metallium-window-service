@@ -136,6 +136,29 @@ fn charge_state(b: &Battery) -> &'static str {
     }
 }
 
+/// `th` as the look slider under the finger would make it.
+fn dragged(th: Theme, drag: Option<(Target, u8)>) -> Theme {
+    match drag {
+        Some((Target::Magic, v)) => Theme { accent: ui::magic_color(v), ..th },
+        Some((Target::Blur, v)) => Theme { blur: blur_of(v as i32), ..th },
+        Some((Target::Opacity, v)) => Theme { tile_alpha: opacity_of(v as i32), ..th },
+        Some((Target::Vibrancy, v)) => Theme { vibrancy: vibrancy_of(v as i32), ..th },
+        _ => th,
+    }
+}
+
+fn blur_of(pct: i32) -> u8 {
+    (BLUR_MIN + pct.clamp(0, 100) * (BLUR_MAX - BLUR_MIN) / 100) as u8
+}
+
+fn opacity_of(pct: i32) -> u8 {
+    (OPACITY_MIN + pct.clamp(0, 100) * (OPACITY_MAX - OPACITY_MIN) / 100) as u8
+}
+
+fn vibrancy_of(pct: i32) -> u8 {
+    (pct.clamp(0, 100) * VIBRANCY_MAX / 100) as u8
+}
+
 /// The hue of `rgb` in degrees (0 for a grey).
 fn hue(rgb: u32) -> i32 {
     let (r, g, b) = ((rgb >> 16 & 0xFF) as i32, (rgb >> 8 & 0xFF) as i32, (rgb & 0xFF) as i32);
@@ -266,6 +289,9 @@ struct SettingsView {
     volume: u8,
     /// A finger on a slider: its id, and which slider (the brightness, the volume, ...).
     sliding: Option<(u8, Target)>,
+    /// Where the finger has a slider of the look (0 to 100). The look itself changes when the finger lifts: every new one is blurred into the wallpaper again by
+    /// several programs (a quarter of a second each), which a moving thumb would wait for.
+    drag: Option<(Target, u8)>,
     users: Vec<User>,
     /// The data partition: (free, total) bytes.
     space: Option<(u64, u64)>,
@@ -460,68 +486,23 @@ impl SettingsView {
         }
     }
 
-    /// The Magic colour from its slider (`pct` 0 to 100: the colour under the thumb).
-    fn set_magic(&mut self, pct: i32) {
-        let Some(sys) = self.sys else { return };
-        let now = sys.theme().unwrap_or_default();
-        let accent = ui::magic_color(pct.clamp(0, 100) as u8);
-        // (a new look is drawn by every program: only for another colour)
-        if now.accent == accent {
+    /// A slider of the look at `pct` (0 to 100): while the finger is down only the page follows it, and the look changes when it lifts.
+    fn set_look(&mut self, which: Target, pct: u8, done: bool) {
+        if !done {
+            self.drag = Some((which, pct));
+            self.redraw();
             return;
         }
-        if sys.set_theme(&Theme { accent, ..now }).is_err() {
-            self.said = String::from("The colour could not be changed");
-        } else {
-            println!("[settings] magic colour {accent:06x}");
-        }
-        self.redraw();
-    }
-
-
-    /// The glass's blur from its slider (`pct` 0 to 100: from `BLUR_MIN` to `BLUR_MAX`, the look's own `blur` value, which sets how many times the backdrop is shrunk and blurred).
-    fn set_blur(&mut self, pct: i32, done: bool) {
+        self.drag = None;
         let Some(s) = self.sys else { return };
-        let blur = (BLUR_MIN + pct.clamp(0, 100) * (BLUR_MAX - BLUR_MIN) / 100) as u8;
         let now = s.theme().unwrap_or_default();
-        if now.blur == blur || (!done && now.blur.abs_diff(blur) < 2) {
-            return;
-        }
-        if s.set_theme(&Theme { blur, ..now }).is_err() {
-            self.said = String::from("The glass could not be changed");
-        } else if done {
-            println!("[settings] glass blur {blur}");
-        }
-        self.redraw();
-    }
-
-    /// The shell squares' opacity from its slider (`pct` 0 to 100: from `OPACITY_MIN` to `OPACITY_MAX` of 255).
-    fn set_opacity(&mut self, pct: i32, done: bool) {
-        let Some(s) = self.sys else { return };
-        let tile_alpha = (OPACITY_MIN + pct.clamp(0, 100) * (OPACITY_MAX - OPACITY_MIN) / 100) as u8;
-        let now = s.theme().unwrap_or_default();
-        if now.tile_alpha == tile_alpha || (!done && now.tile_alpha.abs_diff(tile_alpha) < 4) {
-            return;
-        }
-        if s.set_theme(&Theme { tile_alpha, ..now }).is_err() {
-            self.said = String::from("The look could not be changed");
-        } else if done {
-            println!("[settings] tile opacity {tile_alpha}");
-        }
-        self.redraw();
-    }
-
-    /// The wallpaper's vibrancy from its slider (`pct` 0 to 100: from 0 to `VIBRANCY_MAX` percent).
-    fn set_vibrancy(&mut self, pct: i32, done: bool) {
-        let Some(s) = self.sys else { return };
-        let vibrancy = (pct.clamp(0, 100) * VIBRANCY_MAX / 100) as u8;
-        let now = s.theme().unwrap_or_default();
-        if now.vibrancy == vibrancy || (!done && now.vibrancy.abs_diff(vibrancy) < 4) {
-            return;
-        }
-        if s.set_theme(&Theme { vibrancy, ..now }).is_err() {
-            self.said = String::from("The look could not be changed");
-        } else if done {
-            println!("[settings] wallpaper vibrancy {vibrancy}");
+        let new = dragged(now, Some((which, pct)));
+        if new != now {
+            if s.set_theme(&new).is_err() {
+                self.said = String::from("The look could not be changed");
+            } else {
+                println!("[settings] look: magic {:06x}, blur {}, tint {}, vibrancy {}", new.accent, new.blur, new.tile_alpha, new.vibrancy);
+            }
         }
         self.redraw();
     }
@@ -704,6 +685,7 @@ impl View for SettingsView {
             let th = *f.theme();
             let pw = c.w * 70 / 100;
             self.ensure_preview(&th, c.w);
+            let shown = dragged(th, self.drag);
             let gap = (pw / 90).max(3);
             let small = (pw - 3 * gap) / 4;
             let medium = 2 * small + gap;
@@ -718,7 +700,7 @@ impl View for SettingsView {
                     let _ = f.list().blit_scaled(ImageId(PREVIEW_ID), Rect::new(ix, iy, iw, ih), 0, 255);
                     let _ = f.list().pop_clip();
                     // own drawing: a preview of the home screen's tiles over the wallpaper
-                    let _ = f.list().fill_round(r, 0, th.accent, th.tile_alpha as u32);
+                    let _ = f.list().fill_round(r, 0, shown.accent, shown.tile_alpha as u32);
                     let face = if big { FaceId::Large } else { FaceId::Body };
                     let b = ui::bounds(face, letter);
                     f.text(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, Ink::Primary, letter);
@@ -754,6 +736,7 @@ impl View for SettingsView {
         let usb = self.usb;
         let running: Vec<(usize, String, ctl::State)> = self.running.iter().filter_map(|&(i, s)| self.apps_list.get(i).map(|a| (i, a.1.clone(), s))).collect();
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
+        let drag = self.drag;
         let power = *self.battery.borrow();
         let wifi = self.wifi.borrow().as_ref().map(|l| l.now);
         let addr = self.addr.borrow().clone();
@@ -930,17 +913,18 @@ impl View for SettingsView {
                     later(f, &mut y, &["Text size", "Screen timeout"]);
                 }
                 Page::Look => {
+                    let shown = dragged(th, drag);
                     f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Magic");
-                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, color_name(th.accent));
+                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, color_name(shown.accent));
                     y += th_h + m / 2;
                     let r = Rect::new(x + pad, y, w - 2 * pad, row_h / 2);
-                    f.magic_slider(at(r), ui::magic_value(th.accent));
+                    f.magic_slider(at(r), ui::magic_value(shown.accent));
                     hits.push((r.inflate(16), Target::Magic));
                     y += r.h + m;
                     // how strongly the glass blurs what is behind it; how much of the accent lies over the wallpaper in the squares; how vivid the wallpaper shows through them
-                    slide(f, &mut y, &mut hits, "Blur", &format!("{}", th.blur), ((th.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
-                    slide(f, &mut y, &mut hits, "Tint", &format!("{} %", th.tile_alpha as i32 * 100 / 255), ((th.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
-                    slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", th.vibrancy), (th.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
+                    slide(f, &mut y, &mut hits, "Blur", &format!("{}", shown.blur), ((shown.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
+                    slide(f, &mut y, &mut hits, "Tint", &format!("{} %", shown.tile_alpha as i32 * 100 / 255), ((shown.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
+                    slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", shown.vibrancy), (shown.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
                     // how the wallpaper is treated in the squares: a row that opens a menu of the styles
                     let r = Rect::new(x, y, w, line);
                     f.list_row(at(r), None, "Style", "", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal"), opens, pressed == Some(Target::Style));
@@ -1180,10 +1164,7 @@ impl View for SettingsView {
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
-                Target::Magic => self.set_magic(ui::slider_value(r, x) as i32),
-                Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, done),
-                Target::Opacity => self.set_opacity(ui::slider_value(r, x) as i32, done),
-                Target::Vibrancy => self.set_vibrancy(ui::slider_value(r, x) as i32, done),
+                Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -1199,10 +1180,7 @@ impl View for SettingsView {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
-                        Target::Magic => self.set_magic(ui::slider_value(r, x) as i32),
-                        Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, false),
-                        Target::Opacity => self.set_opacity(ui::slider_value(r, x) as i32, false),
-                        Target::Vibrancy => self.set_vibrancy(ui::slider_value(r, x) as i32, false),
+                        Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
@@ -1383,6 +1361,7 @@ impl UIAbility for Settings {
             bright: 100,
             volume: 60,
             sliding: None,
+            drag: None,
             users: Vec::new(),
             space: None,
             said: String::new(),

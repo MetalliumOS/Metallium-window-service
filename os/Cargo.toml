@@ -12,8 +12,8 @@ license = "Apache-2.0 OR MIT"
 # the OS Makefile points the Metallium-kernel ones at its own copies
 metallium-programs = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "5a3aa2b" }
 metallium-window = { path = "../crates/metallium-window", features = ["os"] }
-metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
-metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "a9ef9fd" }
+metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "4bde614" }
+metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "4bde614" }
 # the Wi-Fi pages' layout (Metallium-networking: the stacks live in their own repositories)
 # the camera stack: the software image steps of the viewfinder
 metallium-camera = { git = "https://github.com/MetalliumOS/Metallium-camera", rev = "6ceb416" }
