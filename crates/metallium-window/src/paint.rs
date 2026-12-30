@@ -163,6 +163,8 @@ pub struct Painter {
     pub heading: extern "C" fn(&Host, &Style, x: i32, y: i32, s: Str) -> i32,
     /// The figure a page is about, large, with a line under it; its height.
     pub hero: extern "C" fn(&Host, &Style, x: i32, y: i32, figure: Str, caption: Str) -> i32,
+    /// The slider of the Magic colour: see [`magic_slider`].
+    pub magic_slider: extern "C" fn(&Host, &Style, Area, value: u32),
 }
 
 /// The painters as built into this program.
@@ -194,6 +196,7 @@ pub const BUILT_IN: Painter = Painter {
     list_row,
     heading,
     hero,
+    magic_slider,
 };
 
 static CURRENT: AtomicPtr<Painter> = AtomicPtr::new(core::ptr::null_mut());
@@ -359,6 +362,44 @@ pub extern "C" fn slider(h: &Host, s: &Style, r: Area, value: u32) {
     h.fill(area(right, y, r.x + r.w - right, th), 0, PRESSED, 255);
     h.fill(area(r.x, y, tx - r.x, th), 0, s.accent, s.tile_alpha);
     h.fill(thumb, 0, s.accent, s.tile_alpha);
+}
+
+/// The colour a [`magic_slider`] stands for at `value` (0 to 100): once round the hues, red to red, as strong and as dark at every one, so white text reads on it.
+pub fn magic_color(value: u32) -> u32 {
+    hue_color(value.min(100) * 359 / 100)
+}
+
+fn hue_color(hue: u32) -> u32 {
+    const HIGH: u32 = 168;
+    const LOW: u32 = 48;
+    let (part, f) = (hue / 60 % 6, (hue % 60) * (HIGH - LOW) / 60);
+    let (r, g, b) = match part {
+        0 => (HIGH, LOW + f, LOW),
+        1 => (HIGH - f, HIGH, LOW),
+        2 => (LOW, HIGH, LOW + f),
+        3 => (LOW, HIGH - f, HIGH),
+        4 => (LOW + f, LOW, HIGH),
+        _ => (HIGH, LOW, HIGH - f),
+    };
+    r << 16 | g << 8 | b
+}
+
+/// The slider of the Magic colour (0 to 100): the slider's shape with the colours fading into one another along its line, and a thumb of the colour under it.
+/// Every pixel is its own (no holes): the colours show whatever the look is.
+pub extern "C" fn magic_slider(h: &Host, _s: &Style, r: Area, value: u32) {
+    // (narrow strips, close enough in colour to read as one fade)
+    const STRIPS: i32 = 120;
+    let r = slider_area(h, r);
+    let th = (r.h * 2 / 5).max(10);
+    let y = r.y + (r.h - th) / 2;
+    for i in 0..STRIPS {
+        let (x0, x1) = (r.x + r.w * i / STRIPS, r.x + r.w * (i + 1) / STRIPS);
+        h.fill(area(x0, y, x1 - x0, th), 0, hue_color(i as u32 * 359 / (STRIPS as u32 - 1)), 255);
+    }
+    // (the thumb is the ordinary slider's, in the colour under it: it stands out of the line by its height alone)
+    let tw = (r.h / 3).max(8);
+    let tx = (r.x + r.w * value.min(100) as i32 / 100 - tw / 2).clamp(r.x, r.x + r.w - tw);
+    h.fill(area(tx, r.y, tw, r.h), 0, magic_color(value), 255);
 }
 
 /// The accent lifted toward white until it can be read on black.

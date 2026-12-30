@@ -115,6 +115,17 @@ pub fn slider_value(r: Rect, x: i32) -> u8 {
     ((x - r.x) * 100 / r.w.max(1)).clamp(0, 100) as u8
 }
 
+/// The colour a [`Frame::magic_slider`] at `value` (0 to 100) stands for.
+pub fn magic_color(value: u8) -> u32 {
+    paint::magic_color(value as u32)
+}
+
+/// Where a [`Frame::magic_slider`] stands for `color`: at the value whose colour is nearest.
+pub fn magic_value(color: u32) -> u8 {
+    let far = |c: u32| (0..3).map(|k| ((c >> (k * 8) & 0xFF) as i32 - (color >> (k * 8) & 0xFF) as i32).pow(2)).sum::<i32>();
+    (0..=100u8).min_by_key(|&v| far(magic_color(v))).unwrap_or(0)
+}
+
 /// [`Frame::slider_height`] without a frame: for where a finger is looked for.
 pub fn slider_height() -> i32 {
     let style = style(&Theme::default(), (0, 0), false);
@@ -678,6 +689,11 @@ impl Frame {
     /// A slider in `r` (a value from 0 to 100). [`slider_value`] turns a finger's x into the value.
     pub fn slider(&mut self, r: Rect, value: u8) {
         self.paint(|p, h, s| (p.slider)(h, s, area(r), value as u32));
+    }
+
+    /// The Magic colour's slider: colours fading into one another ([`magic_color`] says which `value` is).
+    pub fn magic_slider(&mut self, r: Rect, value: u8) {
+        self.paint(|p, h, s| (p.magic_slider)(h, s, area(r), value as u32));
     }
 
     /// How high every slider is drawn (in the middle of the rectangle given to it): lay sliders out this high.
@@ -1314,5 +1330,22 @@ mod tests {
         let mut f = Frame::new((400, 400), (0, 0), t);
         f.button(Rect::new(10, 10, 150, 150), Tone::Accent, "=", true);
         assert!(!f.into_list().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod magic_tests {
+    use super::*;
+
+    #[test]
+    fn every_magic_colour_is_found_again_where_the_slider_stands_for_it() {
+        for v in 0..=100 {
+            assert_eq!(magic_color(magic_value(magic_color(v))), magic_color(v));
+        }
+        // (between two neighbours lies a colour in between, not a jump)
+        for v in 0..100 {
+            let (a, b) = (magic_color(v), magic_color(v + 1));
+            assert!((0..3).all(|k| ((a >> (k * 8) & 0xFF) as i32 - (b >> (k * 8) & 0xFF) as i32).abs() <= 9), "{v}");
+        }
     }
 }

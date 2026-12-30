@@ -126,7 +126,6 @@ const VIBRANCY_MAX: i32 = 200;
 /// The menu of the wallpaper styles (`menu_chosen`'s tag).
 const MENU_STYLE: u32 = 1;
 
-/// The accents to choose from: the system's own first.
 /// What the charger is doing, in words.
 fn charge_state(b: &Battery) -> &'static str {
     match () {
@@ -137,7 +136,31 @@ fn charge_state(b: &Battery) -> &'static str {
     }
 }
 
-const ACCENTS: [(u32, &str); 6] = [(0x52307C, "Purple"), (0x2EC4B6, "Teal"), (0x2F6FDE, "Blue"), (0xE07A2F, "Orange"), (0xD6457A, "Pink"), (0x3E9B4F, "Green")];
+/// The hue of `rgb` in degrees (0 for a grey).
+fn hue(rgb: u32) -> i32 {
+    let (r, g, b) = ((rgb >> 16 & 0xFF) as i32, (rgb >> 8 & 0xFF) as i32, (rgb & 0xFF) as i32);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max == min {
+        return 0;
+    }
+    let d = max - min;
+    let h = if max == r { 60 * (g - b) / d } else if max == g { 120 + 60 * (b - r) / d } else { 240 + 60 * (r - g) / d };
+    h.rem_euclid(360)
+}
+
+/// A colour's name, by its hue.
+fn color_name(rgb: u32) -> &'static str {
+    match hue(rgb) {
+        15..=44 => "Orange",
+        45..=69 => "Yellow",
+        70..=159 => "Green",
+        160..=194 => "Teal",
+        195..=249 => "Blue",
+        250..=289 => "Purple",
+        290..=344 => "Pink",
+        _ => "Red",
+    }
+}
 
 
 /// What can be touched.
@@ -149,7 +172,8 @@ enum Target {
     Brightness,
     /// The system volume's slider (Sound).
     Volume,
-    Accent(usize),
+    /// The Magic colour's slider on the Look page.
+    Magic,
     /// The glass's blur (how many passes: its strength) slider on the Look page.
     Blur,
     /// The squares' opacity and the wallpaper's vibrancy sliders on the Look page.
@@ -436,14 +460,21 @@ impl SettingsView {
         }
     }
 
-    fn set_accent(&mut self, i: usize, now: &Theme) {
-        let Some(s) = self.sys else { return };
-        let t = Theme { accent: ACCENTS[i].0, ..*now };
-        if s.set_theme(&t).is_err() {
-            self.said = String::from("The accent could not be changed");
-        } else {
-            println!("[settings] accent {}", ACCENTS[i].1);
+    /// The Magic colour from its slider (`pct` 0 to 100: the colour under the thumb).
+    fn set_magic(&mut self, pct: i32) {
+        let Some(sys) = self.sys else { return };
+        let now = sys.theme().unwrap_or_default();
+        let accent = ui::magic_color(pct.clamp(0, 100) as u8);
+        // (a new look is drawn by every program: only for another colour)
+        if now.accent == accent {
+            return;
         }
+        if sys.set_theme(&Theme { accent, ..now }).is_err() {
+            self.said = String::from("The colour could not be changed");
+        } else {
+            println!("[settings] magic colour {accent:06x}");
+        }
+        self.redraw();
     }
 
 
@@ -587,9 +618,7 @@ impl SettingsView {
             Page::Display => format!("Brightness {} %", self.bright),
             Page::Look => {
                 let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
-                let accent = ACCENTS.iter().find(|a| a.0 == t.accent).map_or(String::from("own"), |a| a.1.to_lowercase());
-                let mut c = accent.chars();
-                c.next().map_or(String::new(), |f| format!("{}{} accent", f.to_uppercase(), c.as_str()))
+                format!("{} Magic", color_name(t.accent))
             }
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth => String::from(NOT_YET),
@@ -901,26 +930,20 @@ impl View for SettingsView {
                     later(f, &mut y, &["Text size", "Screen timeout"]);
                 }
                 Page::Look => {
-                    let chosen = ACCENTS.iter().find(|a| a.0 == th.accent).map_or("Own", |a| a.1);
-                    f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Accent");
-                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, chosen);
+                    f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Magic");
+                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, color_name(th.accent));
                     y += th_h + m / 2;
-                    let n = ACCENTS.len() as i32;
-                    let gap = m / 2;
-                    let s = ((bw - (n - 1) * gap) / n).min(row_h);
-                    for (i, (color, _)) in ACCENTS.iter().enumerate() {
-                        let r = Rect::new(bx + i as i32 * (s + gap), y, s, s);
-                        f.swatch(at(r), *color, th.accent == *color);
-                        hits.push((r, Target::Accent(i)));
-                    }
-                    y += s + m;
+                    let r = Rect::new(x + pad, y, w - 2 * pad, row_h / 2);
+                    f.magic_slider(at(r), ui::magic_value(th.accent));
+                    hits.push((r.inflate(16), Target::Magic));
+                    y += r.h + m;
                     // how strongly the glass blurs what is behind it; how much of the accent lies over the wallpaper in the squares; how vivid the wallpaper shows through them
                     slide(f, &mut y, &mut hits, "Blur", &format!("{}", th.blur), ((th.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
-                    slide(f, &mut y, &mut hits, "Tile opacity", &format!("{} %", th.tile_alpha as i32 * 100 / 255), ((th.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
-                    slide(f, &mut y, &mut hits, "Wallpaper vibrancy", &format!("{} %", th.vibrancy), (th.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
+                    slide(f, &mut y, &mut hits, "Tint", &format!("{} %", th.tile_alpha as i32 * 100 / 255), ((th.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
+                    slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", th.vibrancy), (th.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
                     // how the wallpaper is treated in the squares: a row that opens a menu of the styles
                     let r = Rect::new(x, y, w, line);
-                    f.list_row(at(r), None, "Wallpaper style", "", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal"), opens, pressed == Some(Target::Style));
+                    f.list_row(at(r), None, "Style", "", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal"), opens, pressed == Some(Target::Style));
                     hits.push((r, Target::Style));
                     y += r.h;
                     group(f, &mut y, "Home screen");
@@ -1157,6 +1180,7 @@ impl View for SettingsView {
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
+                Target::Magic => self.set_magic(ui::slider_value(r, x) as i32),
                 Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, done),
                 Target::Opacity => self.set_opacity(ui::slider_value(r, x) as i32, done),
                 Target::Vibrancy => self.set_vibrancy(ui::slider_value(r, x) as i32, done),
@@ -1170,11 +1194,12 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Blur | Target::Opacity | Target::Vibrancy));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
+                        Target::Magic => self.set_magic(ui::slider_value(r, x) as i32),
                         Target::Blur => self.set_blur(ui::slider_value(r, x) as i32, false),
                         Target::Opacity => self.set_opacity(ui::slider_value(r, x) as i32, false),
                         Target::Vibrancy => self.set_vibrancy(ui::slider_value(r, x) as i32, false),
@@ -1224,10 +1249,6 @@ impl View for SettingsView {
                         }
                     }
                     Some(Target::Connect) => self.connect(),
-                    Some(Target::Accent(i)) => {
-                        let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
-                        self.set_accent(i, &t);
-                    }
                     Some(Target::Dock) => self.toggle_dock(),
                     Some(Target::Reset) => self.reset_look(),
                     Some(Target::Style) => {

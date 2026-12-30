@@ -251,6 +251,8 @@ impl View for ToolkitView {
             y += rh + m / 2;
             y += f.section(x, top + y, "A SECTION HEADING") + m / 2;
             f.slider(at(Rect::new(x, y, w, rh / 2)), 60);
+            y += rh / 2 + m;
+            f.magic_slider(at(Rect::new(x, y, w, rh / 2)), 35);
             y += rh / 2 + m * 2;
 
             // Tones
