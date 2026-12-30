@@ -241,6 +241,8 @@ pub struct WindowService<P: Pages> {
     /// The "USB control" switch as the machine last told it (`op::USB_CONTROL`'s state), and a change it has yet to be given.
     usb: u8,
     usb_want: Option<bool>,
+    /// The Settings app asked to delete the user's account (`op::REMOVE_USER`): not yet taken by the OS side.
+    remove_want: bool,
     /// The battery as the machine last told it (`op::BATTERY`'s two words).
     battery: [u64; 2],
     /// Something changed since the last frame (the first frame, a window, its place, its glass).
@@ -363,6 +365,7 @@ impl<P: Pages> WindowService<P> {
             vibrate: None,
             usb: op::USB_NONE,
             usb_want: None,
+            remove_want: false,
             battery: [0, 0],
             dirty: true,
             front: None,
@@ -514,6 +517,11 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// A change of the "USB control" switch the Settings app asked for, for the machine to make.
+    /// The Settings app asked to delete the user's account (once: taking it clears it).
+    pub fn take_remove_user(&mut self) -> bool {
+        core::mem::take(&mut self.remove_want)
+    }
+
     pub fn take_usb_control(&mut self) -> Option<bool> {
         self.usb_want.take()
     }
@@ -805,6 +813,14 @@ impl<P: Pages> WindowService<P> {
             }
             return [0, self.usb as u64, 0];
         }
+        if op == op::REMOVE_USER {
+            // (the Settings app alone, and not behind a lock: the screen that asks for the passphrase is shown by the OS side)
+            if !self.clients[ci].settings || self.session_locked {
+                return [E_PERM, 0, 0];
+            }
+            self.remove_want = true;
+            return [0, 0, 0];
+        }
         if op == op::BATTERY {
             return [0, self.battery[0], self.battery[1]];
         }
@@ -1012,7 +1028,7 @@ impl<P: Pages> WindowService<P> {
                 [0, 0, 0]
             }
             // (checked by the machine, which has the session service: here there is none)
-            op::LOCK_VERIFY | op::LOGIN | op::ADD_USER | op::CREATE_USER => [E_INVAL, 0, 0],
+            op::LOCK_VERIFY | op::LOGIN | op::ADD_USER | op::CREATE_USER | op::REMOVE_CONFIRM => [E_INVAL, 0, 0],
             op::SET_LAYER => {
                 // (the shell's and the launcher's overlays, the launcher's own windows (start's strips, which scroll and slide), and an app's own windows over its app
                 // window: a part of it that scrolls (the toolkit's `Frame::scrolled`) is a layer whose picture is drawn once and moved)

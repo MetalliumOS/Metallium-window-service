@@ -12,6 +12,8 @@ metallium-draw.workspace = true
 
 [dev-dependencies]
 metallium-window-service = { path = "../metallium-window-service" }
+metallium-draw-soft.workspace = true
+metallium-gfx.workspace = true
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

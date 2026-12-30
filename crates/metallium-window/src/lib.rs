@@ -70,6 +70,18 @@ pub struct User {
     pub you: bool,
 }
 
+impl User {
+    /// The first account made: the phone's administrator for good, which cannot be deleted.
+    pub fn first(&self) -> bool {
+        self.uid == 1
+    }
+
+    /// The name to show: the first account is "Administrator", whatever its account name is.
+    pub fn shown_name(&self) -> &str {
+        if self.first() { "Administrator" } else { &self.name }
+    }
+}
+
 /// What the lock screen's passphrase check said when it did not say yes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verdict {
@@ -403,6 +415,27 @@ impl Connection {
             x if x == metallium_window_proto::E_LOGIN => Err(Verdict::Wrong(r[1])),
             _ => Err(Verdict::Failed),
         }
+    }
+
+    /// The lock screen's "Delete account" screen: `passphrase` is what the user typed there to agree (`op::REMOVE_CONFIRM`). `Ok(())`: the account is deleted and
+    /// the machine restarts; the errors are [`lock_verify`](Self::lock_verify)'s. The bytes are cleared from the shared page afterwards.
+    pub fn remove_confirm(&mut self, t: &mut dyn Transport, w: Window, passphrase: &[u8]) -> Result<(), Verdict> {
+        if passphrase.is_empty() || passphrase.len() > 128 {
+            return Err(Verdict::Failed);
+        }
+        t.page(self.page).map(|p| ring::scratch_write(p, passphrase));
+        let r = t.call([word0(op::REMOVE_CONFIRM, w.0, passphrase.len() as u64), 0, 0]);
+        t.page(self.page).map(|p| ring::scratch_write(p, &[0u8; 128][..passphrase.len()]));
+        match r[0] {
+            0 => Ok(()),
+            x if x == metallium_window_proto::E_LOGIN => Err(Verdict::Wrong(r[1])),
+            _ => Err(Verdict::Failed),
+        }
+    }
+
+    /// The Settings app asks to delete the user's account (`op::REMOVE_USER`): the window service's own screen takes it from there.
+    pub fn remove_user(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
+        check(t.call([word0(op::REMOVE_USER, 0, 0), 0, 0])).map(|_| ())
     }
 
     /// The lock screen logs `name` in with `passphrase` (`op::LOGIN`): `Ok(())` logged in, `Err(Verdict::Wrong(wait_ms))` not, `Err(Verdict::LoggedIn)` that user has a session

@@ -446,6 +446,8 @@ pub struct Os {
     /// Wrong passphrases in a row at the lock screen, and when (ms) the next try is allowed.
     verify_fails: u32,
     verify_after: u64,
+    /// The Delete account screen was shown (Settings asked): only then is a `REMOVE_CONFIRM` passed on.
+    remove_armed: bool,
     /// Time spent drawing scenes (ns) since the last report: the pictures brought up to date and the scene drawn (and, by the CPU, copied to the screen).
     copy_ns: u64,
     /// Of `copy_ns`, handing pictures to the display driver; and the slowest frame's drawing (ns).
@@ -601,7 +603,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, battery_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
+        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, remove_armed: false, copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, battery_checked: 0, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0 };
         // (the GPU draws the scenes when the display driver keeps pictures, which needs the second buffer: it draws into the one not on the screen; else the CPU does)
         let gpu = os.fb2.is_some() && {
             let w0 = GPU_PICTURE | (SCENE_PROBE as u64) << 24;
@@ -669,7 +671,16 @@ impl Os {
         if core::mem::take(&mut self.open_form) {
             l.open_add_user(&mut InProc { os: self });
         }
+        // Delete account (asked for in Settings): the screen that says what goes and asks for the passphrase; cancelled, the session is as it was
+        if self.service.take_remove_user() && self.logged_in && self.volume == 0 {
+            self.remove_armed = l.ask_remove(&mut InProc { os: self }, now);
+        }
         l.step(&mut InProc { os: self }, now);
+        if l.take_remove_cancel() {
+            self.remove_armed = false;
+            self.service.unlock();
+            l.end_remove(&mut InProc { os: self });
+        }
         if l.take_switch() {
             // from a session's lock screen: to a login screen nobody is logged in at (another user logs in there); from a login screen: back where the user came from
             let to = if self.logged_in { self.free_tty().map_or(0, |t| 1 + t as u64) } else { SWITCH_BACK };
@@ -763,7 +774,13 @@ impl Os {
 
     /// `LOCK_VERIFY`: the lock screen's passphrase goes to the session service as the session's own screen task (this one: it logged the session in), which checks it against the user's key slot.
     /// A wrong one costs the key derivation's time there, and after three in a row the next tries are held off here, longer each time (the lock screen is told how long).
-    fn lock_verify(&mut self, sender: u32, n: usize) -> [u64; 3] {
+    /// `REMOVE_CONFIRM` (`remove`) is the same passphrase sent as the session service's REMOVE: right, it deletes the session's account and restarts the machine.
+    /// Only after the Settings app asked for it and the screen that says what goes was shown (`remove_armed`).
+    fn lock_verify(&mut self, sender: u32, n: usize, remove: bool) -> [u64; 3] {
+        const ACT_REMOVE: u64 = 7;
+        if remove && !(self.remove_armed && self.volume == 0 && self.cfg.sessions != 0) {
+            return [E_PERM, 0, 0];
+        }
         const OK: u64 = 0;
         const E_MORE: u64 = 4;
         const ACT_VERIFY: u64 = 6;
@@ -819,7 +836,7 @@ impl Os {
             return [if verdict == 1 { E_LOGIN } else { E_INVAL }, wait, 0];
         }
         // BEGIN names the action (the user is the session's own), then the secret follows in chunks of 16 bytes
-        let mut ok = matches!(call(self.cfg.sessions, [1 | ACT_VERIFY << 8, 0, 0]), (0, r) if r[0] == OK);
+        let mut ok = matches!(call(self.cfg.sessions, [1 | if remove { ACT_REMOVE } else { ACT_VERIFY } << 8, 0, 0]), (0, r) if r[0] == OK);
         let mut verdict = !OK;
         if ok {
             let mut off = 0;
@@ -843,6 +860,11 @@ impl Os {
         if ok && verdict == OK {
             self.verify_fails = 0;
             self.verify_after = 0;
+            if remove {
+                // (the screen stays: the session service restarts the machine)
+                metallium_driver_rt::println!("[window-service] the account was deleted: the machine restarts");
+                return [0, 0, 0];
+            }
             self.service.unlock();
             return [0, 0, 0];
         }
@@ -955,7 +977,10 @@ impl Os {
             return [E_NOSPC, 0, 0];
         }
         if o == op::LOCK_VERIFY {
-            return self.lock_verify(sender, arg as usize);
+            return self.lock_verify(sender, arg as usize, false);
+        }
+        if o == op::REMOVE_CONFIRM {
+            return self.lock_verify(sender, arg as usize, true);
         }
         if o == op::LOGIN {
             return self.login(sender, (arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);

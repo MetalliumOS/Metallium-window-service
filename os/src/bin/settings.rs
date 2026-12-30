@@ -165,6 +165,8 @@ enum Target {
     Scan,
     /// Developer options: the "USB control" switch.
     UsbControl,
+    /// Users: delete this account (the window service's own screen asks for the passphrase).
+    DeleteAccount,
     Disconnect,
     /// The Wi-Fi switch (the radio's use on or off).
     WifiSwitch,
@@ -774,7 +776,8 @@ impl View for SettingsView {
                     // who is logged in
                     if let Some(u) = users.iter().find(|u| u.you) {
                         let r = Rect::new(x, y, w, row_h);
-                        f.list_row(at(r), Some(Icon::Letter), &u.name, if u.admin { "Administrator" } else { "User" }, "", opens, pressed == Some(Target::Account));
+                        let role = if u.first() { "This phone's owner" } else if u.admin { "Administrator" } else { "User" };
+                        f.list_row(at(r), Some(Icon::Letter), u.shown_name(), role, "", opens, pressed == Some(Target::Account));
                         hits.push((r, Target::Account));
                         y += row_h;
                     }
@@ -961,15 +964,25 @@ impl View for SettingsView {
                 }
                 Page::Users => {
                     for u in &users {
-                        let role = if u.admin { "Administrator" } else { "User" };
+                        let role = if u.first() { "Cannot be deleted" } else if u.admin { "Administrator" } else { "User" };
                         let state = if u.you { "You" } else if u.logged_in { "Logged in" } else { "" };
-                        f.list_row(at(Rect::new(x, y, w, row_h)), Some(Icon::Letter), &u.name, role, state, look, false);
+                        f.list_row(at(Rect::new(x, y, w, row_h)), Some(Icon::Letter), u.shown_name(), role, state, look, false);
                         y += row_h;
                     }
                     if users.is_empty() {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The session service is not running");
                     }
                     later(f, &mut y, &["Recovery key", "Change passphrase"]);
+                    if users.iter().any(|u| u.you && !u.first()) {
+                        group(f, &mut y, "This account");
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "Deleting it erases everything in it for good.");
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "You are asked for your passphrase first.");
+                        y += m / 2;
+                        let r = Rect::new(bx, y, bw, bh);
+                        f.button(at(r), Tone::Control, "Delete account", pressed == Some(Target::DeleteAccount));
+                        hits.push((r, Target::DeleteAccount));
+                        y += bh;
+                    }
                 }
                 Page::Apps => {
                     if apps_list.is_empty() {
@@ -1140,7 +1153,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::Connect | Target::Dock | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::DeleteAccount | Target::Connect | Target::Dock | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1191,6 +1204,13 @@ impl View for SettingsView {
                                 menu = menu.item(name);
                             }
                             w.show_menu((r.x + r.w / 2, r.y + r.h / 2), menu);
+                        }
+                    }
+                    Some(Target::DeleteAccount) => {
+                        if let Some(s) = self.sys {
+                            if s.remove_user().is_err() {
+                                self.said = String::from("The account cannot be deleted here");
+                            }
                         }
                     }
                     Some(Target::UsbControl) => {

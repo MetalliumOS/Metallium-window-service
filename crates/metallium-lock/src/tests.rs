@@ -17,6 +17,8 @@ struct Host {
     tries: u32,
     /// The accounts made (name, passphrase): they log in too.
     made: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The account was deleted (`REMOVE_CONFIRM` with the right passphrase).
+    removed: bool,
 }
 
 impl Transport for Host {
@@ -33,6 +35,17 @@ impl Transport for Host {
                 return [0, 0, 0];
             }
             return [E_LOGIN, if self.tries >= 3 { 2000 } else { 0 }, 0];
+        }
+        if o == op::REMOVE_CONFIRM {
+            // (the OS side's: the session service deletes the account if the passphrase is right; the lock stays)
+            let n = arg as usize;
+            let mut got = vec![0u8; n];
+            let read = self.s.pages().get(self.id).map_or(0, |p| ring::scratch_read(p, n, &mut got));
+            if read == n && got == PASS {
+                self.removed = true;
+                return [0, 0, 0];
+            }
+            return [E_LOGIN, 0, 0];
         }
         if o == op::LOGIN {
             // (the OS side's login: the session service logs the user in; then nobody is locked out)
@@ -78,7 +91,7 @@ fn host(id: u32) -> (Host, Lock) {
     assert_eq!(s.request(1, [word0(op::CREATE, 0, Kind::App as u64), 0, 0])[0], 0);
     assert!(s.connect(id, false));
     s.set_lockscreen(id, true);
-    let mut h = Host { s, id, tries: 0, made: Vec::new() };
+    let mut h = Host { s, id, tries: 0, made: Vec::new(), removed: false };
     let l = Lock::start(&mut h).expect("the lock screen starts");
     (h, l)
 }
@@ -110,6 +123,85 @@ fn the_power_key_locks_and_only_the_passphrase_unlocks() {
     // the right one
     type_str(&mut h, &mut l, PASS, 3000);
     assert!(!l.is_locked() && !h.s.is_locked());
+}
+
+#[test]
+fn the_button_under_the_field_does_what_enter_does() {
+    let (mut h, mut l) = host(9);
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 0);
+    let b = l.go_rect().expect("the button shows over the keyboard");
+    let (_, field) = l.fields();
+    assert!(b.y >= field.bottom() && b.bottom() <= l.kb_rect().y && (b.x, b.w) == (field.x, field.w));
+    let tap = |h: &mut Host, l: &mut Lock, now: u64| {
+        h.s.pointer(1, Phase::Down, b.x + b.w / 2, b.y + b.h / 2);
+        l.step(h, now);
+        assert!(l.go_down);
+        h.s.pointer(1, Phase::Up, b.x + b.w / 2, b.y + b.h / 2);
+        l.step(h, now);
+        assert!(!l.go_down);
+    };
+    for &c in b"wrong" {
+        l.push(c);
+    }
+    tap(&mut h, &mut l, 10);
+    assert!(l.is_locked() && l.note.starts_with("Wrong passphrase"));
+    for &c in PASS {
+        l.push(c);
+    }
+    // (a finger that slides off the button before it lifts does nothing)
+    h.s.pointer(1, Phase::Down, b.x + b.w / 2, b.y + b.h / 2);
+    h.s.pointer(1, Phase::Up, b.x + b.w / 2, b.y - 300);
+    l.step(&mut h, 20);
+    assert!(l.is_locked() && !l.go_down);
+    tap(&mut h, &mut l, 30);
+    assert!(!l.is_locked() && !h.s.is_locked());
+}
+
+#[test]
+fn delete_account_asks_for_the_passphrase_and_can_be_cancelled() {
+    let (mut h, mut l) = host(9);
+    l.step(&mut h, 0);
+    assert!(l.ask_remove(&mut h, 0) && l.is_locked() && h.s.is_locked(), "the screen covers everything");
+    assert_eq!((l.title(), l.go_label()), ("Delete account", "Delete account"));
+    let (go, cancel) = (l.go_rect().unwrap(), l.cancel_rect().unwrap());
+    assert!(go.intersect(&cancel).is_empty() && go.y == cancel.y && cancel.x < go.x);
+    let tap = |h: &mut Host, l: &mut Lock, r: Rect, now: u64| {
+        h.s.pointer(1, Phase::Down, r.x + r.w / 2, r.y + r.h / 2);
+        h.s.pointer(1, Phase::Up, r.x + r.w / 2, r.y + r.h / 2);
+        l.step(h, now);
+    };
+    // a wrong passphrase deletes nothing
+    for &c in b"wrong" {
+        l.push(c);
+    }
+    tap(&mut h, &mut l, go, 10);
+    assert!(!h.removed && l.note.starts_with("Wrong passphrase") && l.is_locked());
+    // Cancel: the caller takes the lock off, and the user is back, with nothing typed left
+    l.push(b'x');
+    tap(&mut h, &mut l, cancel, 20);
+    assert!(l.take_remove_cancel() && !l.take_remove_cancel() && l.text.is_empty());
+    h.s.unlock();
+    l.end_remove(&mut h);
+    assert!(!l.is_locked() && !h.s.is_locked() && !h.removed);
+    // asked again; the power key makes it the plain lock screen, whose passphrase only unlocks
+    assert!(l.ask_remove(&mut h, 30));
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 40);
+    assert!(l.is_locked() && l.cancel_rect().is_none() && l.go_label() == "Unlock");
+    type_str(&mut h, &mut l, PASS, 50);
+    assert!(!l.is_locked() && !h.removed);
+    // asked again, the right passphrase: deleted, and the screen says so and takes nothing more
+    assert!(l.ask_remove(&mut h, 60));
+    type_str(&mut h, &mut l, PASS, 70);
+    assert!(h.removed && l.is_locked() && l.title() == "Account deleted" && l.go_rect().is_none() && l.cancel_rect().is_none());
+    // not from a login screen
+    let mut s = WindowService::new(SW, SH, HeapPages::default());
+    assert!(s.connect(9, false));
+    s.set_lockscreen(9, true);
+    let mut h = Host { s, id: 9, tries: 0, made: Vec::new(), removed: false };
+    let mut l = Lock::start_login(&mut h, 0).unwrap();
+    assert!(!l.ask_remove(&mut h, 0));
 }
 
 #[test]
@@ -339,7 +431,7 @@ fn the_fields_lie_between_the_header_and_the_keyboard_on_a_phone_and_on_a_short_
             let mut s = WindowService::new(w, h, HeapPages::default());
             assert!(s.connect(9, false));
             s.set_lockscreen(9, true);
-            let mut host = Host { s, id: 9, tries: 0, made: Vec::new() };
+            let mut host = Host { s, id: 9, tries: 0, made: Vec::new(), removed: false };
             let l = match mode {
                 0 => Lock::start_volume(&mut host, 0),
                 1 => Lock::start_login(&mut host, 0),
@@ -401,4 +493,69 @@ fn the_welcome_after_a_login_feels_no_keys() {
     assert!(l.logged_in(), "the welcome shows");
     tap(&mut h, &mut l);
     assert!(h.s.take_vibrate().is_none() && l.pressed.is_none());
+}
+
+/// Pictures of the screens, to look at while designing (not a check): `PREVIEW=/some/dir cargo test -p metallium-lock preview -- --ignored`.
+#[test]
+#[ignore]
+fn preview() {
+    let Ok(dir) = std::env::var("PREVIEW") else { return };
+    let save = |name: &str, h: &mut Host, l: &mut Lock, (w, hh): (i32, i32)| {
+        let list = l.picture(h, 0);
+        let mut buf = vec![0u32; (w * hh) as usize];
+        let mut c = metallium_gfx::Canvas::new(&mut buf, w, hh, w);
+        metallium_draw_soft::render(&list, &metallium_draw::NoImages, &mut c);
+        let mut out = std::format!("P6 {w} {hh} 255\n").into_bytes();
+        for p in &buf {
+            out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+        }
+        std::fs::write(std::format!("{dir}/{name}.ppm"), out).unwrap();
+    };
+    for (tag, size) in [("", (SW, SH)), ("-wide", (1280, 720))] {
+        let fresh = |size: (i32, i32)| {
+            let mut s = WindowService::new(size.0, size.1, HeapPages::default());
+            assert!(s.connect(9, false));
+            s.set_lockscreen(9, true);
+            Host { s, id: 9, tries: 0, made: Vec::new(), removed: false }
+        };
+        // the lock screen: empty, typed in, a wrong passphrase
+        let mut h = fresh(size);
+        let mut l = Lock::start(&mut h).unwrap();
+        l.lock_now(&mut h, 0);
+        save(&std::format!("lock{tag}"), &mut h, &mut l, size);
+        for &c in b"secret" {
+            let (code, mods) = keymap::key_of(c as char).unwrap();
+            h.s.key(code, true, mods);
+            l.step(&mut h, 10);
+        }
+        save(&std::format!("lock-typed{tag}"), &mut h, &mut l, size);
+        type_str(&mut h, &mut l, b"", 20);
+        save(&std::format!("lock-wrong{tag}"), &mut h, &mut l, size);
+        l.kb_hidden = true;
+        save(&std::format!("lock-nokeys{tag}"), &mut h, &mut l, size);
+        // the login screen, and the welcome after it
+        let mut h = fresh(size);
+        let mut l = Lock::start_login(&mut h, 0).unwrap();
+        save(&std::format!("login{tag}"), &mut h, &mut l, size);
+        h.made.push((OWNER.as_bytes().to_vec(), PASS.to_vec()));
+        type_str(&mut h, &mut l, PASS, 30);
+        save(&std::format!("welcome{tag}"), &mut h, &mut l, size);
+        // setting up, the storage's passphrase, a notice
+        let mut h = fresh(size);
+        let mut l = Lock::start_setup(&mut h, 0).unwrap();
+        save(&std::format!("setup{tag}"), &mut h, &mut l, size);
+        let mut h = fresh(size);
+        let mut l = Lock::start_volume(&mut h, 0).unwrap();
+        save(&std::format!("volume{tag}"), &mut h, &mut l, size);
+        // Delete account, and after it
+        let mut h = fresh(size);
+        let mut l = Lock::start(&mut h).unwrap();
+        l.ask_remove(&mut h, 0);
+        save(&std::format!("remove{tag}"), &mut h, &mut l, size);
+        type_str(&mut h, &mut l, PASS, 10);
+        save(&std::format!("removed{tag}"), &mut h, &mut l, size);
+        let mut h = fresh(size);
+        let mut l = Lock::start_notice(&mut h, 0, "Storage damaged", "This phone's storage cannot be read.\nIt was not changed.").unwrap();
+        save(&std::format!("notice{tag}"), &mut h, &mut l, size);
+    }
 }
