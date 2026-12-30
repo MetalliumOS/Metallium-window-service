@@ -16,6 +16,7 @@ use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::sync::Mutex;
 use metallium_programs::*;
+use metallium_window::appicon::AppIcon;
 use metallium_window::os::Windows;
 use metallium_window::proto::{Event, Kind, Phase};
 use metallium_window::scroll::Scroll;
@@ -55,6 +56,10 @@ struct AppInfo {
     id: &'static str,
     name: &'static str,
     present: bool,
+    /// Its own icon (`res/icon` in its package): shown in place of the name's first letter.
+    icon: Option<&'static AppIcon>,
+    /// The icon has been asked for (once a start of this program, and again when the app's name changes).
+    asked: bool,
 }
 
 static APPS: Mutex<Vec<AppInfo>> = Mutex::new(Vec::new());
@@ -77,7 +82,7 @@ fn intern(id: &str) -> Option<u8> {
         return None;
     }
     let id = leak(id);
-    apps.push(AppInfo { id, name: id, present: false });
+    apps.push(AppInfo { id, name: id, present: false, icon: None, asked: false });
     Some(apps.len() as u8 - 1)
 }
 
@@ -87,6 +92,10 @@ fn app_name(a: u8) -> &'static str {
 
 fn app_id(a: u8) -> &'static str {
     APPS.lock().get(a as usize).map_or("", |a| a.id)
+}
+
+fn app_icon(a: u8) -> Option<&'static AppIcon> {
+    APPS.lock().get(a as usize).and_then(|a| a.icon)
 }
 
 fn app_present(a: u8) -> bool {
@@ -105,8 +114,19 @@ fn refresh_apps() -> Option<bool> {
     for e in &list {
         let Some(i) = intern(&e.id) else { continue };
         seen.push(i);
+        // (asked for before the list is locked: the manager is called)
+        let ask = APPS.lock().get(i as usize).is_some_and(|a| !a.asked || !a.present || a.name != e.name);
+        let icon = ask.then(|| metallium_programs::apps::icon(&e.id).and_then(|t| AppIcon::parse(&t)));
         let mut apps = APPS.lock();
         let a = &mut apps[i as usize];
+        if let Some(icon) = icon {
+            a.asked = true;
+            if a.icon != icon.as_ref() {
+                changed = true;
+                // (kept for as long as the program runs, as the names are)
+                a.icon = icon.map(|i| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(i)));
+            }
+        }
         if !a.present || a.name != e.name {
             changed = true;
             a.present = true;
@@ -597,7 +617,15 @@ impl Ui {
         let name = app_name(tile.app);
         let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
         let face = if tile.size == Size::Small { FaceId::Large } else { FaceId::Display };
-        centred(l, Rect::new(r.x, r.y, r.w, r.h * 9 / 10), face, INK, 255, &first);
+        match app_icon(tile.app) {
+            // (its own icon: in the middle, over the name)
+            Some(icon) => {
+                let s = r.h * if tile.size == Size::Small { 56 } else { 44 } / 100;
+                let cy = r.y + r.h * if tile.size == Size::Small { 50 } else { 45 } / 100;
+                icon.draw(l, Rect::new(r.x + (r.w - s) / 2, cy - s / 2, s, s), INK);
+            }
+            None => centred(l, Rect::new(r.x, r.y, r.w, r.h * 9 / 10), face, INK, 255, &first),
+        }
         if tile.size != Size::Small {
             let b = ui::bounds(FaceId::Caption, name);
             let pad = (r.w / 24).max(10);
@@ -653,7 +681,13 @@ impl Ui {
                     let _ = l.fill_round(sq, 0, t.accent, t.tile_alpha as u32);
                     let name = app_name(a);
                     let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
-                    centred(&mut l, sq, FaceId::Title, INK, 255, &first);
+                    match app_icon(a) {
+                        Some(icon) => {
+                            let s = side * 64 / 100;
+                            icon.draw(&mut l, Rect::new(sq.x + (side - s) / 2, sq.y + (side - s) / 2, s, s), INK);
+                        }
+                        None => centred(&mut l, sq, FaceId::Title, INK, 255, &first),
+                    }
                     let b = ui::bounds(FaceId::Title, name);
                     text(&mut l, m + side + m, y + (rh - b.h) / 2, FaceId::Title, INK, alpha, name);
                 }

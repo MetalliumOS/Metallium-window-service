@@ -1,0 +1,5 @@
+rect 7 7 15 15 2
+ring 33 15 8 4
+rect 7 27 34 6 3
+circle 30 30 6
+line 8 41 40 41 4

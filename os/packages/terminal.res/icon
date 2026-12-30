@@ -1,0 +1,5 @@
+rect 4 8 40 32 4
+color 1E1E1E
+line 11 17 18 24 4
+line 18 24 11 31 4
+line 23 32 35 32 4
