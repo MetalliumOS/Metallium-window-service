@@ -339,6 +339,10 @@ const FADE_STEP_MS: u64 = 32;
 
 /// How long a page takes to move in (`op::TRANSITION`).
 const SLIDE_MS: u64 = 250;
+/// How long a page takes to fade in (`TRANSITION_FADE`): longer than a move, which the eye follows from its first frame.
+const PAGE_FADE_MS: u64 = 500;
+/// The longest an app is held back for the picture it said it would fade in with.
+const PAGE_WAIT_MS: u64 = 1500;
 
 /// A page on its way in: which way (`TRANSITION_*`), whether its picture is still to come, how far along it is (milliseconds) and when it was last moved.
 #[derive(Clone, Copy)]
@@ -442,7 +446,8 @@ impl<P: Pages> WindowService<P> {
             self.anim_at = now_ms.max(1);
         }
         // the app coming in is not half there yet (or has drawn nothing): what it replaces waits
-        let wait = self.cards.is_empty() && self.top_app().and_then(|t| self.wins.iter().find(|w| w.id == t)).is_some_and(|w| w.veil >= 128);
+        // (nor while its page fades in: it is over what it replaces, which stays until the fade is done)
+        let wait = self.cards.is_empty() && self.top_app().and_then(|t| self.wins.iter().find(|w| w.id == t)).is_some_and(|w| w.veil >= 128 || w.slide.is_some_and(|s| s.kind == op::TRANSITION_FADE));
         // from one app straight to another (recents, a launch over an app): no fade
         let top = self.top_app().filter(|_| self.cards.is_empty());
         let drawn = top.is_some_and(|t| self.wins.iter().any(|w| w.id == t && w.frame.is_some()));
@@ -473,6 +478,8 @@ impl<P: Pages> WindowService<P> {
                 (0, 2) => 255,
                 (1, _) if w.frame.is_none() => v,
                 (1, _) if app => 0,
+                // (the page's own fade is the only one: see `slide_fade`)
+                (1, _) if w.slide.is_some_and(|s| s.kind == op::TRANSITION_FADE) => 0,
                 (0, 1) if app => 255,
                 (1, _) => v.saturating_sub(if w.kind == Kind::Home { step.saturating_mul(2) } else { step }),
                 _ if wait => v,
@@ -494,11 +501,22 @@ impl<P: Pages> WindowService<P> {
     fn animate_slides(&mut self, now_ms: u64) -> bool {
         let mut moving = false;
         for i in 0..self.wins.len() {
-            let Some(mut s) = self.wins[i].slide.filter(|s| !s.waiting) else { continue };
+            let Some(mut s) = self.wins[i].slide else { continue };
+            if s.waiting {
+                // (an app held back for a picture that does not come is shown as it was after a while)
+                if s.kind == op::TRANSITION_FADE && self.is_shown(&self.wins[i]) {
+                    s.ms += if s.last == 0 { 0 } else { now_ms.saturating_sub(s.last).min(FADE_STEP_MS) };
+                    s.last = now_ms.max(1);
+                    self.wins[i].slide = (s.ms < PAGE_WAIT_MS).then_some(s);
+                    self.dirty |= s.ms >= PAGE_WAIT_MS;
+                    moving = true;
+                }
+                continue;
+            }
             // (a late frame makes the move longer, not a jump, as the fades)
             s.ms += if s.last == 0 { 0 } else { now_ms.saturating_sub(s.last).min(FADE_STEP_MS) };
             s.last = now_ms.max(1);
-            let over = s.ms >= SLIDE_MS || !self.is_shown(&self.wins[i]);
+            let over = s.ms >= if s.kind == op::TRANSITION_FADE { PAGE_FADE_MS } else { SLIDE_MS } || !self.is_shown(&self.wins[i]);
             self.wins[i].slide = (!over).then_some(s);
             self.dirty = true;
             moving |= !over;
@@ -517,8 +535,22 @@ impl<P: Pages> WindowService<P> {
         match s.kind {
             op::TRANSITION_FORWARD => (part(self.screen.0 / 4), 0),
             op::TRANSITION_BACK => (-part(self.screen.0 / 4), 0),
+            op::TRANSITION_FADE => (0, 0),
             _ => (0, part(self.screen.1 / 8)),
         }
+    }
+
+    /// How much of window `i` is still to fade in (out of 255), its page (or its app's) coming with `TRANSITION_FADE`.
+    pub(crate) fn slide_fade(&self, i: usize) -> u8 {
+        let w = &self.wins[i];
+        let app = if w.kind == Kind::App { Some(w) } else { self.app_under(w) };
+        let Some(s) = app.and_then(|a| a.slide).filter(|s| s.kind == op::TRANSITION_FADE && self.cards.is_empty()) else { return 0 };
+        if s.waiting {
+            return 255; // (not shown at all until its new picture is there)
+        }
+        // (gently at both ends, evenly between: what is left of the way, smoothed)
+        let left = PAGE_FADE_MS.saturating_sub(s.ms);
+        (255 * left * left * (3 * PAGE_FADE_MS - 2 * left) / (PAGE_FADE_MS * PAGE_FADE_MS * PAGE_FADE_MS)) as u8
     }
 
     /// The app window a popup of it belongs to (a menu, or a part of the app that scrolls): it opens and closes with that window.
@@ -1233,7 +1265,7 @@ impl<P: Pages> WindowService<P> {
                 [0, 0, 0]
             }
             op::TRANSITION => {
-                if self.wins[wi].kind != Kind::App || !(op::TRANSITION_FORWARD..=op::TRANSITION_RISE).contains(&arg) {
+                if self.wins[wi].kind != Kind::App || !(op::TRANSITION_FORWARD..=op::TRANSITION_FADE).contains(&arg) {
                     return [E_INVAL, 0, 0];
                 }
                 self.wins[wi].slide = Some(Slide { kind: arg, waiting: true, ms: 0, last: 0 });
@@ -1470,6 +1502,7 @@ impl<P: Pages> WindowService<P> {
         // (the new page has come: it sets off)
         if let Some(s) = win.slide.as_mut() {
             s.waiting = false;
+            (s.ms, s.last) = (0, 0);
         }
         win.frame_wanted |= frame;
         [0, 0, 0]

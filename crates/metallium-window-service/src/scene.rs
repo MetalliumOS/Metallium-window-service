@@ -184,12 +184,14 @@ impl<P: Pages> WindowService<P> {
                 let bare = if dx > 0 { Rect::new(0, 0, dx, sh) } else if dx < 0 { Rect::new(sw + dx, 0, -dx, sh) } else { Rect::new(0, 0, sw, dy) };
                 entries.push(Entry::fill(0, bare));
             }
+            // (a page fading in does so over what was there)
+            let coming = self.slide_fade(i);
             let w = &self.wins[i];
             let veil = if animated(w.kind) { w.veil as u32 } else if self.cards.is_empty() && self.anim_at != 0 { self.app_under(w).map_or(0, |a| a.veil as u32) } else { 0 };
             // (eased: the fade starts and ends gently)
             let anim = veil * veil * (765 - 2 * veil) / (255 * 255);
             let own = self.wins[i].fade as u32;
-            veils.push((entries.len(), (255 - (255 - anim) * (255 - own) / 255) as u8));
+            veils.push((entries.len(), ((255 - (255 - anim) * (255 - own) / 255) as u8).max(coming)));
             if self.wins[i].kind != Kind::Wallpaper {
                 if let Some((r, radius)) = home_glass.take() {
                     let mut spec = self.theme.glass(0);

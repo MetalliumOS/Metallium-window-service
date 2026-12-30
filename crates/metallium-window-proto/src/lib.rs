@@ -195,6 +195,8 @@ pub mod op {
     pub const TRANSITION_FORWARD: u64 = 1;
     pub const TRANSITION_BACK: u64 = 2;
     pub const TRANSITION_RISE: u64 = 3;
+    /// The page stays in place and fades in, from black.
+    pub const TRANSITION_FADE: u64 = 4;
     pub const MAX_HOLD_MS: u64 = 400;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;

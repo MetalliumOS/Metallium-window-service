@@ -681,6 +681,10 @@ impl View for SettingsView {
             if let Some(i) = self.apps_list.iter().position(|a| a.0 == id) {
                 self.app = i;
                 self.open(Page::App);
+                // (it was asked for from the home screen: no page here to move on from, so it fades in)
+                if let Some(w) = self.win.borrow().as_ref() {
+                    w.transition(app::Transition::Fade);
+                }
             }
         }
         let c = f.content();
@@ -1468,6 +1472,7 @@ impl UIAbility for Settings {
         println!("[settings] {}'s page asked for by {}", intent.data, intent.from);
         *self.want.borrow_mut() = Some(intent.data.clone());
         if let Some(w) = &self.win {
+            w.hold_for_fade();
             w.invalidate();
         }
     }

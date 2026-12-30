@@ -123,6 +123,8 @@ pub struct AppWindow {
     full: Rc<Cell<(bool, bool)>>,
     /// The way the next picture moves in (a `TRANSITION_*`, 0 none).
     way: Rc<Cell<u64>>,
+    /// The connection, once there is one.
+    sys: Rc<Cell<Option<Windows>>>,
 }
 
 /// How a new page comes in ([`AppWindow::transition`]). The window service moves it: a view draws its pages as ever and writes no animation.
@@ -134,6 +136,8 @@ pub enum Transition {
     Back,
     /// A dialog, or something brought up over the page: from below.
     Rise,
+    /// A page brought up from outside the app (no page of its own to move on from): it fades in.
+    Fade,
 }
 
 impl AppWindow {
@@ -148,8 +152,17 @@ impl AppWindow {
             Transition::Forward => op::TRANSITION_FORWARD,
             Transition::Back => op::TRANSITION_BACK,
             Transition::Rise => op::TRANSITION_RISE,
+            Transition::Fade => op::TRANSITION_FADE,
         });
         self.dirty.set(true);
+    }
+    /// The page on screen is out of date, and the view is about to draw another that fades in (something asked for from outside the app): the window service shows
+    /// nothing of the window until that picture is there, so the old page is not seen first. Told at once, not with the next picture.
+    pub fn hold_for_fade(&self) {
+        if let (Some(s), Some(w)) = (self.sys.get(), self.win.get()) {
+            let _ = s.transition(w, metallium_window_proto::op::TRANSITION_FADE);
+        }
+        self.transition(Transition::Fade);
     }
     /// Draw the view again (soon: at the next turn of the window's loop, and only while it shows).
     pub fn invalidate(&self) {
@@ -189,7 +202,7 @@ impl AppWindow {
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)), sys: Rc::new(Cell::new(None)) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
@@ -284,6 +297,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     };
     let _ = win.set_title(w, &title);
     h.win.set(Some(w));
+    h.sys.set(Some(win));
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
