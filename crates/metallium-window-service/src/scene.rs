@@ -172,7 +172,10 @@ impl<P: Pages> WindowService<P> {
         let mut home_glass = self.home_card();
         for &i in &order {
             // (the opening and closing fade and the client's own, together: what is left of one, scaled by what is left of the other)
-            let anim = if animated(self.wins[i].kind) { self.wins[i].veil as u32 } else { 0 };
+            let w = &self.wins[i];
+            let veil = if animated(w.kind) { w.veil as u32 } else if self.cards.is_empty() && self.anim_at != 0 { self.app_under(w).map_or(0, |a| a.veil as u32) } else { 0 };
+            // (eased: the fade starts and ends gently)
+            let anim = veil * veil * (765 - 2 * veil) / (255 * 255);
             let own = self.wins[i].fade as u32;
             veils.push((entries.len(), (255 - (255 - anim) * (255 - own) / 255) as u8));
             if self.wins[i].kind != Kind::Wallpaper {

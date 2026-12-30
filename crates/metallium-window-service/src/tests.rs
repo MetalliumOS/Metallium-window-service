@@ -1636,3 +1636,34 @@ fn a_surfaces_pixels_show_scaled_under_the_windows_list_and_go_with_it() {
     t.create(3, 0, Kind::Overlay, 0, 0);
     assert_eq!(t.req(3, op::SURFACE, 0, 1, size_word(4, 2), 0)[0], E_PERM);
 }
+
+#[test]
+fn the_home_screen_stays_until_the_app_has_drawn_and_a_late_step_does_not_jump() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(3, 0, Kind::Home, SW as u32, SH as u32);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 0, &list_fill(SW, SH, 0x00AA00));
+    t.s.set_front(None);
+    t.s.animate(1000);
+    // the app is asked for and its window is there, with nothing in it yet
+    t.create(1, 0, Kind::App, 0, 0);
+    t.s.set_front(Some(1));
+    for now in [1500, 1516, 1900] {
+        t.s.animate(now);
+        t.compose();
+        assert_eq!(t.px(5, 5), 0x00AA00, "the home screen, whole, at {now}");
+    }
+    t.draw(1, 0, &list_fill(SW, SH, 0xAA0000));
+    assert!(t.s.animate(5000), "a long wait before this step, and it is still only one step");
+    t.compose();
+    assert_ne!(t.px(5, 5), 0xAA0000, "not there at once");
+    let mut now = 5000;
+    while t.s.animate(now) {
+        now += 16;
+        assert!(now < 6000, "it must end");
+    }
+    t.compose();
+    assert_eq!(t.px(5, 5), 0xAA0000);
+}

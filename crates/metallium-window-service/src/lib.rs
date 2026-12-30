@@ -313,6 +313,9 @@ fn part_of(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Imag
 /// The shadow under a recents card (the shell's floating panels').
 /// How long an app (or the home screen) takes to fade in or out as it opens or closes.
 const FADE_MS: u64 = 220;
+/// The most of it one step takes. A frame can be late by a lot (a new app's first picture takes some 100 to 250 ms to draw, and the service may have slept since the
+/// last step): the fade then takes that much longer instead of jumping.
+const FADE_STEP_MS: u64 = 32;
 
 /// The windows that open and close with a fade.
 fn animated(kind: Kind) -> bool {
@@ -384,16 +387,19 @@ impl<P: Pages> WindowService<P> {
 
     /// Apps and the home screen open and close with a fade: call this about every frame with the time in milliseconds. A window that comes into sight fades in over
     /// [`FADE_MS`], one that goes out of sight fades out (still drawn, not touchable); one that goes into or comes out of a recents card does not fade (the cards move).
-    /// Whether something is still fading (the next frame is wanted).
+    /// What comes in only starts once it has drawn something, and what it replaces stays whole until it is half there, so the wallpaper does not flash between the two.
+    /// The home screen comes back at twice the speed, under the app that is fading out. Whether something is still fading (the next frame is wanted).
     pub fn animate(&mut self, now_ms: u64) -> bool {
         let first = self.anim_at == 0;
-        let dt = if first { 0 } else { now_ms.saturating_sub(self.anim_at).min(100) };
+        let dt = if first { 0 } else { now_ms.saturating_sub(self.anim_at).min(FADE_STEP_MS) };
         let step = (dt * 255 / FADE_MS) as u8;
         // (the time is taken as gone only once it is enough for a step: called again within the same millisecond, or a few, nothing moves and the time keeps
         // counting from where it did; taking it each time, a caller that asks often never got a step at all)
         if first || step > 0 {
             self.anim_at = now_ms.max(1);
         }
+        // the app coming in is not half there yet (or has drawn nothing): what it replaces waits
+        let wait = self.cards.is_empty() && self.top_app().and_then(|t| self.wins.iter().find(|w| w.id == t)).is_some_and(|w| w.veil >= 128);
         let mut moving = false;
         for i in 0..self.wins.len() {
             let w = &self.wins[i];
@@ -413,7 +419,9 @@ impl<P: Pages> WindowService<P> {
                 _ if first => if cur == 0 { 255 } else { 0 },
                 (2, _) | (1, 2) => 0,
                 (0, 2) => 255,
-                (1, _) => v.saturating_sub(step),
+                (1, _) if w.frame.is_none() => v,
+                (1, _) => v.saturating_sub(if w.kind == Kind::Home { step.saturating_mul(2) } else { step }),
+                _ if wait => v,
                 _ => v.saturating_add(step),
             };
             let w = &mut self.wins[i];
@@ -422,9 +430,16 @@ impl<P: Pages> WindowService<P> {
                 w.veil = nv;
                 self.dirty = true;
             }
-            moving |= nv != if cur == 0 { 255 } else { 0 };
+            // (one that waits asks for no frames: the app it waits for draws, and that brings the next step)
+            moving |= nv != v || (step == 0 && v != if cur == 0 { 255 } else { 0 } && !(cur == 0 && wait) && !(cur == 1 && w.frame.is_none()));
         }
         moving
+    }
+
+    /// The app window a popup of it belongs to (a menu, or a part of the app that scrolls): it opens and closes with that window.
+    fn app_under(&self, w: &Win) -> Option<&Win> {
+        let p = w.parent.filter(|_| w.kind == Kind::Popup)?;
+        self.wins.iter().find(|x| x.client == w.client && x.num == p && x.kind == Kind::App)
     }
 
     /// Every client that has an app window, and whether any of them is on the screen (in front, or a card in recents): what `hibernate` decides on.
@@ -1530,7 +1545,12 @@ impl<P: Pages> WindowService<P> {
     }
 
     fn order(&self, fading: bool) -> Vec<usize> {
-        let mut v: Vec<usize> = (0..self.wins.len()).filter(|&i| self.is_shown(&self.wins[i]) || (fading && self.anim_at != 0 && animated(self.wins[i].kind) && self.wins[i].veil < 255)).collect();
+        let mut v: Vec<usize> = (0..self.wins.len()).filter(|&i| {
+            let w = &self.wins[i];
+            // (an app's popups go out with it)
+            let going = if animated(w.kind) { Some(w) } else { self.app_under(w).filter(|_| self.cards.is_empty()) };
+            self.is_shown(w) || (fading && self.anim_at != 0 && going.is_some_and(|g| g.veil < 255))
+        }).collect();
         let rank = |k: Kind| match k {
             Kind::Wallpaper => 0,
             Kind::Home => 1,
