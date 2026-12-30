@@ -599,6 +599,8 @@ pub const ICON_LETTER: u32 = 15;
 pub const ICON_AIRPLANE: u32 = 16;
 /// A ring round a disc (recording).
 pub const ICON_RECORD: u32 = 17;
+/// Two angle brackets and a slash (developer options).
+pub const ICON_CODE: u32 = 18;
 
 /// The flags of [`list_row`]: an arrow at the right (the row opens something); dimmed (not to be used); a thin line under it; the symbol as it is, with no square under it.
 pub const ROW_CHEVRON: u32 = 1;
@@ -809,6 +811,13 @@ pub extern "C" fn icon(h: &Host, _s: &Style, r: Area, which: u32, color: u32) {
                 p.poly(&[p.at(g(12), g(8)), p.at(g(12 + 10 * m), g(14)), p.at(g(12 + 10 * m), g(16)), p.at(g(12), g(14))]);
                 p.poly(&[p.at(g(12), g(17)), p.at(g(12 + 5 * m), g(20)), p.at(g(12 + 5 * m), g(22)), p.at(g(12), g(20))]);
             }
+        }
+        ICON_CODE => {
+            for (x, m) in [(3, 1), (21, -1)] {
+                p.stroke(g(x), g(12), g(x + 5 * m), g(7), t);
+                p.stroke(g(x), g(12), g(x + 5 * m), g(17), t);
+            }
+            p.stroke(g(14), g(5), g(10), g(19), t);
         }
         ICON_RECORD => {
             p.ring(g(12), g(12), g(8), g(10), 0, 48);

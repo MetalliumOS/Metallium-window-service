@@ -49,6 +49,7 @@ enum Page {
     Users,
     Time,
     About,
+    Developer,
     /// The installed programs, and one program's permissions (`SettingsView::app`).
     Apps,
     App,
@@ -70,6 +71,7 @@ impl Page {
             Page::Users => "Users",
             Page::Time => "Date & time",
             Page::About => "About",
+            Page::Developer => "Developer options",
             Page::Apps => "Apps",
             Page::App => "App",
             Page::WifiJoin => "Join",
@@ -92,12 +94,13 @@ impl Page {
             Page::Time => Icon::Time,
             Page::Apps | Page::App => Icon::Apps,
             Page::About | Page::Main => Icon::About,
+            Page::Developer => Icon::Code,
         }
     }
 }
 
 /// The main page's groups of sections.
-const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Apps, Page::Users]), ("System", &[Page::Time, Page::About])];
+const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Apps, Page::Users]), ("System", &[Page::Time, Page::About, Page::Developer])];
 
 /// How strong a network is heard, as the Wi-Fi symbol shows it (1 to 3).
 fn signal_level(dbm: i32) -> u8 {
@@ -109,7 +112,7 @@ fn signal_level(dbm: i32) -> u8 {
 }
 
 /// The main page's sections, in order.
-const SECTIONS: [Page; 11] = [Page::Wifi, Page::Display, Page::Look, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About];
+const SECTIONS: [Page; 12] = [Page::Wifi, Page::Display, Page::Look, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About, Page::Developer];
 
 /// The glass's blur strength range of the slider (the look's `blur`; the system's own is 28).
 const BLUR_MIN: i32 = 4;
@@ -250,6 +253,10 @@ struct SettingsView {
     field: TextField,
     /// The installed programs (id, name), the one whose permissions are shown, and its policy.
     apps_list: Vec<(String, String)>,
+    /// The programs that ran when the Developer page was opened or pulled down: their place in `apps_list`, and how they were doing.
+    running: Vec<(usize, ctl::State)>,
+    /// The App page was opened from the Developer page: back goes there.
+    from_developer: bool,
     app: usize,
     pol: Option<ctl::Policy>,
     /// Its answers to the permissions the user is asked for, and whether it is asked at all.
@@ -331,6 +338,12 @@ impl SettingsView {
     }
 
     fn refresh(&mut self) {
+        if self.page == Page::Developer {
+            if self.apps_list.is_empty() {
+                self.apps_list = ctl::installed();
+            }
+            self.running = self.apps_list.iter().enumerate().filter_map(|(i, (id, _))| ctl::state(id).filter(|s| s.running).map(|s| (i, s))).collect();
+        }
         if matches!(self.page, Page::Apps | Page::App) {
             if self.apps_list.is_empty() {
                 self.apps_list = ctl::installed();
@@ -573,6 +586,7 @@ impl SettingsView {
             },
             Page::Time => clock().map_or(String::from("Not set"), |(d, t)| format!("{t}, {d}")),
             Page::About => String::from("MetalliumOS"),
+            Page::Developer => String::from("Running programs"),
             Page::Apps => String::from("Permissions"),
             Page::Main | Page::WifiJoin | Page::App => String::new(),
         }
@@ -622,7 +636,7 @@ fn line_h(face: FaceId) -> i32 {
 impl View for SettingsView {
     fn refresh(&mut self) {
         // (pulled down: the list of apps is read again too)
-        if matches!(self.page, Page::Apps | Page::Storage) {
+        if matches!(self.page, Page::Apps | Page::Storage | Page::Developer) {
             self.apps_list.clear();
         }
         SettingsView::refresh(self);
@@ -692,6 +706,7 @@ impl View for SettingsView {
             }
         }
         let apps = (!self.apps_list.is_empty()).then_some(self.apps_list.len());
+        let running: Vec<(usize, String, ctl::State)> = self.running.iter().filter_map(|&(i, s)| self.apps_list.get(i).map(|a| (i, a.1.clone(), s))).collect();
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
         let power = *self.battery.borrow();
         let wifi = self.wifi.borrow().as_ref().map(|l| l.now);
@@ -1013,6 +1028,23 @@ impl View for SettingsView {
                         }
                     }
                 },
+                Page::Developer => {
+                    group(f, &mut y, "Running programs");
+                    if running.is_empty() {
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer");
+                    }
+                    for (i, name, s) in &running {
+                        let mut what = format!("Task {}", s.task);
+                        if s.restarts > 0 {
+                            what += &format!(", {} restart{}", s.restarts, if s.restarts == 1 { "" } else { "s" });
+                        }
+                        let r = Rect::new(x, y, w, row_h);
+                        f.list_row(at(r), Some(Icon::Letter), name, &what, "", opens, pressed == Some(Target::App(*i as u8)));
+                        hits.push((r, Target::App(*i as u8)));
+                        y += row_h;
+                    }
+                    later(f, &mut y, &["USB debugging", "Show touches", "Allow unsigned apps"]);
+                }
                 Page::Time => {
                     let (d, t) = clock().unwrap_or((String::from("Not set"), String::from("--:--")));
                     y += f.hero(x + pad, top + y, &t, &format!("{d}, UTC")) + m;
@@ -1142,6 +1174,7 @@ impl View for SettingsView {
                         }
                     }
                     Some(Target::App(i)) => {
+                        self.from_developer = self.page == Page::Developer;
                         self.app = i as usize;
                         self.open(Page::App);
                     }
@@ -1182,7 +1215,7 @@ impl View for SettingsView {
         match self.page {
             Page::Main => false,
             Page::App => {
-                self.open(Page::Apps);
+                self.open(if self.from_developer { Page::Developer } else { Page::Apps });
                 true
             }
             Page::WifiJoin => {
@@ -1237,6 +1270,8 @@ impl UIAbility for Settings {
             join: None,
             field: TextField::with_max(64),
             apps_list: Vec::new(),
+            running: Vec::new(),
+            from_developer: false,
             app: 0,
             pol: None,
             consent: None,
