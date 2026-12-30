@@ -6,3 +6,4 @@ class = interactive
 role = launcher
 ability = main ui bin/start
 permission = files
+sends = app.settings

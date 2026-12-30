@@ -35,9 +35,8 @@ pub fn field_ink(focused: bool) -> u32 {
 pub fn field_hint(focused: bool) -> u32 {
     if focused { 0x666666 } else { 0x9A9A9A }
 }
-/// A menu's body and its edge.
+/// A menu's body (it has no edge).
 pub const MENU: u32 = 0x2B2B2B;
-pub const MENU_EDGE: u32 = 0x767676;
 
 /// How thick the outline of a text box or a switch is on a screen `w` wide (2 of 360).
 pub fn stroke_w(w: i32) -> i32 {
@@ -1081,7 +1080,7 @@ pub fn menu_item_at(size: (i32, i32), m: &Menu, x: i32, y: i32) -> Option<usize>
     usize::try_from(i).ok()
 }
 
-/// A menu's picture (its own coordinates): a dark grey square with a thin edge, its items as written, the one `pressed` lighter, everything at `shown` (of 255: it
+/// A menu's picture (its own coordinates): a dark grey square, its items as written, the one `pressed` lighter, everything at `shown` (of 255: it
 /// fades in and out).
 pub fn menu_list(t: &Theme, size: (i32, i32), m: &Menu, pressed: Option<usize>, shown: u32) -> CommandList {
     let mut l = CommandList::new();
@@ -1211,11 +1210,12 @@ mod tests {
         // a disabled item is dimmed and is not lit under the finger; everything fades with `shown`
         let t = Theme::default();
         let l = menu_list(&t, own, &m, Some(1), 255);
-        assert_eq!(l.commands().len(), 3, "no highlight under a disabled item");
-        assert!(matches!(l.commands()[1], metallium_draw::Cmd::Label { alpha: 110, .. }));
+        // (the body, with no edge round it, then the three items)
+        assert_eq!(l.commands().len(), 4, "no edge, and no highlight under a disabled item");
+        assert!(matches!(l.commands()[2], metallium_draw::Cmd::Label { alpha: 110, .. }));
         let l = menu_list(&t, own, &m, Some(0), 128);
         assert!(matches!(l.commands()[0], metallium_draw::Cmd::FillRound { .. }));
-        assert!(matches!(l.commands()[1], metallium_draw::Cmd::Label { alpha: 128, .. }));
+        assert!(matches!(l.commands()[2], metallium_draw::Cmd::Label { alpha: 128, .. }));
         // it grows out of the finger into its place, its glass clearing in
         let (s0, g0, sh0) = menu_step(&t, r, (500, 1500), 0);
         let (s1, g1, sh1) = menu_step(&t, r, (500, 1500), 1000);

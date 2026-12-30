@@ -548,7 +548,6 @@ pub extern "C" fn field(h: &Host, s: &Style, r: Area, text: Str, cursor: usize, 
 pub const MENU_ITEM_H: i32 = 126;
 const MENU_PAD: i32 = 12;
 const MENU: u32 = 0x2B2B2B;
-const MENU_EDGE: u32 = 0x767676;
 
 fn items<'a>(p: *const Item, n: usize) -> &'a [Item] {
     // SAFETY: the app passes `n` items that live through the call.
@@ -559,7 +558,8 @@ fn items<'a>(p: *const Item, n: usize) -> &'a [Item] {
 pub extern "C" fn menu_rect(h: &Host, screen: Area, top: i32, bottom: i32, x: i32, y: i32, list: *const Item, n: usize) -> Area {
     let (w, hh) = (screen.w, screen.h);
     let widest = items(list, n).iter().map(|i| h.measure(BODY, i.label).w).max().unwrap_or(0);
-    let mw = (w * 56 / 100).max(widest + 2 * (w / 12)).min(w - 40);
+    // (as wide as its longest item with the margins, no wider)
+    let mw = (widest + 2 * (w / 12)).min(w - 40);
     let mh = n as i32 * MENU_ITEM_H + 2 * MENU_PAD;
     let mx = (x - mw / 2).clamp(20, (w - mw - 20).max(20));
     let (top, bottom) = (top + 10, hh - bottom - 10);
@@ -575,18 +575,15 @@ pub extern "C" fn menu_item_at(w: i32, n: usize, x: i32, y: i32) -> i32 {
     if i < n { i as i32 } else { -1 }
 }
 
-/// A menu's picture: a dark grey square with a thin edge, its items as written, the pressed one lighter, all of it at `shown` (of 255: it fades in and out).
+/// A menu's picture: a dark grey square with no edge (it stands out from the black page by its grey), its items as written, the pressed one lighter, all of it at `shown` (of 255: it fades in and out).
 pub extern "C" fn menu_draw(h: &Host, s: &Style, w: i32, hh: i32, list: *const Item, n: usize, pressed: i32, shown: u32) {
     let k = |a: u32| a * shown.min(255) / 255;
     let all = area(0, 0, w, hh);
     h.fill(all, 0, MENU, k(255));
-    for side in [area(0, 0, w, 2), area(0, hh - 2, w, 2), area(0, 2, 2, (hh - 4).max(0)), area(w - 2, 2, 2, (hh - 4).max(0))] {
-        h.fill(side, 0, MENU_EDGE, k(255));
-    }
     for (i, item) in items(list, n).iter().enumerate() {
         let y = MENU_PAD + i as i32 * MENU_ITEM_H;
         if pressed == i as i32 && item.enabled != 0 {
-            h.fill(area(2, y, w - 4, MENU_ITEM_H), 0, PRESSED, k(255));
+            h.fill(area(0, y, w, MENU_ITEM_H), 0, PRESSED, k(255));
         }
         let strength = s.ink_alpha[if item.enabled != 0 { PRIMARY } else { DISABLED }];
         let b = h.measure(BODY, item.label);

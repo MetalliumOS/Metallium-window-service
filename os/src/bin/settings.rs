@@ -299,6 +299,8 @@ struct SettingsView {
     said: String,
     /// What the pages show is to be read again (the app came to the front); and how often the users were asked for without an answer.
     stale: Rc<core::cell::Cell<bool>>,
+    /// An app's page asked for from outside (see `Settings::want`).
+    want: Rc<RefCell<Option<String>>>,
     tries: u32,
     /// The Storage page has been drawn without the number of apps: they are counted at the next frame.
     count_apps: bool,
@@ -669,6 +671,15 @@ impl View for SettingsView {
     }
 
     fn draw(&mut self, f: &mut Frame) {
+        // (an app's page asked for from outside: opened before anything is drawn; back from it is the list of apps)
+        let wanted = self.want.borrow_mut().take();
+        if let Some(id) = wanted {
+            self.apps_list = ctl::installed();
+            if let Some(i) = self.apps_list.iter().position(|a| a.0 == id) {
+                self.app = i;
+                self.open(Page::App);
+            }
+        }
         let c = f.content();
         let title = match (self.page, self.join) {
             (Page::WifiJoin, Some(n)) => ssid_text(n.ssid()),
@@ -1339,6 +1350,8 @@ impl View for SettingsView {
 struct Settings {
     win: Option<AppWindow>,
     stale: Rc<core::cell::Cell<bool>>,
+    /// An app whose page was asked for (the home screen's "permissions": an `app.settings` intent), until the view opens it.
+    want: Rc<RefCell<Option<String>>>,
 }
 
 impl UIAbility for Settings {
@@ -1366,6 +1379,7 @@ impl UIAbility for Settings {
             space: None,
             said: String::new(),
             stale: self.stale.clone(),
+            want: self.want.clone(),
             tries: 0,
             count_apps: false,
             wifi: Rc::new(RefCell::new(None)),
@@ -1421,6 +1435,17 @@ impl UIAbility for Settings {
         let w = app::open(ctx, "Settings", view);
         *slot.borrow_mut() = Some(w.clone());
         self.win = Some(w);
+    }
+    /// The home screen asks for an app's page (`handles = app.settings main`; the data is the app's id).
+    fn on_intent(&mut self, _ctx: &AppContext, intent: &metallium_programs::intents::Intent) {
+        if intent.action != "app.settings" {
+            return;
+        }
+        println!("[settings] {}'s page asked for by {}", intent.data, intent.from);
+        *self.want.borrow_mut() = Some(intent.data.clone());
+        if let Some(w) = &self.win {
+            w.invalidate();
+        }
     }
     fn on_foreground(&mut self, _ctx: &AppContext) {
         // (what the pages show may have changed meanwhile: a user added, the brightness from the shade)
