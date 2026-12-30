@@ -571,10 +571,6 @@ impl Ui {
             let r = local(*r);
             let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
             self.tile_face(&mut l, r, self.tiles[i]);
-            if self.lit == Some(Lit::Tile(i)) {
-                // (pressed: the page's dark closes in round it, so it looks pushed in)
-                frame(&mut l, r, (r.w.min(r.h) / 20).max(6), BG, 255);
-            }
             if self.edit.is_some() {
                 let _ = l.fill_blend(r, BG, 140);
             }
@@ -662,14 +658,11 @@ impl Ui {
                     text(&mut l, m + side + m, y + (rh - b.h) / 2, FaceId::Title, INK, alpha, name);
                 }
             }
-            if lit {
-                // (pressed: an app's square is closed in by the page's dark, as a tile is; a letter's outline dims)
-                match row {
-                    Row::App(_) => frame(&mut l, sq, (side / 12).max(4), BG, 255),
-                    Row::Letter(_) => ring(sq).iter().for_each(|b| {
-                        let _ = l.fill_blend(*b, BG, 140);
-                    }),
-                }
+            // (a pressed letter's outline dims; a pressed app's square stays as it is)
+            if lit && matches!(row, Row::Letter(_)) {
+                ring(sq).iter().for_each(|b| {
+                    let _ = l.fill_blend(*b, BG, 140);
+                });
             }
         }
         l
