@@ -247,6 +247,9 @@ pub struct WindowService<P: Pages> {
     input_told: bool,
     /// Recents' cards (`op::SHOW_APP`): a program (its task), where its app window shows, the corners, and how far its text has faded.
     cards: Vec<(u32, Rect, u8, u8)>,
+    /// Programs whose card was swiped away (let go of while wholly above or below the screen): not shown until brought to the front again. They are closing, and are
+    /// still the one in front until the program manager has said otherwise.
+    dismissed: Vec<u32>,
     /// The system's look (`op::THEME`), and the first half of a new one the shell is sending (`op::SET_THEME`).
     theme: Theme,
     theme_half: Option<[u64; 2]>,
@@ -356,6 +359,7 @@ impl<P: Pages> WindowService<P> {
             input: None,
             input_told: false,
             cards: Vec::new(),
+            dismissed: Vec::new(),
             theme: Theme::default(),
             theme_half: None,
             session_locked: false,
@@ -579,6 +583,7 @@ impl<P: Pages> WindowService<P> {
     /// The program manager says which program's app is in front (`None`: none, the home screen shows). Only its app windows are shown from now on, and its window raised last has the keys.
     pub fn set_front(&mut self, client: Option<u32>) {
         self.front = Some(client);
+        self.dismissed.retain(|&c| Some(c) != client);
         self.focus = None; // (the old front's window, still there but hidden, must not keep the keys: relayout gives them to the new one)
         self.relayout();
     }
@@ -627,6 +632,7 @@ impl<P: Pages> WindowService<P> {
             self.remove_window(id);
         }
         self.clients.retain(|c| c.id != client);
+        self.dismissed.retain(|&c| c != client); // (a program started later may get the same number)
         self.pages.release(client);
         self.relayout();
     }
@@ -719,6 +725,10 @@ impl<P: Pages> WindowService<P> {
                 if task == 0 {
                     self.cards.clear();
                 } else {
+                    let off = |r: Rect| r.y >= self.screen.1 || r.bottom() <= 0;
+                    if self.cards.iter().any(|c| c.0 == task && off(c.1)) {
+                        self.dismissed.push(task);
+                    }
                     self.cards.retain(|c| c.0 != task);
                 }
             } else {
@@ -1256,7 +1266,7 @@ impl<P: Pages> WindowService<P> {
     /// The app window shown: the one raised last of the program in front (of any program until the manager has said which is).
     fn top_app(&self) -> Option<u32> {
         let front = self.front;
-        self.wins.iter().filter(|w| w.kind == Kind::App && front.is_none_or(|f| f == Some(w.client))).max_by_key(|w| w.stamp).map(|w| w.id)
+        self.wins.iter().filter(|w| w.kind == Kind::App && front.is_none_or(|f| f == Some(w.client)) && !self.dismissed.contains(&w.client)).max_by_key(|w| w.stamp).map(|w| w.id)
     }
 
     /// Where recents shows the app window `w`, the card's corners and how far its text has faded: only a program's last raised app window has its card.

@@ -1722,3 +1722,30 @@ fn the_card_being_opened_grows_over_the_other_cards() {
     t.compose();
     assert_eq!(t.px(50, 110), 0x111111);
 }
+
+#[test]
+fn an_app_swiped_away_in_recents_does_not_come_back_while_it_closes() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(3, 0, Kind::Home, SW as u32, SH as u32);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 0, &list_fill(SW, SH, 0x00AA00));
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xAA0000));
+    t.s.set_front(Some(1));
+    let card = |y: i32| (1 | 20 << 8 | 1u64 << 16, pos_word(10, y), size_word(80, 120));
+    let (a, w1, w2) = card(50);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+    // swiped up off the screen, its card taken away, then recents: the program is still in front
+    let (a, w1, w2) = card(-130);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, a, w1, w2)[0], 0);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1u64 << 16, 0, 0)[0], 0);
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 0, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!(t.px(SW / 2, SH / 2), 0x00AA00, "the home screen, not the app");
+    // brought to the front again, it shows
+    t.s.set_front(Some(1));
+    t.compose();
+    assert_eq!(t.px(SW / 2, SH / 2), 0xAA0000);
+}
