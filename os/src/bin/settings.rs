@@ -1043,7 +1043,7 @@ impl View for SettingsView {
                         hits.push((r, Target::App(*i as u8)));
                         y += row_h;
                     }
-                    later(f, &mut y, &["USB debugging", "Show touches", "Allow unsigned apps"]);
+                    later(f, &mut y, &["USB control", "Show touches", "Allow unsigned apps"]);
                 }
                 Page::Time => {
                     let (d, t) = clock().unwrap_or((String::from("Not set"), String::from("--:--")));
