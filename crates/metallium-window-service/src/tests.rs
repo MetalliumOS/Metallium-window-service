@@ -1790,3 +1790,39 @@ fn an_app_swiped_away_in_recents_does_not_come_back_while_it_closes() {
     t.compose();
     assert_eq!(t.px(SW / 2, SH / 2), 0xAA0000);
 }
+
+#[test]
+fn an_apps_new_page_moves_in_with_black_where_it_has_not_reached() {
+    let mut t = T::new();
+    t.client(1, true);
+    t.create(1, 0, Kind::Wallpaper, SW as u32, SH as u32);
+    t.req(1, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(1, 0, &list_fill(SW, SH, 0x0000FF));
+    assert_eq!(t.req(1, op::TRANSITION, 0, op::TRANSITION_FORWARD, 0, 0)[0], E_INVAL, "only an app's window has pages");
+    t.client(2, false);
+    t.create(2, 0, Kind::App, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0xFF0000));
+    for now in 0..40 {
+        t.s.animate(1000 + now * 20);
+    }
+    t.compose();
+    assert_eq!(t.px(5, 150), 0xFF0000);
+    for (way, bare, covered) in [(op::TRANSITION_FORWARD, (5, 150), (SW - 5, 150)), (op::TRANSITION_BACK, (SW - 5, 150), (5, 150)), (op::TRANSITION_RISE, (100, 5), (100, SH - 5))] {
+        assert_eq!(t.req(2, op::TRANSITION, 0, way, 0, 0)[0], 0);
+        // (nothing moves until the new page has come)
+        assert!(!t.s.animate(5000));
+        t.draw(2, 0, &list_fill(SW, SH, 0x00FF00));
+        assert!(t.s.animate(6000));
+        t.compose();
+        assert_eq!(t.px(bare.0, bare.1), 0x000000, "way {way}: black where the page is not yet");
+        assert_eq!(t.px(covered.0, covered.1), 0x00FF00);
+        let mut now = 6000;
+        while t.s.animate(now) {
+            now += 20;
+            assert!(now < 7000, "way {way} arrives");
+        }
+        t.compose();
+        assert_eq!(t.px(bare.0, bare.1), 0x00FF00, "way {way}: arrived");
+        t.draw(2, 0, &list_fill(SW, SH, 0xFF0000));
+    }
+}

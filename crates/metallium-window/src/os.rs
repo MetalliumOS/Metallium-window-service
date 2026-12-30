@@ -298,6 +298,10 @@ impl Windows {
     pub fn fullscreen(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.fullscreen(t, w, on))
     }
+    /// The next picture of app window `w` moves in (`op::TRANSITION`).
+    pub fn transition(&self, w: Window, way: u64) -> Result<(), Error> {
+        self.with(|c, t| c.transition(t, w, way))
+    }
     /// `w` has a text field being typed in, or not any more (the shell shows the keyboard while one is).
     pub fn input(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.input(t, w, on))

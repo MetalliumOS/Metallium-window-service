@@ -121,12 +121,35 @@ pub struct AppWindow {
     win: Rc<Cell<Option<Window>>>,
     /// Full screen wanted, and what the window service was last told.
     full: Rc<Cell<(bool, bool)>>,
+    /// The way the next picture moves in (a `TRANSITION_*`, 0 none).
+    way: Rc<Cell<u64>>,
+}
+
+/// How a new page comes in ([`AppWindow::transition`]). The window service moves it: a view draws its pages as ever and writes no animation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transition {
+    /// A page opened: from the right.
+    Forward,
+    /// Back to the page before: from the left. (What [`View::back`] returning true does by itself.)
+    Back,
+    /// A dialog, or something brought up over the page: from below.
+    Rise,
 }
 
 impl AppWindow {
     /// The window itself, once it is made (for a request that names one of the caller's windows, as `Windows::add_user` does).
     pub fn window(&self) -> Option<Window> {
         self.win.get()
+    }
+    /// The view shows another page now: it is drawn again and moves in. Call it where the view changes its page (`back` needs no call).
+    pub fn transition(&self, how: Transition) {
+        use metallium_window_proto::op;
+        self.way.set(match how {
+            Transition::Forward => op::TRANSITION_FORWARD,
+            Transition::Back => op::TRANSITION_BACK,
+            Transition::Rise => op::TRANSITION_RISE,
+        });
+        self.dirty.set(true);
     }
     /// Draw the view again (soon: at the next turn of the window's loop, and only while it shows).
     pub fn invalidate(&self) {
@@ -166,7 +189,7 @@ impl AppWindow {
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
@@ -335,6 +358,10 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.scrolled_down = frame.scrolled_down().to_vec();
             let (list, parts) = frame.into_parts();
             s.piece_holes = parts.iter().map(|p| (p.key, p.holes.clone())).collect();
+            let way = s.h.way.replace(0);
+            if way != 0 {
+                let _ = s.win.transition(s.w, way);
+            }
             let held = s.place_parts(size.0, parts);
             let _ = s.win.draw(s.w, &list, false);
             if held {
@@ -495,6 +522,10 @@ impl<V: View> State<V> {
                         h.dirty.set(true);
                     }
                 } else if self.view.back() {
+                    // (the page before comes in from the left, unless the view said otherwise)
+                    if h.way.get() == 0 {
+                        h.transition(Transition::Back);
+                    }
                     h.dirty.set(true);
                 } else {
                     let _ = metallium_programs::apps::move_to_background();

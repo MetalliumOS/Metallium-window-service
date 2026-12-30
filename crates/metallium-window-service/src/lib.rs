@@ -169,6 +169,8 @@ struct Win {
     vstate: u8,
     /// How far its client has faded it (`op::SET_FADE`; 0 not at all, 255 gone).
     fade: u8,
+    /// An app window's new page on its way in (`op::TRANSITION`).
+    slide: Option<Slide>,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
 }
@@ -331,6 +333,18 @@ const FADE_MS: u64 = 220;
 /// last step): the fade then takes that much longer instead of jumping.
 const FADE_STEP_MS: u64 = 32;
 
+/// How long a page takes to move in (`op::TRANSITION`).
+const SLIDE_MS: u64 = 250;
+
+/// A page on its way in: which way (`TRANSITION_*`), whether its picture is still to come, how far along it is (milliseconds) and when it was last moved.
+#[derive(Clone, Copy)]
+pub(crate) struct Slide {
+    kind: u64,
+    waiting: bool,
+    ms: u64,
+    last: u64,
+}
+
 /// The windows that open and close with a fade.
 fn animated(kind: Kind) -> bool {
     matches!(kind, Kind::App | Kind::Home)
@@ -467,7 +481,38 @@ impl<P: Pages> WindowService<P> {
             // (one that waits asks for no frames: the app it waits for draws, and that brings the next step)
             moving |= nv != v || (step == 0 && v != if cur == 0 { 255 } else { 0 } && !(cur == 0 && wait) && !(cur == 1 && w.frame.is_none()));
         }
+        self.animate_slides(now_ms) || moving
+    }
+
+    /// Move the pages that are on their way in: whether any still is.
+    fn animate_slides(&mut self, now_ms: u64) -> bool {
+        let mut moving = false;
+        for i in 0..self.wins.len() {
+            let Some(mut s) = self.wins[i].slide.filter(|s| !s.waiting) else { continue };
+            // (a late frame makes the move longer, not a jump, as the fades)
+            s.ms += if s.last == 0 { 0 } else { now_ms.saturating_sub(s.last).min(FADE_STEP_MS) };
+            s.last = now_ms.max(1);
+            let over = s.ms >= SLIDE_MS || !self.is_shown(&self.wins[i]);
+            self.wins[i].slide = (!over).then_some(s);
+            self.dirty = true;
+            moving |= !over;
+        }
         moving
+    }
+
+    /// How far from its place window `i` is drawn, its page (or its app's) moving in. Not in recents, where the cards say where things are.
+    pub(crate) fn slide_offset(&self, i: usize) -> (i32, i32) {
+        let w = &self.wins[i];
+        let app = if w.kind == Kind::App { Some(w) } else { self.app_under(w) };
+        let Some(s) = app.and_then(|a| a.slide).filter(|s| !s.waiting && self.cards.is_empty()) else { return (0, 0) };
+        // (quick at first, gentle as it arrives: what is left of the way, squared)
+        let left = SLIDE_MS.saturating_sub(s.ms) as i64;
+        let part = |way: i32| (way as i64 * left * left / (SLIDE_MS * SLIDE_MS) as i64) as i32;
+        match s.kind {
+            op::TRANSITION_FORWARD => (part(self.screen.0 / 4), 0),
+            op::TRANSITION_BACK => (-part(self.screen.0 / 4), 0),
+            _ => (0, part(self.screen.1 / 8)),
+        }
     }
 
     /// The app window a popup of it belongs to (a menu, or a part of the app that scrolls): it opens and closes with that window.
@@ -618,9 +663,15 @@ impl<P: Pages> WindowService<P> {
         }
     }
 
-    /// Ask the lock screen to close the form it shows over the session, if it shows one (`true`).
+    /// A system overlay that takes the screen over from what the user was doing: one of a client that is neither the shell nor the launcher (which see to their
+    /// own). Any such window is closed by back, home and recents, and is told what the bars take, so that a new one needs nothing of its own for either.
+    fn takes_over(&self, w: &Win) -> bool {
+        w.kind == Kind::Overlay && !self.is_launcher(w.client) && !self.clients.iter().any(|c| c.id == w.client && c.shell)
+    }
+
+    /// Ask what shows over the session to close (`true` if anything does).
     fn close_forms(&mut self) -> bool {
-        let shown: Vec<(u32, u8)> = self.wins.iter().filter(|w| w.kind == Kind::Overlay && self.is_lockscreen(w.client) && !w.rect.is_empty()).map(|w| (w.client, w.num)).collect();
+        let shown: Vec<(u32, u8)> = self.wins.iter().filter(|w| self.takes_over(w) && !w.rect.is_empty()).map(|w| (w.client, w.num)).collect();
         for &(client, window) in &shown {
             self.push_event(client, Event::Close { window });
         }
@@ -1144,6 +1195,13 @@ impl<P: Pages> WindowService<P> {
                 self.dirty = true;
                 [0, 0, 0]
             }
+            op::TRANSITION => {
+                if self.wins[wi].kind != Kind::App || !(op::TRANSITION_FORWARD..=op::TRANSITION_RISE).contains(&arg) {
+                    return [E_INVAL, 0, 0];
+                }
+                self.wins[wi].slide = Some(Slide { kind: arg, waiting: true, ms: 0, last: 0 });
+                [0, 0, 0]
+            }
             op::SET_FADE => {
                 let f = (arg & 0xFF) as u8;
                 if self.wins[wi].fade != f {
@@ -1332,6 +1390,7 @@ impl<P: Pages> WindowService<P> {
             // lock screen) is never faded, and must not start faded: nothing would ever bring it back)
             veil: if self.anim_at != 0 && animated(kind) { 255 } else { 0 },
             fade: 0,
+            slide: None,
             vstate: 0,
             stamp: self.stamp,
             told: None,
@@ -1370,6 +1429,10 @@ impl<P: Pages> WindowService<P> {
             }
         }
         win.frame = Some(new);
+        // (the new page has come: it sets off)
+        if let Some(s) = win.slide.as_mut() {
+            s.waiting = false;
+        }
         win.frame_wanted |= frame;
         [0, 0, 0]
     }
@@ -1642,8 +1705,8 @@ impl<P: Pages> WindowService<P> {
                 let (t, b) = if w.fullscreen && fullscreen { (0, kb) } else { app_insets };
                 state = with_insets(state, t as u32, b as u32);
             }
-            // (the lock screen's form over an app is told what the bars take, as an app is: they lie over it)
-            if w.kind == Kind::Overlay && self.is_lockscreen(w.client) {
+            // (a system overlay over an app is told what the bars take, as an app is: they lie over it)
+            if self.takes_over(w) {
                 state = with_insets(state, self.insets.0 as u32, self.insets.1 as u32);
             }
             if w.kind == Kind::Gesture && fullscreen {

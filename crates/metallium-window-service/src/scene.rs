@@ -24,6 +24,11 @@ impl Entry {
         [0, rgb, 0, 0, 0, 0, 0, 0]
     }
 
+    /// `r` of the screen filled with `rgb` (a clear entry with a size; one without is the whole screen).
+    pub fn fill(rgb: u32, r: Rect) -> [u32; 8] {
+        [0, rgb, 0, r.x as u16 as u32 | (r.y as u16 as u32) << 16, r.w as u32 & 0xFFFF | (r.h as u32 & 0xFFFF) << 16, 0, 0, 0]
+    }
+
     /// Picture `id` from `(sx, sy)`, `w` x `h`, at `(x, y)` (which may be off the screen), blended over what is drawn (premultiplied) or replacing it.
     pub fn picture(id: u8, (sx, sy): (i32, i32), (x, y): (i32, i32), (w, h): (i32, i32), blend: bool) -> [u32; 8] {
         [1 | (blend as u32) << 8, id as u32, sx as u32 & 0xFFFF | (sy as u32 & 0xFFFF) << 16, x as u16 as u32 | (y as u16 as u32) << 16, w as u32 & 0xFFFF | (h as u32 & 0xFFFF) << 16, 0, 0, 0]
@@ -172,6 +177,13 @@ impl<P: Pages> WindowService<P> {
         let mut home_glass = self.home_card();
         for &i in &order {
             // (the opening and closing fade and the client's own, together: what is left of one, scaled by what is left of the other)
+            // a page on its way in: black (a page's own colour) where it has not reached yet, not the wallpaper under it
+            let (dx, dy) = self.slide_offset(i);
+            if self.wins[i].kind == Kind::App && (dx, dy) != (0, 0) {
+                let (sw, sh) = self.screen;
+                let bare = if dx > 0 { Rect::new(0, 0, dx, sh) } else if dx < 0 { Rect::new(sw + dx, 0, -dx, sh) } else { Rect::new(0, 0, sw, dy) };
+                entries.push(Entry::fill(0, bare));
+            }
             let w = &self.wins[i];
             let veil = if animated(w.kind) { w.veil as u32 } else if self.cards.is_empty() && self.anim_at != 0 { self.app_under(w).map_or(0, |a| a.veil as u32) } else { 0 };
             // (eased: the fade starts and ends gently)
@@ -187,6 +199,7 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             let (at, shows, size) = self.scene_place(i);
+            let (at, shows) = ((at.0 + dx, at.1 + dy), Rect::new(shows.x + dx, shows.y + dy, shows.w, shows.h).intersect(&Rect::new(0, 0, self.screen.0, self.screen.1)));
             if size.0 <= 0 || size.1 <= 0 || self.wins[i].frame.is_none() {
                 continue;
             }

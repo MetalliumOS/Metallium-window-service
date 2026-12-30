@@ -187,6 +187,13 @@ pub mod op {
     pub const REMOVE_CONFIRM: u8 = 49;
     /// From the Settings app only, in a session that is not locked: end it and go to the sign-in screen (the machine restarts). Reply `[0, 0, 0]`.
     pub const SIGN_OUT: u8 = 50;
+    /// An app's window changes page: the window service moves the next picture of it in (`arg`: a `TRANSITION_*`), with what lies over it (its parts that
+    /// scroll). The program draws the new page as usual and does nothing more. Reply `[0, 0, 0]`.
+    pub const TRANSITION: u8 = 51;
+    /// From the right (a page opened), from the left (back to the one before), from below (a dialog, something brought up).
+    pub const TRANSITION_FORWARD: u64 = 1;
+    pub const TRANSITION_BACK: u64 = 2;
+    pub const TRANSITION_RISE: u64 = 3;
     pub const MAX_HOLD_MS: u64 = 400;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;

@@ -281,6 +281,11 @@ impl Connection {
         check(t.call([word0(op::SET_PAGE, w.0, slot as u64 | 1 << 8), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
     }
 
+    /// The next picture drawn of app window `w` moves in (see `op::TRANSITION`; `way`: a `TRANSITION_*`).
+    pub fn transition(&mut self, t: &mut dyn Transport, w: Window, way: u64) -> Result<(), Error> {
+        check(t.call([word0(op::TRANSITION, w.0, way), 0, 0])).map(|_| ())
+    }
+
     /// Fade window `w`: 0 not at all, 255 gone (see `op::SET_FADE`).
     pub fn set_fade(&mut self, t: &mut dyn Transport, w: Window, fade: u8) -> Result<(), Error> {
         check(t.call([word0(op::SET_FADE, w.0, fade as u64), 0, 0])).map(|_| ())

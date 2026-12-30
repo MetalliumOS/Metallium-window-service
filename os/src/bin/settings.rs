@@ -295,6 +295,9 @@ impl SettingsView {
 
     /// What a page shows is read again when it is opened.
     fn open(&mut self, p: Page) {
+        if let Some(w) = self.win.borrow().as_ref() {
+            w.transition(app::Transition::Forward);
+        }
         self.page = p;
         self.confirm_remove = false;
         self.scroll = Scroll::new();

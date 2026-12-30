@@ -146,8 +146,11 @@ impl SceneGpu for SoftFrame<'_> {
         for e in entries {
             match e[0] & 0xFF {
                 0 => {
-                    for row in 0..sh as usize {
-                        self.buf[row * self.stride..row * self.stride + sw as usize].fill(e[1] & 0xFF_FFFF);
+                    // (without a size: the whole screen)
+                    let (x, y, w, h) = if e[4] == 0 { (0, 0, sw, sh) } else { (place(e[3]).0, place(e[3]).1, size(e[4]).0, size(e[4]).1) };
+                    let (x0, y0, x1, y1) = (x.clamp(0, sw), y.clamp(0, sh), (x + w).clamp(0, sw), (y + h).clamp(0, sh));
+                    for row in y0 as usize..y1 as usize {
+                        self.buf[row * self.stride + x0 as usize..row * self.stride + x1 as usize].fill(e[1] & 0xFF_FFFF);
                     }
                 }
                 1 | 3 => {
