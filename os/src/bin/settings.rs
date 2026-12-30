@@ -583,6 +583,10 @@ fn line_h(face: FaceId) -> i32 {
 }
 
 impl View for SettingsView {
+    fn refresh(&mut self) {
+        SettingsView::refresh(self);
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let c = f.content();
         let title = match (self.page, self.join) {

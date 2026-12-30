@@ -235,6 +235,8 @@ pub struct Frame {
     visible: Option<Rect>,
     /// Places the page is not to cover ([`see_through`](Self::see_through)).
     holes: Vec<Rect>,
+    /// The parts that scroll and are not at their top: where they are (a pull down in one scrolls it, and does not refresh).
+    scrolled_down: Vec<Rect>,
     /// The wallpaper is what lies under the page ([`over_wallpaper`](Self::over_wallpaper)).
     wallpaper: bool,
     /// The holes of the pieces of parts that scroll, by their keys, as drawn last ([`remembering`](Self::remembering)): their pages are laid before they are drawn.
@@ -392,12 +394,17 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), wallpaper: false, known: Vec::new() }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
     pub fn see_through(&mut self, r: Rect) {
         self.holes.push(r);
+    }
+
+    /// The parts that scroll and were drawn away from their top.
+    pub fn scrolled_down(&self) -> &[Rect] {
+        &self.scrolled_down
     }
 
     /// The places marked with [`see_through`](Self::see_through) so far.
@@ -446,6 +453,9 @@ impl Frame {
     pub fn scrolled(&mut self, r: Rect, s: &mut Scroll, content_h: i32, mut draw: impl FnMut(&mut Frame, i32)) {
         s.set_bounds(r.h, content_h);
         s.update(self.now);
+        if s.offset() > 0 {
+            self.scrolled_down.push(r);
+        }
         if self.layered {
             let off = s.offset();
             let last = (content_h.max(r.h) - 1) / PIECE;

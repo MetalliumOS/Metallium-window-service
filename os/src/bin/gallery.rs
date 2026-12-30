@@ -135,6 +135,14 @@ fn inside(r: Rect, x: i32, y: i32) -> bool {
 }
 
 impl View for GalleryView {
+    fn refresh(&mut self) {
+        self.shared.borrow_mut().req = Some(Req::Reload);
+    }
+
+    fn can_refresh(&self) -> bool {
+        self.shared.borrow().vmode != 2
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let top = f.title("Gallery");
         let c = f.content();

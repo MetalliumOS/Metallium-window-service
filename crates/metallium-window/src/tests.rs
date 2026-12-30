@@ -155,3 +155,14 @@ fn bye_removes_every_window() {
     t.compose(&mut buf);
     assert_eq!(px(&buf, 10, 10), 0);
 }
+
+#[test]
+fn a_pull_goes_down_and_a_swipe_goes_sideways_and_quickly() {
+    use crate::gesture::{pull, swipe, Swipe, PULL};
+    assert_eq!(pull(0, PULL), 1000);
+    assert_eq!(pull(0, PULL / 2), 500);
+    assert_eq!((pull(0, -PULL), pull(PULL, PULL), pull(0, 10)), (0, 0, 0), "up, slanted and barely moved are no pull");
+    assert_eq!(swipe(-400, 30, 20), Some(Swipe::Left));
+    assert_eq!(swipe(400, -30, 20), Some(Swipe::Right));
+    assert_eq!((swipe(100, 0, 20), swipe(400, 300, 20), swipe(400, 0, 200)), (None, None, None), "short, slanted and slow are no swipe");
+}

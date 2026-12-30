@@ -72,7 +72,18 @@ fn draw_note(f: &mut Frame, r: Rect, n: &str, m: i32) {
     f.text(r.x + m, r.y + (r.h - th) / 2, FaceId::Body, Ink::Primary, &shown);
 }
 
+fn load_notes(storage: &Storage) -> Vec<String> {
+    match storage.load(FILE) {
+        Ok(Some(b)) => String::from_utf8_lossy(&b).lines().filter(|l| !l.is_empty()).map(String::from).collect(),
+        _ => Vec::new(),
+    }
+}
+
 impl View for NotesView {
+    fn refresh(&mut self) {
+        self.notes = load_notes(&self.storage);
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let shared: Vec<String> = self.incoming.borrow_mut().drain(..).collect();
         if !shared.is_empty() {
@@ -186,10 +197,7 @@ struct Notepad {
 impl UIAbility for Notepad {
     fn on_create(&mut self, ctx: &AppContext) {
         let storage = ctx.storage();
-        let notes: Vec<String> = match storage.load(FILE) {
-            Ok(Some(b)) => String::from_utf8_lossy(&b).lines().filter(|l| !l.is_empty()).map(String::from).collect(),
-            _ => Vec::new(),
-        };
+        let notes = load_notes(&storage);
         println!("[notepad] started ({} notes)", notes.len());
         self.win = Some(app::open(ctx, "Notes", NotesView { incoming: self.incoming.clone(), storage, field: TextField::with_max(200), notes, field_at: Rect::default(), rows: Vec::new(), list_at: Rect::default(), scroll: Scroll::new() }));
     }

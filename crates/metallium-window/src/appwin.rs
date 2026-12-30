@@ -21,10 +21,15 @@
 //! and fading back out when it closes. A tap on an item closes it and tells the view ([`View::menu_chosen`]); a tap anywhere else, back, or Escape closes it and does
 //! nothing else (that tap does not reach the view).
 //!
+//! Gestures: a pull down, from a part that is at its top, refreshes the app ([`View::refresh`]) with the system's bar at the top showing how far it has come. A quick
+//! swipe left or right is the view's if it wants it ([`View::swipe`]).
+//!
 //! Text: a view draws its [`ui::TextField`]s with [`Frame::text_field`] and gives them its taps and keys. While one is being typed in, the system's keyboard is up
 //! (the window service is told after each drawing), the window's bottom inset grows to the keyboard's height ([`Frame::safe`] is above it), and the keyboard's keys
 //! come as [`View::key`], as a hardware keyboard's do. Back while typing ends the typing (the view gets Escape) instead of leaving.
 use super::{connect, Windows};
+use crate::gesture;
+pub use crate::gesture::Swipe;
 use crate::ui::{self, Frame, Menu, Theme};
 use crate::Window;
 use alloc::rc::Rc;
@@ -50,6 +55,17 @@ pub trait View {
     }
     /// The user went back. True: the view went back inside the app (it is drawn again); false: the app leaves the screen.
     fn back(&mut self) -> bool {
+        false
+    }
+    /// The user pulled down: load again what the view shows. It is drawn again after. A view with nothing to load leaves this as it is.
+    fn refresh(&mut self) {}
+    /// Whether a pull down refreshes. False: a view that uses downward drags for something of its own (a drawing, a game).
+    fn can_refresh(&self) -> bool {
+        true
+    }
+    /// A quick swipe left or right that started at (x, y). True: the view used it (it is drawn again, and the finger's touch ends with `Phase::Cancel`); false: the
+    /// touch is an ordinary one (a slider under the finger, say).
+    fn swipe(&mut self, _dir: Swipe, _x: i32, _y: i32) -> bool {
         false
     }
     /// A finger held still at (x, y): the menu for what is there, if it has one.
@@ -163,6 +179,19 @@ const HOLD_SLOP: i32 = 24;
 const OPEN_TICKS: u64 = 24;
 const CLOSE_TICKS: u64 = 18;
 
+/// A finger down that may turn out to be a gesture: its id, where and when it went down, and whether a pull down from there refreshes.
+struct Gesture {
+    id: u8,
+    x: i32,
+    y: i32,
+    t0: u64,
+    pull: bool,
+}
+
+/// The refresh bar's height, and how long it stays after the finger lets go (ticks).
+const BAR_H: u32 = 8;
+const BAR_TICKS: u64 = 40;
+
 /// An open (or opening, or closing) menu.
 struct OpenMenu {
     menu: Menu,
@@ -190,6 +219,11 @@ struct State<V: View> {
     menu: Option<OpenMenu>,
     /// A finger down on the window that may become a long press: its id, where, since when.
     hold: Option<(u8, i32, i32, u64)>,
+    gesture: Option<Gesture>,
+    /// The refresh bar: its window, how far it shows (of 1000), and when it goes (after the finger let go).
+    bar: Option<(Window, u32, Option<u64>)>,
+    /// The parts of the last frame that scroll and are not at their top ([`Frame::scrolled_down`]).
+    scrolled_down: Vec<Rect>,
     /// A finger whose touches the view no longer gets (it opened a menu, or closed one).
     swallow: Option<u8>,
     /// A text field of the view is being typed in (as last drawn, and as the window service was told).
@@ -230,7 +264,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new() };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new() };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.view.animating(ticks());
@@ -266,7 +300,9 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         if !shown {
             // (the app left the screen: its menu goes at once, a held finger is forgotten)
             s.drop_menu();
+            s.drop_bar();
             s.hold = None;
+            s.gesture = None;
         }
         s.h.shown.set(shown);
         s.h.in_card.set(shown && s.win.is_in_card(s.w));
@@ -278,6 +314,9 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             }
         }
         s.step_menu();
+        if s.bar.is_some_and(|b| b.2.is_some_and(|t| ticks() >= t)) {
+            s.drop_bar();
+        }
         if moving {
             s.h.dirty.set(true);
         }
@@ -293,6 +332,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             }
             // (the keyboard is up while a text field drawn is being typed in)
             let input = frame.wants_input();
+            s.scrolled_down = frame.scrolled_down().to_vec();
             let (list, parts) = frame.into_parts();
             s.piece_holes = parts.iter().map(|p| (p.key, p.holes.clone())).collect();
             s.place_parts(size.0, parts);
@@ -412,6 +452,7 @@ impl<V: View> State<V> {
                         }
                     }
                 }
+                let phase = self.gesture(id, phase, x, y);
                 if self.view.pointer(id, phase, x, y) {
                     h.dirty.set(true);
                 }
@@ -447,6 +488,85 @@ impl<V: View> State<V> {
         }
     }
 
+    /// Follow a finger for the window's own gestures. The phase the view is to see: `Cancel` for a finger whose lifting was a gesture.
+    fn gesture(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> Phase {
+        match phase {
+            Phase::Down => {
+                // (a first finger only, and not while typing or over a part that would scroll up)
+                let pull = self.view.can_refresh() && !self.h.full.get().0 && !self.input && !self.scrolled_down.iter().any(|r| r.contains(x, y));
+                self.gesture = match self.gesture {
+                    None => Some(Gesture { id, x, y, t0: ticks(), pull }),
+                    // (two fingers: neither is a gesture)
+                    Some(_) => None,
+                };
+                phase
+            }
+            Phase::Move => {
+                if let Some(g) = self.gesture.as_ref().filter(|g| g.id == id && g.pull) {
+                    let k = gesture::pull(x - g.x, y - g.y);
+                    self.show_bar(k, None);
+                }
+                phase
+            }
+            Phase::Up => {
+                let Some(g) = self.gesture.take().filter(|g| g.id == id) else { return phase };
+                let (dx, dy) = (x - g.x, y - g.y);
+                if g.pull && gesture::pull(dx, dy) >= 1000 {
+                    // (the view's touch ends first: what it was dragging springs back)
+                    self.view.pointer(id, Phase::Cancel, x, y);
+                    self.view.refresh();
+                    self.h.dirty.set(true);
+                    self.show_bar(1000, Some(ticks() + BAR_TICKS));
+                    return Phase::Cancel;
+                }
+                self.drop_bar();
+                if let Some(dir) = gesture::swipe(dx, dy, ticks().saturating_sub(g.t0)) {
+                    if self.view.swipe(dir, g.x, g.y) {
+                        self.h.dirty.set(true);
+                        return Phase::Cancel;
+                    }
+                }
+                phase
+            }
+            _ => {
+                self.gesture = None;
+                self.drop_bar();
+                phase
+            }
+        }
+    }
+
+    /// The refresh bar, `done` of 1000 along (0: none), under the status bar and over everything of the app; gone at tick `until`, if given.
+    fn show_bar(&mut self, done: u32, until: Option<u64>) {
+        if done == 0 {
+            self.drop_bar();
+            return;
+        }
+        if self.bar.is_some_and(|b| b.1 == done && b.2 == until) {
+            return;
+        }
+        let (width, top) = (self.win.size(self.w).0, self.win.insets(self.w).0);
+        let win = match self.bar {
+            Some(b) => b.0,
+            None => {
+                let Ok(win) = self.win.create(Kind::Popup, (width, BAR_H), Some(self.w)) else { return };
+                let _ = self.win.set_rect(win, 0, top as i32, width, BAR_H);
+                win
+            }
+        };
+        let mut f = Frame::new((width, BAR_H), (0, 0), self.theme);
+        f.progress(Rect::new(0, 0, width as i32, BAR_H as i32), done);
+        let (list, _) = f.into_parts();
+        let _ = self.win.draw(win, &list, false);
+        self.bar = Some((win, done, until));
+    }
+
+    fn drop_bar(&mut self) {
+        if let Some((win, _, _)) = self.bar.take() {
+            self.win.destroy(win);
+        }
+    }
+
     /// A finger held still long enough: the view's menu for that place.
     fn long_press(&mut self) {
         let Some((id, x, y, t0)) = self.hold else { return };
@@ -460,6 +580,8 @@ impl<V: View> State<V> {
                 self.h.dirty.set(true);
             }
             self.swallow = Some(id);
+            self.gesture = None;
+            self.drop_bar();
             self.open_menu((x, y), m);
         }
     }

@@ -435,6 +435,15 @@ impl MusicView {
 }
 
 impl View for MusicView {
+    fn refresh(&mut self) {
+        let tracks = list_tracks();
+        let mut sh = self.sh.borrow_mut();
+        // (the track playing stays the one, wherever it is in the list now)
+        let now = sh.tracks.get(sh.cur).map(|t| t.name.clone());
+        sh.cur = now.and_then(|n| tracks.iter().position(|t| t.name == n)).unwrap_or(0);
+        sh.tracks = tracks;
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let sh = self.sh.borrow();
         let c = f.content();

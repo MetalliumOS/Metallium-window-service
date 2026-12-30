@@ -211,6 +211,10 @@ impl DownloadsView {
 }
 
 impl View for DownloadsView {
+    fn refresh(&mut self) {
+        self.reload();
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         if self.progress.lock().changed {
             self.progress.lock().changed = false;

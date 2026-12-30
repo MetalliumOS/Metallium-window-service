@@ -125,6 +125,11 @@ fn glyph(f: &mut Frame, which: usize, x: i32, y: i32, s: i32) {
 }
 
 impl View for ToolkitView {
+    fn swipe(&mut self, dir: app::Swipe, _x: i32, _y: i32) -> bool {
+        self.said[0] = String::from(if dir == app::Swipe::Left { "Swiped left" } else { "Swiped right" });
+        true
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let c = f.content();
         let top = f.title("Toolkit");

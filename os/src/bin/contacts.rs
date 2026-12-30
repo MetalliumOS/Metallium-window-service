@@ -111,6 +111,16 @@ impl ContactsView {
 }
 
 impl View for ContactsView {
+    fn refresh(&mut self) {
+        if self.gate.borrow().perm == Perm::Ready {
+            self.reload();
+        }
+    }
+
+    fn can_refresh(&self) -> bool {
+        self.page == Page::List
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let c = f.content();
         let m = f.margin();
