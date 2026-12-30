@@ -5,7 +5,7 @@
 use super::*;
 
 /// How long the form takes to come in or go (milliseconds), and how far it rises: this part of the screen's height.
-const FORM_MS: u64 = 350;
+const FORM_MS: u64 = 250;
 const FORM_RISE: i32 = 12;
 
 /// The wallpaper, blurred, under the accent's tint over `r`, as the accent's squares and buttons are in Settings; solid accent where there is no wallpaper.
@@ -76,6 +76,8 @@ impl Lock {
         self.draw_form(t);
         // (not yet to be seen: the first step brings it in)
         self.form_move = Some((false, None));
+        // (the compositor keeps the finished picture and only moves it, as SystemUI's shade: a picture drawn again each frame stutters)
+        let _ = self.conn.set_layer_slide(t, form, (0, 0, w as u32, h as u32), 0);
         let _ = self.conn.set_fade(t, form, 255);
         let _ = self.conn.set_rect(t, form, 0, h / FORM_RISE, w as u32, h as u32);
     }
