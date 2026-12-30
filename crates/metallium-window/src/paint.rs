@@ -155,6 +155,14 @@ pub struct Painter {
     pub swatch: extern "C" fn(&Host, &Style, Area, color: u32, chosen: u32),
     /// How far something is, of 1000.
     pub progress: extern "C" fn(&Host, &Style, Area, done: u32),
+    /// A symbol ([`ICON_WIFI`] and the others) in the middle of the area, as big as its shorter side.
+    pub icon: extern "C" fn(&Host, &Style, Area, which: u32, color: u32),
+    /// A row of a list with a symbol at its left: see [`list_row`].
+    pub list_row: extern "C" fn(&Host, &Style, Area, icon: u32, title: Str, summary: Str, value: Str, flags: u32, pressed: u32),
+    /// A group's heading in a list, small, in the accent; its height.
+    pub heading: extern "C" fn(&Host, &Style, x: i32, y: i32, s: Str) -> i32,
+    /// The figure a page is about, large, with a line under it; its height.
+    pub hero: extern "C" fn(&Host, &Style, x: i32, y: i32, figure: Str, caption: Str) -> i32,
 }
 
 /// The painters as built into this program.
@@ -182,6 +190,10 @@ pub const BUILT_IN: Painter = Painter {
     scroll_pointer: crate::scroll::pointer,
     swatch,
     progress,
+    icon,
+    list_row,
+    heading,
+    hero,
 };
 
 static CURRENT: AtomicPtr<Painter> = AtomicPtr::new(core::ptr::null_mut());
@@ -564,4 +576,323 @@ pub extern "C" fn swatch(h: &Host, s: &Style, r: Area, color: u32, chosen: u32) 
 pub extern "C" fn progress(h: &Host, s: &Style, r: Area, done: u32) {
     h.fill(r, 0, CHROME, 255);
     h.fill(area(r.x, r.y, (r.w as i64 * done.min(1000) as i64 / 1000) as i32, r.h), 0, readable(s.accent), 255);
+}
+
+/// The symbols of [`Painter::icon`]. Wi-Fi takes how strong the signal is in the next byte (`ICON_WIFI | level << 8`, 1 to 3; 0: all of it).
+pub const ICON_WIFI: u32 = 1;
+pub const ICON_BLUETOOTH: u32 = 2;
+pub const ICON_DISPLAY: u32 = 3;
+pub const ICON_LOOK: u32 = 4;
+pub const ICON_SOUND: u32 = 5;
+pub const ICON_BATTERY: u32 = 6;
+pub const ICON_STORAGE: u32 = 7;
+pub const ICON_APPS: u32 = 8;
+pub const ICON_USER: u32 = 9;
+pub const ICON_TIME: u32 = 10;
+pub const ICON_ABOUT: u32 = 11;
+pub const ICON_LOCK: u32 = 12;
+pub const ICON_CHEVRON: u32 = 13;
+pub const ICON_CHECK: u32 = 14;
+/// In a [`list_row`] only: the title's first letter.
+pub const ICON_LETTER: u32 = 15;
+
+/// The flags of [`list_row`]: an arrow at the right (the row opens something); dimmed (not to be used); a thin line under it; the symbol as it is, with no square under it.
+pub const ROW_CHEVRON: u32 = 1;
+pub const ROW_DIM: u32 = 2;
+pub const ROW_DIVIDER: u32 = 4;
+pub const ROW_PLAIN_ICON: u32 = 8;
+
+/// The sine of every 7.5 degrees from 0 to 90, of 1024.
+const SINES: [i32; 13] = [0, 134, 265, 392, 512, 623, 724, 812, 887, 946, 989, 1015, 1024];
+
+/// The cosine and sine (of 1024) of `a` steps of 7.5 degrees (48 a turn), from the right going down.
+fn turn(a: i32) -> (i32, i32) {
+    let sin = |a: i32| match a.rem_euclid(48) {
+        a @ 0..=12 => SINES[a as usize],
+        a @ 13..=24 => SINES[(24 - a) as usize],
+        a @ 25..=36 => -SINES[(a - 24) as usize],
+        a => -SINES[(48 - a) as usize],
+    };
+    (sin(a + 12), sin(a))
+}
+
+fn isqrt(v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    let mut x = v;
+    let mut y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + v / x) / 2;
+    }
+    x
+}
+
+/// A symbol's pen: its coordinates are those of a 24 by 24 grid (in 64ths of a grid step), put on the area's middle square.
+struct Pen<'a> {
+    h: &'a Host,
+    /// The square's corner, in sixteenths of a pixel, and its side in pixels.
+    x: i32,
+    y: i32,
+    side: i32,
+    color: u32,
+}
+
+/// Grid steps to the pen's 64ths.
+const fn g(v: i32) -> i32 {
+    v * 64
+}
+
+impl Pen<'_> {
+    /// A length of the grid (64ths of a step) in sixteenths of a pixel.
+    fn len(&self, v: i32) -> i32 {
+        (v as i64 * self.side as i64 * 16 / (24 * 64)) as i32
+    }
+    fn at(&self, x: i32, y: i32) -> [i32; 2] {
+        [self.x + self.len(x), self.y + self.len(y)]
+    }
+    fn poly(&self, pts: &[[i32; 2]]) {
+        (self.h.poly)(self.h.ctx, pts.as_ptr(), pts.len(), self.color)
+    }
+    /// The part of a ring round (cx, cy) between the radii `r0 < r1`, from `a0` to `a1` steps of 7.5 degrees. `r0` 0: a slice of a disc.
+    fn ring(&self, cx: i32, cy: i32, r0: i32, r1: i32, a0: i32, a1: i32) {
+        let mut pts = [[0i32; 2]; 100];
+        let n = (a1 - a0).clamp(1, 48) as usize;
+        let c = self.at(cx, cy);
+        let (r0, r1) = (self.len(r0), self.len(r1));
+        for k in 0..=n {
+            let (cos, sin) = turn(a0 + k as i32);
+            pts[k] = [c[0] + cos * r1 / 1024, c[1] + sin * r1 / 1024];
+            pts[2 * n + 1 - k] = [c[0] + cos * r0 / 1024, c[1] + sin * r0 / 1024];
+        }
+        // (a whole disc needs no way back through its middle)
+        self.poly(&pts[..if r0 == 0 && n == 48 { n } else { 2 * n + 2 }]);
+    }
+    fn disc(&self, cx: i32, cy: i32, r: i32) {
+        self.ring(cx, cy, 0, r, 0, 48);
+    }
+    /// A line `w` wide with round ends.
+    fn stroke(&self, x0: i32, y0: i32, x1: i32, y1: i32, w: i32) {
+        let (a, b) = (self.at(x0, y0), self.at(x1, y1));
+        let (dx, dy) = ((b[0] - a[0]) as i64, (b[1] - a[1]) as i64);
+        let l = isqrt(dx * dx + dy * dy).max(1);
+        let hw = self.len(w) as i64 / 2;
+        let (nx, ny) = ((-dy * hw / l) as i32, (dx * hw / l) as i32);
+        self.poly(&[[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]]);
+        self.disc(x0, y0, w / 2);
+        self.disc(x1, y1, w / 2);
+    }
+    /// A filled box with corners of radius `r`.
+    fn rect(&self, x: i32, y: i32, w: i32, hh: i32, r: i32) {
+        if r <= 0 {
+            self.poly(&[self.at(x, y), self.at(x + w, y), self.at(x + w, y + hh), self.at(x, y + hh)]);
+            return;
+        }
+        let mut pts = [[0i32; 2]; 28];
+        let rr = self.len(r);
+        for (q, (cx, cy)) in [(x + w - r, y + hh - r), (x + r, y + hh - r), (x + r, y + r), (x + w - r, y + r)].into_iter().enumerate() {
+            let c = self.at(cx, cy);
+            for k in 0..=6 {
+                let (cos, sin) = turn(q as i32 * 12 + k * 2);
+                pts[q * 7 + k as usize] = [c[0] + cos * rr / 1024, c[1] + sin * rr / 1024];
+            }
+        }
+        self.poly(&pts);
+    }
+    /// The outline of a box, `t` thick, corners of radius `r` outside.
+    fn frame(&self, x: i32, y: i32, w: i32, hh: i32, r: i32, t: i32) {
+        self.stroke(x + r, y + t / 2, x + w - r, y + t / 2, t);
+        self.stroke(x + r, y + hh - t / 2, x + w - r, y + hh - t / 2, t);
+        self.stroke(x + t / 2, y + r, x + t / 2, y + hh - r, t);
+        self.stroke(x + w - t / 2, y + r, x + w - t / 2, y + hh - r, t);
+        for (q, (cx, cy)) in [(x + w - r, y + hh - r), (x + r, y + hh - r), (x + r, y + r), (x + w - r, y + r)].into_iter().enumerate() {
+            self.ring(cx, cy, (r - t).max(0), r, q as i32 * 12, q as i32 * 12 + 12);
+        }
+    }
+}
+
+/// A symbol, drawn in `color` in the middle square of `r`. Thin shapes on a 24 by 24 grid, two steps thick.
+pub extern "C" fn icon(h: &Host, _s: &Style, r: Area, which: u32, color: u32) {
+    let side = r.w.min(r.h);
+    if side <= 0 {
+        return;
+    }
+    let p = Pen { h, x: (r.x + (r.w - side) / 2) * 16, y: (r.y + (r.h - side) / 2) * 16, side, color };
+    // (what is weaker than the signal: a third as strong)
+    let faint = Pen { color: mix(PAGE, color, 80), ..Pen { h, x: p.x, y: p.y, side, color } };
+    let t = g(2);
+    match which & 0xFF {
+        ICON_WIFI => {
+            let level = (which >> 8) & 0xFF;
+            let pen = |k: u32| if level == 0 || level >= k { &p } else { &faint };
+            pen(1).disc(g(12), g(19), g(2));
+            pen(1).ring(g(12), g(19), g(5), g(7), 30, 42);
+            pen(2).ring(g(12), g(19), g(10), g(12), 30, 42);
+            pen(3).ring(g(12), g(19), g(15), g(17), 30, 42);
+        }
+        ICON_BLUETOOTH => {
+            p.stroke(g(12), g(3), g(12), g(21), t);
+            p.stroke(g(12), g(3), g(17), g(8), t);
+            p.stroke(g(17), g(8), g(7), g(16), t);
+            p.stroke(g(12), g(21), g(17), g(16), t);
+            p.stroke(g(17), g(16), g(7), g(8), t);
+        }
+        ICON_DISPLAY => {
+            p.disc(g(12), g(12), g(4));
+            for k in 0..8 {
+                let (c, s) = turn(k * 6);
+                p.stroke(g(12) + c * 7 / 16, g(12) + s * 7 / 16, g(12) + c * 10 / 16, g(12) + s * 10 / 16, t);
+            }
+        }
+        ICON_LOOK => {
+            // a drop of paint: a disc with a point above it
+            p.ring(g(12), g(14), 0, g(7), 46, 74);
+            p.poly(&[p.at(g(12), g(2)), p.at(g(12) + 7 * 62, g(14) - 7 * 17), p.at(g(12), g(14)), p.at(g(12) - 7 * 62, g(14) - 7 * 17)]);
+        }
+        ICON_SOUND => {
+            p.rect(g(3), g(9), g(5), g(6), g(1));
+            p.poly(&[p.at(g(7), g(9)), p.at(g(12), g(4)), p.at(g(12), g(20)), p.at(g(7), g(15))]);
+            p.ring(g(12), g(12), g(3), g(5), -6, 6);
+            p.ring(g(12), g(12), g(7), g(9), -6, 6);
+        }
+        ICON_BATTERY => {
+            p.frame(g(2), g(7), g(18), g(10), g(2), t);
+            p.rect(g(20), g(10), g(2), g(4), 32);
+            p.rect(g(5), g(10), g(9), g(4), 0);
+        }
+        ICON_STORAGE => {
+            p.frame(g(3), g(5), g(18), g(14), g(2), t);
+            p.stroke(g(4), g(13), g(20), g(13), t);
+            p.disc(g(17), g(16), 80);
+        }
+        ICON_APPS => {
+            for (x, y) in [(3, 3), (13, 3), (3, 13), (13, 13)] {
+                p.rect(g(x), g(y), g(8), g(8), g(1));
+            }
+        }
+        ICON_USER => {
+            p.disc(g(12), g(8), g(4));
+            p.ring(g(12), g(21), 0, g(8), 24, 48);
+        }
+        ICON_TIME => {
+            p.ring(g(12), g(12), g(8), g(10), 0, 48);
+            p.stroke(g(12), g(12), g(12), g(7), t);
+            p.stroke(g(12), g(12), g(16), g(14), t);
+        }
+        ICON_ABOUT => {
+            p.ring(g(12), g(12), g(8), g(10), 0, 48);
+            p.disc(g(12), g(8), 80);
+            p.stroke(g(12), g(11), g(12), g(16), t);
+        }
+        ICON_LOCK => {
+            p.rect(g(5), g(11), g(14), g(10), g(2));
+            p.ring(g(12), g(11), g(3), g(5), 24, 48);
+            p.stroke(g(8), g(9), g(8), g(11), t);
+            p.stroke(g(16), g(9), g(16), g(11), t);
+        }
+        ICON_CHEVRON => {
+            p.stroke(g(9), g(5), g(16), g(12), t);
+            p.stroke(g(16), g(12), g(9), g(19), t);
+        }
+        ICON_CHECK => {
+            p.stroke(g(4), g(12), g(10), g(18), t);
+            p.stroke(g(10), g(18), g(20), g(6), t);
+        }
+        _ => {}
+    }
+}
+
+/// `color` over the page all round `hole` inside `r` (a hole shows the wallpaper: nothing may be drawn over it).
+fn fill_round_hole(h: &Host, r: Area, hole: Area, color: u32) {
+    h.fill(area(r.x, r.y, r.w, hole.y - r.y), 0, color, 255);
+    h.fill(area(r.x, hole.y + hole.h, r.w, r.y + r.h - hole.y - hole.h), 0, color, 255);
+    h.fill(area(r.x, hole.y, hole.x - r.x, hole.h), 0, color, 255);
+    h.fill(area(hole.x + hole.w, hole.y, r.x + r.w - hole.x - hole.w, hole.h), 0, color, 255);
+}
+
+/// A row of a list: at its left a symbol on a small square of the accent (as Start's tiles are; `icon` 0: none, and the text starts where a plain row's does), then
+/// the title and under it the summary; at its right the value and, with [`ROW_CHEVRON`], an arrow. Lit while pressed.
+pub extern "C" fn list_row(h: &Host, s: &Style, r: Area, icon_id: u32, title: Str, summary: Str, value: Str, flags: u32, pressed: u32) {
+    // (the room at the sides and the symbol's size go by a whole row's height, whatever this one's: a low row's text starts where a high one's does)
+    let full = row_height(h);
+    let pad = (full / 5).max(12);
+    let side = (full * 11 / 20).min(r.h);
+    let plain = flags & ROW_PLAIN_ICON != 0;
+    let sq = area(r.x + pad, r.y + (r.h - side) / 2, side, side);
+    let holed = icon_id != 0 && !plain && s.wallpaper != 0;
+    if pressed != 0 {
+        if holed {
+            fill_round_hole(h, r, sq, CONTROL);
+        } else {
+            h.fill(r, 0, CONTROL, 255);
+        }
+    }
+    let dim = flags & ROW_DIM != 0;
+    let strength = |k: usize| s.ink_alpha[if dim { DISABLED } else { k }];
+    let mut x = r.x + pad;
+    if icon_id != 0 {
+        if !plain {
+            tile(h, s, sq, TONE_ACCENT, 0);
+        }
+        let ink = mix(PAGE, s.ink, strength(PRIMARY));
+        if icon_id & 0xFF == ICON_LETTER {
+            // (the first letter, as Start's tiles have it)
+            let t = title.get();
+            let n = t.chars().next().map_or(0, |c| c.len_utf8());
+            let mut buf = [0u8; 8];
+            let mut len = 0;
+            for c in t[..n].chars().flat_map(|c| c.to_uppercase()) {
+                if len + c.len_utf8() <= buf.len() {
+                    len += c.encode_utf8(&mut buf[len..]).len();
+                }
+            }
+            let letter = Str { ptr: buf.as_ptr(), len };
+            let b = h.measure(TITLE, letter);
+            h.label(sq.x + (sq.w - b.w) / 2 - b.x, sq.y + (sq.h - b.h) / 2 - b.y, TITLE, s.ink, strength(PRIMARY), letter);
+        } else {
+            let inset = if plain { side / 8 } else { side / 5 };
+            icon(h, s, area(sq.x + inset, sq.y + inset, side - 2 * inset, side - 2 * inset), icon_id, ink);
+        }
+        x = sq.x + side + pad;
+    }
+    let (th, sh) = (h.height(TITLE), h.height(BODY));
+    let gap = 8;
+    let y = if summary.len == 0 { r.y + (r.h - th) / 2 } else { r.y + (r.h - th - gap - sh) / 2 };
+    let mut right = r.x + r.w - pad;
+    if flags & ROW_CHEVRON != 0 {
+        let c = th * 3 / 4;
+        icon(h, s, area(right - c, r.y + (r.h - c) / 2, c, c), ICON_CHEVRON, mix(PAGE, s.ink, s.ink_alpha[if dim { DISABLED } else { DIM }]));
+        right -= c + pad / 2;
+    }
+    let vw = if value.len != 0 { h.measure(BODY, value).w + pad } else { 0 };
+    h.push_clip(area(x, r.y, (right - vw - x).max(0), r.h));
+    h.label(x, y, TITLE, s.ink, strength(PRIMARY), title);
+    if summary.len != 0 {
+        h.label(x, y + th + gap, BODY, s.ink, strength(DIM), summary);
+    }
+    h.pop_clip();
+    if value.len != 0 {
+        h.label(right - h.measure(BODY, value).w, r.y + (r.h - sh) / 2, BODY, s.ink, strength(SECONDARY), value);
+    }
+    if flags & ROW_DIVIDER != 0 {
+        h.fill(area(x, r.y + r.h - 2, r.x + r.w - x, 2), 0, CHROME, 255);
+    }
+}
+
+/// A group's heading in a list: small, in the accent made readable.
+pub extern "C" fn heading(h: &Host, s: &Style, x: i32, y: i32, text: Str) -> i32 {
+    h.label(x, y, BODY, readable(s.accent), 255, text);
+    h.height(BODY)
+}
+
+/// The figure a page is about (a charge, a time, what is used), as large as text gets, and a line under it saying what it is.
+pub extern "C" fn hero(h: &Host, s: &Style, x: i32, y: i32, figure: Str, caption: Str) -> i32 {
+    let fh = h.height(DISPLAY);
+    h.label(x, y, DISPLAY, s.ink, s.ink_alpha[PRIMARY], figure);
+    if caption.len == 0 {
+        return fh;
+    }
+    h.label(x, y + fh + 12, BODY, s.ink, s.ink_alpha[SECONDARY], caption);
+    fh + 12 + h.height(BODY)
 }

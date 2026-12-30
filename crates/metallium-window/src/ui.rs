@@ -216,6 +216,59 @@ fn asked<R>(f: impl FnOnce(&paint::Painter, &paint::Host) -> R) -> R {
     painted(&mut CommandList::new(), &mut Vec::new(), Rect::default(), f)
 }
 
+/// The toolkit's symbols ([`Frame::icon`], [`Frame::list_row`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    /// Wi-Fi, with how strong the signal is (1 to 3; 0: all of it).
+    Wifi(u8),
+    Bluetooth,
+    Display,
+    Look,
+    Sound,
+    Battery,
+    Storage,
+    Apps,
+    User,
+    Time,
+    About,
+    Lock,
+    Chevron,
+    Check,
+    /// The row's title's first letter (in a [`Frame::list_row`]).
+    Letter,
+}
+
+impl Icon {
+    fn number(self) -> u32 {
+        match self {
+            Icon::Wifi(level) => paint::ICON_WIFI | (level as u32) << 8,
+            Icon::Bluetooth => paint::ICON_BLUETOOTH,
+            Icon::Display => paint::ICON_DISPLAY,
+            Icon::Look => paint::ICON_LOOK,
+            Icon::Sound => paint::ICON_SOUND,
+            Icon::Battery => paint::ICON_BATTERY,
+            Icon::Storage => paint::ICON_STORAGE,
+            Icon::Apps => paint::ICON_APPS,
+            Icon::User => paint::ICON_USER,
+            Icon::Time => paint::ICON_TIME,
+            Icon::About => paint::ICON_ABOUT,
+            Icon::Lock => paint::ICON_LOCK,
+            Icon::Chevron => paint::ICON_CHEVRON,
+            Icon::Check => paint::ICON_CHECK,
+            Icon::Letter => paint::ICON_LETTER,
+        }
+    }
+}
+
+/// How a [`Frame::list_row`] looks: an arrow at its right, dimmed, a line under it, its symbol with no square.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowLook {
+    pub chevron: bool,
+    pub dim: bool,
+    pub divider: bool,
+    pub plain: bool,
+}
+
 /// What an app draws for one picture of its window: its size, where the shell's bars are, the system's look, and the drawing.
 pub struct Frame {
     list: CommandList,
@@ -656,6 +709,32 @@ impl Frame {
     fn row_with(&mut self, r: Rect, title: &str, summary: &str, value: &str, switch: u32, enabled: bool, pressed: bool) {
         use paint::Str;
         self.paint(|p, h, s| (p.row)(h, s, area(r), Str::new(title), Str::new(summary), Str::new(value), switch, enabled as u32, pressed as u32));
+    }
+
+    /// A row of a list with a symbol at its left ([`Icon`]; `None`: none), on a small square of the accent (`plain`: the symbol alone); `chevron`: an arrow at its
+    /// right, for a row that opens something; `dim`: one that cannot be used. A thin line under it with `divider`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_row(&mut self, r: Rect, icon: Option<Icon>, title: &str, summary: &str, value: &str, look: RowLook, pressed: bool) {
+        use paint::Str;
+        let flags = look.chevron as u32 * paint::ROW_CHEVRON | look.dim as u32 * paint::ROW_DIM | look.divider as u32 * paint::ROW_DIVIDER | look.plain as u32 * paint::ROW_PLAIN_ICON;
+        let icon = icon.map_or(0, Icon::number);
+        self.paint(|p, h, s| (p.list_row)(h, s, area(r), icon, Str::new(title), Str::new(summary), Str::new(value), flags, pressed as u32));
+    }
+
+    /// A symbol in the middle of `r`, in the ink.
+    pub fn icon(&mut self, r: Rect, icon: Icon, ink: Ink) {
+        let color = mix(0, self.theme.ink, ink.alpha(&self.theme));
+        self.paint(|p, h, s| (p.icon)(h, s, area(r), icon.number(), color));
+    }
+
+    /// A group's heading in a list at (x, y): small, in the accent; returns its height.
+    pub fn heading(&mut self, x: i32, y: i32, s: &str) -> i32 {
+        self.paint(|p, h, st| (p.heading)(h, st, x, y, paint::Str::new(s)))
+    }
+
+    /// The figure a page is about at (x, y), as large as text gets, with `caption` under it; returns its height.
+    pub fn hero(&mut self, x: i32, y: i32, figure: &str, caption: &str) -> i32 {
+        self.paint(|p, h, st| (p.hero)(h, st, x, y, paint::Str::new(figure), paint::Str::new(caption)))
     }
 
     /// How big a switch is drawn by [`switch_row`](Frame::switch_row): as high as a line of title text, twice as wide as it is high.

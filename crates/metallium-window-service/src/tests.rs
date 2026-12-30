@@ -1532,6 +1532,27 @@ fn an_apps_part_that_scrolls_is_a_layer_moved_without_drawing_again() {
     t.compose();
     assert_eq!((t.px(5, py + 5), t.px(5, py + ph + 5)), (0x00AA00, 0x111111));
     assert_eq!(t.s.take_stats().redrawn_px, 0, "moved, not drawn again");
+    // the same move made by the request that moves several at once (back to the first band, then to the second again)
+    for (y, shows) in [(0, 0xAA0000), (-ph, 0x00AA00)] {
+        let words: Vec<u8> = [1u32, 0, y as u32, size_word(SW as u32, (py + 2 * ph) as u32) as u32].iter().flat_map(|w| w.to_le_bytes()).collect();
+        ring::scratch_write(t.s.pages().get(1).unwrap(), &words);
+        assert_eq!(t.req(1, op::SET_LAYERS, 1, 1, 0, 0)[0], 0);
+        t.compose();
+        assert_eq!(t.px(5, py + 5), shows);
+    }
+    assert_eq!(t.req(1, op::SET_LAYERS, 1, 0, 0, 0)[0], E_INVAL, "no moves");
+    // held: no frame is wanted until it is released, or the time is up
+    t.compose();
+    t.s.animate(1000);
+    assert_eq!(t.req(1, op::HOLD, 0, 1, 0, 0)[0], 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x222222));
+    assert!(!t.s.needs_frame(), "held");
+    assert_eq!(t.req(1, op::HOLD, 0, 0, 0, 0)[0], 0);
+    assert!(t.s.needs_frame(), "released");
+    assert_eq!(t.req(1, op::HOLD, 0, 1, 0, 0)[0], 0);
+    t.s.animate(1000 + op::MAX_HOLD_MS);
+    assert!(t.s.needs_frame(), "the time is up");
+    assert_eq!(t.req(1, op::SET_LAYERS, 1, op::MAX_LAYER_MOVES as u64 + 1, 0, 0)[0], E_INVAL, "too many");
     // a touch on it is the app window's, in that window's coordinates (which do not move with the scroll)
     t.events(1);
     t.s.pointer(1, Phase::Down, 5, py + 5);

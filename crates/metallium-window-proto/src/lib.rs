@@ -167,6 +167,14 @@ pub mod op {
     /// Any client, no window: the battery and the charger as the input driver last told the window service (asked every two seconds): `[0, w1, w2]`, read with
     /// [`Battery::from_words`]; a machine without a battery answers zeros.
     pub const BATTERY: u8 = 44;
+    /// Move several of the caller's scrolled parts at once, in one request and one frame: `arg` = how many (up to `MAX_LAYER_MOVES`); the session page's scratch holds four words for each:
+    /// the window's number, x, y and a size word, as `SET_LAYER` takes them (no rounding, no sliding). `window` = the first of them. Each is checked as `SET_LAYER` checks it.
+    pub const SET_LAYERS: u8 = 45;
+    pub const MAX_LAYER_MOVES: usize = 32;
+    /// From the app in front only: `arg` = 1: the screen keeps the picture it shows until the app releases it (`arg` = 0) or `MAX_HOLD_MS` have passed, so that a change made
+    /// of several requests (a new page: its title and the parts that scroll) is seen all at once.
+    pub const HOLD: u8 = 46;
+    pub const MAX_HOLD_MS: u64 = 400;
     /// 96..=99 belong to the program manager.
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 4 the Settings app (an app that may also use the settings requests: `BRIGHTNESS`,

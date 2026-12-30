@@ -166,3 +166,87 @@ fn a_pull_goes_down_and_a_swipe_goes_sideways_and_quickly() {
     assert_eq!(swipe(400, -30, 20), Some(Swipe::Right));
     assert_eq!((swipe(100, 0, 20), swipe(400, 300, 20), swipe(400, 0, 200)), (None, None, None), "short, slanted and slow are no swipe");
 }
+
+/// Pictures of the toolkit's list pieces, to look at while designing (not a check): `PREVIEW=/some/dir cargo test -p metallium-window preview -- --ignored`.
+#[test]
+#[ignore]
+fn preview() {
+    use crate::ui::{Frame, Icon, Ink, RowLook, Theme};
+    use metallium_draw::Rect;
+    extern crate std;
+    let Ok(dir) = std::env::var("PREVIEW") else { return };
+    let (w, h) = (1080, 2340);
+    let save = |name: &str, f: Frame| {
+        let l = f.into_list();
+        let mut buf = std::vec![0u32; (w * h) as usize];
+        let mut c = metallium_gfx::Canvas::new(&mut buf, w, h, w);
+        metallium_draw_soft::render(&l, &metallium_draw::NoImages, &mut c);
+        let mut out = std::format!("P6 {w} {h} 255\n").into_bytes();
+        for p in &buf {
+            out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+        }
+        std::fs::write(std::format!("{dir}/{name}.ppm"), out).unwrap();
+    };
+    let mut f = Frame::new((w as u32, h as u32), (80, 150), Theme::default());
+    let c = f.content();
+    let mut y = f.title("Settings");
+    let row_h = f.row_height();
+    let m = f.margin();
+    let pad = (row_h / 5).max(12);
+    f.list_row(Rect::new(c.x, y, c.w, row_h), Some(Icon::Letter), "computer", "Administrator", "", RowLook { chevron: true, ..RowLook::default() }, false);
+    y += row_h + m / 2;
+    let groups: [(&str, &[(Icon, &str, &str)]); 3] = [
+        ("Network", &[(Icon::Wifi(0), "Wi-Fi", "Connected to DG-Gast"), (Icon::Bluetooth, "Bluetooth", "Not implemented yet")]),
+        ("Device", &[(Icon::Display, "Display", "Brightness 100 %"), (Icon::Sound, "Sound", "Volume 60 %"), (Icon::Battery, "Battery", "52 %, charging"), (Icon::Storage, "Storage", "108.6 GB free of 110.0 GB")]),
+        ("Personal", &[(Icon::Look, "Look & feel", "Blue accent"), (Icon::Apps, "Apps", "Permissions"), (Icon::User, "Users", "1 user"), (Icon::Time, "Date & time", "14:15, 30 December 2026"), (Icon::About, "About", "MetalliumOS")]),
+    ];
+    for (name, rows) in groups {
+        y += f.heading(c.x + pad, y + m / 2, name) + m;
+        for (i, (icon, title, summary)) in rows.iter().enumerate() {
+            f.list_row(Rect::new(c.x, y, c.w, row_h), Some(*icon), title, summary, "", RowLook { chevron: true, dim: *title == "Bluetooth", ..RowLook::default() }, i == 1 && name == "Device");
+            y += row_h;
+        }
+    }
+    save("main", f);
+    let mut f = Frame::new((w as u32, h as u32), (80, 150), Theme::default());
+    let c = f.content();
+    let mut y = f.title("Symbols");
+    let icons = [Icon::Wifi(0), Icon::Wifi(1), Icon::Wifi(2), Icon::Wifi(3), Icon::Bluetooth, Icon::Display, Icon::Look, Icon::Sound, Icon::Battery, Icon::Storage, Icon::Apps, Icon::User, Icon::Time, Icon::About, Icon::Lock, Icon::Chevron, Icon::Check];
+    for (i, icon) in icons.iter().enumerate() {
+        let (col, line) = (i as i32 % 4, i as i32 / 4);
+        f.icon(Rect::new(c.x + col * 250, y + line * 250, 200, 200), *icon, Ink::Primary);
+        f.icon(Rect::new(c.x + col * 250 + 200, y + line * 250 + 150, 48, 48), *icon, Ink::Primary);
+    }
+    y += 5 * 250;
+    y += f.hero(c.x, y, "52 %", "Charging") + m;
+    f.progress(Rect::new(c.x, y, c.w, 24), 520);
+    y += 24 + m;
+    for (i, (ssid, level)) in [("DG-Gast", 3u8), ("Ziggo-1234", 2), ("printer", 1)].iter().enumerate() {
+        f.list_row(Rect::new(c.x, y, c.w, row_h), Some(Icon::Wifi(*level)), ssid, if i == 0 { "Connected" } else { "Secured" }, "", RowLook { plain: true, divider: true, ..RowLook::default() }, false);
+        y += row_h;
+    }
+    save("pieces", f);
+    // a page of values, as Settings' Battery is
+    let mut f = Frame::new((w as u32, h as u32), (80, 150), Theme::default());
+    let c = f.content();
+    let mut y = f.title("Battery");
+    let line = row_h * 3 / 4;
+    y += f.hero(c.x + pad, y, "52 %", "Charging") + m;
+    f.progress(Rect::new(c.x + pad, y, c.w - 2 * pad, 16), 520);
+    y += 16 + 2 * m;
+    y += f.heading(c.x + pad, y, "Details") + m / 2;
+    for (name, value) in [("Voltage", "4.01 V"), ("Current", "412 mA"), ("Temperature", "31.5 \u{b0}C")] {
+        f.list_row(Rect::new(c.x, y, c.w, line), None, name, "", value, RowLook { divider: true, ..RowLook::default() }, false);
+        y += line;
+    }
+    y += m;
+    y += f.heading(c.x + pad, y, "Not implemented yet") + m / 2;
+    f.list_row(Rect::new(c.x, y, c.w, line), None, "Battery saver", "", "", RowLook { dim: true, ..RowLook::default() }, false);
+    y += line + m;
+    f.switch_row(Rect::new(c.x, y, c.w, row_h), "Wi-Fi", "Connected to DG-Gast", true, true, false);
+    y += row_h;
+    f.list_row(Rect::new(c.x, y, c.w, line), None, "Wallpaper style", "", "Darken", RowLook { chevron: true, ..RowLook::default() }, false);
+    y += line + m;
+    f.button(Rect::new(c.x + pad, y, c.w - 2 * pad, line), crate::ui::Tone::Control, "Scan again", false);
+    save("values", f);
+}

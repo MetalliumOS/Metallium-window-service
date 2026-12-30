@@ -179,6 +179,12 @@ impl Windows {
     pub fn set_layer_rect(&self, w: Window, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
         self.with(|c, t| c.set_layer_rect(t, w, rect))
     }
+    pub fn set_layer_rects(&self, moves: &[(Window, (i32, i32, u32, u32))]) -> Result<(), Error> {
+        self.with(|c, t| c.set_layer_rects(t, moves))
+    }
+    pub fn hold(&self, w: Window, on: bool) -> Result<(), Error> {
+        self.with(|c, t| c.hold(t, w, on))
+    }
     pub fn set_page(&self, w: Window, slot: u8, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
         self.with(|c, t| c.set_page(t, w, slot, rect))
     }

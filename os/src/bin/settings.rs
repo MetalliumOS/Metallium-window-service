@@ -19,7 +19,7 @@ use metallium_window::proto::Battery;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::os::{connect, Windows};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Theme, Tone, Touch};
+use metallium_window::ui::{self, Edit, Frame, Icon, Ink, Menu, RowLook, Scroll, TextField, Theme, Tone, Touch};
 use metallium_window::User;
 use metallium_wifi::page::{self as wp, Failure, State as WState};
 
@@ -77,6 +77,37 @@ impl Page {
     }
 }
 
+impl Page {
+    /// A section's symbol on the main page.
+    fn icon(self) -> Icon {
+        match self {
+            Page::Wifi | Page::WifiJoin => Icon::Wifi(0),
+            Page::Display => Icon::Display,
+            Page::Look => Icon::Look,
+            Page::Sound => Icon::Sound,
+            Page::Bluetooth => Icon::Bluetooth,
+            Page::Battery => Icon::Battery,
+            Page::Storage => Icon::Storage,
+            Page::Users => Icon::User,
+            Page::Time => Icon::Time,
+            Page::Apps | Page::App => Icon::Apps,
+            Page::About | Page::Main => Icon::About,
+        }
+    }
+}
+
+/// The main page's groups of sections.
+const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Apps, Page::Users]), ("System", &[Page::Time, Page::About])];
+
+/// How strong a network is heard, as the Wi-Fi symbol shows it (1 to 3).
+fn signal_level(dbm: i32) -> u8 {
+    match dbm {
+        -60.. => 3,
+        -72.. => 2,
+        _ => 1,
+    }
+}
+
 /// The main page's sections, in order.
 const SECTIONS: [Page; 11] = [Page::Wifi, Page::Display, Page::Look, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About];
 
@@ -110,6 +141,8 @@ const ACCENTS: [(u32, &str); 6] = [(0x52307C, "Purple"), (0x2EC4B6, "Teal"), (0x
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Target {
     Open(Page),
+    /// The main page's row of who is logged in (it opens Users).
+    Account,
     Brightness,
     /// The system volume's slider (Sound).
     Volume,
@@ -206,6 +239,8 @@ struct SettingsView {
     /// What the pages show is to be read again (the app came to the front); and how often the users were asked for without an answer.
     stale: Rc<core::cell::Cell<bool>>,
     tries: u32,
+    /// The Storage page has been drawn without the number of apps: they are counted at the next frame.
+    count_apps: bool,
     /// The Wi-Fi driver's pages (shared with the task that reads them), whether this machine has none, and the network being joined with its passphrase field.
     wifi: Rc<RefCell<Option<WifiLink>>>,
     /// The address the network service has for this device (DHCP over the Wi-Fi), while connected: asked about once a second.
@@ -276,6 +311,7 @@ impl SettingsView {
         }
         if ctl::uninstall(&id) {
             println!("[settings] uninstalled {id}");
+            self.apps_list.clear();
             self.open(Page::Apps);
             self.said = alloc::format!("{name} was removed");
         } else {
@@ -296,7 +332,7 @@ impl SettingsView {
 
     fn refresh(&mut self) {
         if matches!(self.page, Page::Apps | Page::App) {
-            if self.apps_list.is_empty() || self.page == Page::Apps {
+            if self.apps_list.is_empty() {
                 self.apps_list = ctl::installed();
             }
             self.pol = self.apps_list.get(self.app).and_then(|(id, _)| ctl::policy(id));
@@ -523,7 +559,8 @@ impl SettingsView {
             Page::Look => {
                 let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
                 let accent = ACCENTS.iter().find(|a| a.0 == t.accent).map_or(String::from("own"), |a| a.1.to_lowercase());
-                format!("{accent} accent")
+                let mut c = accent.chars();
+                c.next().map_or(String::new(), |f| format!("{}{} accent", f.to_uppercase(), c.as_str()))
             }
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth => String::from(NOT_YET),
@@ -584,6 +621,10 @@ fn line_h(face: FaceId) -> i32 {
 
 impl View for SettingsView {
     fn refresh(&mut self) {
+        // (pulled down: the list of apps is read again too)
+        if matches!(self.page, Page::Apps | Page::Storage) {
+            self.apps_list.clear();
+        }
         SettingsView::refresh(self);
     }
 
@@ -643,6 +684,14 @@ impl View for SettingsView {
         let mut end = 0;
         let page = self.page;
         let summaries: Vec<String> = SECTIONS.iter().map(|&p| self.summary(p)).collect();
+        // (the list of apps is asked for once, after the page that shows their number has been drawn: it takes a moment)
+        if self.page == Page::Storage && self.apps_list.is_empty() {
+            if core::mem::replace(&mut self.count_apps, true) {
+                self.apps_list = ctl::installed();
+                self.count_apps = false;
+            }
+        }
+        let apps = (!self.apps_list.is_empty()).then_some(self.apps_list.len());
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
         let power = *self.battery.borrow();
         let wifi = self.wifi.borrow().as_ref().map(|l| l.now);
@@ -651,28 +700,75 @@ impl View for SettingsView {
         let field = self.field.clone();
         let join = self.join;
         let (apps_list, pol, consent) = (self.apps_list.clone(), self.pol, self.consent);
+        let sum = |p: Page| SECTIONS.iter().position(|&s| s == p).map_or("", |i| summaries[i].as_str());
+        let (th_h, body_h) = (line_h(FaceId::Title), line_h(FaceId::Body));
         f.scrolled(area, &mut scroll, self.end.max(1), |f, top| {
             let x = area.x;
             let mut y = 0;
             let at = |r: Rect| Rect::new(r.x, top + r.y, r.w, r.h);
-            // a row that does nothing (a value, or a note)
-            let info = |f: &mut Frame, y: &mut i32, title: &str, summary: &str, value: &str| {
-                f.row(at(Rect::new(x, *y, w, row_h)), title, summary, value, false, false);
-                *y += row_h;
+            let look = RowLook::default();
+            let opens = RowLook { chevron: true, ..look };
+            // (a row with one line of text)
+            let line = row_h * 3 / 4;
+            // a value: its name at the left, the value at the right, a thin line under it
+            let info = |f: &mut Frame, y: &mut i32, title: &str, value: &str| {
+                f.list_row(at(Rect::new(x, *y, w, line)), None, title, "", value, RowLook { divider: true, ..look }, false);
+                *y += line;
+            };
+            // a group's heading, with room above it unless it starts the page
+            let group = |f: &mut Frame, y: &mut i32, name: &str| {
+                if *y > 0 {
+                    *y += m;
+                }
+                *y += f.heading(x + pad, top + *y, name) + m / 2;
+            };
+            // what has nothing behind it yet: at the page's end under a heading that says so, dimmed
+            let later = |f: &mut Frame, y: &mut i32, names: &[&str]| {
+                group(f, y, NOT_YET);
+                for n in names {
+                    f.list_row(at(Rect::new(x, *y, w, line)), None, n, "", "", RowLook { dim: true, ..look }, false);
+                    *y += line;
+                }
+            };
+            // a slider: what it sets and its value on a line, the slider under it
+            let slide = |f: &mut Frame, y: &mut i32, hits: &mut Vec<(Rect, Target)>, name: &str, value: &str, pos: u8, t: Target| {
+                f.text(x + pad, top + *y, FaceId::Title, Ink::Primary, name);
+                f.text_right(x + w - pad, top + *y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, value);
+                *y += th_h + m / 2;
+                let r = Rect::new(x + pad, *y, w - 2 * pad, row_h / 2);
+                f.slider(at(r), pos);
+                hits.push((r.inflate(16), t));
+                *y += r.h + m;
+            };
+            // (buttons and bars line up with the rows' text)
+            let (bx, bw, bh) = (x + pad, w - 2 * pad, row_h * 3 / 4);
+            let note = |f: &mut Frame, y: &mut i32, face: FaceId, ink: Ink, s: &str| {
+                f.text(x + pad, top + *y, face, ink, s);
+                *y += line_h(face) + m / 2;
             };
             match page {
                 Page::Main => {
-                    for (i, &p) in SECTIONS.iter().enumerate() {
+                    // who is logged in
+                    if let Some(u) = users.iter().find(|u| u.you) {
                         let r = Rect::new(x, y, w, row_h);
-                        f.row(at(r), p.title(), &summaries[i], "", true, pressed == Some(Target::Open(p)));
-                        hits.push((r, Target::Open(p)));
+                        f.list_row(at(r), Some(Icon::Letter), &u.name, if u.admin { "Administrator" } else { "User" }, "", opens, pressed == Some(Target::Account));
+                        hits.push((r, Target::Account));
                         y += row_h;
+                    }
+                    for (name, pages) in GROUPS {
+                        group(f, &mut y, name);
+                        for &p in pages {
+                            let r = Rect::new(x, y, w, row_h);
+                            f.list_row(at(r), Some(p.icon()), p.title(), sum(p), "", opens, pressed == Some(Target::Open(p)));
+                            hits.push((r, Target::Open(p)));
+                            y += row_h;
+                        }
                     }
                 }
                 Page::Wifi => match wifi {
                     None => {
                         let why = if no_wifi { "No Wi-Fi on this device" } else { "Not available" };
-                        f.switch_row(at(Rect::new(x, y, w, row_h)), "Use Wi-Fi", why, false, false, false);
+                        f.switch_row(at(Rect::new(x, y, w, row_h)), "Wi-Fi", why, false, false, false);
                         y += row_h;
                     }
                     Some(st) => {
@@ -680,236 +776,194 @@ impl View for SettingsView {
                         // (not while the radio starts or when it is broken: there is nothing to turn)
                         let usable = !matches!(st.state, WState::Starting | WState::Broken);
                         let r = Rect::new(x, y, w, row_h);
-                        f.switch_row(at(r), "Use Wi-Fi", &wifi_line(&st), on, usable, pressed == Some(Target::WifiSwitch));
+                        f.switch_row(at(r), "Wi-Fi", &wifi_line(&st), on, usable, pressed == Some(Target::WifiSwitch));
                         if usable {
                             hits.push((r, Target::WifiSwitch));
                         }
-                        y += row_h;
+                        y += row_h + m / 2;
                         if st.state == WState::Off {
-                            f.text(x + pad, top + y + 12, FaceId::Body, Ink::Dim, "Turn Wi-Fi on to look for networks");
-                            y += 12 + line_h(FaceId::Body);
+                            note(f, &mut y, FaceId::Body, Ink::Dim, "Turn Wi-Fi on to look for networks");
                         } else {
-                        if st.state == WState::Connected {
-                            let line = match &addr {
-                                Some(a) => format!("IP address {a}"),
-                                None => String::from("Getting an IP address"),
-                            };
-                            f.text(x + pad, top + y, FaceId::Body, Ink::Secondary, &line);
-                            y += line_h(FaceId::Body) + m / 2;
-                            // (an open network: nothing is encrypted, and a guest network may block everything until a sign-in page is used, which this phone cannot show)
-                            if st.joined.and_then(|i| st.nets().get(i as usize)).is_some_and(|n| !n.protected) {
-                                f.text(x + pad, top + y, FaceId::Caption, Ink::Secondary, "Open network: not encrypted; guest networks may block the internet.");
-                                y += line_h(FaceId::Caption) + m / 2;
+                            let failed = failure_line(st.failure);
+                            if !failed.is_empty() && st.state == WState::Idle {
+                                note(f, &mut y, FaceId::Body, Ink::Secondary, failed);
                             }
-                        }
-                        let failed = failure_line(st.failure);
-                        if !failed.is_empty() && st.state == WState::Idle {
-                            f.text(x + pad, top + y, FaceId::Body, Ink::Secondary, failed);
-                            y += line_h(FaceId::Body) + m / 2;
-                        }
-                        let bh = row_h * 2 / 3;
-                        let bw = (w - m / 2) / 2;
-                        let r = Rect::new(x, y, bw, bh);
-                        f.button(at(r), Tone::Control, "Scan again", pressed == Some(Target::Scan));
-                        hits.push((r, Target::Scan));
-                        if matches!(st.state, WState::Connected | WState::Connecting) {
-                            let r = Rect::new(x + bw + m / 2, y, bw, bh);
-                            f.button(at(r), Tone::Control, "Disconnect and forget", pressed == Some(Target::Disconnect));
-                            hits.push((r, Target::Disconnect));
-                        }
-                        y += bh + m;
-                        y += f.section(x + pad, top + y, "NETWORKS") + m / 2;
-                        // (the strongest first; the one joined at the top)
-                        let mut order: Vec<usize> = (0..st.nets().len()).collect();
-                        order.sort_by_key(|&i| (st.joined != Some(i as u8), -(st.nets()[i].signal as i32)));
-                        for i in order {
-                            let n = st.nets()[i];
-                            let r = Rect::new(x, y, w, row_h);
-                            let kind = if n.protected { "Secured" } else { "Open" };
-                            let what = if st.joined == Some(i as u8) {
-                                match st.state {
-                                    WState::Connected => String::from("Connected"),
-                                    WState::Connecting => String::from("Connecting"),
-                                    _ => format!("{kind}, channel {}", n.channel),
-                                }
-                            } else {
-                                format!("{kind}, channel {}", n.channel)
+                            let network = |f: &mut Frame, y: &mut i32, hits: &mut Vec<(Rect, Target)>, i: usize, what: &str| {
+                                let n = st.nets()[i];
+                                let r = Rect::new(x, *y, w, row_h);
+                                f.list_row(at(r), Some(Icon::Wifi(signal_level(n.signal as i32))), &ssid_text(n.ssid()), what, "", RowLook { plain: true, chevron: true, ..look }, pressed == Some(Target::Network(i as u8)));
+                                hits.push((r, Target::Network(i as u8)));
+                                *y += row_h;
                             };
-                            f.row(at(r), &ssid_text(n.ssid()), &what, &format!("{} dBm", n.signal), false, pressed == Some(Target::Network(i as u8)));
-                            hits.push((r, Target::Network(i as u8)));
-                            y += row_h;
-                        }
-                        if st.nets().is_empty() {
-                            let none = if st.state == WState::Scanning || st.state == WState::Starting { "Looking" } else { "No networks heard" };
-                            f.text(x + pad, top + y, FaceId::Body, Ink::Dim, none);
-                            y += line_h(FaceId::Body);
-                        }
+                            // the one joined (or being joined), with what to do about it
+                            let joined = st.joined.map(|i| i as usize).filter(|&i| i < st.nets().len() && matches!(st.state, WState::Connected | WState::Connecting));
+                            if let Some(i) = joined {
+                                group(f, &mut y, "Current network");
+                                let what = match (st.state, &addr) {
+                                    (WState::Connected, Some(a)) => format!("Connected, IP address {a}"),
+                                    (WState::Connected, None) => String::from("Connected, getting an IP address"),
+                                    _ => String::from("Connecting"),
+                                };
+                                network(f, &mut y, &mut hits, i, &what);
+                                // (an open network: nothing is encrypted, and a guest network may block everything until a sign-in page is used, which this phone cannot show)
+                                if !st.nets()[i].protected {
+                                    y += m / 2;
+                                    note(f, &mut y, FaceId::Caption, Ink::Secondary, "Open network: not encrypted; guest networks may block the internet.");
+                                }
+                                y += m / 2;
+                                let r = Rect::new(bx, y, bw, bh);
+                                f.button(at(r), Tone::Control, "Disconnect and forget", pressed == Some(Target::Disconnect));
+                                hits.push((r, Target::Disconnect));
+                                y += bh;
+                            }
+                            group(f, &mut y, "Networks");
+                            // (the strongest first)
+                            let mut order: Vec<usize> = (0..st.nets().len()).filter(|&i| Some(i) != joined).collect();
+                            order.sort_by_key(|&i| -(st.nets()[i].signal as i32));
+                            for &i in &order {
+                                network(f, &mut y, &mut hits, i, if st.nets()[i].protected { "Secured" } else { "Open" });
+                            }
+                            if order.is_empty() {
+                                let none = if st.state == WState::Scanning || st.state == WState::Starting { "Looking for networks" } else if joined.is_some() { "No other networks heard" } else { "No networks heard" };
+                                note(f, &mut y, FaceId::Body, Ink::Dim, none);
+                            }
+                            y += m;
+                            let r = Rect::new(bx, y, bw, bh);
+                            f.button(at(r), Tone::Control, "Scan again", pressed == Some(Target::Scan));
+                            hits.push((r, Target::Scan));
+                            y += bh;
                         }
                     }
                 },
                 Page::WifiJoin => {
                     let secured = join.is_some_and(|n| n.protected);
                     if secured {
-                        let r = Rect::new(x, y, w, row_h * 3 / 4);
+                        let r = Rect::new(bx, y, bw, bh);
                         f.text_field(at(r), &field, "Passphrase");
                         hits.push((r, Target::Field));
                         y += r.h + m / 2;
                     }
-                    let r = Rect::new(x, y, w, row_h * 3 / 4);
+                    let r = Rect::new(bx, y, bw, bh);
                     f.button(at(r), Tone::Accent, "Connect", pressed == Some(Target::Connect));
                     hits.push((r, Target::Connect));
-                    y += r.h + m / 2;
+                    y += r.h + m;
                     if let Some(n) = join {
-                        f.text(x + pad, top + y, FaceId::Caption, Ink::Dim, &format!("Channel {}, {} dBm{}", n.channel, n.signal, if secured { ", WPA2" } else { ", open" }));
-                        y += line_h(FaceId::Caption) + m / 2;
+                        group(f, &mut y, "This network");
+                        info(f, &mut y, "Security", if secured { "WPA2" } else { "None" });
+                        info(f, &mut y, "Signal", &format!("{} dBm", n.signal));
+                        info(f, &mut y, "Channel", &format!("{}", n.channel));
                         if !secured {
-                            for line in ["This network has no password: others nearby", "can read what the phone sends. Sign-in pages", "(guest networks) are not supported."] {
-                                f.text(x + pad, top + y, FaceId::Caption, Ink::Secondary, line);
+                            y += m;
+                            for l in ["This network has no password: others nearby", "can read what the phone sends. Sign-in pages", "(guest networks) are not supported."] {
+                                f.text(x + pad, top + y, FaceId::Caption, Ink::Secondary, l);
                                 y += line_h(FaceId::Caption) + 4;
                             }
-                            y += m / 2;
                         }
                     }
                 }
                 Page::Display => {
-                    y += f.section(x + pad, top + y, "BRIGHTNESS") + m / 2;
-                    let r = Rect::new(x, y, w, row_h / 2);
-                    f.slider(at(r), bright);
-                    hits.push((r.inflate(16), Target::Brightness));
-                    y += r.h + 12;
-                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{bright} %"));
-                    y += line_h(FaceId::Caption) + m;
-                    info(f, &mut y, "Text size", NOT_YET, "");
-                    info(f, &mut y, "Screen timeout", NOT_YET, "");
+                    slide(f, &mut y, &mut hits, "Brightness", &format!("{bright} %"), bright, Target::Brightness);
+                    later(f, &mut y, &["Text size", "Screen timeout"]);
                 }
                 Page::Look => {
-                    let chosen = ACCENTS.iter().find(|a| a.0 == th.accent).map_or("", |a| a.1);
-                    y += f.section(x + pad, top + y, &format!("ACCENT  {}", chosen.to_uppercase())) + m / 2;
+                    let chosen = ACCENTS.iter().find(|a| a.0 == th.accent).map_or("Own", |a| a.1);
+                    f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Accent");
+                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, chosen);
+                    y += th_h + m / 2;
                     let n = ACCENTS.len() as i32;
                     let gap = m / 2;
-                    let s = ((w - (n - 1) * gap) / n).min(row_h);
+                    let s = ((bw - (n - 1) * gap) / n).min(row_h);
                     for (i, (color, _)) in ACCENTS.iter().enumerate() {
-                        let r = Rect::new(x + i as i32 * (s + gap), y, s, s);
+                        let r = Rect::new(bx + i as i32 * (s + gap), y, s, s);
                         f.swatch(at(r), *color, th.accent == *color);
                         hits.push((r, Target::Accent(i)));
                     }
                     y += s + m;
-                    // how strongly the glass blurs what is behind it
-                    y += f.section(x + pad, top + y, "BLUR") + m / 2;
-                    let r = Rect::new(x, y, w, row_h / 2);
-                    f.slider(at(r), ((th.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8);
-                    hits.push((r.inflate(16), Target::Blur));
-                    y += r.h + 12;
-                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{}", th.blur));
-                    y += line_h(FaceId::Caption) + m;
-                    // how much of the accent lies over the wallpaper in the home screen's, the app list's and the quick actions' squares
-                    y += f.section(x + pad, top + y, "TILE OPACITY") + m / 2;
-                    let r = Rect::new(x, y, w, row_h / 2);
-                    f.slider(at(r), ((th.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8);
-                    hits.push((r.inflate(16), Target::Opacity));
-                    y += r.h + 12;
-                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{} %", th.tile_alpha as i32 * 100 / 255));
-                    y += line_h(FaceId::Caption) + m;
-                    // how vivid the wallpaper shows through them
-                    y += f.section(x + pad, top + y, "WALLPAPER VIBRANCY") + m / 2;
-                    let r = Rect::new(x, y, w, row_h / 2);
-                    f.slider(at(r), (th.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8);
-                    hits.push((r.inflate(16), Target::Vibrancy));
-                    y += r.h + 12;
-                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{} %", th.vibrancy));
-                    y += line_h(FaceId::Caption) + m;
-                    // how the wallpaper is treated in the squares: a button that opens a menu of the styles
-                    y += f.section(x + pad, top + y, "WALLPAPER STYLE") + m / 2;
-                    let r = Rect::new(x, y, w, row_h * 3 / 4);
-                    f.button(at(r), Tone::Control, &format!("{}   v", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal")), pressed == Some(Target::Style));
+                    // how strongly the glass blurs what is behind it; how much of the accent lies over the wallpaper in the squares; how vivid the wallpaper shows through them
+                    slide(f, &mut y, &mut hits, "Blur", &format!("{}", th.blur), ((th.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
+                    slide(f, &mut y, &mut hits, "Tile opacity", &format!("{} %", th.tile_alpha as i32 * 100 / 255), ((th.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
+                    slide(f, &mut y, &mut hits, "Wallpaper vibrancy", &format!("{} %", th.vibrancy), (th.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
+                    // how the wallpaper is treated in the squares: a row that opens a menu of the styles
+                    let r = Rect::new(x, y, w, line);
+                    f.list_row(at(r), None, "Wallpaper style", "", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal"), opens, pressed == Some(Target::Style));
                     hits.push((r, Target::Style));
-                    y += r.h + m;
-                    // the home screen
-                    y += f.section(x + pad, top + y, "HOME SCREEN") + m / 2;
+                    y += r.h;
+                    group(f, &mut y, "Home screen");
                     let r = Rect::new(x, y, w, row_h);
-                    f.switch_row(at(r), "More tiles", "Six small tiles across the start screen instead of four", th.more_tiles(), true, pressed == Some(Target::Dock));
+                    f.switch_row(at(r), "More tiles", "Six small tiles across instead of four", th.more_tiles(), true, pressed == Some(Target::Dock));
                     hits.push((r, Target::Dock));
                     y += r.h + m;
-                    let r = Rect::new(x, y, w, row_h * 3 / 4);
+                    let r = Rect::new(bx, y, bw, bh);
                     f.button(at(r), Tone::Control, "Reset look to defaults", pressed == Some(Target::Reset));
                     hits.push((r, Target::Reset));
-                    y += r.h + m;
+                    y += r.h;
                 }
                 Page::Sound => {
-                    y += f.section(x + pad, top + y, "VOLUME") + m / 2;
-                    let r = Rect::new(x, y, w, row_h / 2);
-                    f.slider(at(r), volume);
-                    hits.push((r.inflate(16), Target::Volume));
-                    y += r.h + 12;
-                    f.text_right(x + w, top + y, FaceId::Caption, Ink::Dim, &format!("{volume} %"));
-                    y += line_h(FaceId::Caption) + m;
-                    info(f, &mut y, "Ringtone", NOT_YET, "");
-                    info(f, &mut y, "Vibrate on touch", NOT_YET, "");
+                    slide(f, &mut y, &mut hits, "Volume", &format!("{volume} %"), volume, Target::Volume);
+                    later(f, &mut y, &["Ringtone", "Vibrate on touch"]);
                 }
                 Page::Bluetooth => {
-                    f.switch_row(at(Rect::new(x, y, w, row_h)), "Use Bluetooth", NOT_YET, false, false, false);
+                    f.switch_row(at(Rect::new(x, y, w, row_h)), "Bluetooth", NOT_YET, false, false, false);
                     y += row_h;
                 }
                 Page::Battery => {
                     match power {
                         Some(b) => {
-                            let r = Rect::new(x, y, w, row_h / 3);
-                            f.progress(at(r), b.percent as u32 * 10);
-                            y += r.h + m / 2;
-                            info(f, &mut y, "Charge", "", &format!("{} %", b.percent));
-                            info(f, &mut y, "State", "", charge_state(&b));
-                            info(f, &mut y, "Voltage", "", &format!("{}.{:02} V", b.millivolts / 1000, b.millivolts % 1000 / 10));
-                            info(f, &mut y, "Current", "", &format!("{} mA", b.milliamps));
-                            info(f, &mut y, "Temperature", "", &format!("{}.{} \u{b0}C", b.temperature / 10, (b.temperature % 10).abs()));
+                            y += f.hero(x + pad, top + y, &format!("{} %", b.percent), charge_state(&b)) + m;
+                            f.progress(at(Rect::new(bx, y, bw, 16)), b.percent as u32 * 10);
+                            y += 16 + m;
+                            group(f, &mut y, "Details");
+                            info(f, &mut y, "Voltage", &format!("{}.{:02} V", b.millivolts / 1000, b.millivolts % 1000 / 10));
+                            info(f, &mut y, "Current", &format!("{} mA", b.milliamps));
+                            info(f, &mut y, "Temperature", &format!("{}.{} C", b.temperature / 10, (b.temperature % 10).abs()));
                         }
-                        None => info(f, &mut y, "Charge", "Not available", ""),
+                        None => info(f, &mut y, "Charge", "Not available"),
                     }
-                    info(f, &mut y, "Battery saver", NOT_YET, "");
+                    later(f, &mut y, &["Battery saver"]);
                 }
                 Page::Storage => {
                     match space {
                         Some((free, total)) => {
                             let used = total.saturating_sub(free);
-                            let r = Rect::new(x, y, w, row_h / 3);
-                            f.slider(at(r), (used * 100 / total.max(1)) as u8);
-                            y += r.h + m / 2;
-                            info(f, &mut y, "Used", "", &bytes(used));
-                            info(f, &mut y, "Free", "", &bytes(free));
-                            info(f, &mut y, "Data partition", "", &bytes(total));
+                            y += f.hero(x + pad, top + y, &bytes(used), &format!("used of {}", bytes(total))) + m;
+                            f.progress(at(Rect::new(bx, y, bw, 16)), (used * 1000 / total.max(1)) as u32);
+                            y += 16 + m;
+                            group(f, &mut y, "Details");
+                            info(f, &mut y, "Free", &bytes(free));
+                            info(f, &mut y, "Data partition", &bytes(total));
                         }
-                        None => info(f, &mut y, "Data partition", "Not available", ""),
+                        None => info(f, &mut y, "Data partition", "Not available"),
                     }
-                    let n = ctl::installed().len();
-                    info(f, &mut y, "Apps installed", "", &format!("{n}"));
+                    info(f, &mut y, "Apps installed", &apps.map_or(String::from("..."), |n| format!("{n}")));
                 }
                 Page::Users => {
                     for u in &users {
                         let role = if u.admin { "Administrator" } else { "User" };
                         let state = if u.you { "You" } else if u.logged_in { "Logged in" } else { "" };
-                        info(f, &mut y, &u.name, role, state);
+                        f.list_row(at(Rect::new(x, y, w, row_h)), Some(Icon::Letter), &u.name, role, state, look, false);
+                        y += row_h;
                     }
                     if users.is_empty() {
-                        info(f, &mut y, "No users", "The session service is not running", "");
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "The session service is not running");
                     }
-                    y += m;
-                    info(f, &mut y, "Recovery key", NOT_YET, "");
-                    info(f, &mut y, "Change passphrase", NOT_YET, "");
+                    later(f, &mut y, &["Recovery key", "Change passphrase"]);
                 }
                 Page::Apps => {
                     if apps_list.is_empty() {
-                        info(f, &mut y, "No apps", "The program manager did not answer", "");
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer");
                     }
                     for (i, (_, name)) in apps_list.iter().enumerate() {
                         let r = Rect::new(x, y, w, row_h);
-                        f.row(at(r), name, "", "", true, pressed == Some(Target::App(i as u8)));
+                        f.list_row(at(r), Some(Icon::Letter), name, "", "", opens, pressed == Some(Target::App(i as u8)));
                         hits.push((r, Target::App(i as u8)));
                         y += row_h;
                     }
                 }
                 Page::App => match pol {
-                    None => info(f, &mut y, "Not available", "", ""),
+                    None => note(f, &mut y, FaceId::Body, Ink::Dim, "Not available"),
                     Some(p) => {
                         let mut any = false;
+                        group(f, &mut y, "Permissions");
                         // the permissions the user is asked for: allowed or not (a "no" can be changed here after the app stopped asking)
                         let asks = consent.filter(|c| c.1);
                         if let Some((c, _)) = asks {
@@ -940,46 +994,44 @@ impl View for SettingsView {
                             y += row_h;
                         }
                         if !any {
-                            info(f, &mut y, "No permissions", "This app asks for none", "");
+                            note(f, &mut y, FaceId::Body, Ink::Dim, "This app asks for none");
+                        } else {
+                            y += m / 2;
+                            note(f, &mut y, FaceId::Caption, Ink::Dim, if p.running { "A change applies the next time the app starts." } else { "A change applies when the app starts." });
                         }
-                        y += m / 2;
                         // Uninstall: not for the system's own programs (the shell, Settings, the picker)
                         let system = p.declared & (8 | 32) != 0 || matches!(self.apps_list.get(self.app).map(|a| a.0.as_str()), Some("settings" | "picker" | "start" | "systemui"));
+                        group(f, &mut y, "Storage");
                         if system {
-                            info(f, &mut y, "A system app", "It cannot be removed", "");
+                            note(f, &mut y, FaceId::Body, Ink::Dim, "A system app: it cannot be removed");
                         } else {
-                            let r = Rect::new(x, y, w, row_h);
+                            let r = Rect::new(bx, y, bw, bh);
                             let label = if self.confirm_remove { "Tap again: delete the app and its data" } else { "Uninstall" };
-                            f.button(at(r), if self.confirm_remove { Tone::Accent } else { Tone::Card }, label, pressed == Some(Target::Remove));
+                            f.button(at(r), if self.confirm_remove { Tone::Accent } else { Tone::Control }, label, pressed == Some(Target::Remove));
                             hits.push((r, Target::Remove));
-                            y += row_h + m / 2;
+                            y += bh;
                         }
-                        y += m / 2;
-                        let note = if p.running { "A change applies the next time the app starts." } else { "A change applies when the app starts." };
-                        f.text(x + pad, top + y, FaceId::Caption, Ink::Dim, note);
-                        y += line_h(FaceId::Caption) + m;
                     }
                 },
                 Page::Time => {
                     let (d, t) = clock().unwrap_or((String::from("Not set"), String::from("--:--")));
-                    info(f, &mut y, "Time", "UTC", &t);
-                    info(f, &mut y, "Date", "", &d);
-                    info(f, &mut y, "Set the time", NOT_YET, "");
-                    info(f, &mut y, "Time zone", NOT_YET, "");
+                    y += f.hero(x + pad, top + y, &t, &format!("{d}, UTC")) + m;
+                    later(f, &mut y, &["Set the time", "Time zone"]);
                 }
                 Page::About => {
                     let (cpus, pages, free, hz) = machine();
                     let (sw, sh) = f.size();
-                    info(f, &mut y, "System", "", "MetalliumOS");
-                    info(f, &mut y, "Processors", "", &format!("{cpus}"));
-                    info(f, &mut y, "Memory", "", &format!("{} of {}", bytes(free * 4096), bytes(pages * 4096)));
-                    info(f, &mut y, "Screen", "", &format!("{sw} x {sh}"));
+                    y += f.hero(x + pad, top + y, "MetalliumOS", "") + m;
+                    group(f, &mut y, "This device");
+                    info(f, &mut y, "Processors", &format!("{cpus}"));
+                    info(f, &mut y, "Memory", &format!("{} free of {}", bytes(free * 4096), bytes(pages * 4096)));
+                    info(f, &mut y, "Screen", &format!("{sw} x {sh}"));
                     let up = ticks() / hz;
-                    info(f, &mut y, "Up for", "", &format!("{} h {:02} min", up / 3600, up % 3600 / 60));
+                    info(f, &mut y, "Up for", &format!("{} h {:02} min", up / 3600, up % 3600 / 60));
                 }
             }
             if !said.is_empty() {
-                f.text(x + 16, top + y + m / 2, FaceId::Body, Ink::Secondary, &said);
+                f.text(x + pad, top + y + m / 2, FaceId::Body, Ink::Secondary, &said);
                 y += m / 2 + line_h(FaceId::Body);
             }
             y += m;
@@ -995,7 +1047,7 @@ impl View for SettingsView {
 
     fn animating(&self, now: u64) -> bool {
         // (also while the users have not been read yet: the role comes a moment after the start)
-        self.scroll.moving(now) || ((self.users.is_empty() || (self.wifi.borrow().is_none() && !self.no_wifi)) && self.tries < 300)
+        self.scroll.moving(now) || (self.page == Page::Storage && self.apps_list.is_empty()) || ((self.users.is_empty() || (self.wifi.borrow().is_none() && !self.no_wifi)) && self.tries < 300)
     }
 
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
@@ -1036,7 +1088,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::Dock | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::Connect | Target::Dock | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1054,6 +1106,7 @@ impl View for SettingsView {
                 }
                 match what {
                     Some(Target::Open(p)) => self.open(p),
+                    Some(Target::Account) => self.open(Page::Users),
                     Some(Target::Scan) => self.wifi_send(wp::Command::new(0, wp::Op::Scan)),
                     Some(Target::Disconnect) => self.wifi_send(wp::Command::new(0, wp::Op::Disconnect)),
                     Some(Target::WifiSwitch) => {
@@ -1177,6 +1230,7 @@ impl UIAbility for Settings {
             said: String::new(),
             stale: self.stale.clone(),
             tries: 0,
+            count_apps: false,
             wifi: Rc::new(RefCell::new(None)),
             addr: Rc::new(RefCell::new(None)),
             no_wifi: false,

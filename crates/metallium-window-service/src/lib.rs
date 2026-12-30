@@ -218,6 +218,10 @@ pub struct WindowService<P: Pages> {
     stamp: u64,
     /// When `animate` last ran (0: never, as in the tests: windows then show and hide at once).
     anim_at: u64,
+    /// The time `animate` was last given (ms).
+    clock: u64,
+    /// The client that has the picture held (`op::HOLD`), and until when at most.
+    held: Option<(u32, u64)>,
     focus: Option<u32>,
     /// Which window each finger (or the mouse) went down on: its moves and its end go there.
     capture: Vec<(u8, u32)>,
@@ -342,6 +346,8 @@ impl<P: Pages> WindowService<P> {
             next_id: 1,
             stamp: 0,
             anim_at: 0,
+            clock: 0,
+            held: None,
             focus: None,
             capture: Vec::new(),
             grab: None,
@@ -395,6 +401,7 @@ impl<P: Pages> WindowService<P> {
     /// The home screen comes back at twice the speed, under the app that is fading out. From one app to another there is no fade (two apps' pages over each other can
     /// not be read): the one replaces the other as soon as it has drawn. Whether something is still fading (the next frame is wanted).
     pub fn animate(&mut self, now_ms: u64) -> bool {
+        self.clock = now_ms;
         let first = self.anim_at == 0;
         let dt = if first { 0 } else { now_ms.saturating_sub(self.anim_at).min(FADE_STEP_MS) };
         let step = (dt * 255 / FADE_MS) as u8;
@@ -986,6 +993,48 @@ impl<P: Pages> WindowService<P> {
                 let (lw, lh) = split_size(w[2]);
                 self.wins[wi].layer_rect = if lw > 0 && lh > 0 { Some(rect_of(x, y, lw as i32, lh as i32)) } else { None };
                 self.dirty = true;
+                [0, 0, 0]
+            }
+            op::SET_LAYERS => {
+                let n = arg as usize;
+                if n == 0 || n > op::MAX_LAYER_MOVES {
+                    return [E_INVAL, 0, 0];
+                }
+                let mut all = [0u8; op::MAX_LAYER_MOVES * 16];
+                let buf = &mut all[..n * 16];
+                let got = self.pages.get(client).map_or(0, |p| ring::scratch_read(p, n * 16, buf));
+                if got != buf.len() {
+                    return [E_INVAL, 0, 0];
+                }
+                let word = |i: usize| u32::from_le_bytes(core::array::from_fn(|k| buf[i * 4 + k]));
+                for m in 0..n {
+                    let num = word(m * 4);
+                    let Some(x) = self.wins.iter_mut().find(|x| x.client == client && x.num as u32 == num) else { continue };
+                    if !(matches!(x.kind, Kind::Overlay | Kind::Home) || x.kind == Kind::Popup && x.parent.is_some()) {
+                        continue;
+                    }
+                    let (px, py) = (word(m * 4 + 1) as i32, word(m * 4 + 2) as i32);
+                    let (lw, lh) = split_size(word(m * 4 + 3) as u64);
+                    x.layer_round = 0;
+                    x.layer_slide = false;
+                    x.layer_rect = if lw > 0 && lh > 0 { Some(rect_of(px, py, lw as i32, lh as i32)) } else { None };
+                    self.dirty = true;
+                }
+                [0, 0, 0]
+            }
+            op::HOLD => {
+                if arg == 0 {
+                    if self.held.is_some_and(|h| h.0 == client) {
+                        self.held = None;
+                    }
+                } else if self.top_app().is_some_and(|t| self.wins.iter().any(|w| w.id == t && w.client == client)) {
+                    // (not renewed while one is running: an app cannot keep the screen still by asking again and again)
+                    if !self.holding() {
+                        self.held = Some((client, self.clock + op::MAX_HOLD_MS));
+                    }
+                } else {
+                    return [E_PERM, 0, 0];
+                }
                 [0, 0, 0]
             }
             op::SET_PAGE => {
@@ -1717,7 +1766,12 @@ impl<P: Pages> WindowService<P> {
     // ---- composing ----
 
     pub fn needs_frame(&self) -> bool {
-        self.dirty || self.wins.iter().any(|w| w.frame_wanted)
+        !self.holding() && (self.dirty || self.wins.iter().any(|w| w.frame_wanted))
+    }
+
+    /// Whether the app in front has the picture held (`op::HOLD`), by the clock `animate` was last given.
+    fn holding(&self) -> bool {
+        self.held.is_some_and(|h| self.clock < h.1)
     }
 }
 

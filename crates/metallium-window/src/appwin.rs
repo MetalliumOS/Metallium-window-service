@@ -335,8 +335,11 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.scrolled_down = frame.scrolled_down().to_vec();
             let (list, parts) = frame.into_parts();
             s.piece_holes = parts.iter().map(|p| (p.key, p.holes.clone())).collect();
-            s.place_parts(size.0, parts);
+            let held = s.place_parts(size.0, parts);
             let _ = s.win.draw(s.w, &list, false);
+            if held {
+                let _ = s.win.hold(s.w, false);
+            }
             if input != s.input {
                 s.input = input;
                 let _ = s.win.input(s.w, input);
@@ -356,7 +359,8 @@ impl<V: View> State<V> {
 
     /// The pieces of the view's parts that scroll into their windows: a piece's picture is sent only when it changed (a window that had another piece is given
     /// this one), and otherwise only its layer moves (as far as the content is scrolled), which the window service shows without drawing anything again.
-    fn place_parts(&mut self, sw: u32, parts: Vec<ui::Scrolled>) {
+    /// Returns whether the screen was held (more than one piece's picture changed): the caller releases it when the rest of the frame is sent.
+    fn place_parts(&mut self, sw: u32, parts: Vec<ui::Scrolled>) -> bool {
         // (windows whose piece is gone: given to the new pieces, the rest closed)
         let mut free: Vec<Part> = Vec::new();
         let mut kept: Vec<Part> = Vec::new();
@@ -367,7 +371,13 @@ impl<V: View> State<V> {
                 free.push(p);
             }
         }
-        for p in parts {
+        // (several pictures changed, a new page: they are not to be seen arriving one by one)
+        let encoded: Vec<Vec<u8>> = parts.iter().map(|p| metallium_draw::wire::encode(&p.list).unwrap_or_default()).collect();
+        let changed = parts.iter().zip(&encoded).filter(|(p, b)| kept.iter().find(|k| k.key == p.key).is_none_or(|k| k.sent != **b)).count();
+        let held = changed > 1 && self.win.hold(self.w, true).is_ok();
+        // (the pieces that only move: sent together at the end)
+        let mut moves = Vec::new();
+        for (p, bytes) in parts.into_iter().zip(encoded) {
             let i = match kept.iter().position(|k| k.key == p.key) {
                 Some(i) => i,
                 None => {
@@ -387,7 +397,6 @@ impl<V: View> State<V> {
                 }
             };
             let part = &mut kept[i];
-            let bytes = metallium_draw::wire::encode(&p.list).unwrap_or_default();
             if bytes != part.sent {
                 let _ = self.win.draw(part.win, &p.list, false);
                 part.sent = bytes;
@@ -395,7 +404,12 @@ impl<V: View> State<V> {
             // (the picture's top left, in the app window's coordinates)
             let layer = (0, p.top, sw, ui::PIECE as u32);
             if layer != part.layer {
-                let _ = self.win.set_layer_rect(part.win, layer);
+                // (a new piece is placed before it is shown anywhere else)
+                if part.layer.2 == 0 {
+                    let _ = self.win.set_layer_rect(part.win, layer);
+                } else {
+                    moves.push((part.win, layer));
+                }
                 part.layer = layer;
             }
             if p.at != part.at {
@@ -403,10 +417,12 @@ impl<V: View> State<V> {
                 part.at = p.at;
             }
         }
+        let _ = self.win.set_layer_rects(&moves);
         for f in free {
             self.win.destroy(f.win);
         }
         self.parts = kept;
+        held
     }
 
     fn handle(&mut self, e: Event) {

@@ -127,6 +127,31 @@ impl Connection {
         check(t.call([word0(op::SET_TITLE, w.0, b.len() as u64), 0, 0])).map(|_| ())
     }
 
+    /// [`set_layer_rect`](Self::set_layer_rect) for several windows in one request (`SET_LAYERS`), so that they move in the same frame and the program waits for the service once.
+    /// A service that does not know the request gets one for each.
+    pub fn set_layer_rects(&mut self, t: &mut dyn Transport, moves: &[(Window, (i32, i32, u32, u32))]) -> Result<(), Error> {
+        for chunk in moves.chunks(op::MAX_LAYER_MOVES) {
+            let mut bytes = Vec::with_capacity(chunk.len() * 16);
+            for &(w, rect) in chunk {
+                for word in [w.0 as u32, rect.0 as u32, rect.1 as u32, size_word(rect.2, rect.3) as u32] {
+                    bytes.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            t.page(self.page).map(|p| ring::scratch_write(p, &bytes));
+            if chunk.len() == 1 || check(t.call([word0(op::SET_LAYERS, chunk[0].0 .0, chunk.len() as u64), 0, 0])).is_err() {
+                for &(w, rect) in chunk {
+                    self.set_layer_rect(t, w, rect)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the screen's picture as it is (`on`) until released, for a change made of several requests; the app in front only (`op::HOLD`).
+    pub fn hold(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
+        check(t.call([word0(op::HOLD, w.0, on as u64), 0, 0])).map(|_| ())
+    }
+
     /// Where a popup or overlay wants to be.
     pub fn set_rect(&mut self, t: &mut dyn Transport, w: Window, x: i32, y: i32, width: u32, height: u32) -> Result<(), Error> {
         check(t.call([word0(op::SET_RECT, w.0, 0), pos_word(x, y), size_word(width, height)])).map(|_| ())
