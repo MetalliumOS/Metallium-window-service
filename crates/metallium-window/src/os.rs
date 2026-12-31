@@ -303,6 +303,9 @@ impl Windows {
         self.with(|c, t| c.fullscreen(t, w, on))
     }
     /// The next picture of app window `w` moves in (`op::TRANSITION`).
+    pub fn leave_tile(&self, w: Window, rect: (i32, i32, u32, u32), delay: u64) -> Result<(), Error> {
+        self.with(|c, t| c.leave_tile(t, w, rect, delay))
+    }
     pub fn transition(&self, w: Window, way: u64) -> Result<(), Error> {
         self.with(|c, t| c.transition(t, w, way))
     }

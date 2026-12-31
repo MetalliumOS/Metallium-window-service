@@ -194,6 +194,28 @@ impl SceneGpu for SoftFrame<'_> {
                         self.soft.tile_px += self.copy(p, *pw, *ph, (x0, y0, x1 - x0, y1 - y0), (x + x0 - sx, y + y0 - sy), k >= opaque);
                     }
                 }
+                // a turned picture (see `Entry::turned`): narrow upright slices, each at its own height
+                4 => {
+                    let Some(Some((pw, ph, p))) = pics.get(e[1] as usize) else {
+                        ok = false;
+                        continue;
+                    };
+                    let ((sx, sy), (x, y), (w, h)) = (size(e[2]), place(e[3]), size(e[4]));
+                    let keep = 255 - (e[0] >> 24);
+                    let faded: Vec<u32> = p.iter().map(|&q| scale_px(q, keep)).collect();
+                    let (sin, cos) = ((e[5] & 0xFFFF) as f32 / 32767.0, (e[5] >> 16) as f32 / 32767.0);
+                    let (dist, cy) = ((e[6] & 0xFFFF) as f32, (e[6] >> 16) as f32);
+                    for d in (0..w).step_by(8) {
+                        let step = 8.min(w - d);
+                        let col = |d: i32| {
+                            let s = dist / (dist - (x + d) as f32 * sin).max(1.0);
+                            (((x + d) as f32 * cos * s) as i32, s)
+                        };
+                        let ((l, s), (r, _)) = (col(d), col(d + step));
+                        let top = (cy + (y as f32 - cy) * s) as i32;
+                        self.scaled(&faded, *pw, *ph, (sx + d, sy, step, h), (l, top, r - l, (h as f32 * s) as i32), true);
+                    }
+                }
                 2 => {
                     let k = e[1];
                     let (x, y) = place(e[3]);

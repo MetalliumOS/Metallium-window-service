@@ -24,6 +24,7 @@ use metallium_window_proto::*;
 
 pub use metallium_glass as glass;
 mod scene;
+mod wave;
 mod soft;
 pub use scene::{Entry, SceneGpu, SCENE_PICS, TILE};
 pub use soft::{SoftFrame, SoftScene};
@@ -220,6 +221,8 @@ pub struct WindowService<P: Pages> {
     stamp: u64,
     /// When `animate` last ran (0: never, as in the tests: windows then show and hide at once).
     anim_at: u64,
+    /// The tiles leaving home as an app is started.
+    wave: Option<wave::Wave>,
     /// The time `animate` was last given (ms).
     clock: u64,
     /// The client that has the picture held (`op::HOLD`), and until when at most.
@@ -375,6 +378,7 @@ impl<P: Pages> WindowService<P> {
             next_id: 1,
             stamp: 0,
             anim_at: 0,
+            wave: None,
             clock: 0,
             held: None,
             focus: None,
@@ -452,6 +456,8 @@ impl<P: Pages> WindowService<P> {
         let top = self.top_app().filter(|_| self.cards.is_empty());
         let drawn = top.is_some_and(|t| self.wins.iter().any(|w| w.id == t && w.frame.is_some()));
         let switching = top.is_some_and(|t| self.wins.iter().any(|w| w.kind == Kind::App && w.id != t && w.vstate == 1 && !self.is_shown(w)));
+        // (before the fades: an app it lets in has its own from this frame on)
+        let waving = self.animate_wave(now_ms, FADE_STEP_MS);
         let mut moving = false;
         for i in 0..self.wins.len() {
             let w = &self.wins[i];
@@ -477,6 +483,8 @@ impl<P: Pages> WindowService<P> {
                 (2, _) | (1, 2) => 0,
                 (0, 2) => 255,
                 (1, _) if w.frame.is_none() => v,
+                // (an app the launcher started is not there until home's tiles are gone)
+                (1, _) if w.kind == Kind::App && self.wave_holds() => 255,
                 (1, _) if app => 0,
                 // (the page's own fade is the only one: see `slide_fade`)
                 (1, _) if w.slide.is_some_and(|s| s.kind == op::TRANSITION_FADE) => 0,
@@ -494,7 +502,7 @@ impl<P: Pages> WindowService<P> {
             // (one that waits asks for no frames: the app it waits for draws, and that brings the next step)
             moving |= nv != v || (step == 0 && v != if cur == 0 { 255 } else { 0 } && !(cur == 0 && wait) && !(cur == 1 && w.frame.is_none()));
         }
-        self.animate_slides(now_ms) || moving
+        self.animate_slides(now_ms) || moving || waving
     }
 
     /// Move the pages that are on their way in: whether any still is.
@@ -1278,6 +1286,17 @@ impl<P: Pages> WindowService<P> {
                     return [E_INVAL, 0, 0];
                 }
                 self.wins[wi].slide = Some(Slide { kind: arg, waiting: true, ms: 0, last: 0 });
+                [0, 0, 0]
+            }
+            op::LEAVE_TILE => {
+                if self.wins[wi].kind != Kind::Home || !self.is_launcher(self.wins[wi].client) {
+                    return [E_INVAL, 0, 0];
+                }
+                let (x, y) = split_pos(w[1]);
+                let (tw, th) = split_size(w[2]);
+                let (sw, sh) = self.screen;
+                let tile = rect_of(x, y, tw as i32, th as i32).intersect(&Rect::new(0, 0, sw, sh));
+                self.leave_tile(tile, arg & 0xFFFF, arg & op::LEAVE_GO != 0);
                 [0, 0, 0]
             }
             op::SET_FADE => {

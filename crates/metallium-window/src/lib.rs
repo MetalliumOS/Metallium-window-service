@@ -286,6 +286,11 @@ impl Connection {
         check(t.call([word0(op::TRANSITION, w.0, way), 0, 0])).map(|_| ())
     }
 
+    /// The tile at `rect` of the screen leaves `delay` ms after the first: the launcher starts an app (see `op::LEAVE_TILE`).
+    pub fn leave_tile(&mut self, t: &mut dyn Transport, w: Window, rect: (i32, i32, u32, u32), delay: u64) -> Result<(), Error> {
+        check(t.call([word0(op::LEAVE_TILE, w.0, delay), pos_word(rect.0, rect.1), size_word(rect.2, rect.3)])).map(|_| ())
+    }
+
     /// Fade window `w`: 0 not at all, 255 gone (see `op::SET_FADE`).
     pub fn set_fade(&mut self, t: &mut dyn Transport, w: Window, fade: u8) -> Result<(), Error> {
         check(t.call([word0(op::SET_FADE, w.0, fade as u64), 0, 0])).map(|_| ())

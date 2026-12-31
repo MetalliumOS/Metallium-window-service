@@ -191,6 +191,11 @@ pub mod op {
     /// An app's window changes page: the window service moves the next picture of it in (`arg`: a `TRANSITION_*`), with what lies over it (its parts that
     /// scroll). The program draws the new page as usual and does nothing more. Reply `[0, 0, 0]`.
     pub const TRANSITION: u8 = 51;
+    /// From the launcher's home window, as it starts an app, once for each tile on the screen: the tile leaves (turns away on its left edge as it fades) `arg` ms after
+    /// the first one was told: `w1` a position word and `w2` a size word naming its place on the screen. The app fades in once every tile is gone; home is whole again
+    /// the next time it shows (or after a while, if no app comes). `arg` with [`LEAVE_GO`] set: the last tile, they set off. Reply `[0, 0, 0]`.
+    pub const LEAVE_TILE: u8 = 52;
+    pub const LEAVE_GO: u64 = 1 << 16;
     /// From the right (a page opened), from the left (back to the one before), from below (a dialog, something brought up).
     pub const TRANSITION_FORWARD: u64 = 1;
     pub const TRANSITION_BACK: u64 = 2;

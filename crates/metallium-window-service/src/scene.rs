@@ -60,6 +60,16 @@ impl Entry {
         e
     }
 
+    /// The part `src` of picture `id`, lying flat at `(x, y)` of the screen, turned towards the viewer about the screen's left edge: `(sin, cos)` of the angle in
+    /// 32767ths, seen from `dist` pixels away, the eye level with row `cy`.
+    pub fn turned(id: u8, src: Rect, (x, y): (i32, i32), (sin, cos): (u32, u32), dist: i32, cy: i32) -> [u32; 8] {
+        let mut e = Self::picture(id, (src.x, src.y), (x, y), (src.w, src.h), true);
+        e[0] = 4 | 1 << 8;
+        e[5] = sin | cos << 16;
+        e[6] = dist as u32 & 0xFFFF | (cy as u32) << 16;
+        e
+    }
+
     /// A glass pane over `r` (blur, tint, corner radius, rim).
     pub fn glass(r: Rect, g: &GlassSpec) -> [u32; 8] {
         let k = g.blur as u32 | (g.radius as u32 & 0xFF) << 8 | (g.edge as u32 & 0xFF) << 16 | (g.refract as i8 as u8 as u32) << 24;
@@ -129,7 +139,7 @@ fn classify(px: &[u32], r: Rect, tiles: &mut [u8], cols: i32) {
 
 impl<P: Pages> WindowService<P> {
     /// Where window `i` shows on the screen in a scene: its picture's place (the window's (0, 0)), the part of the screen it shows, and the size its picture needs.
-    fn scene_place(&self, i: usize) -> ((i32, i32), Rect, (i32, i32)) {
+    pub(crate) fn scene_place(&self, i: usize) -> ((i32, i32), Rect, (i32, i32)) {
         let (sw, sh) = self.screen;
         let screen = Rect::new(0, 0, sw, sh);
         let w = &self.wins[i];
@@ -175,7 +185,13 @@ impl<P: Pages> WindowService<P> {
         let mut shadows: Vec<(usize, Rect, u8, ShadowSpec, i32)> = Vec::new();
         // the home screen's card in recents: the system's glass with the card's corners and shadow, over the wallpaper and under the home screen's windows
         let mut home_glass = self.home_card();
+        let mut waved = false;
         for &i in &order {
+            // (the launch wave goes over home, under whatever is over home)
+            if !waved && !matches!(self.wins[i].kind, Kind::Wallpaper | Kind::Home) {
+                self.wave_entries(&mut entries);
+                waved = true;
+            }
             // (the opening and closing fade and the client's own, together: what is left of one, scaled by what is left of the other)
             // a page on its way in: black (a page's own colour) where it has not reached yet, not the wallpaper under it
             let (dx, dy) = self.slide_offset(i);
@@ -364,6 +380,9 @@ impl<P: Pages> WindowService<P> {
                     }
                 }
             }
+        }
+        if !waved {
+            self.wave_entries(&mut entries);
         }
         // windows opening or closing: their pictures and glass faded by how far they have (a picture's pixels scaled, a pane's tint, blur and rim)
         let veil_at = |idx: usize| veils.iter().rev().find(|v| v.0 <= idx).map_or(0, |v| v.1);

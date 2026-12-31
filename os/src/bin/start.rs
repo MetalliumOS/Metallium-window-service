@@ -228,6 +228,9 @@ struct Tile {
     size: Size,
 }
 
+/// How long the tiles take to leave (ticks of 10 ms): the window service's latest delay and the time one takes.
+const WAVE_TICKS: u64 = 50;
+
 #[derive(Clone, Copy)]
 struct Grid {
     m: i32,
@@ -468,6 +471,8 @@ struct Ui {
     slide_to: i32,
     finger: Option<Finger>,
     lit: Option<Lit>,
+    /// An app tapped, started once the tiles are gone (at this tick).
+    starting: Option<(u8, u64)>,
     edit: Option<usize>,
     /// While a tile picked up is moved: its top left (view coordinates).
     held_at: Option<(i32, i32)>,
@@ -1112,7 +1117,39 @@ impl Ui {
         self.relight(page, was, l);
     }
 
+    /// The tiles on the screen (or the list's rows) leave one after another as app `a` is started: top and right first, the one tapped last. The window service moves them.
+    fn leave(&self, a: u8) {
+        let page = self.front();
+        let (w, vh) = self.view();
+        let top = self.top();
+        let mut all: Vec<(Rect, bool)> = match page {
+            Page::Start => self.rects.iter().zip(&self.tiles).map(|(r, t)| (*r, t.app == a)).collect(),
+            Page::Apps => self.rows.iter().enumerate().map(|(i, row)| (Rect::new(0, self.rows_top() + i as i32 * self.row_h(), w, self.row_h()), *row == Row::App(a))).collect(),
+        };
+        if page == Page::Start {
+            all.push((self.all_apps_rect(), false));
+        }
+        let (dx, off) = (self.page_x(page), self.scroll(page).offset());
+        let shown: Vec<(Rect, bool)> = all.into_iter().map(|(r, t)| (Rect::new(r.x + dx, top + r.y - off, r.w, r.h).intersect(&Rect::new(0, top, w, vh)), t)).filter(|(r, _)| !r.is_empty()).collect();
+        for (i, &(r, tapped)) in shown.iter().enumerate() {
+            let go = if i + 1 == shown.len() { metallium_window::proto::op::LEAVE_GO } else { 0 };
+            // (as a turnstile: the ones furthest from the hinge and highest first, the tapped one after all the others)
+            let delay = if tapped { 260 } else { 130 * (w - r.right()).max(0) / w + 60 * (r.y - top) / vh };
+            let _ = self.win.leave_tile(self.pieces[0].win, (r.x, r.y, r.w as u32, r.h as u32), delay as u64 | go);
+        }
+    }
+
+    /// Send the tiles off and start app `a` once they are gone: starting it takes the processor long enough to be seen as a stutter in them.
     fn launch(&mut self, a: u8) {
+        if self.starting.is_none() {
+            self.leave(a);
+            self.starting = Some((a, ticks() + WAVE_TICKS));
+        }
+    }
+
+    fn start_due(&mut self) {
+        let Some((a, _)) = self.starting.filter(|s| ticks() >= s.1) else { return };
+        self.starting = None;
         let id = app_id(a);
         match metallium_programs::apps::launch(id) {
             Ok(()) => println!("[start] tap: {id} started"),
@@ -1755,6 +1792,7 @@ fn setup() -> Option<(Windows, Ui)> {
         slide_to: 0,
         finger: None,
         lit: None,
+        starting: None,
         edit: None,
         held_at: None,
         grab: (0, 0),
@@ -1795,7 +1833,7 @@ impl UIAbility for Start {
             println!("[start] up; {} tiles; apps: {}", ui.tiles.len(), present_apps().iter().map(|&a| app_id(a)).collect::<Vec<_>>().join(", "));
             let mut listed = ticks();
             loop {
-                let busy = ui.busy();
+                let busy = ui.busy() || ui.starting.is_some();
                 // (at rest an event ends the wait at once; only the list of apps is looked at now and then)
                 if let Ok(e) = timeout(if busy { 1 } else { 25 }, win.next_event()).await {
                     ui.event(e);
@@ -1804,6 +1842,7 @@ impl UIAbility for Start {
                     }
                 }
                 ui.step();
+                ui.start_due();
                 if !ui.busy() && ui.edit.is_none() && ticks().saturating_sub(listed) >= 200 {
                     listed = ticks();
                     ui.refresh();
