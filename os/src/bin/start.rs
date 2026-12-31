@@ -333,47 +333,27 @@ fn centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s
     let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, color, alpha, s);
 }
 
-/// The clock's figures, as lines on a grid 12 wide and 20 high: larger than the largest text face, at any size.
-const FIGURES: [&[&[(i32, i32)]]; 10] = [
-    &[&[(3, 0), (9, 0), (12, 4), (12, 16), (9, 20), (3, 20), (0, 16), (0, 4), (3, 0)]],
-    &[&[(2, 4), (7, 0), (7, 20)]],
-    &[&[(0, 4), (3, 0), (9, 0), (12, 4), (12, 7), (0, 20), (12, 20)]],
-    &[&[(0, 3), (3, 0), (9, 0), (12, 3), (12, 7), (9, 10), (4, 10)], &[(9, 10), (12, 13), (12, 17), (9, 20), (3, 20), (0, 17)]],
-    &[&[(9, 20), (9, 0), (0, 14), (12, 14)]],
-    &[&[(11, 0), (1, 0), (0, 9), (8, 9), (12, 12), (12, 17), (9, 20), (3, 20), (0, 17)]],
-    &[&[(10, 0), (4, 2), (0, 8), (0, 17), (3, 20), (9, 20), (12, 17), (12, 12), (9, 9), (3, 9), (0, 12)]],
-    &[&[(0, 0), (12, 0), (4, 20)]],
-    &[&[(3, 0), (9, 0), (11, 3), (11, 7), (9, 10), (3, 10), (1, 7), (1, 3), (3, 0)], &[(3, 10), (0, 13), (0, 17), (3, 20), (9, 20), (12, 17), (12, 13), (9, 10)]],
-    &[&[(2, 20), (8, 18), (12, 12), (12, 3), (9, 0), (3, 0), (0, 3), (0, 8), (3, 11), (9, 11), (12, 8)]],
-];
+#[path = "../clockfont.rs"]
+mod clockfont;
 
-/// `time` (digits and a colon) in the middle of `r`, its figures `h` high, or less where they would not fit across.
+/// `time` (digits and a colon) in the middle of `r` in Creato Display, its figures `h` high, or less where they would not fit across. Larger than the largest
+/// text face, so drawn from the font's outlines.
 fn big_time(l: &mut CommandList, r: Rect, time: &str, h: i32) {
-    // (in 16ths of a pixel: a figure is 12 units wide, the colon 2, and 5 between two)
-    let units = time.chars().map(|c| if c == ':' { 2 } else { 12 }).sum::<i32>() + 5 * (time.len() as i32 - 1);
-    let u = (h * 16 / 20).min(r.w * 16 * 88 / 100 / units).max(8);
-    let width = (u * 2).max(32);
-    let mut x = r.x * 16 + (r.w * 16 - units * u) / 2;
-    let y = r.y * 16 + (r.h * 16 - 20 * u) / 2;
+    let glyph = |c: char| &clockfont::GLYPHS[c.to_digit(10).map_or(10, |d| d as usize)];
+    let units: i32 = time.chars().map(|c| glyph(c).0).sum();
+    let cap = clockfont::CAP;
+    let h = h.min(r.w * 92 / 100 * cap / units.max(1)).max(8);
+    // (in 16ths of a pixel)
+    let at = |u: i32| (u as i64 * h as i64 * 16 / cap as i64) as i32;
+    let mut x = r.x * 16 + (r.w * 16 - at(units)) / 2;
+    let base = r.y * 16 + (r.h + h) * 8;
+    let mut pts = Vec::new();
     for c in time.chars() {
-        let Some(d) = c.to_digit(10) else {
-            for at in [6, 14] {
-                let _ = l.disc((x + u, y + at * u), width * 2 / 3, INK, 255);
-            }
-            x += 7 * u;
-            continue;
-        };
-        for line in FIGURES[d as usize] {
-            let at = |p: (i32, i32)| (x + p.0 * u, y + p.1 * u);
-            for w in line.windows(2) {
-                let _ = l.line(at(w[0]), at(w[1]), width, INK, 255);
-            }
-            // (round the ends and the corners)
-            for &p in line.iter() {
-                let _ = l.disc(at(p), width / 2, INK, 255);
-            }
-        }
-        x += 17 * u;
+        let (advance, outline) = glyph(c);
+        pts.clear();
+        pts.extend(outline.iter().map(|&(gx, gy)| (x + at(gx as i32), base - at(gy as i32))));
+        let _ = l.poly(&pts, INK, 255);
+        x += at(*advance);
     }
 }
 

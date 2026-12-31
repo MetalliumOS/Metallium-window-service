@@ -1,0 +1,11 @@
+[package]
+name = "mkclockfont"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ttf-parser = "0.25"
+
+# (a host tool of its own, not part of the OS workspace)
+[workspace]
