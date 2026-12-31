@@ -9,7 +9,7 @@ const FORM_MS: u64 = 250;
 const FORM_RISE: i32 = 12;
 
 /// The wallpaper, blurred, under the accent's tint over `r`, as the accent's squares and buttons are in Settings; solid accent where there is no wallpaper.
-fn accent_glass(l: &mut CommandList, th: &Theme, r: Rect, backdrop: Option<(metallium_draw::ImageId, Rect)>) {
+pub(crate) fn accent_glass(l: &mut CommandList, th: &Theme, r: Rect, backdrop: Option<(metallium_draw::ImageId, Rect)>) {
     match backdrop {
         Some((id, at)) => {
             let _ = l.push_clip(r);

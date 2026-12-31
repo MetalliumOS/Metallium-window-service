@@ -806,17 +806,8 @@ impl Ui {
             };
             let down = self.bar_down == Some(e);
             if e == Edit::Done && self.over_photo {
-                // (Magic, as a tile is: the blurred wallpaper where it lies on the screen, under the colour's tint. The photo is this window's own copy: a hole
-                // here would show the tiles under the bar)
-                let (sw, sh) = self.size;
-                let (iw, ih) = if sw * PHOTO_H >= sh * PHOTO_W { (sw, sw * PHOTO_H / PHOTO_W) } else { (sh * PHOTO_W / PHOTO_H, sh) };
-                let bar_y = self.top() + self.view().1 - bh;
-                let t = th();
                 let l = f.list();
-                let _ = l.push_clip(r);
-                let _ = l.blit_scaled(ImageId(PHOTO_ID), Rect::new((sw - iw) / 2, (sh - ih) / 2 - bar_y, iw, ih), 0, 255);
-                let _ = l.pop_clip();
-                let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
+                self.magic(l, r, self.top() + self.view().1 - bh);
                 if down {
                     let _ = l.fill_blend(r, INK, 40);
                 }
@@ -902,6 +893,18 @@ impl Ui {
         let _ = self.win.draw(self.held, &l, false);
     }
 
+    /// Magic over `r` of the window over everything, whose top is row `y0` of the screen: the blurred wallpaper where it lies on the screen, under the accent's
+    /// tint, as a tile is. The photo is that window's own copy (a hole would show what is under the window).
+    fn magic(&self, l: &mut CommandList, r: Rect, y0: i32) {
+        let (sw, sh) = self.size;
+        let (iw, ih) = if sw * PHOTO_H >= sh * PHOTO_W { (sw, sw * PHOTO_H / PHOTO_W) } else { (sh * PHOTO_W / PHOTO_H, sh) };
+        let t = th();
+        let _ = l.push_clip(r);
+        let _ = l.blit_scaled(ImageId(PHOTO_ID), Rect::new((sw - iw) / 2, (sh - ih) / 2 - y0, iw, ih), 0, 255);
+        let _ = l.pop_clip();
+        let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
+    }
+
     /// The window over everything: the letters' grid or the menu over the whole view, else the editor's bar at the bottom of it while home is edited; none: it goes.
     fn draw_over(&mut self) {
         let (w, vh) = self.view();
@@ -936,7 +939,9 @@ impl Ui {
             for (k, c) in LETTERS.chars().enumerate() {
                 let r = Rect::new(m + (k as i32 % 4) * (s + g), m + (k as i32 / 4) * (s + g), s, s);
                 let on = have.contains(&c);
-                if on {
+                if on && self.over_photo {
+                    self.magic(&mut l, r, top);
+                } else if on {
                     let _ = l.fill_round(r, 0, t.accent, 255);
                 } else {
                     let _ = l.fill_round(r, 0, 0x262626, 255);

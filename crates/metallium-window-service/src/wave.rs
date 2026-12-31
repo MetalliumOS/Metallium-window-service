@@ -65,8 +65,12 @@ impl<P: Pages> WindowService<P> {
         let top = self.top_app();
         if !wave.released && wave.ms >= wave.end() {
             if let Some(w) = self.wins.iter_mut().find(|w| Some(w.id) == top && w.frame.is_some()) {
-                w.slide = Some(crate::Slide { kind: op::TRANSITION_FADE, waiting: false, ms: 0, last: 0 });
+                w.slide = Some(crate::Slide { kind: op::TRANSITION_FADE, waiting: false, ms: 0, last: 0, over_black: true });
                 wave.released = true;
+                // (home goes now, all at once: what an app leaves open shows the wallpaper, and home under it would show there instead)
+                for h in self.wins.iter_mut().filter(|w| w.kind == Kind::Home) {
+                    (h.veil, h.vstate) = (255, 0);
+                }
                 self.dirty = true;
             }
         }

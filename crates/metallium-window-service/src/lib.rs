@@ -354,6 +354,8 @@ pub(crate) struct Slide {
     waiting: bool,
     ms: u64,
     last: u64,
+    /// An app the launcher started, over nothing but black (home is gone): it is drawn whole, the wallpaper in its open places, and black over it fades away.
+    over_black: bool,
 }
 
 /// The windows that open and close with a fade.
@@ -562,12 +564,27 @@ impl<P: Pages> WindowService<P> {
         let w = &self.wins[i];
         let app = if w.kind == Kind::App { Some(w) } else { self.app_under(w) };
         let Some(s) = app.and_then(|a| a.slide).filter(|s| s.kind == op::TRANSITION_FADE && self.cards.is_empty()) else { return 0 };
+        if s.over_black {
+            return 0; // (not see-through: see `black_over`)
+        }
         if s.waiting {
             return 255; // (not shown at all until its new picture is there)
         }
+        Self::still_to_come(s.ms)
+    }
+
+    /// What is left of a page's fade after `ms`, out of 255.
+    fn still_to_come(ms: u64) -> u8 {
         // (gently at both ends, evenly between: what is left of the way, smoothed)
-        let left = PAGE_FADE_MS.saturating_sub(s.ms);
+        let left = PAGE_FADE_MS.saturating_sub(ms);
         (255 * left * left * (3 * PAGE_FADE_MS - 2 * left) / (PAGE_FADE_MS * PAGE_FADE_MS * PAGE_FADE_MS)) as u8
+    }
+
+    /// The app window `i` that fades up from black, and how much black is still over it.
+    pub(crate) fn black_over(&self, i: usize) -> Option<(u32, u8)> {
+        let w = &self.wins[i];
+        let s = w.slide.filter(|s| w.kind == Kind::App && s.over_black && self.cards.is_empty())?;
+        Some((w.id, Self::still_to_come(s.ms)))
     }
 
     /// The app window a popup of it belongs to (a menu, or a part of the app that scrolls): it opens and closes with that window.
@@ -1285,7 +1302,7 @@ impl<P: Pages> WindowService<P> {
                 if self.wins[wi].kind != Kind::App || !(op::TRANSITION_FORWARD..=op::TRANSITION_FADE).contains(&arg) {
                     return [E_INVAL, 0, 0];
                 }
-                self.wins[wi].slide = Some(Slide { kind: arg, waiting: true, ms: 0, last: 0 });
+                self.wins[wi].slide = Some(Slide { kind: arg, waiting: true, ms: 0, last: 0, over_black: false });
                 [0, 0, 0]
             }
             op::LEAVE_TILE => {

@@ -145,6 +145,16 @@ pub struct Lock {
     notice: Option<(&'static str, &'static str)>,
 }
 
+/// An accent button that is Magic (see [`form::accent_glass`]), lit while a finger is on it.
+fn magic_button(f: &mut ui::Frame, th: &Theme, r: Rect, label: &str, down: bool, backdrop: Option<(metallium_draw::ImageId, Rect)>) {
+    let l = f.list();
+    form::accent_glass(l, th, r, backdrop);
+    if down {
+        let _ = l.fill_blend(r, th.ink, 40);
+    }
+    ui::label_centred(l, r, FaceId::Title, th.ink, Ink::Primary.alpha(th), label);
+}
+
 impl Lock {
     /// Connect to the service and make the lock window (no size: unlocked). The caller has made this client the lock screen.
     pub fn start(t: &mut dyn Transport) -> Result<Lock, Error> {
@@ -570,7 +580,9 @@ impl Lock {
         let note_below = self.kb_hidden || note_y + body_h + 8 <= k.y;
         // the heading: a square of the accent with the symbol, the title beside it and the line under that (as the account's row in Settings, larger)
         let sq = Rect::new(p.x, p.y0, p.side, p.side);
-        f.tile(sq, Tone::Accent, false);
+        // (what is in the accent here is Magic, as everywhere: the blurred wallpaper under the tint)
+        let backdrop = self.backdrop(t, self.w);
+        form::accent_glass(f.list(), &th, sq, backdrop);
         let inset = p.side / 5;
         f.icon(Rect::new(sq.x + inset, sq.y + inset, p.side - 2 * inset, p.side - 2 * inset), self.symbol(), Ink::Primary);
         let title_h = ui::measure(p.face, "Ag").1;
@@ -622,10 +634,14 @@ impl Lock {
         for i in 0..self.choices() {
             let u = &self.accounts[i];
             let chosen = self.account().is_some_and(|c| c.uid == u.uid);
-            f.button(self.choice_rect(i), if chosen { Tone::Accent } else { Tone::Control }, &u.shown_name(), false);
+            if chosen {
+                magic_button(&mut f, &th, self.choice_rect(i), &u.shown_name(), false, backdrop);
+            } else {
+                f.button(self.choice_rect(i), Tone::Control, &u.shown_name(), false);
+            }
         }
         if let Some(b) = self.go_rect() {
-            f.button(b, Tone::Accent, self.go_label(), self.go_down);
+            magic_button(&mut f, &th, b, self.go_label(), self.go_down, backdrop);
         }
         if let Some(b) = self.cancel_rect() {
             f.button(b, Tone::Control, "Cancel", self.cancel_down);
@@ -639,7 +655,6 @@ impl Lock {
         let mut l = f.into_list();
         // the keys: the system's keyboard
         if !self.kb_hidden {
-            let backdrop = self.backdrop(t, self.w);
             let keys = self.keys();
             let pressed: Vec<usize> = self.pressed.into_iter().collect();
             // (the system's one keyboard, as SystemUI shows it: its ground across the screen from just above the keys to the bottom edge)

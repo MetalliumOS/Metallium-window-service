@@ -186,7 +186,18 @@ impl<P: Pages> WindowService<P> {
         // the home screen's card in recents: the system's glass with the card's corners and shadow, over the wallpaper and under the home screen's windows
         let mut home_glass = self.home_card();
         let mut waved = false;
+        // (black over an app fading up: put in after the app and what lies on it)
+        let mut black: Option<(u32, u8)> = None;
+        let (bw, bh) = self.screen;
+        let over = move |left: u8| Entry::faded(Entry::fill(0, Rect::new(0, 0, bw, bh)), 255 - left);
         for &i in &order {
+            if let Some((app, left)) = black {
+                if self.app_under(&self.wins[i]).map_or(true, |a| a.id != app) {
+                    entries.push(over(left));
+                    black = None;
+                }
+            }
+            black = self.black_over(i).or(black);
             // (the launch wave goes over home, under whatever is over home)
             if !waved && !matches!(self.wins[i].kind, Kind::Wallpaper | Kind::Home) {
                 self.wave_entries(&mut entries);
@@ -195,7 +206,7 @@ impl<P: Pages> WindowService<P> {
             // (the opening and closing fade and the client's own, together: what is left of one, scaled by what is left of the other)
             // a page on its way in: black (a page's own colour) where it has not reached yet, not the wallpaper under it
             let (dx, dy) = self.slide_offset(i);
-            if self.wins[i].kind == Kind::App && (dx, dy) != (0, 0) && !self.fading(i) {
+            if self.wins[i].kind == Kind::App && (dx, dy) != (0, 0) && (!self.fading(i) || self.black_over(i).is_some()) {
                 let (sw, sh) = self.screen;
                 let bare = if dx > 0 { Rect::new(0, 0, dx, sh) } else if dx < 0 { Rect::new(sw + dx, 0, -dx, sh) } else { Rect::new(0, 0, sw, dy) };
                 entries.push(Entry::fill(0, bare));
@@ -380,6 +391,9 @@ impl<P: Pages> WindowService<P> {
                     }
                 }
             }
+        }
+        if let Some((_, left)) = black {
+            entries.push(over(left));
         }
         if !waved {
             self.wave_entries(&mut entries);
