@@ -1,10 +1,10 @@
 id = recorder
 name = Recorder
 version = 0.1.0
-heap_pages = 2048
+heap_pages = 512
 class = interactive
 permission = display
-permission = files
+permission = media
 permission = microphone
 ability = main ui bin/recorder
 quota = 400
