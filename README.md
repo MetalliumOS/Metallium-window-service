@@ -85,7 +85,7 @@ The roles: the program manager tells the compositor which program is which (`MGR
 
 Run it: `make run-window DESKTOP=../Metallium-window-service` in Metallium-kernel (its lock screen is the login screen: the first boot makes the first user; a build-time `METALLIUM_AUTOLOGIN=name:passphrase` logs a throwaway QEMU account in at once).
 
-`cargo test`. For `--features os`: `RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check -p metallium-window --features os --target aarch64-unknown-none-softfloat` (needs `Metallium-kernel` next to this repository).
+`cargo test`, with `Metallium-kernel` and `Metallium-networking` checked out next to this repository (the program SDK is taken from there). For `--features os`: `RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check -p metallium-window --features os --target aarch64-unknown-none-softfloat`.
 
 ## The wallpaper
 

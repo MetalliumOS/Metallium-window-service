@@ -830,8 +830,12 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK };
+        let u = Theme { blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: 5 };
         assert_eq!(Theme::unpack(u.pack()), u);
+        // a look kept before the squares had choices of their own gets the system's
+        let mut old = u.pack();
+        old[3] &= !((Theme::HAS_SQUARES as u64) << 40);
+        assert_eq!(Theme::unpack(old), Theme { tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: 0, ..u });
         assert_eq!(t.glass(0).tint_alpha, 70);
     }
 

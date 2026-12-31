@@ -14,6 +14,13 @@ metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics
 metallium-glass = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "4bde614" }
 metallium-gfx = { git = "https://github.com/MetalliumOS/Metallium-kernel", rev = "a1fab94" }
 
+# (the kernel repository's copies, next to this one, as the OS build has them: the revisions named above lack what these crates use by now, and the program SDK takes TLS and HTTP from
+# `Metallium-networking` beside it, which a copy fetched from GitHub does not have)
+[patch."https://github.com/MetalliumOS/Metallium-kernel"]
+metallium-programs = { path = "../Metallium-kernel/programs" }
+metallium-driver-rt = { path = "../Metallium-kernel/libs/metallium-driver-rt" }
+metallium-gfx = { path = "../Metallium-kernel/libs/metallium-gfx" }
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

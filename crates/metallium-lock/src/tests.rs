@@ -52,7 +52,7 @@ impl Transport for Host {
             let (nl, pl) = ((arg & 0xFF) as usize, ((arg >> 8) & 0xFF) as usize);
             let mut got = vec![0u8; nl + pl];
             let read = self.s.pages().get(self.id).map_or(0, |p| ring::scratch_read(p, nl + pl, &mut got));
-            let known = (&got[..nl] == b"phone" && &got[nl..] == PASS) || self.made.iter().any(|(n, p)| n[..] == got[..nl] && p[..] == got[nl..]);
+            let known = (&got[..nl] == OWNER.as_bytes() && &got[nl..] == PASS) || self.made.iter().any(|(n, p)| n[..] == got[..nl] && p[..] == got[nl..]);
             if read == nl + pl && known {
                 self.s.unlock();
                 return [0, 0, 0];
@@ -248,7 +248,7 @@ fn the_keys_on_the_screen_type_and_shift_makes_one_capital() {
 }
 
 #[test]
-fn the_login_screen_takes_a_name_and_a_passphrase_then_becomes_the_lock_screen() {
+fn the_login_screen_takes_the_owners_passphrase_then_becomes_the_lock_screen() {
     let (mut h, _) = host(9);
     // (a second lock client stands for the window service's at boot: the first was only made by `host`)
     h.s.disconnect(9);
@@ -258,26 +258,18 @@ fn the_login_screen_takes_a_name_and_a_passphrase_then_becomes_the_lock_screen()
     h.id = 11;
     let mut l = Lock::start_login(&mut h, 0).unwrap();
     assert!(l.is_locked() && h.s.is_locked(), "nothing but the login screen until somebody logs in");
-    // a wrong passphrase
-    type_str(&mut h, &mut l, b"phone", 10);
-    assert!(!l.login.as_ref().unwrap().on_name, "Enter goes from the name to the passphrase");
+    assert!(l.fields().0.is_none() && l.login.as_ref().unwrap().name == OWNER.as_bytes(), "no name is asked for: the phone has one owner");
+    // nothing typed, then a wrong passphrase
+    type_str(&mut h, &mut l, b"", 10);
+    assert!(!l.logged_in() && h.s.is_locked());
     type_str(&mut h, &mut l, b"nope", 20);
     assert!(!l.logged_in() && h.s.is_locked());
     assert!(l.note.starts_with("Wrong"));
-    // tap the name field, clear it, a name and the right passphrase
-    let nf = l.fields().0.unwrap();
-    h.s.pointer(1, Phase::Down, nf.x + 20, nf.y + 20);
-    h.s.pointer(1, Phase::Up, nf.x + 20, nf.y + 20);
-    l.step(&mut h, 30);
-    assert!(l.login.as_ref().unwrap().on_name);
-    for _ in 0..5 {
-        h.s.key(keymap::BACKSPACE, true, 0);
-    }
-    l.step(&mut h, 40);
-    assert!(l.login.as_ref().unwrap().name.is_empty());
-    type_str(&mut h, &mut l, b"phone", 50);
+    assert!(l.text.is_empty(), "what was typed is gone");
+    // the right one
     type_str(&mut h, &mut l, PASS, 60);
     assert!(l.logged_in() && !h.s.is_locked(), "logged in");
+    assert!(l.text.is_empty(), "the passphrase is not kept");
     assert!(l.is_locked(), "the welcome stays until the desktop is there");
     l.desktop_ready(&mut h);
     assert!(!l.is_locked() && !l.logged_in());
@@ -290,23 +282,16 @@ fn the_login_screen_takes_a_name_and_a_passphrase_then_becomes_the_lock_screen()
 }
 
 #[test]
-fn switch_user_shows_only_when_asked_for_and_takes_what_was_typed_with_it() {
+fn the_lock_screen_has_no_switch_user_button() {
     let (mut h, mut l) = host(9);
     h.s.key(KEY_POWER, true, 0);
     l.step(&mut h, 0);
-    assert!(l.switch_rect().is_none(), "no button unless the caller knows somebody to switch to");
+    assert!(l.switch_rect().is_none());
+    // (the caller may still say there is somebody to switch to)
     l.set_switch(true);
     l.step(&mut h, 10);
-    let b = l.switch_rect().expect("the button shows");
-    let (_, field) = l.fields();
-    assert!(b.y > field.y + field.h && b.y + b.h <= l.kb_rect().y, "between the field and the keyboard");
-    l.push(b'x');
-    let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
-    h.s.pointer(1, Phase::Down, x, y);
-    h.s.pointer(1, Phase::Up, x, y);
-    l.step(&mut h, 20);
-    assert!(l.take_switch() && !l.take_switch(), "asked once");
-    assert!(l.text.is_empty() && l.is_locked() && h.s.is_locked(), "still locked, nothing typed left");
+    assert!(l.switch_rect().is_none() && !l.take_switch());
+    assert!(l.is_locked() && h.s.is_locked());
 }
 
 #[test]
@@ -373,7 +358,7 @@ fn locking_closes_the_add_user_form_and_forgets_what_was_typed() {
 }
 
 #[test]
-fn the_setup_screen_makes_the_first_user_from_a_name_and_the_passphrase_twice_and_logs_them_in() {
+fn the_setup_screen_makes_the_owner_from_the_passphrase_twice_and_logs_them_in() {
     let (mut h, _) = host(9);
     h.s.disconnect(9);
     assert!(h.s.connect(9, false));
@@ -381,35 +366,36 @@ fn the_setup_screen_makes_the_first_user_from_a_name_and_the_passphrase_twice_an
     let mut l = Lock::start_setup(&mut h, 0).expect("the setup screen starts");
     l.step(&mut h, 0);
     assert!(l.is_locked() && h.s.is_locked(), "it covers the screen");
-    assert!(l.again_field().is_some(), "the passphrase is asked for twice");
-    // a name with capitals is made lower case; passphrases that differ: said so, and both typed again
-    type_str(&mut h, &mut l, b"Anthony", 1000);
+    assert!(l.fields().0.is_none() && l.again_field().is_some(), "no name; the passphrase is asked for twice");
+    // passphrases that differ: said so, and both typed again
     type_str(&mut h, &mut l, b"one passphrase", 1000);
     type_str(&mut h, &mut l, b"another", 1000);
     assert_eq!(l.note, "The passphrases differ");
     assert!(h.made.is_empty() && l.text.is_empty() && l.login.as_ref().unwrap().again.is_empty(), "nothing made; what was typed is gone");
-    assert_eq!(l.login.as_ref().unwrap().name, b"anthony");
+    assert!(!l.logged_in() && h.s.is_locked());
     // the same twice: made, and logged in
     type_str(&mut h, &mut l, b"one passphrase", 2000);
     type_str(&mut h, &mut l, b"one passphrase", 2000);
-    assert_eq!(h.made, vec![(b"anthony".to_vec(), b"one passphrase".to_vec())]);
+    assert_eq!(h.made, vec![(OWNER.as_bytes().to_vec(), b"one passphrase".to_vec())]);
     assert!(l.logged_in() && !h.s.is_locked(), "logged in");
     assert!(l.text.is_empty() && l.login.as_ref().unwrap().again.is_empty(), "nothing typed is kept");
     assert!(l.again_field().is_none());
 }
 
 #[test]
-fn the_setup_screen_wants_a_name_the_session_service_takes() {
+fn the_setup_screen_makes_no_account_without_a_passphrase() {
     let (mut h, _) = host(9);
     h.s.disconnect(9);
     assert!(h.s.connect(9, false));
     h.s.set_lockscreen(9, true);
     let mut l = Lock::start_setup(&mut h, 0).unwrap();
-    type_str(&mut h, &mut l, b"9lives", 1000);
-    type_str(&mut h, &mut l, b"pass", 1000);
-    type_str(&mut h, &mut l, b"pass", 1000);
-    assert!(l.note.starts_with("Name:") && h.made.is_empty() && !l.logged_in());
-    assert!(l.login.as_ref().unwrap().on_name, "back on the name");
+    for now in [1000, 1100, 1200] {
+        type_str(&mut h, &mut l, b"", now);
+    }
+    // the first field filled, the second left empty
+    type_str(&mut h, &mut l, b"pass", 2000);
+    type_str(&mut h, &mut l, b"", 2100);
+    assert!(h.made.is_empty() && !l.logged_in() && h.s.is_locked());
 }
 
 #[test]
