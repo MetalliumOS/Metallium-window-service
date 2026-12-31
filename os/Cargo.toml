@@ -16,7 +16,7 @@ metallium-draw = { git = "https://github.com/MetalliumOS/Metallium-graphics", re
 metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics", rev = "4bde614" }
 # the Wi-Fi pages' layout (Metallium-networking: the stacks live in their own repositories)
 # the camera stack: the software image steps of the viewfinder
-metallium-camera = { git = "https://github.com/MetalliumOS/Metallium-camera", rev = "6ceb416" }
+metallium-camera = { git = "https://github.com/MetalliumOS/Metallium-camera", rev = "f2c6ac7" }
 metallium-wifi = { git = "https://github.com/MetalliumOS/Metallium-networking", rev = "3a6a3a1" }
 
 [profile.release]

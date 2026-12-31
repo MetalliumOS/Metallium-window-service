@@ -12,7 +12,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use metallium_camera::{band_plane_len, denoise, sharpen, smooth_chroma, develop, develop_band_turned, develop_quads, Bayer, Ccm, Gains, Params, Shading, Tone as IspTone};
+use metallium_camera::{band_plane_len, denoise, sharpen, smooth_chroma, develop, develop_band_turned, develop_quads, Gains, Params, Shading, Tone as IspTone, Tuning, TUNING_WORDS};
 use metallium_draw::{FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::async_rt;
@@ -424,14 +424,14 @@ struct Ae {
     /// The light the scene asks for, in lines x Q8 x Q8, up to what a photo can give (`EXP_MAX` lines at 16x and 16x): the viewfinder takes as much of it as its shorter exposure allows,
     /// a photo all of it (so a dim scene that the viewfinder cannot brighten fully still gets the long exposure in the photo).
     light: u64,
+    /// The module's tuning (neutral until the camera service has handed over its own).
+    tuning: Tuning,
 }
 
 impl Ae {
-    /// The longest exposure of a photo, in lines.
-    const EXP_MAX: u32 = 4000;
-    /// The longest exposure the viewfinder's frames use: a frame lasts as long as its exposure, so a short one keeps the preview quick (the light that is missing comes from gain, a noisier preview; the photo takes the long exposure and less gain).
-    const PREVIEW_EXP_MAX: u32 = 1700;
-    const START: Ae = Ae { exp: 400, analog: 256, soft: 256, red: 491, blue: 440, wait: 0, light: 400 * 256 * 256 }; // (the gains of 4500 K light)
+    fn new(tuning: Tuning) -> Ae {
+        Ae { exp: tuning.start_exposure, analog: 256, soft: 256, red: tuning.start_red, blue: tuning.start_blue, wait: 0, light: tuning.start_exposure as u64 * 256 * 256, tuning }
+    }
 
     /// About how much noise the picture has, as a brightness step (0 to 255): more the more gain the scene needed.
     fn noise(&self) -> u32 {
@@ -443,9 +443,9 @@ impl Ae {
         Gains { red: self.soft * self.red / 256, green: self.soft, blue: self.soft * self.blue / 256 }
     }
 
-    /// The sensor's gain code for the analogue gain: gain = 1024 / (1024 - code).
-    fn gain_code(&self) -> u32 {
-        (1024 - 1024 * 256 / self.analog.clamp(256, 4096)).min(960)
+    /// The analogue gain for the sensor (256 is 1x): the camera service turns it into the sensor's own code.
+    fn analog_gain(&self) -> u32 {
+        self.analog.clamp(256, 4096)
     }
 
     /// The scene's light shared out with exposures up to `max` lines: the longest the exposure can be first, then analogue gain, then software gain.
@@ -487,8 +487,8 @@ impl Ae {
         } else {
             step
         };
-        self.light = (shown * step / 256).clamp(65536, Self::EXP_MAX as u64 * 4096 * 4096);
-        let view = self.shared_out(Self::PREVIEW_EXP_MAX);
+        self.light = (shown * step / 256).clamp(65536, self.tuning.exposure_max as u64 * 4096 * 4096);
+        let view = self.shared_out(self.tuning.preview_exposure_max);
         let changed = view.exp != self.exp || view.analog != self.analog;
         (self.exp, self.analog, self.soft) = (view.exp, view.analog, view.soft);
         if changed && !(228..=288).contains(&step) {
@@ -499,7 +499,7 @@ impl Ae {
         self.red = toward(self.red, r);
         self.blue = toward(self.blue, b);
         // only gains some real light can need (a dark scene's noise asks for others)
-        (self.red, self.blue) = Gains::on_locus(self.red, self.blue);
+        (self.red, self.blue) = self.tuning.on_locus(self.red, self.blue);
         changed
     }
 }
@@ -699,12 +699,14 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
     let mut prof = [0u64; 6];
     let mut af = Af::idle();
     // (the sensor's black level is 64 of 1023; the exposure and the white balance are followed in software from the viewfinder's own picture: see `follow`)
-    let mut ae = Ae::START;
+    let mut ae = Ae::new(Tuning::NEUTRAL);
     let mut before: Vec<u32> = Vec::new();
     // (the viewfinder's surface: pixels shared with the window service, shown without being drawn from a list)
     let mut surface: Option<metallium_window::os::Surface> = None;
     let mut scratch: Vec<u32> = Vec::new();
-    let mut params = Params { bayer: Bayer::Rggb, black: 64, gains: Ae::START.gains(), ccm: Ccm::IMX519, tone: IspTone::Imx519, shading: Shading::imx519_720p(4500) };
+    let mut params = Params { bayer: Tuning::NEUTRAL.bayer, black: Tuning::NEUTRAL.black, gains: ae.gains(), ccm: Tuning::NEUTRAL.ccm_for(4500), tone: IspTone::Sqrt, shading: Shading::NONE };
+    // (the tone curve's table is made once and kept: the camera can be opened many times)
+    let mut tone: Option<&'static [u8; 1024]> = None;
     let say = |s: &str| {
         shared.borrow_mut().status = String::from(s);
         win.invalidate();
@@ -799,7 +801,17 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                 Ok(c) => {
                     pixels = alloc::vec![0u32; c.width() / 2 / STEP * (c.height() / 2 / STEP)];
                     shared.borrow_mut().shown = 0;
-                    let ok = c.set_exposure(ae.exp, ae.gain_code());
+                    // (the numbers of this board's sensor module, if its camera service has them; the exposure found before is kept across an open)
+                    let tuning = Tuning::from_bytes(&c.tuning()[..TUNING_WORDS * 4]).unwrap_or(Tuning::NEUTRAL);
+                    if tuning != ae.tuning {
+                        ae = Ae::new(tuning);
+                        if tone.is_none() {
+                            tone = tuning.tone_table().map(|t| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(t)));
+                        }
+                        let cct = tuning.cct_of(ae.gains());
+                        params = Params { bayer: tuning.bayer, black: tuning.black, gains: ae.gains(), ccm: tuning.ccm_for(cct), tone: tone.map_or(IspTone::Sqrt, IspTone::Table), shading: tuning.shading_for(cct) };
+                    }
+                    let ok = c.set_exposure(ae.exp, ae.analog_gain());
                     if !ok {
                         println!("[camera] the camera service refused the exposure");
                     }
@@ -883,13 +895,13 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                     println!("[camera] ae: exposure {} lines, analogue {}/256, software {}/256, white balance red {} blue {}; picture mean r {} g {} b {}", ae.exp, ae.analog, ae.soft, ae.red, ae.blue, r / n, g / n, b / n);
                 }
                 if made.is_some() && ae.follow(&pixels) {
-                    c.set_exposure(ae.exp, ae.gain_code());
+                    c.set_exposure(ae.exp, ae.analog_gain());
                 }
                 if made.is_some() {
                     params.gains = ae.gains();
                     // (the colour matrix follows the light the white balance found)
-                    params.ccm = Ccm::for_gains(params.gains);
-                    params.shading = Shading::imx519_720p(Ccm::cct_of(params.gains));
+                    params.ccm = ae.tuning.ccm_for(ae.tuning.cct_of(params.gains));
+                    params.shading = ae.tuning.shading_for(ae.tuning.cct_of(params.gains));
                 }
                 if !af.busy() && core::mem::take(&mut shared.borrow_mut().take) {
                     // a still of the sensor's binned 5 megapixel mode if it will give one, else the viewfinder's frame
@@ -900,11 +912,11 @@ async fn pump(media: Media, win: AppWindow, shared: Rc<RefCell<Shared>>) {
                     async_rt::sleep(3).await;
                     let t0 = metallium_programs::ticks();
                     // (the photo's exposure and gains: the same light as the preview's, with the long exposure the preview gave up for speed)
-                    let shot = ae.shared_out(Ae::EXP_MAX);
+                    let shot = ae.shared_out(ae.tuning.exposure_max);
                     let preview_gains = params.gains;
                     params.gains = shot.gains();
                     println!("[camera] still: exposure {} lines analogue {}/256 software {}/256 (preview {} lines analogue {} software {})", shot.exp, shot.analog, shot.soft, ae.exp, ae.analog, ae.soft);
-                    let result = match c.still(shot.exp, shot.gain_code()) {
+                    let result = match c.still(shot.exp, shot.analog_gain()) {
                         Some(still) => {
                             println!("[camera] still captured after {} ticks", metallium_programs::ticks() - t0);
                             let r = save_still(still.data(), still.width, still.height, &params, shot.noise());

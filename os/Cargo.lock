@@ -429,7 +429,7 @@ dependencies = [
 [[package]]
 name = "metallium-camera"
 version = "0.1.0"
-source = "git+https://github.com/MetalliumOS/Metallium-camera?rev=6ceb416#6ceb4164846f4cc044cf43e69f9ebb46e66e1914"
+source = "git+https://github.com/MetalliumOS/Metallium-camera?rev=f2c6ac7#f2c6ac75597b404b1d28a0e8628796e5871e952c"
 
 [[package]]
 name = "metallium-crypt"
