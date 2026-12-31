@@ -21,6 +21,11 @@ metallium-programs = { path = "../Metallium-kernel/programs" }
 metallium-driver-rt = { path = "../Metallium-kernel/libs/metallium-driver-rt" }
 metallium-gfx = { path = "../Metallium-kernel/libs/metallium-gfx" }
 
+[patch."https://github.com/MetalliumOS/Metallium-networking"]
+metallium-tls = { path = "../Metallium-networking/crates/metallium-tls" }
+metallium-http = { path = "../Metallium-networking/crates/metallium-http" }
+metallium-net-client = { path = "../Metallium-networking/crates/metallium-net-client" }
+
 [profile.release]
 panic = "abort"
 opt-level = "s"
