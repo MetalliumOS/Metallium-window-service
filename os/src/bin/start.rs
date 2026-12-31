@@ -17,6 +17,7 @@ use metallium_programs::app::*;
 use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::sync::Mutex;
 use metallium_programs::*;
+use metallium_programs::tile;
 use metallium_window::appicon::AppIcon;
 use metallium_window::os::Windows;
 use metallium_window::proto::{Event, Kind, Phase};
@@ -29,6 +30,12 @@ struct Start;
 
 #[path = "../wallpaper.rs"]
 mod wallpaper;
+#[path = "../clock.rs"]
+mod clock;
+
+/// The system's own widget: a tile with the time and the date. It is no program: it is listed with the apps so that it can be pinned, sized and unpinned as they
+/// are, and a tap on it opens Settings.
+const CLOCK_ID: &str = "clock";
 use wallpaper::{blurred, photo_bytes, PHOTO_H, PHOTO_ID, PHOTO_W};
 
 /// The page's colour (8.1's dark theme), and the text on it.
@@ -49,7 +56,7 @@ fn wallpaper(w: i32, h: i32) -> CommandList {
     l
 }
 
-/// Where the pinned tiles are kept: `v 1`, then a line `t ID SIZE` a tile, in their order (SIZE `s`, `m` or `w`).
+/// Where the pinned tiles are kept: `v 2`, then a line `t ID SIZE` a tile, in their order (SIZE `s`, `m` or `w`).
 const LAYOUT_PATH: &str = "/data/start-layout";
 
 /// The installed apps as start knows them, for the whole session: an app's number is its place here, which never changes (an uninstalled app stays, not `present`).
@@ -134,6 +141,16 @@ fn refresh_apps() -> Option<bool> {
             if a.name != e.name {
                 a.name = leak(&e.name);
             }
+        }
+    }
+    // (the clock is always there)
+    if let Some(i) = intern(CLOCK_ID) {
+        seen.push(i);
+        let mut apps = APPS.lock();
+        let a = &mut apps[i as usize];
+        if !a.present {
+            (a.present, a.asked, a.name) = (true, true, "Clock");
+            changed = true;
         }
     }
     for (i, a) in APPS.lock().iter_mut().enumerate() {
@@ -230,6 +247,10 @@ struct Tile {
 
 /// How long the tiles take to leave (ticks of 10 ms): the window service's latest delay and the time one takes.
 const WAVE_TICKS: u64 = 50;
+
+/// How long a live tile shows a face, and how long it takes to turn to the other (ticks).
+const FACE_TICKS: u64 = 600;
+const TURN_TICKS: u64 = 30;
 
 #[derive(Clone, Copy)]
 struct Grid {
@@ -471,6 +492,15 @@ struct Ui {
     slide_to: i32,
     finger: Option<Finger>,
     lit: Option<Lit>,
+    /// What apps put on their tiles (`metallium_programs::tile`), and the manager's number of that state.
+    live: Vec<(u8, tile::Content)>,
+    live_seq: Option<u64>,
+    /// Per tile, the face it was last drawn with ([`Ui::face_now`]).
+    faces: Vec<u32>,
+    /// An app is over the home screen: nothing on it turns.
+    covered: bool,
+    /// The minute the clock tile was last drawn for.
+    minute: i64,
     /// An app tapped, started once the tiles are gone (at this tick).
     starting: Option<(u8, u64)>,
     edit: Option<usize>,
@@ -658,7 +688,7 @@ impl Ui {
                 continue;
             }
             let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
-            self.tile_face(&mut l, r, self.tiles[i]);
+            self.live_face(&mut l, r, i);
             if self.edit.is_some() {
                 let _ = l.fill_blend(r, BG, DIMMED);
             }
@@ -682,6 +712,9 @@ impl Ui {
 
     /// A tile's letter (the app's first, as apps have no images yet) and, unless small, its name at the bottom left.
     fn tile_face(&self, l: &mut CommandList, r: Rect, tile: Tile) {
+        if app_id(tile.app) == CLOCK_ID {
+            return self.clock_face(l, r, tile.size);
+        }
         let name = app_name(tile.app);
         let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
         let face = if tile.size == Size::Small { FaceId::Large } else { FaceId::Display };
@@ -699,6 +732,136 @@ impl Ui {
             let pad = (r.w / 24).max(10);
             text(l, r.x + pad, r.y + r.h - b.h - pad, FaceId::Caption, INK, 255, name);
         }
+    }
+
+    /// The clock's tile: the time, and under it, where there is room, the date.
+    fn clock_face(&self, l: &mut CommandList, r: Rect, size: Size) {
+        let ((hh, mm), date) = clock::now();
+        let time = format!("{hh:02}:{mm:02}");
+        if size == Size::Small {
+            return centred(l, r, FaceId::Title, INK, 255, &time);
+        }
+        match date {
+            Some(d) => {
+                centred(l, Rect::new(r.x, r.y, r.w, r.h * 7 / 10), FaceId::Display, INK, 255, &time);
+                // (the weekday over the day and month where the tile is too narrow for both on a line)
+                let text = clock::date_text(d);
+                let (day, rest) = text.split_once(", ").unwrap_or((&text, ""));
+                if ui::bounds(FaceId::Body, &text).w <= r.w * 9 / 10 {
+                    centred(l, Rect::new(r.x, r.y + r.h * 6 / 10, r.w, r.h * 3 / 10), FaceId::Body, INK, 255, &text);
+                } else {
+                    centred(l, Rect::new(r.x, r.y + r.h * 58 / 100, r.w, r.h * 2 / 10), FaceId::Body, INK, 255, day);
+                    centred(l, Rect::new(r.x, r.y + r.h * 76 / 100, r.w, r.h * 2 / 10), FaceId::Body, INK, 255, rest);
+                }
+            }
+            None => centred(l, r, FaceId::Display, INK, 255, &time),
+        }
+    }
+
+    /// What tile `i`'s app has put on it.
+    fn content(&self, i: usize) -> Option<&tile::Content> {
+        let a = self.tiles.get(i)?.app;
+        self.live.iter().find(|c| c.0 == a).map(|c| &c.1)
+    }
+
+    /// The face tile `i` has now: a thousand when it shows its app's lines rather than the icon, plus how far it has turned to it, out of [`TURN_TICKS`]. Each
+    /// tile keeps its own time, so that they do not all turn at once.
+    fn face_now(&self, i: usize) -> u32 {
+        if self.tiles[i].size == Size::Small || self.content(i).is_none_or(|c| c.lines.is_empty()) {
+            return TURN_TICKS as u32;
+        }
+        let at = ticks() + self.tiles[i].app as u64 * 173;
+        let lines = at / FACE_TICKS % 2 == 1;
+        lines as u32 * 1000 + (at % FACE_TICKS).min(TURN_TICKS) as u32
+    }
+
+    fn turning(&self) -> bool {
+        self.faces.iter().any(|f| f % 1000 < TURN_TICKS as u32)
+    }
+
+    /// Turn the live tiles that are due, while the home screen is in sight and at rest.
+    fn turn_tiles(&mut self) {
+        if self.covered || self.edit.is_some() || self.finger.is_some() || self.letters || self.menu.is_some() || self.starting.is_some() {
+            return;
+        }
+        let mut changed = false;
+        let ((hh, mm), _) = clock::now();
+        if hh * 60 + mm != self.minute {
+            self.minute = hh * 60 + mm;
+            for i in 0..self.tiles.len().min(self.rects.len()) {
+                if app_id(self.tiles[i].app) == CLOCK_ID {
+                    self.stale_rect(self.rects[i]);
+                    changed = true;
+                }
+            }
+        }
+        self.faces.resize(self.tiles.len(), TURN_TICKS as u32);
+        for i in 0..self.tiles.len().min(self.rects.len()) {
+            let face = self.face_now(i);
+            if self.faces[i] != face {
+                self.faces[i] = face;
+                self.stale_rect(self.rects[i]);
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync();
+        }
+    }
+
+    /// Read what the apps have on their tiles, if any of it changed.
+    fn load_live(&mut self) {
+        let seq = tile::sequence();
+        if seq == self.live_seq {
+            return;
+        }
+        self.live_seq = seq;
+        self.live = present_apps().into_iter().filter_map(|a| tile::get(app_id(a)).map(|c| (a, c))).collect();
+        self.faces.clear();
+        self.stale(Some(Page::Start));
+        self.sync();
+    }
+
+    /// Tile `i` at `r`: the icon and name, and what its app put there: a count in the corner, and lines of text the tile turns to and back from, sliding up.
+    fn live_face(&self, l: &mut CommandList, r: Rect, i: usize) {
+        let tile = self.tiles[i];
+        let Some(c) = self.content(i) else { return self.tile_face(l, r, tile) };
+        let face = self.faces.get(i).copied().unwrap_or(TURN_TICKS as u32);
+        let (lines, turned) = (face >= 1000, (face % 1000) as i32);
+        let draw = |l: &mut CommandList, r: Rect, lines: bool| if lines { self.lines_face(l, r, tile, c) } else { self.tile_face(l, r, tile) };
+        if tile.size == Size::Small || c.lines.is_empty() {
+            self.tile_face(l, r, tile);
+        } else if turned >= TURN_TICKS as i32 {
+            draw(l, r, lines);
+        } else {
+            let up = r.h * turned / TURN_TICKS as i32;
+            let _ = l.push_clip(r);
+            draw(l, Rect::new(r.x, r.y - up, r.w, r.h), !lines);
+            draw(l, Rect::new(r.x, r.y + r.h - up, r.w, r.h), lines);
+            let _ = l.pop_clip();
+        }
+        if c.count > 0 {
+            let n = format!("{}", c.count.min(999));
+            let face = if tile.size == Size::Small { FaceId::Body } else { FaceId::Title };
+            let b = ui::bounds(face, &n);
+            let pad = (r.w / 24).max(10);
+            text(l, r.x + r.w - b.w - pad, r.y + pad, face, INK, 255, &n);
+        }
+    }
+
+    /// The face with the app's lines: them from the top, the app's name at the bottom as on the icon's face.
+    fn lines_face(&self, l: &mut CommandList, r: Rect, tile: Tile, c: &tile::Content) {
+        let pad = (r.w / 24).max(10);
+        let lh = ui::bounds(FaceId::Body, "Ag").h * 5 / 4;
+        let name = app_name(tile.app);
+        let b = ui::bounds(FaceId::Caption, name);
+        let _ = l.push_clip(Rect::new(r.x + pad, r.y + pad, r.w - 2 * pad, (r.h - b.h - 3 * pad).max(0)));
+        for (k, line) in c.lines.iter().enumerate() {
+            // (clear of the count in the corner)
+            text(l, r.x + pad, r.y + pad + k as i32 * lh + if c.count > 0 { lh } else { 0 }, FaceId::Body, INK, 255, line);
+        }
+        let _ = l.pop_clip();
+        text(l, r.x + pad, r.y + r.h - b.h - pad, FaceId::Caption, INK, 255, name);
     }
 
     /// The app list's strip `k`: dark, with the letters' squares and the apps' squares cut out as the tiles are (the blurred wallpaper shows through, under the accent's tint), and the names.
@@ -992,7 +1155,9 @@ impl Ui {
         if metallium_programs::apps::removable(app_id(a)) {
             items.push(Item::Uninstall);
         }
-        items.push(Item::Permissions);
+        if app_id(a) != CLOCK_ID {
+            items.push(Item::Permissions);
+        }
         if !self.tiles.is_empty() {
             items.push(Item::EditHome);
         }
@@ -1155,7 +1320,8 @@ impl Ui {
     fn start_due(&mut self) {
         let Some((a, _)) = self.starting.filter(|s| ticks() >= s.1) else { return };
         self.starting = None;
-        let id = app_id(a);
+        // (the clock is no program: its tile leads to Settings)
+        let id = if app_id(a) == CLOCK_ID { "settings" } else { app_id(a) };
         match metallium_programs::apps::launch(id) {
             Ok(()) => println!("[start] tap: {id} started"),
             Err(e) => println!("[start] tap: {id} not started ({e:?})"),
@@ -1579,7 +1745,7 @@ impl Ui {
 
     fn busy(&self) -> bool {
         let now = ticks();
-        self.finger.is_some() || self.slide != self.slide_to || self.start_scroll.moving(now) || self.apps_scroll.moving(now)
+        (self.turning() && !self.covered) || self.finger.is_some() || self.slide != self.slide_to || self.start_scroll.moving(now) || self.apps_scroll.moving(now)
     }
 
     /// Back or home while start is up: what is open closes, then the app list goes back to start, and start to its top.
@@ -1655,6 +1821,14 @@ impl Ui {
     fn event(&mut self, e: Event) {
         match e {
             Event::Close { .. } => self.close(),
+            Event::Configure { window, state, .. } if window == self.touch.0 => {
+                let covered = state & 1 == 0;
+                if self.covered && !covered {
+                    // (back in sight: what changed meanwhile)
+                    self.load_live();
+                }
+                self.covered = covered;
+            }
             Event::Configure { window, w: cw, h: ch, .. } if window == self.wall.0 => {
                 let mut again = false;
                 if (cw as i32, ch as i32) != self.size && cw > 0 {
@@ -1705,10 +1879,11 @@ impl Ui {
 
     fn refresh(&mut self) {
         self.apps_changed();
+        self.load_live();
     }
 
     fn save(&self) {
-        let mut t = String::from("v 1\n");
+        let mut t = String::from("v 2\n");
         for tile in &self.tiles {
             t.push_str(&format!("t {} {}\n", app_id(tile.app), tile.size.code()));
         }
@@ -1720,6 +1895,12 @@ impl Ui {
     fn load(&mut self) -> bool {
         let Ok(t) = fs::read_to_string(LAYOUT_PATH) else { return false };
         self.tiles.clear();
+        // (a layout from before the clock: it gets the clock once; unpinned, it then stays off)
+        if t.starts_with("v 1") {
+            if let Some(a) = intern(CLOCK_ID) {
+                self.tiles.push(Tile { app: a, size: Size::Wide });
+            }
+        }
         for line in t.lines() {
             let mut w = line.split(' ');
             if w.next() != Some("t") {
@@ -1797,6 +1978,11 @@ fn setup() -> Option<(Windows, Ui)> {
         slide_to: 0,
         finger: None,
         lit: None,
+        live: Vec::new(),
+        live_seq: None,
+        faces: Vec::new(),
+        covered: false,
+        minute: -1,
         starting: None,
         edit: None,
         held_at: None,
@@ -1814,8 +2000,8 @@ fn setup() -> Option<(Windows, Ui)> {
     } else {
         // the first start: every installed app pinned as a medium tile, Settings first
         let mut apps = present_apps();
-        apps.sort_by_key(|&a| app_id(a) != "settings");
-        ui.tiles = apps.into_iter().map(|app| Tile { app, size: Size::Medium }).collect();
+        apps.sort_by_key(|&a| (app_id(a) != CLOCK_ID, app_id(a) != "settings"));
+        ui.tiles = apps.into_iter().map(|app| Tile { app, size: if app_id(app) == CLOCK_ID { Size::Wide } else { Size::Medium } }).collect();
     }
     ui.save();
     Some((win, ui))
@@ -1840,7 +2026,8 @@ impl UIAbility for Start {
             loop {
                 let busy = ui.busy() || ui.starting.is_some();
                 // (at rest an event ends the wait at once; only the list of apps is looked at now and then)
-                if let Ok(e) = timeout(if busy { 1 } else { 25 }, win.next_event()).await {
+                let rest = if ui.live.is_empty() || ui.covered { 25 } else { 5 };
+                if let Ok(e) = timeout(if busy { 1 } else { rest }, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
                         ui.event(e);
@@ -1848,6 +2035,7 @@ impl UIAbility for Start {
                 }
                 ui.step();
                 ui.start_due();
+                ui.turn_tiles();
                 if !ui.busy() && ui.edit.is_none() && ticks().saturating_sub(listed) >= 200 {
                     listed = ticks();
                     ui.refresh();

@@ -65,6 +65,10 @@ The roles: the program manager tells the compositor which program is which (`MGR
 
 **Apps look like the system.** The look is the window service's, not the apps': a `Theme` (the accent, the ink and its strengths, the blur, tile opacity, wallpaper vibrancy and style, and more). Any client reads it (`THEME`); only the shell and Settings change it (`SET_THEME`), and then every app window is sent a CONFIGURE and draws again in the new look. An app's page is black, drawn by the toolkit. `ui::Frame` draws in the theme it is given (`os::app` reads it from the window service), so no app carries the design's values in its code; apps keep what matters inside `Frame::safe`.
 
+**Clock.** `start` has one widget of the system's own, a tile with the time and date: pinned wide at the top by default, sized and unpinned like any tile; a tap opens Settings.
+
+**Live tiles.** An app's widget is its tile: a count and lines of text it hands the program manager (`metallium_programs::tile`, see the kernel's `docs/PROGRAMS.md`), drawn by `start`, which turns a medium or wide tile between the icon and the lines.
+
 **Starting an app.** The home screen's tiles (or the list's rows) swing out towards you one after another, hinged on the screen's left edge as a turnstile (right-hand ones first), the tapped one last, and the app then rises in as it fades. `start` only names their places (`LEAVE_TILE`); the window service moves them from the pictures it already has.
 
 **Moving between pages.** An app writes no animation: where its view changes page it calls `AppWindow::transition` (`Forward` for a page opened, `Rise` for a dialog, `Fade` for a page asked for from outside the app, as the home menu's **permissions**), and the window service moves the finished picture in (`TRANSITION`); back does this by itself. Keep `View::animating` for content that itself moves (a game, a meter): it draws the whole view again each tick, far too slow for moving a page.

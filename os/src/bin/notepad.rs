@@ -9,6 +9,7 @@ use core::cell::RefCell;
 use alloc::vec::Vec;
 use metallium_draw::{FaceId, Rect};
 use metallium_programs::app::*;
+use metallium_programs::tile;
 use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
@@ -42,6 +43,7 @@ impl NotesView {
             s.push('\n');
         }
         let _ = self.storage.save(FILE, s.as_bytes());
+        show_on_tile(&self.notes);
     }
 
     fn add(&mut self) {
@@ -54,6 +56,12 @@ impl NotesView {
         self.field.clear();
         self.save();
     }
+}
+
+/// The newest notes on the app's tile.
+fn show_on_tile(notes: &[String]) {
+    let lines = notes.iter().take(tile::LINES_MAX).cloned().collect();
+    tile::set(&tile::Content { count: 0, lines });
 }
 
 /// A note's card, its text (a long note shows its start).
@@ -199,6 +207,7 @@ impl UIAbility for Notepad {
         let storage = ctx.storage();
         let notes = load_notes(&storage);
         println!("[notepad] started ({} notes)", notes.len());
+        show_on_tile(&notes);
         self.win = Some(app::open(ctx, "Notes", NotesView { incoming: self.incoming.clone(), storage, field: TextField::with_max(200), notes, field_at: Rect::default(), rows: Vec::new(), list_at: Rect::default(), scroll: Scroll::new() }));
     }
     fn on_foreground(&mut self, _ctx: &AppContext) {
