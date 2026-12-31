@@ -333,6 +333,50 @@ fn centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s
     let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, color, alpha, s);
 }
 
+/// The clock's figures, as lines on a grid 12 wide and 20 high: larger than the largest text face, at any size.
+const FIGURES: [&[&[(i32, i32)]]; 10] = [
+    &[&[(3, 0), (9, 0), (12, 4), (12, 16), (9, 20), (3, 20), (0, 16), (0, 4), (3, 0)]],
+    &[&[(2, 4), (7, 0), (7, 20)]],
+    &[&[(0, 4), (3, 0), (9, 0), (12, 4), (12, 7), (0, 20), (12, 20)]],
+    &[&[(0, 3), (3, 0), (9, 0), (12, 3), (12, 7), (9, 10), (4, 10)], &[(9, 10), (12, 13), (12, 17), (9, 20), (3, 20), (0, 17)]],
+    &[&[(9, 20), (9, 0), (0, 14), (12, 14)]],
+    &[&[(11, 0), (1, 0), (0, 9), (8, 9), (12, 12), (12, 17), (9, 20), (3, 20), (0, 17)]],
+    &[&[(10, 0), (4, 2), (0, 8), (0, 17), (3, 20), (9, 20), (12, 17), (12, 12), (9, 9), (3, 9), (0, 12)]],
+    &[&[(0, 0), (12, 0), (4, 20)]],
+    &[&[(3, 0), (9, 0), (11, 3), (11, 7), (9, 10), (3, 10), (1, 7), (1, 3), (3, 0)], &[(3, 10), (0, 13), (0, 17), (3, 20), (9, 20), (12, 17), (12, 13), (9, 10)]],
+    &[&[(2, 20), (8, 18), (12, 12), (12, 3), (9, 0), (3, 0), (0, 3), (0, 8), (3, 11), (9, 11), (12, 8)]],
+];
+
+/// `time` (digits and a colon) in the middle of `r`, its figures `h` high, or less where they would not fit across.
+fn big_time(l: &mut CommandList, r: Rect, time: &str, h: i32) {
+    // (in 16ths of a pixel: a figure is 12 units wide, the colon 2, and 5 between two)
+    let units = time.chars().map(|c| if c == ':' { 2 } else { 12 }).sum::<i32>() + 5 * (time.len() as i32 - 1);
+    let u = (h * 16 / 20).min(r.w * 16 * 88 / 100 / units).max(8);
+    let width = (u * 2).max(32);
+    let mut x = r.x * 16 + (r.w * 16 - units * u) / 2;
+    let y = r.y * 16 + (r.h * 16 - 20 * u) / 2;
+    for c in time.chars() {
+        let Some(d) = c.to_digit(10) else {
+            for at in [6, 14] {
+                let _ = l.disc((x + u, y + at * u), width * 2 / 3, INK, 255);
+            }
+            x += 7 * u;
+            continue;
+        };
+        for line in FIGURES[d as usize] {
+            let at = |p: (i32, i32)| (x + p.0 * u, y + p.1 * u);
+            for w in line.windows(2) {
+                let _ = l.line(at(w[0]), at(w[1]), width, INK, 255);
+            }
+            // (round the ends and the corners)
+            for &p in line.iter() {
+                let _ = l.disc(at(p), width / 2, INK, 255);
+            }
+        }
+        x += 17 * u;
+    }
+}
+
 fn stroke(l: &mut CommandList, x0: i32, y0: i32, x1: i32, y1: i32, w: i32, color: u32) {
     let _ = l.line((x0 * 16, y0 * 16), (x1 * 16, y1 * 16), w * 16, color, 255);
 }
@@ -734,27 +778,23 @@ impl Ui {
         }
     }
 
-    /// The clock's tile: the time, and under it, where there is room, the date.
+    /// The clock's tile: the time in figures as large as the tile takes, and under it, where there is room, the date.
     fn clock_face(&self, l: &mut CommandList, r: Rect, size: Size) {
         let ((hh, mm), date) = clock::now();
         let time = format!("{hh:02}:{mm:02}");
         if size == Size::Small {
-            return centred(l, r, FaceId::Title, INK, 255, &time);
+            return big_time(l, r, &time, r.h * 34 / 100);
         }
-        match date {
-            Some(d) => {
-                centred(l, Rect::new(r.x, r.y, r.w, r.h * 7 / 10), FaceId::Display, INK, 255, &time);
-                // (the weekday over the day and month where the tile is too narrow for both on a line)
-                let text = clock::date_text(d);
-                let (day, rest) = text.split_once(", ").unwrap_or((&text, ""));
-                if ui::bounds(FaceId::Body, &text).w <= r.w * 9 / 10 {
-                    centred(l, Rect::new(r.x, r.y + r.h * 6 / 10, r.w, r.h * 3 / 10), FaceId::Body, INK, 255, &text);
-                } else {
-                    centred(l, Rect::new(r.x, r.y + r.h * 58 / 100, r.w, r.h * 2 / 10), FaceId::Body, INK, 255, day);
-                    centred(l, Rect::new(r.x, r.y + r.h * 76 / 100, r.w, r.h * 2 / 10), FaceId::Body, INK, 255, rest);
-                }
-            }
-            None => centred(l, r, FaceId::Display, INK, 255, &time),
+        let Some(d) = date else { return big_time(l, r, &time, r.h / 2) };
+        big_time(l, Rect::new(r.x, r.y, r.w, r.h * 70 / 100), &time, r.h * 46 / 100);
+        // (the weekday over the day and month where the tile is too narrow for both on a line)
+        let text = clock::date_text(d);
+        let (day, rest) = text.split_once(", ").unwrap_or((&text, ""));
+        if ui::bounds(FaceId::Title, &text).w <= r.w * 9 / 10 {
+            centred(l, Rect::new(r.x, r.y + r.h * 68 / 100, r.w, r.h * 22 / 100), FaceId::Title, INK, 255, &text);
+        } else {
+            centred(l, Rect::new(r.x, r.y + r.h * 64 / 100, r.w, r.h * 16 / 100), FaceId::Body, INK, 255, day);
+            centred(l, Rect::new(r.x, r.y + r.h * 80 / 100, r.w, r.h * 16 / 100), FaceId::Body, INK, 255, rest);
         }
     }
 
