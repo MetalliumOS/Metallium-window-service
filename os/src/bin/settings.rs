@@ -104,7 +104,7 @@ impl Page {
 }
 
 /// The main page's groups of sections.
-const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Apps, Page::Users]), ("System", &[Page::Time, Page::About, Page::Developer])];
+const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Apps]), ("System", &[Page::Time, Page::About, Page::Developer])];
 
 /// How strong a network is heard, as the Wi-Fi symbol shows it (1 to 3).
 fn signal_level(dbm: i32) -> u8 {
@@ -880,7 +880,7 @@ impl View for SettingsView {
             };
             match page {
                 Page::Main => {
-                    // who is logged in
+                    // who is logged in: the way to the Users page
                     if let Some(u) = users.iter().find(|u| u.you) {
                         let r = Rect::new(x, y, w, row_h);
                         let role = if u.first() { "This phone's owner" } else if u.admin { "Administrator" } else if u.child { "Child" } else { "User" };

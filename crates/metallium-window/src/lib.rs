@@ -23,6 +23,7 @@ use metallium_window_proto::*;
 #[cfg(feature = "os")]
 pub mod os;
 pub mod appicon;
+pub mod bars;
 pub mod gesture;
 pub mod keyboard;
 pub mod paint;

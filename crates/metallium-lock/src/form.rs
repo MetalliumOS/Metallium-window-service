@@ -70,7 +70,6 @@ impl Lock {
         self.adding = Some(AddUser::default());
         self.layer = Layer::default();
         self.pressed = None;
-        self.kb_hidden = false;
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
         self.keyboard_glass(t, form);
         self.draw_form(t);
@@ -255,16 +254,14 @@ impl Lock {
         if !a.note.is_empty() {
             // (under the buttons; where the keyboard is in the way, under the heading)
             let under = add.bottom() + gap;
-            let y = if self.kb_hidden || under + bh + 8 <= k.y { under } else { y0 + side + 2 };
+            let y = if under + bh + 8 <= k.y { under } else { y0 + side + 2 };
             let _ = l.label(x, y, FaceId::Body, NOTE, 255, &a.note);
         }
         let _ = fw;
-        if !self.kb_hidden {
-            let keys = self.keys();
-            let pressed: Vec<usize> = self.pressed.into_iter().collect();
-            let top = k.y - (w / 90).max(4);
-            kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
-        }
+        let keys = self.keys();
+        let pressed: Vec<usize> = self.pressed.into_iter().collect();
+        let top = k.y - (w / 90).max(4);
+        kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
         l
     }
 
@@ -272,8 +269,7 @@ impl Lock {
     pub(crate) fn form_pointer(&mut self, t: &mut dyn Transport, phase: Phase, x: i32, y: i32) {
         let made = self.adding.as_ref().is_some_and(|a| a.made.is_some());
         let (cancel, add) = self.form_buttons();
-        if phase == Phase::Up && self.pressed.is_none() && !self.swiping() {
-            self.swipe = None;
+        if phase == Phase::Up && self.pressed.is_none() {
             if made {
                 if add.contains(x, y) {
                     self.leave_form();
@@ -289,7 +285,6 @@ impl Lock {
             if let (Some(i), Some(a)) = (self.form_fields().iter().position(|r| r.contains(x, y)), self.adding.as_mut()) {
                 a.field = i;
                 self.dirty = true;
-                self.show_keyboard(t);
             }
             return;
         }
@@ -298,9 +293,6 @@ impl Lock {
         }
         if let Some(k) = self.key_pointer(t, phase, x, y) {
             self.form_key(t, k);
-        }
-        if self.hide_asked {
-            self.hide_keyboard(t);
         }
     }
 

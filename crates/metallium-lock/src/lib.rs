@@ -29,10 +29,12 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use metallium_draw::{CommandList, FaceId, Rect};
+use metallium_window::bars;
 use metallium_window::keyboard::{self as kbd, Key, Layer};
 use metallium_window::proto::{Event, Kind, Phase};
 use metallium_window::ui::{self, keymap, Icon, Ink, Theme, Tone};
 use metallium_window::{Connection, Error, Transport, Verdict, Window, User};
+use metallium_window::proto::Battery;
 
 mod form;
 mod recovery;
@@ -43,9 +45,6 @@ mod tests;
 pub const KEY_POWER: u32 = 116;
 
 /// The longest passphrase taken, and the longest user name.
-/// A finger that moves this far down a keyboard (more down than sideways) is a swipe; lifted past the second distance, the keyboard goes (as SystemUI's).
-const KB_SWIPE_START: i32 = 40;
-const KB_SWIPE_HIDE: i32 = 120;
 const MAX: usize = 120;
 const MAX_NAME: usize = 16;
 
@@ -118,10 +117,12 @@ pub struct Lock {
     form_photo_up: Option<(u8, u8, u8, u32)>,
     /// Backspace held: its repeat is armed (the next step sets the time) and when it repeats next (milliseconds since boot).
     repeat_arm: bool,
-    /// The keyboard is put away (a swipe down on it); a tap on a field brings it back. Where a finger went down on the keyboard, and whether it has turned into a swipe.
+    /// The keyboard is put away (the navigation bar's arrowhead); a tap on a field brings it back. A finger is on the arrowhead.
     kb_hidden: bool,
-    swipe: Option<(i32, i32, bool)>,
-    hide_asked: bool,
+    down_held: bool,
+    /// What the status bar shows: the time (hours, minutes) and the battery, as the machine told them.
+    time: Option<(i64, i64)>,
+    power: Option<Battery>,
     repeat: Option<u64>,
     /// What the screen says under the field, and until when (ms) the next try is held off.
     note: String,
@@ -190,8 +191,9 @@ impl Lock {
             remove_other: None,
             repeat_arm: false,
             kb_hidden: false,
-            swipe: None,
-            hide_asked: false,
+            down_held: false,
+            time: None,
+            power: None,
             repeat: None,
             note: String::new(),
             wait_until: 0,
@@ -298,6 +300,25 @@ impl Lock {
     /// Lock the session now (what the power key does): a window service built again under a session that has the screen does not know whether it was locked, so it asks for the passphrase.
     pub fn lock_now(&mut self, t: &mut dyn Transport, now: u64) {
         self.lock(t, now);
+    }
+
+    /// What the status bar shows now.
+    pub fn set_status(&mut self, time: Option<(i64, i64)>, power: Option<Battery>) {
+        if (time, power) != (self.time, self.power) {
+            (self.time, self.power) = (time, power);
+            self.dirty = true;
+        }
+    }
+
+    /// Whether the keyboard shows (fields to type in, and not put away).
+    fn keys_shown(&self) -> bool {
+        !(self.kb_hidden || self.notice.is_some() || self.logged_in() || self.removed)
+    }
+
+    /// Where the navigation bar's arrowhead is touched: the bar's first third.
+    fn down_rect(&self) -> Rect {
+        let (w, h) = self.size;
+        Rect::new(0, h - bars::nav_h(h), w / 3, bars::nav_h(h))
     }
 
     /// The desktop of the session that logged in is on the screen: the login screen goes (it is the lock screen from now on).
@@ -417,7 +438,7 @@ impl Lock {
             return Plan { roomy: true, x: m + pad, w: w - 2 * (m + pad), side, face, y0, head_h, top: y0 + head_h + m, fh, gap };
         }
         let (side, face, head_h) = head(false);
-        let y0 = (h / 30).max(12);
+        let y0 = (h / 30).max(bars::status_h(h) + 12);
         let (gap, top) = (16, y0 + head_h + 24);
         let fh = fh.min((k.y - 12 - top - (n - 1) * gap) / n).max(40);
         Plan { roomy: false, x: m + pad, w: w - 2 * (m + pad), side, face, y0, head_h, top, fh, gap }
@@ -544,8 +565,8 @@ impl Lock {
         let (w, h) = self.size;
         let kw = kbd::width_on(w, h);
         let kh = kbd::keys_height(kw);
-        // (over the add form the navigation bar lies across the bottom: the keys go above it)
-        let under = if self.adding.is_some() { self.bars.1 + 8 } else { 0 };
+        // (the navigation bar lies across the bottom: the keys go above it)
+        let under = if self.adding.is_some() { self.bars.1.max(bars::nav_h(h)) + 8 } else { bars::nav_h(h) + 8 };
         Rect::new((w - kw) / 2, h - kh - (h / 40).max(24).max(under), kw, kh)
     }
 
@@ -561,6 +582,16 @@ impl Lock {
         self.dirty = false;
     }
 
+    /// The navigation bar over the lock window: only the arrowhead, while the keyboard shows.
+    fn draw_bars(&self, l: &mut CommandList) {
+        let (w, h) = self.size;
+        let nav = bars::nav_h(h);
+        let _ = l.fill(Rect::new(0, h - nav, w, nav), ui::PAGE);
+        if self.keys_shown() {
+            bars::keyboard_down(l, w, h - nav, nav, if self.down_held { self.theme.accent } else { 0xFFFFFF });
+        }
+    }
+
     /// What the lock window shows now.
     fn picture(&mut self, t: &mut dyn Transport, now: u64) -> CommandList {
         let (w, h) = self.size;
@@ -571,6 +602,8 @@ impl Lock {
         let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), th);
         // (the background is black, whatever is under: no glass, no photo)
         let _ = f.list().fill(Rect::new(0, 0, w, h), ui::PAGE);
+        // (the system's bars: the status bar, with nothing to pull down, and below, `draw_bars`)
+        bars::status(&mut f, w, bars::status_h(h), false, self.time, self.power);
         let typing = !(self.notice.is_some() || self.logged_in() || self.removed);
         // what the screen says under its fields (a wrong passphrase, a wait): under the button; where there is no room for it there (a short screen), in the
         // heading, in place of the line under the title
@@ -603,7 +636,9 @@ impl Lock {
         let _ = f.list().pop_clip();
         if !typing {
             // (nothing to type: no fields, no keys. After a login it is "Welcome" alone until the desktop is there: an empty field with a cursor would invite another passphrase)
-            return f.into_list();
+            let mut l = f.into_list();
+            self.draw_bars(&mut l);
+            return l;
         }
         let (_, field) = self.fields();
         let on_again = self.login.as_ref().is_some_and(|l| l.on_again && !l.done);
@@ -661,6 +696,7 @@ impl Lock {
             let top = k.y - (w / 90).max(4);
             kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
         }
+        self.draw_bars(&mut l);
         l
     }
 
@@ -684,6 +720,7 @@ impl Lock {
     }
 
     fn lock(&mut self, t: &mut dyn Transport, now: u64) {
+        (self.kb_hidden, self.down_held) = (false, false);
         if self.locked {
             return;
         }
@@ -702,7 +739,6 @@ impl Lock {
         g.blur = g.blur.max(3);
         let _ = g;
         let lw = self.w;
-        self.kb_hidden = false;
         if self.notice.is_none() {
             self.keyboard_glass(t, lw);
         }
@@ -718,36 +754,10 @@ impl Lock {
     /// A finger on the keyboard: the key it lifted from (where it went down), if any.
     fn key_pointer(&mut self, t: &mut dyn Transport, phase: Phase, x: i32, y: i32) -> Option<Key> {
         // (no keys are drawn over a notice or the welcome, so none are felt either)
-        if self.kb_hidden || self.notice.is_some() || self.logged_in() {
+        if !self.keys_shown() {
             return None;
         }
         let k = self.kb_rect();
-        // a finger that slides down the keyboard is a swipe, not a key: the key under it no longer types, and lifted far enough down it puts the keyboard away
-        if phase == Phase::Down && y >= k.y - 12 {
-            self.swipe = Some((x, y, false));
-        }
-        if let Some((x0, y0, swiping)) = self.swipe {
-            let (dx, dy) = (x - x0, y - y0);
-            if !swiping && phase == Phase::Move && dy > KB_SWIPE_START && dy > dx.abs() {
-                self.swipe = Some((x0, y0, true));
-                self.pressed = None;
-                self.repeat = None;
-                self.repeat_arm = false;
-                self.dirty = true;
-            }
-            if self.swipe.is_some_and(|s| s.2) {
-                if phase == Phase::Up || phase == Phase::Cancel {
-                    self.swipe = None;
-                    if phase == Phase::Up && dy > KB_SWIPE_HIDE {
-                        self.hide_asked = true;
-                    }
-                }
-                return None;
-            }
-            if phase == Phase::Up || phase == Phase::Cancel {
-                self.swipe = None;
-            }
-        }
         let hit = kbd::key_at(&kbd::keys(self.layer, k.w), x - k.x, y - k.y);
         match phase {
             Phase::Down | Phase::Move => {
@@ -790,11 +800,6 @@ impl Lock {
         }
     }
 
-    /// A finger is sliding down the keyboard: its lift is for `key_pointer` (to put the keyboard away), not a tap on a field or a button.
-    pub(crate) fn swiping(&self) -> bool {
-        self.swipe.is_some_and(|s| s.2)
-    }
-
     /// The photo wallpaper (`w` x `h`, raw 24-bit RGB) behind the login screen: scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
     pub fn set_photo(&mut self, t: &mut dyn Transport, w: i32, h: i32, rgb: &[u8]) -> Result<(), i64> {
         if (w, h) == (metallium_window::photo::W, metallium_window::photo::H) && rgb.len() == (w * h * 3) as usize {
@@ -814,35 +819,6 @@ impl Lock {
         let _ = l.blit_scaled(metallium_draw::ImageId(1), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
         let _ = l.pop_clip();
         self.conn.draw(t, wall, &l, false).map_err(|e| e.0)
-    }
-
-    /// A swipe down put the keyboard away: its glass goes, and the next picture has no keys. (Window `self.w` and the Add user form's, whichever is there.)
-    fn hide_keyboard(&mut self, t: &mut dyn Transport) {
-        self.hide_asked = false;
-        self.kb_hidden = true;
-        self.pressed = None;
-        let _ = self.conn.clear_glass(t, self.w, 1);
-        if let Some(f) = self.form {
-            let _ = self.conn.clear_glass(t, f, 1);
-        }
-        self.dirty = true;
-    }
-
-    /// A tap on a field brings the keyboard back.
-    fn show_keyboard(&mut self, t: &mut dyn Transport) {
-        if !self.kb_hidden {
-            return;
-        }
-        self.kb_hidden = false;
-        if self.adding.is_some() {
-            if let Some(f) = self.form {
-                self.keyboard_glass(t, f);
-            }
-        } else if self.notice.is_none() {
-            let lw = self.w;
-            self.keyboard_glass(t, lw);
-        }
-        self.dirty = true;
     }
 
     /// Backspace held: the first repeat after `REPEAT_AFTER_MS`, then one every `REPEAT_EVERY_MS`, while the finger stays on the key.
@@ -1140,8 +1116,20 @@ impl Lock {
                     }
                 }
             },
+            // the navigation bar's arrowhead: the keyboard goes
+            Event::Pointer { phase, x, y, .. } if self.locked && self.pressed.is_none() && self.keys_shown() && (self.down_held || phase == Phase::Down && self.down_rect().contains(x, y)) => {
+                match phase {
+                    Phase::Down => self.down_held = true,
+                    Phase::Up | Phase::Cancel => {
+                        self.down_held = false;
+                        self.kb_hidden = phase == Phase::Up && self.down_rect().contains(x, y);
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
+            }
             // Cancel, on the Delete account screen
-            Event::Pointer { phase, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && (self.cancel_down || phase == Phase::Down) && self.cancel_rect().is_some_and(|r| self.cancel_down || r.contains(x, y)) => {
+            Event::Pointer { phase, x, y, .. } if self.locked && self.pressed.is_none() && (self.cancel_down || phase == Phase::Down) && self.cancel_rect().is_some_and(|r| self.cancel_down || r.contains(x, y)) => {
                 let on = self.cancel_rect().is_some_and(|r| r.contains(x, y));
                 match phase {
                     Phase::Down => self.cancel_down = true,
@@ -1157,7 +1145,7 @@ impl Lock {
                 self.dirty = true;
             }
             // the button under the fields: what Enter does, when the finger lifts on it
-            Event::Pointer { phase, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && (self.go_down || phase == Phase::Down) && self.go_rect().is_some_and(|r| self.go_down || r.contains(x, y)) => {
+            Event::Pointer { phase, x, y, .. } if self.locked && self.pressed.is_none() && (self.go_down || phase == Phase::Down) && self.go_rect().is_some_and(|r| self.go_down || r.contains(x, y)) => {
                 let on = self.go_rect().is_some_and(|r| r.contains(x, y));
                 match phase {
                     Phase::Down => self.go_down = true,
@@ -1171,9 +1159,8 @@ impl Lock {
                 }
                 self.dirty = true;
             }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && (0..self.choices()).any(|i| self.choice_rect(i).contains(x, y)) => {
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && (0..self.choices()).any(|i| self.choice_rect(i).contains(x, y)) => {
                 // another account chosen: what was typed goes
-                self.swipe = None;
                 if let Some(u) = (0..self.choices()).find(|&i| self.choice_rect(i).contains(x, y)).and_then(|i| self.accounts.get(i)) {
                     let name = u.name.as_bytes().to_vec();
                     self.clear_input();
@@ -1182,10 +1169,9 @@ impl Lock {
                         lg.name = name;
                     }
                     self.dirty = true;
-                    self.show_keyboard(t);
                 }
             }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
                 // Switch user: what was typed goes, and the caller brings the next user's screen to the front (this one stays locked behind it)
                 self.clear_input();
                 if let Some(lg) = self.login.as_mut() {
@@ -1196,9 +1182,8 @@ impl Lock {
                 self.switch_asked = true;
                 self.dirty = true;
             }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && !self.swiping() && self.login.as_ref().is_none_or(|l| !l.done) => {
-                self.swipe = None;
-                // (a tap on a field of the login screen, or on the lock screen's passphrase field: type in it, and the keyboard comes back if it was put away)
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.login.as_ref().is_none_or(|l| !l.done) => {
+                // (a tap on a field of the login screen, or on the lock screen's passphrase field: type in it)
                 let (name, pass) = self.fields();
                 let again = self.again_field();
                 let to = if name.is_some_and(|r| r.contains(x, y)) {
@@ -1215,16 +1200,13 @@ impl Lock {
                         lg.on_name = on_name;
                         lg.on_again = on_again;
                     }
+                    self.kb_hidden = false;
                     self.dirty = true;
-                    self.show_keyboard(t);
                 }
             }
             Event::Pointer { phase, x, y, .. } if self.locked => {
                 if let Some(key) = self.key_pointer(t, phase, x, y) {
                     self.key(t, key, now);
-                }
-                if self.hide_asked {
-                    self.hide_keyboard(t);
                 }
             }
             _ => {}

@@ -590,8 +590,6 @@ fn preview() {
         save(&std::format!("lock-typed{tag}"), &mut h, &mut l, size);
         type_str(&mut h, &mut l, b"", 20);
         save(&std::format!("lock-wrong{tag}"), &mut h, &mut l, size);
-        l.kb_hidden = true;
-        save(&std::format!("lock-nokeys{tag}"), &mut h, &mut l, size);
         // the login screen, and the welcome after it
         let mut h = fresh(size);
         let mut l = Lock::start_login(&mut h, 0).unwrap();
@@ -632,4 +630,24 @@ fn preview() {
         let mut l = Lock::start_notice(&mut h, 0, "Storage damaged", "This phone's storage cannot be read.\nIt was not changed.").unwrap();
         save(&std::format!("notice{tag}"), &mut h, &mut l, size);
     }
+}
+
+#[test]
+fn the_navigation_bars_arrowhead_puts_the_keyboard_away_and_a_field_brings_it_back() {
+    let (mut h, mut l) = host(9);
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 0);
+    assert!(l.go_rect().is_some() && l.kb_rect().bottom() <= SH - metallium_window::bars::nav_h(SH));
+    let tap = |h: &mut Host, l: &mut Lock, r: Rect| {
+        h.s.pointer(1, Phase::Down, r.x + r.w / 2, r.y + r.h / 2);
+        l.step(h, 10);
+        h.s.pointer(1, Phase::Up, r.x + r.w / 2, r.y + r.h / 2);
+        l.step(h, 20);
+    };
+    let down = l.down_rect();
+    tap(&mut h, &mut l, down);
+    assert!(l.kb_hidden && l.is_locked());
+    let (_, field) = l.fields();
+    tap(&mut h, &mut l, field);
+    assert!(!l.kb_hidden);
 }

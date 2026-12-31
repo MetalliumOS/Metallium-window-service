@@ -17,6 +17,7 @@ use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::apps::RunningApp;
 use metallium_programs::notifications::{Entry, Shade};
 use metallium_programs::*;
+use metallium_window::bars;
 use metallium_window::proto::Battery;
 use metallium_window::os::Windows;
 use metallium_window::proto::{Event, Kind, Phase};
@@ -122,31 +123,6 @@ fn centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s
     let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, color, alpha, s);
 }
 
-/// The battery, its right end at `right`, `h` high from `y`: an outline with its cap, filled to the level (green while charging, red when low), and to its left a
-/// bolt while charging and the percentage in `face`. Without a battery (or before it is known) the outline alone.
-fn battery(l: &mut CommandList, right: i32, y: i32, h: i32, face: FaceId, color: u32, b: Option<Battery>) {
-    // (drawn in 16ths of a pixel, the pole at the right)
-    let w = h * 2;
-    let lw = (h / 8).max(2);
-    let x = right - w - 1 - lw * 2;
-    let (x0, y0, x1, y1) = (x * 16 + lw * 8, y * 16 + lw * 8, (x + w) * 16 - lw * 8, (y + h) * 16 - lw * 8);
-    path(l, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)], lw * 16, color);
-    let _ = l.fill_round(Rect::new(x + w + 1, y + h / 3, lw * 2, h - 2 * (h / 3)), lw, color, 255);
-    let Some(b) = b else { return };
-    let fill = if b.charging || b.full { 0x5CC46B } else if b.percent <= 15 { 0xE5484D } else { color };
-    let inner = w - 4 * lw;
-    let _ = l.fill(Rect::new(x + 2 * lw, y + 2 * lw, inner * b.percent as i32 / 100, h - 4 * lw), fill);
-    let mut left = x - h / 3;
-    if b.charging {
-        let (bx, q) = (left - h / 2, h / 8);
-        ui::polygon(l, &[(bx + 3 * q, y), (bx, y + h / 2 + q), (bx + 2 * q, y + h / 2 + q), (bx + q, y + h), (bx + 4 * q, y + h / 2 - q), (bx + 2 * q, y + h / 2 - q)], fill, 255);
-        left = bx - h / 4;
-    }
-    let pct = format!("{}%", b.percent);
-    let pb = ui::bounds(face, &pct);
-    text(l, left - pb.w, y + (h - pb.h) / 2, face, color, 255, &pct);
-}
-
 /// The navigation bar, `w` x `h`, black: back (an arrow; with the keyboard up, a chevron down that puts it away), start (a square of four tiles' worth: an outline
 /// round a smaller square) and recents (two cards, one behind the other). The button under a finger is drawn in the accent.
 fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> CommandList {
@@ -161,7 +137,7 @@ fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> Comma
         let at = |x: i32, y: i32| (cx + s * x / 100, cy + s * y / 100);
         match k {
             // hide the keyboard: an arrowhead pointing down
-            0 if kb => path(&mut l, &[at(-100, -50), at(0, 50), at(100, -50)], lw, c),
+            0 if kb => bars::keyboard_down(&mut l, w, 0, h, c),
             // back: an arrow to the left
             0 => {
                 path(&mut l, &[at(-100, 0), at(100, 0)], lw, c);
@@ -189,31 +165,15 @@ fn mic_on() -> bool {
 }
 
 fn status_bar(w: i32, h: i32, t: &Theme, wifi: bool, rec: Option<u32>, power: Option<Battery>) -> CommandList {
-    let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), *t);
-    let _ = f.list().fill(Rect::new(0, 0, w, h), BG);
-    if wifi {
-        // (the toolkit's symbol, as the quick action and Settings show it, after the signal's bars)
-        let gh = ui::bounds(FaceId::Body, "00:00").h;
-        let (m, bw) = (w / 24, (gh / 5).max(3));
-        let side = gh * 13 / 10;
-        f.icon(Rect::new(m + 4 * (bw + bw / 2 + 1) + m / 2, (h - side) / 2 - gh / 10, side, side), Icon::Wifi(0), Ink::Primary);
-    }
-    let mut l = f.into_list();
     let ((hh, mm), _) = now();
-    let clock = format!("{hh:02}:{mm:02}");
+    let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), *t);
+    bars::status(&mut f, w, h, wifi, Some((hh, mm)), power);
+    let mut l = f.into_list();
     let m = w / 24;
+    let clock = format!("{hh:02}:{mm:02}");
     let b = ui::bounds(FaceId::Body, &clock);
     let y = (h - b.h) / 2;
-    text(&mut l, w - m - b.w, y, FaceId::Body, INK, 255, &clock);
-    let bh = b.h * 4 / 5;
-    battery(&mut l, w - m - b.w - m / 2, (h - bh) / 2, bh, FaceId::Caption, INK, power);
-    // the signal: four bars rising, grey (no service)
-    let (gh, bw) = (b.h, (b.h / 5).max(3));
-    let base = (h + gh) / 2;
-    for k in 0..4 {
-        let kh = gh * (k + 1) / 4;
-        let _ = l.fill_round(Rect::new(m + k * (bw + bw / 2 + 1), base - kh, bw, kh), bw / 2, 0x5A5A5A, 255);
-    }
+    let (gh, bw, bh) = (b.h, (b.h / 5).max(3), b.h * 4 / 5);
     // a screen recording: a red dot and the time it has run
     if let Some(secs) = rec {
         let x = m + 4 * (bw + bw / 2 + 1) + m / 2 + if wifi { gh * 12 / 10 + m } else { 0 } + m;
@@ -573,8 +533,6 @@ struct Keyboard {
     keys: Vec<(Rect, Key)>,
     /// Fingers on keys: (finger, key).
     down: Vec<(u8, usize)>,
-    /// Where each finger on the keyboard went down (finger, x, y), and whether it has turned into a swipe down (its key no longer types).
-    starts: Vec<(u8, i32, i32, bool)>,
     /// When backspace, held, deletes again.
     repeat: Option<u64>,
     /// The picture is to be drawn again.
@@ -592,9 +550,6 @@ const KB_RISE_PCT: i32 = 33;
 /// How long backspace is held before it repeats, and how often then (ticks).
 const KB_REPEAT_AFTER: u64 = kbd::REPEAT_AFTER_MS / 10;
 const KB_REPEAT_EVERY: u64 = kbd::REPEAT_EVERY_MS / 10;
-/// A finger moved this far down the keyboard (more down than sideways) is a swipe, not a key: lifted past `KB_SWIPE_HIDE` down, the keyboard goes.
-const KB_SWIPE_START: i32 = 40;
-const KB_SWIPE_HIDE: i32 = 120;
 
 impl Ui {
     /// How high the keyboard's window is: its keys, and the handle's strip under them.
@@ -615,7 +570,6 @@ impl Ui {
         self.kb.from = self.kb.shown;
         self.kb.t0 = ticks();
         self.kb.down.clear();
-        self.kb.starts.clear();
         self.kb.repeat = None;
         if on {
             self.kb.layer = Layer::default();
@@ -689,7 +643,7 @@ impl Ui {
         }
     }
 
-    /// The user swiped the keyboard down: it goes, and the app is sent Escape, which ends the typing in its field (so a tap on the field brings the keyboard
+    /// The navigation bar's back: the keyboard goes, and the app is sent Escape, which ends the typing in its field (so a tap on the field brings the keyboard
     /// back, as it would after Escape on a hardware keyboard).
     fn kb_dismiss(&mut self) {
         let _ = self.win.type_key(ui::keymap::ESC, true, 0);
@@ -697,37 +651,8 @@ impl Ui {
         self.kb_want(false);
     }
 
-    /// A finger on the keyboard. A key types when its finger lifts on it (backspace at once, and again while held); a finger that slides down the keyboard is a
-    /// swipe instead, which hides it when it goes far enough.
+    /// A finger on the keyboard. A key types when its finger lifts on it (backspace at once, and again while held).
     fn kb_touch(&mut self, id: u8, phase: Phase, x: i32, y: i32) {
-        if phase == Phase::Down {
-            self.kb.starts.retain(|s| s.0 != id);
-            self.kb.starts.push((id, x, y, false));
-        }
-        let start = self.kb.starts.iter().position(|s| s.0 == id);
-        if let Some(k) = start {
-            let (_, x0, y0, swiping) = self.kb.starts[k];
-            let (dx, dy) = (x - x0, y - y0);
-            if !swiping && phase == Phase::Move && dy > KB_SWIPE_START && dy > dx.abs() {
-                // (the key under it no longer types)
-                self.kb.starts[k].3 = true;
-                self.kb.down.retain(|d| d.0 != id);
-                self.kb.repeat = None;
-                self.kb.dirty = true;
-            }
-            if self.kb.starts[k].3 {
-                if phase != Phase::Move {
-                    self.kb.starts.remove(k);
-                    if phase == Phase::Up && dy > KB_SWIPE_HIDE {
-                        self.kb_dismiss();
-                    }
-                }
-                return;
-            }
-            if phase != Phase::Move && phase != Phase::Down {
-                self.kb.starts.remove(k);
-            }
-        }
         let at = kbd::key_at(&self.kb.keys, x, y);
         match phase {
             Phase::Down => {
@@ -1007,7 +932,7 @@ impl Ui {
     fn layout(&mut self) {
         let (w, h) = self.size;
         // (the band start leaves for it at the top)
-        self.bar_h = (h / 28).max(40);
+        self.bar_h = bars::status_h(h);
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
         let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs(), self.battery), false);
         self.layout_gestures();
@@ -1028,7 +953,7 @@ impl Ui {
     fn layout_gestures(&mut self) {
         let (w, h) = self.size;
         // (the navigation bar's height: Android's 48 dp, about an eighteenth of a phone's screen)
-        self.gest_h = (h / 18).max(48);
+        self.gest_h = bars::nav_h(h);
         let _ = self.win.set_rect(self.gest[0], 0, h - self.gest_h, w as u32, self.gest_h as u32);
         // (the handle's strip is there over the home screen too: up from it is recents from home; a swipe from a little higher is home's, the drawer)
         let _ = self.win.gesture_home(self.gest[0], true);
@@ -1746,7 +1671,7 @@ impl Ui {
         let hy = self.bar_h + 30;
         f.hero(gap, hy, &clock, &date.map(date_text).unwrap_or_default());
         let bh = ui::bounds(FaceId::Title, "0").h;
-        battery(f.list(), w - gap, hy + (cb.h - bh) / 2, bh, FaceId::Body, INK, self.battery);
+        bars::battery(f.list(), w - gap, hy + (cb.h - bh) / 2, bh, FaceId::Body, self.battery);
         // the quick actions: squares, the accent when on, a fainter one when off; the toolkit's symbol in each and its name along its bottom edge
         let ty = self.tiles_y();
         let cap = ui::bounds(FaceId::Caption, "Ag").h;
@@ -2235,7 +2160,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let gest = [win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?];
     // (the keyboard's height as it is made is what the apps are told it takes: its keys and the handle's strip, as `layout_gestures` reckons it)
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
-    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), starts: Vec::new(), repeat: None, dirty: true, photo: None };
+    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), repeat: None, dirty: true, photo: None };
     let _ = win.set_title(kb.win, "Keyboard");
     let _ = metallium_programs::thread::Builder::new().spawn(|| loop {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
