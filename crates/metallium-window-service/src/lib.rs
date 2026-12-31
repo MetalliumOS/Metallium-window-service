@@ -1599,8 +1599,8 @@ impl<P: Pages> WindowService<P> {
             }
         }
         win.frame = Some(new);
-        // (the new page has come: it sets off)
-        if let Some(s) = win.slide.as_mut() {
+        // (the new page has come: it sets off. Drawn again on its way, it goes on from where it is: a page often changes at once, the keyboard gone or a status come in)
+        if let Some(s) = win.slide.as_mut().filter(|s| s.waiting) {
             s.waiting = false;
             (s.ms, s.last) = (0, 0);
         }

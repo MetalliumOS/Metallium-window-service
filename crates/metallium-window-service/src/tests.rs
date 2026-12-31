@@ -1824,3 +1824,34 @@ fn an_apps_new_page_moves_in_with_black_where_it_has_not_reached() {
         t.draw(2, 0, &list_fill(SW, SH, 0xFF0000));
     }
 }
+
+#[test]
+fn a_page_drawn_again_while_it_moves_in_goes_on_from_where_it_is() {
+    let mut t = T::new();
+    t.client(2, false);
+    t.create(2, 0, Kind::App, 0, 0);
+    t.draw(2, 0, &list_fill(SW, SH, 0xFF0000));
+    for now in 0..40 {
+        t.s.animate(1000 + now * 20);
+    }
+    t.compose();
+    let app = t.s.wins.iter().position(|w| w.kind == Kind::App).unwrap();
+    for way in [op::TRANSITION_FORWARD, op::TRANSITION_BACK, op::TRANSITION_RISE, op::TRANSITION_FADE] {
+        assert_eq!(t.req(2, op::TRANSITION, 0, way, 0, 0)[0], 0);
+        t.draw(2, 0, &list_fill(SW, SH, 0x00FF00));
+        // (the page changes again on its way: the keyboard goes and gives it more room, a status line says something new)
+        let (mut now, mut far, mut steps) = (6000, i32::MAX, 0);
+        while t.s.animate(now) {
+            let (dx, dy) = t.s.slide_offset(app);
+            let left = dx.abs() + dy.abs();
+            assert!(left <= far, "way {way}: {left} px to go after {far}: the page jumped back");
+            far = left;
+            t.draw(2, 0, &list_fill(SW, SH, 0x00FF00 + steps + 1));
+            now += 20;
+            steps += 1;
+            assert!(steps < 30, "way {way} arrives");
+        }
+        assert_eq!(t.s.slide_offset(app), (0, 0));
+        t.draw(2, 0, &list_fill(SW, SH, 0xFF0000));
+    }
+}

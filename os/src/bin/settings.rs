@@ -367,8 +367,17 @@ impl SettingsView {
 
     /// What a page shows is read again when it is opened.
     fn open(&mut self, p: Page) {
+        self.show(p, app::Transition::Forward);
+    }
+
+    /// The page this one was opened from: it comes in from the other side.
+    fn return_to(&mut self, p: Page) {
+        self.show(p, app::Transition::Back);
+    }
+
+    fn show(&mut self, p: Page, how: app::Transition) {
         if let Some(w) = self.win.borrow().as_ref() {
-            w.transition(app::Transition::Forward);
+            w.transition(how);
         }
         self.page = p;
         self.confirm_remove = false;
@@ -407,7 +416,7 @@ impl SettingsView {
         if ctl::uninstall(&id) {
             println!("[settings] uninstalled {id}");
             self.apps_list.clear();
-            self.open(Page::Apps);
+            self.return_to(Page::Apps);
             self.said = alloc::format!("{name} was removed");
         } else {
             self.said = String::from("The app could not be removed");
@@ -609,7 +618,7 @@ impl SettingsView {
                 println!("[settings] Wi-Fi: connecting to a network on channel {}", n.channel);
                 self.wifi_send(c);
                 self.join = None;
-                self.open(Page::Wifi);
+                self.return_to(Page::Wifi);
             }
             None => self.said = String::from("That network cannot be joined"),
         }
@@ -1464,17 +1473,17 @@ impl View for SettingsView {
         match self.page {
             Page::Main => false,
             Page::App => {
-                self.open(if self.from_developer { Page::Developer } else { Page::Apps });
+                self.return_to(if self.from_developer { Page::Developer } else { Page::Apps });
                 true
             }
             Page::WifiJoin => {
                 self.field.clear();
                 self.field.blur();
-                self.open(Page::Wifi);
+                self.return_to(Page::Wifi);
                 true
             }
             _ => {
-                self.open(Page::Main);
+                self.return_to(Page::Main);
                 true
             }
         }
