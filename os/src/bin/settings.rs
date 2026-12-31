@@ -120,7 +120,7 @@ const SECTIONS: [Page; 12] = [Page::Wifi, Page::Display, Page::Look, Page::Sound
 
 /// The glass's blur strength range of the slider (the look's `blur`; the system's own is 28).
 const BLUR_MIN: i32 = 4;
-const BLUR_MAX: i32 = 80;
+const BLUR_MAX: i32 = 160;
 
 /// The squares' opacity range of its slider (the look's `tile_alpha`, of 255; the system's own is 60), and the wallpaper's vibrancy range (percent; the system's own is 100).
 const OPACITY_MIN: i32 = 10;
