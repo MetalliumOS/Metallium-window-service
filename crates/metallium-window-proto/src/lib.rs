@@ -32,8 +32,6 @@ pub mod child {
     pub const USB_INSTALL: u64 = 4;
     pub const USB_FILES: u64 = 8;
     pub const UNINSTALL: u64 = 16;
-    /// Changing what apps may do (the permission switches, and the question an app asks).
-    pub const PERMISSIONS: u64 = 32;
     /// `op::CHILD`'s `what`: the bits and how many apps -> `[0, bits, apps]`; set the bits (`w1`); the app at index `w1` -> `[blocked << 8, id]`; its name -> `[0, name]`;
     /// block the app `w1 w2`, or allow it again.
     pub const GET: u8 = 0;

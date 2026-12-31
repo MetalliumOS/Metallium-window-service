@@ -125,7 +125,7 @@ fn signal_level(dbm: i32) -> u8 {
 const SECTIONS: [Page; 13] = [Page::Children, Page::Wifi, Page::Display, Page::Look, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About, Page::Developer];
 
 /// What a child's switches are for, in the order they show.
-const LIMITS: [(u64, &str); 6] = [(child::PERMISSIONS, "Change app permissions"), (child::DEVELOPER, "Developer options"), (child::STORAGE_INSTALL, "Install apps from storage"), (child::USB_INSTALL, "Install apps over USB"), (child::USB_FILES, "Computer access to files"), (child::UNINSTALL, "Uninstall apps")];
+const LIMITS: [(u64, &str); 5] = [(child::DEVELOPER, "Developer options"), (child::STORAGE_INSTALL, "Install apps from storage"), (child::USB_INSTALL, "Install apps over USB"), (child::USB_FILES, "Computer access to files"), (child::UNINSTALL, "Uninstall apps")];
 
 /// A child's account as the administrator sees it: what is blocked, and its apps (id, name, blocked).
 #[derive(Clone, Default)]
@@ -1316,10 +1316,6 @@ impl View for SettingsView {
                     Some(p) => {
                         let mut any = false;
                         group(f, &mut y, "Permissions");
-                        let may = limits & child::PERMISSIONS == 0;
-                        if !may {
-                            note(f, &mut y, FaceId::Body, Ink::Dim, "Only the administrator allows changing these.");
-                        }
                         // the permissions the user is asked for: allowed or not (a "no" can be changed here after the app stopped asking)
                         let asks = consent.filter(|c| c.1);
                         if let Some((c, _)) = asks {
@@ -1333,10 +1329,8 @@ impl View for SettingsView {
                                     ctl::Consent::DeniedOnce => "Not allowed (it may ask once more)",
                                     ctl::Consent::Denied => "Not allowed",
                                 };
-                                f.switch_row(at(r), perm.name(), what, *st == ctl::Consent::Allowed, may, pressed == Some(Target::Consent(k as u8)));
-                                if may {
-                                    hits.push((r, Target::Consent(k as u8)));
-                                }
+                                f.switch_row(at(r), perm.name(), what, *st == ctl::Consent::Allowed, true, pressed == Some(Target::Consent(k as u8)));
+                                hits.push((r, Target::Consent(k as u8)));
                                 y += row_h;
                             }
                         }
@@ -1347,10 +1341,8 @@ impl View for SettingsView {
                             }
                             any = true;
                             let r = Rect::new(x, y, w, row_h);
-                            f.switch_row(at(r), name, what, p.off & bit == 0, may, pressed == Some(Target::Perm(i as u8)));
-                            if may {
-                                hits.push((r, Target::Perm(i as u8)));
-                            }
+                            f.switch_row(at(r), name, what, p.off & bit == 0, true, pressed == Some(Target::Perm(i as u8)));
+                            hits.push((r, Target::Perm(i as u8)));
                             y += row_h;
                         }
                         if !any {
