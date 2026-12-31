@@ -2260,6 +2260,8 @@ impl UIAbility for SystemUi {
                     rejoin_at = now + 300;
                     rejoin.step(&ui.win, now);
                     let online = rejoin.connected();
+                    // (each time: a window service started again, on a push, knows nothing)
+                    let _ = ui.win.set_online(online);
                     if online != ui.online {
                         ui.online = online;
                         bar_at = now;

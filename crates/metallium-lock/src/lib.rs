@@ -123,6 +123,7 @@ pub struct Lock {
     /// What the status bar shows: the time (hours, minutes) and the battery, as the machine told them.
     time: Option<(i64, i64)>,
     power: Option<Battery>,
+    online: bool,
     repeat: Option<u64>,
     /// What the screen says under the field, and until when (ms) the next try is held off.
     note: String,
@@ -194,6 +195,7 @@ impl Lock {
             down_held: false,
             time: None,
             power: None,
+            online: false,
             repeat: None,
             note: String::new(),
             wait_until: 0,
@@ -303,9 +305,9 @@ impl Lock {
     }
 
     /// What the status bar shows now.
-    pub fn set_status(&mut self, time: Option<(i64, i64)>, power: Option<Battery>) {
-        if (time, power) != (self.time, self.power) {
-            (self.time, self.power) = (time, power);
+    pub fn set_status(&mut self, time: Option<(i64, i64)>, power: Option<Battery>, online: bool) {
+        if (time, power, online) != (self.time, self.power, self.online) {
+            (self.time, self.power, self.online) = (time, power, online);
             self.dirty = true;
         }
     }
@@ -603,7 +605,7 @@ impl Lock {
         // (the background is black, whatever is under: no glass, no photo)
         let _ = f.list().fill(Rect::new(0, 0, w, h), ui::PAGE);
         // (the system's bars: the status bar, with nothing to pull down, and below, `draw_bars`)
-        bars::status(&mut f, w, bars::status_h(h), false, self.time, self.power);
+        bars::status(&mut f, w, bars::status_h(h), self.online, self.time, self.power);
         let typing = !(self.notice.is_some() || self.logged_in() || self.removed);
         // what the screen says under its fields (a wrong passphrase, a wait): under the button; where there is no room for it there (a short screen), in the
         // heading, in place of the line under the title

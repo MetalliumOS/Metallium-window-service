@@ -242,6 +242,9 @@ impl Windows {
     pub fn set_insets(&self, top: u32, bottom: u32) -> Result<(), Error> {
         self.with(|c, t| c.set_insets(t, top, bottom))
     }
+    pub fn set_online(&self, online: bool) -> Result<(), Error> {
+        self.with(|c, t| c.set_online(t, online))
+    }
     pub fn lock(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.lock(t, w))
     }

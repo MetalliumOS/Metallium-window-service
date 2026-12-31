@@ -697,13 +697,13 @@ impl Os {
         if self.service.take_sign_out() && self.logged_in {
             self.sign_out();
         }
-        // the lock screen's status bar: the time and the battery
+        // the lock screen's status bar: the time, the battery and Wi-Fi
         let wall = svc(CLOCK, 1, 0, 0, 0, 0)[0] as i64;
         let time = (wall > 0).then(|| {
             let secs = (wall / 1_000_000_000).rem_euclid(86_400);
             (secs / 3600, secs / 60 % 60)
         });
-        l.set_status(time, self.power);
+        l.set_status(time, self.power, self.service.online());
         l.step(&mut InProc { os: self }, now);
         if l.take_remove_cancel() {
             self.remove_armed = false;

@@ -391,6 +391,11 @@ impl Connection {
         check(t.call([word0(op::SET_INSETS, 0, 0), size_word(top, bottom), 0])).map(|_| ())
     }
 
+    /// Say whether Wi-Fi is connected, for the lock screen's status bar (the shell only, see `op::NET_STATUS`).
+    pub fn set_online(&mut self, t: &mut dyn Transport, online: bool) -> Result<(), Error> {
+        check(t.call([word0(op::NET_STATUS, 0, 0), online as u64, 0])).map(|_| ())
+    }
+
     /// The battery and the charger (`None`: the machine has none).
     pub fn battery(&mut self, t: &mut dyn Transport) -> Result<Option<metallium_window_proto::Battery>, Error> {
         check(t.call([word0(op::BATTERY, 0, 0), 0, 0])).map(|r| metallium_window_proto::Battery::from_words(r[1], r[2]))

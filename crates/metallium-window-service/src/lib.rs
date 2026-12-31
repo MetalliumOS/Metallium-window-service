@@ -269,6 +269,8 @@ pub struct WindowService<P: Pages> {
     front: Option<Option<u32>>,
     /// What the shell's bars take at the screen's top and bottom while an app is in front (`op::SET_INSETS`).
     insets: (i32, i32),
+    /// The shell client that said Wi-Fi is connected (`op::NET_STATUS`); none: not connected, or that client is gone.
+    online: Option<u32>,
     /// The window with a text field being typed in (`op::INPUT`), and what the shell was last told about the keyboard.
     input: Option<u32>,
     input_told: bool,
@@ -413,7 +415,7 @@ impl<P: Pages> WindowService<P> {
             battery: [0, 0],
             dirty: true,
             front: None,
-            insets: (0, 0),
+            insets: (0, 0), online: None,
             input: None,
             input_told: false,
             cards: Vec::new(),
@@ -726,6 +728,11 @@ impl<P: Pages> WindowService<P> {
         self.battery = [w[0], (w[1] & 0xFFFF_FFFF) | (w[2] & 0xFFFF) << 32];
     }
 
+    /// Whether Wi-Fi is connected, as the shell last said.
+    pub fn online(&self) -> bool {
+        self.online.is_some()
+    }
+
     pub fn take_vibrate(&mut self) -> Option<(u16, u8)> {
         self.vibrate.take()
     }
@@ -856,6 +863,7 @@ impl<P: Pages> WindowService<P> {
             self.remove_window(id);
         }
         self.clients.retain(|c| c.id != client);
+        self.online = self.online.filter(|&c| c != client);
         self.dismissed.retain(|&c| c != client); // (a program started later may get the same number)
         self.pages.release(client);
         self.relayout();
@@ -988,6 +996,13 @@ impl<P: Pages> WindowService<P> {
                 let (client, num) = (x.client, x.num);
                 self.push_event(client, Event::Key { window: num, code, down, mods });
             }
+            return [0, 0, 0];
+        }
+        if op == op::NET_STATUS {
+            if !shell {
+                return [E_PERM, 0, 0];
+            }
+            self.online = (w[1] != 0).then_some(self.clients[ci].id);
             return [0, 0, 0];
         }
         if op == op::SET_INSETS {
