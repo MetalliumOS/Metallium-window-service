@@ -435,6 +435,22 @@ fn kept_theme() -> Option<Theme> {
     (w.len() == 4).then(|| Theme::unpack([w[0], w[1], w[2], w[3]]))
 }
 
+/// SystemUI's own data folder (nothing else makes it).
+fn make_data_dir() {
+    let _ = fs::create_dir("/data/programdata");
+    let _ = fs::create_dir("/data/programdata/systemui");
+}
+
+/// Write `t` where [`kept_theme`] reads it.
+fn keep_theme(t: &Theme) {
+    make_data_dir();
+    let w = t.pack();
+    match fs::write(THEME_PATH, format!("{:x} {:x} {:x} {:x}\n", w[0], w[1], w[2], w[3]).as_bytes()) {
+        Ok(_) => println!("[systemui] a new look, saved"),
+        Err(e) => println!("[systemui] a new look (not saved: {e:?})"),
+    }
+}
+
 struct Ui {
     win: Windows,
     bar: Window,
@@ -1561,9 +1577,7 @@ impl Ui {
         if t == self.theme {
             return;
         }
-        let w = t.pack();
-        let saved = fs::write(THEME_PATH, format!("{:x} {:x} {:x} {:x}\n", w[0], w[1], w[2], w[3]).as_bytes()).is_ok();
-        println!("[systemui] a new look{}", if saved { ", saved" } else { " (not saved)" });
+        keep_theme(&t);
         self.theme = t;
         self.dirty = true;
         self.kb.dirty = true;
@@ -2061,6 +2075,7 @@ impl Ui {
                     if b != self.bright && !self.sliding {
                         self.bright = b;
                         self.dirty = true;
+                        make_data_dir();
                         let saved = fs::write(BRIGHTNESS_PATH, format!("{b}\n").as_bytes()).is_ok();
                         println!("[systemui] brightness {b} % (from Settings){}", if saved { ", saved" } else { " (not saved)" });
                     }
@@ -2151,6 +2166,7 @@ impl Ui {
                     }
                     Phase::Up | Phase::Cancel if self.sliding => {
                         self.sliding = false;
+                        make_data_dir();
                         let saved = fs::write(BRIGHTNESS_PATH, format!("{}\n", self.bright).as_bytes()).is_ok();
                         println!("[systemui] brightness {} %{}", self.bright, if saved { ", saved" } else { " (not saved)" });
                     }
@@ -2235,11 +2251,17 @@ fn setup() -> Option<(Windows, Ui)> {
         }
         None => ui.win.brightness(None).unwrap_or(100),
     };
-    // the look kept from before (Settings changed it), or the system's
-    if let Some(t) = kept_theme() {
-        if ui.win.set_theme(&t).is_ok() {
-            println!("[systemui] the look kept from before");
+    // the look kept from before (Settings changed it), or the system's: put back only while the window service still has the system's own, since a look it has
+    // already (SystemUI restarted, the service did not) is newer than any copy
+    let current = ui.win.theme().unwrap_or_default();
+    if current == Theme::default() {
+        if let Some(t) = kept_theme() {
+            if ui.win.set_theme(&t).is_ok() {
+                println!("[systemui] the look kept from before");
+            }
         }
+    } else if kept_theme() != Some(current) {
+        keep_theme(&current);
     }
     ui.theme = ui.win.theme().unwrap_or_default();
     ui.layout();
