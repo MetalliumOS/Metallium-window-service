@@ -6,7 +6,9 @@
 //! bars of the shell lie over the window's top and bottom: [`Frame::safe`] is the rest, and [`Frame::content`] that less the screens' side margin.
 use crate::paint;
 use core::ffi::c_void;
-use metallium_draw::{CommandList, FaceId, Measure, Rect};
+use metallium_draw::{CommandList, FaceId, Measure};
+/// Rectangles are what every control is placed with; re-exported so an app needs no drawing crate of its own.
+pub use metallium_draw::Rect;
 use metallium_draw_soft::SoftMeasure;
 pub use crate::scroll::{Scroll, Touch};
 pub use metallium_window_proto::Theme;
