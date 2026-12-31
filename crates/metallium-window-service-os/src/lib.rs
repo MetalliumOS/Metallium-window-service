@@ -1248,6 +1248,10 @@ impl Os {
             if self.service.take_boot_loader() {
                 svc(SYS_POWER, power, 2, 0, 0, 0);
             }
+            // ("Restart" and "Shut down" there: `POWER` ops 1 and 0)
+            if let Some(again) = self.service.take_power() {
+                svc(SYS_POWER, power, again as u64, 0, 0, 0);
+            }
             let want = self.service.take_usb_control();
             if let Some(on) = want {
                 svc(SYS_POWER, power, 3, on as u64, 0, 0);

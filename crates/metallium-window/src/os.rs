@@ -219,6 +219,16 @@ impl Windows {
     pub fn boot_loader(&self) -> Result<(), Error> {
         self.with(|c, t| c.boot_loader(t))
     }
+
+    /// Restart the machine (the Settings app only).
+    pub fn restart(&self) -> Result<(), Error> {
+        self.with(|c, t| c.restart(t))
+    }
+
+    /// Switch the machine off (the Settings app only).
+    pub fn shut_down(&self) -> Result<(), Error> {
+        self.with(|c, t| c.shut_down(t))
+    }
     pub fn brightness(&self, set: Option<u8>) -> Result<u8, Error> {
         self.with(|c, t| c.brightness(t, set))
     }

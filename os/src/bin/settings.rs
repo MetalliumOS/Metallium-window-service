@@ -217,6 +217,10 @@ enum Target {
     UsbFiles,
     /// Developer options: restart into fastboot (the first tap asks, the second does it).
     BootLoader,
+    /// Developer options: restart (the first tap asks, the second does it).
+    Restart,
+    /// Developer options: switch off (the same two taps).
+    ShutDown,
     /// Users: delete this account (the window service's own screen asks for the passphrase).
     DeleteAccount,
     /// Users: add a child's account; delete one (by its uid); sign out, to sign in as another.
@@ -333,6 +337,10 @@ struct SettingsView {
     confirm_remove: bool,
     /// "Restart to fastboot" was tapped once.
     confirm_boot: bool,
+    /// "Restart" was tapped once.
+    confirm_restart: bool,
+    /// "Shut down" was tapped once.
+    confirm_off: bool,
     /// The battery as last asked.
     battery: Rc<RefCell<Option<Battery>>>,
 }
@@ -361,6 +369,8 @@ impl SettingsView {
         self.page = p;
         self.confirm_remove = false;
         self.confirm_boot = false;
+        self.confirm_restart = false;
+        self.confirm_off = false;
         self.scroll = Scroll::new();
         self.end = 0;
         self.said.clear();
@@ -761,6 +771,8 @@ impl View for SettingsView {
         let usb = self.usb;
         let usb_files = self.usb_files;
         let confirm_boot = self.confirm_boot;
+        let confirm_restart = self.confirm_restart;
+        let confirm_off = self.confirm_off;
         let running: Vec<(usize, String, ctl::State)> = self.running.iter().filter_map(|&(i, s)| self.apps_list.get(i).map(|a| (i, a.1.clone(), s))).collect();
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
         let drag = self.drag;
@@ -1155,6 +1167,14 @@ impl View for SettingsView {
                             note(f, &mut y, FaceId::Body, Ink::Dim, "The phone stays in fastboot until a computer brings it back");
                         }
                     }
+                    let r = Rect::new(bx, y, bw, bh);
+                    f.button(at(r), if confirm_restart { Tone::Accent } else { Tone::Control }, if confirm_restart { "Tap again to restart" } else { "Restart" }, pressed == Some(Target::Restart));
+                    hits.push((r, Target::Restart));
+                    y += r.h + m;
+                    let r = Rect::new(bx, y, bw, bh);
+                    f.button(at(r), if confirm_off { Tone::Accent } else { Tone::Control }, if confirm_off { "Tap again to shut down" } else { "Shut down" }, pressed == Some(Target::ShutDown));
+                    hits.push((r, Target::ShutDown));
+                    y += r.h + m;
                     group(f, &mut y, "Running programs");
                     if running.is_empty() {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer");
@@ -1242,7 +1262,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::BootLoader | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1344,6 +1364,28 @@ impl View for SettingsView {
                             self.said = match s.boot_loader() {
                                 Ok(()) => String::from("Restarting to fastboot..."),
                                 Err(_) => String::from("Cannot restart to fastboot here"),
+                            };
+                        }
+                    }
+                    Some(Target::Restart) => {
+                        if !self.confirm_restart {
+                            self.confirm_restart = true;
+                        } else if let Some(s) = self.sys {
+                            self.confirm_restart = false;
+                            self.said = match s.restart() {
+                                Ok(()) => String::from("Restarting..."),
+                                Err(_) => String::from("Cannot restart here"),
+                            };
+                        }
+                    }
+                    Some(Target::ShutDown) => {
+                        if !self.confirm_off {
+                            self.confirm_off = true;
+                        } else if let Some(s) = self.sys {
+                            self.confirm_off = false;
+                            self.said = match s.shut_down() {
+                                Ok(()) => String::from("Shutting down..."),
+                                Err(_) => String::from("Cannot shut down here"),
                             };
                         }
                     }
@@ -1465,6 +1507,8 @@ impl UIAbility for Settings {
             consent: None,
             confirm_remove: false,
             confirm_boot: false,
+            confirm_restart: false,
+            confirm_off: false,
             battery: Rc::new(RefCell::new(None)),
         };
         view.refresh();

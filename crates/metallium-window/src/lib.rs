@@ -413,6 +413,16 @@ impl Connection {
         check(t.call([word0(op::USB_CONTROL, 0, 6), 0, 0])).map(|_| ())
     }
 
+    /// Restart the machine (the Settings app only, see `op::USB_CONTROL`).
+    pub fn restart(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
+        check(t.call([word0(op::USB_CONTROL, 0, 7), 0, 0])).map(|_| ())
+    }
+
+    /// Switch the machine off (the Settings app only, see `op::USB_CONTROL`).
+    pub fn shut_down(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
+        check(t.call([word0(op::USB_CONTROL, 0, 8), 0, 0])).map(|_| ())
+    }
+
     /// The screen's brightness in percent: set it (`Some`) and/or read it (see `op::BRIGHTNESS`; shell clients only).
     pub fn brightness(&mut self, t: &mut dyn Transport, set: Option<u8>) -> Result<u8, Error> {
         let arg = set.map_or(0, |p| p.min(100) as u64 | 1 << 8);

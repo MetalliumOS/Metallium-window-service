@@ -252,6 +252,8 @@ pub struct WindowService<P: Pages> {
     usb_files_want: Option<bool>,
     /// The Settings app asked for a restart into the boot loader, not yet passed to the machine.
     boot_loader_want: bool,
+    /// The Settings app asked for a restart (`true`) or a shutdown (`false`), not yet passed to the machine.
+    power_want: Option<bool>,
     /// The Settings app asked to delete the user's account (`op::REMOVE_USER`): not yet taken by the OS side.
     remove_want: Option<u32>,
     /// The Settings app asked to sign out (`op::SIGN_OUT`): not yet taken by the OS side.
@@ -400,6 +402,7 @@ impl<P: Pages> WindowService<P> {
             usb_files: false,
             usb_files_want: None,
             boot_loader_want: false,
+            power_want: None,
             remove_want: None,
             sign_out_want: false,
             battery: [0, 0],
@@ -672,6 +675,11 @@ impl<P: Pages> WindowService<P> {
 
     pub fn take_boot_loader(&mut self) -> bool {
         core::mem::take(&mut self.boot_loader_want)
+    }
+
+    /// A restart (`true`) or a shutdown (`false`) asked for, once.
+    pub fn take_power(&mut self) -> Option<bool> {
+        self.power_want.take()
     }
 
     pub fn take_usb_control(&mut self) -> Option<bool> {
@@ -983,6 +991,13 @@ impl<P: Pages> WindowService<P> {
             // (the Settings app alone: not the shell, no other app)
             if !self.clients[ci].settings {
                 return [E_PERM, 0, 0];
+            }
+            if arg == 7 || arg == 8 {
+                if self.session_locked {
+                    return [E_PERM, 0, 0];
+                }
+                self.power_want = Some(arg == 7);
+                return [0, 0, 0];
             }
             if arg == 6 {
                 if self.usb == op::USB_NONE || self.session_locked {
