@@ -58,17 +58,16 @@ pub fn battery(l: &mut CommandList, right: i32, y: i32, h: i32, face: FaceId, b:
     text(l, left - pb.w, y + (h - pb.h) / 2, face, &pct);
 }
 
-/// The status bar across the top of `f`, `w` x `h`, black: the network at the left (the signal's bars, dim: the phone has no SIM; the Wi-Fi's arcs while `wifi` is on), the battery and
-/// the time (hours, minutes; none: no clock) at the right.
+/// The status bar across the top of `f`, `w` x `h`, black: the Wi-Fi's arcs at the left while it is connected (`wifi`), the battery and the time (hours,
+/// minutes; none: no clock) at the right. What is off or not connected is not shown (no mobile signal: the phone has no SIM).
 pub fn status(f: &mut ui::Frame, w: i32, h: i32, wifi: bool, time: Option<(i64, i64)>, power: Option<Battery>) {
     let _ = f.list().fill(Rect::new(0, 0, w, h), BG);
     let m = w / 24;
     let gh = ui::bounds(FaceId::Body, "00:00").h;
-    let bw = (gh / 5).max(3);
     if wifi {
-        // (the toolkit's symbol, as the quick action and Settings show it, after the signal's bars)
+        // (the toolkit's symbol, as the quick action and Settings show it)
         let side = gh * 13 / 10;
-        f.icon(Rect::new(m + 4 * (bw + bw / 2 + 1) + m / 2, (h - side) / 2 - gh / 10, side, side), Icon::Wifi(0), Ink::Primary);
+        f.icon(Rect::new(m, (h - side) / 2 - gh / 10, side, side), Icon::Wifi(0), Ink::Primary);
     }
     let l = f.list();
     let mut right = w - m;
@@ -80,12 +79,6 @@ pub fn status(f: &mut ui::Frame, w: i32, h: i32, wifi: bool, time: Option<(i64, 
     }
     let bh = gh * 4 / 5;
     battery(l, right, (h - bh) / 2, bh, FaceId::Caption, power);
-    // the signal: four bars rising, grey (no service)
-    let base = (h + gh) / 2;
-    for k in 0..4 {
-        let kh = gh * (k + 1) / 4;
-        let _ = l.fill_round(Rect::new(m + k * (bw + bw / 2 + 1), base - kh, bw, kh), bw / 2, 0x5A5A5A, 255);
-    }
 }
 
 /// The arrowhead pointing down that puts the keyboard away, in the middle of the navigation bar's first third (`w` x `h`, its top at `y`), in `color`.

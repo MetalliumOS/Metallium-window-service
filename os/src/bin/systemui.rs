@@ -155,8 +155,6 @@ fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> Comma
     l
 }
 
-/// The status bar, black: the network at the left (the signal's bars, dim: the phone has no SIM; the Wi-Fi's arcs while `wifi` is on), the battery and the clock
-/// at the right.
 /// Whether a program is recording with the microphone (a helper thread asks the audio service: while the microphone starts, that service may take seconds to answer).
 static MIC_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -164,6 +162,7 @@ fn mic_on() -> bool {
     MIC_ON.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// The status bar, black: the network at the left (the Wi-Fi's arcs while `wifi`, that is, connected), the battery and the clock at the right.
 fn status_bar(w: i32, h: i32, t: &Theme, wifi: bool, rec: Option<u32>, power: Option<Battery>) -> CommandList {
     let ((hh, mm), _) = now();
     let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), *t);
@@ -173,10 +172,10 @@ fn status_bar(w: i32, h: i32, t: &Theme, wifi: bool, rec: Option<u32>, power: Op
     let clock = format!("{hh:02}:{mm:02}");
     let b = ui::bounds(FaceId::Body, &clock);
     let y = (h - b.h) / 2;
-    let (gh, bw, bh) = (b.h, (b.h / 5).max(3), b.h * 4 / 5);
+    let (gh, bh) = (b.h, b.h * 4 / 5);
     // a screen recording: a red dot and the time it has run
     if let Some(secs) = rec {
-        let x = m + 4 * (bw + bw / 2 + 1) + m / 2 + if wifi { gh * 12 / 10 + m } else { 0 } + m;
+        let x = m + if wifi { gh * 13 / 10 + m } else { 0 };
         let d = (gh * 3 / 5).max(8);
         let _ = l.disc(((x * 2 + d) * 8, h * 8), d * 8, 0xE53935, 255);
         text(&mut l, x + d + 10, y, FaceId::Body, INK, 255, &format!("{}:{:02}", secs / 60, secs % 60));
@@ -335,6 +334,11 @@ struct Rejoin {
 }
 
 impl Rejoin {
+    /// Whether Wi-Fi is connected to a network, as last read.
+    fn connected(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.heard && l.now.state == metallium_wifi::page::State::Connected)
+    }
+
     fn step(&mut self, sys: &Windows, now: u64) {
         use metallium_wifi::page::{self as wp, State};
         if self.link.is_none() {
@@ -438,6 +442,8 @@ struct Ui {
     /// A finger went down on the open shade at a side edge (where it is): a swipe inward is back, which closes the shade (the shade lies over the gesture bar's side strips).
     back_from: Option<i32>,
     tiles: [bool; TILES.len()],
+    /// Wi-Fi is connected to a network: the status bar shows its symbol.
+    online: bool,
     /// The screen recording, when it starts (ticks; a moment after the tap, so that the shade has gone from the screen), and the second the bar last showed.
     rec: Option<Recorder>,
     rec_at: u64,
@@ -717,7 +723,7 @@ impl Ui {
     fn redraw_bar(&mut self) {
         if self.shade.is_none() && !self.hidden {
             let (w, _) = self.size;
-            let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs(), self.battery), false);
+            let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.online, self.rec_secs(), self.battery), false);
         }
     }
 
@@ -934,7 +940,7 @@ impl Ui {
         // (the band start leaves for it at the top)
         self.bar_h = bars::status_h(h);
         let _ = self.win.set_rect(self.bar, 0, 0, w as u32, self.bar_h as u32);
-        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.tiles[0], self.rec_secs(), self.battery), false);
+        let _ = self.win.draw(self.bar, &status_bar(w, self.bar_h, &self.theme, self.online, self.rec_secs(), self.battery), false);
         self.layout_gestures();
         // (no recents from before: a SystemUI started again (pushed, or after a crash) while recents showed would leave the window service showing cards, and the home
         // screen in one gets no touches)
@@ -2166,7 +2172,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -2253,6 +2259,11 @@ impl UIAbility for SystemUi {
                 if now >= rejoin_at {
                     rejoin_at = now + 300;
                     rejoin.step(&ui.win, now);
+                    let online = rejoin.connected();
+                    if online != ui.online {
+                        ui.online = online;
+                        bar_at = now;
+                    }
                 }
                 if now >= ask_at {
                     ask_at = now + 200;
@@ -2266,7 +2277,7 @@ impl UIAbility for SystemUi {
                 if now >= bar_at && ui.shade.is_none() && !ui.hidden {
                     bar_at = now + 500;
                     let (w, _) = ui.size;
-                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme, ui.tiles[0], ui.rec_secs(), ui.battery), false);
+                    let _ = win.draw(ui.bar, &status_bar(w, ui.bar_h, &ui.theme, ui.online, ui.rec_secs(), ui.battery), false);
                 }
             }
         });
