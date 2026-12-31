@@ -1799,9 +1799,7 @@ impl Ui {
 
     /// The wallpaper photo, blurred as the look says, in the shade window's pictures (blurred when the blur changes, uploaded to each new shade window).
     fn upload_photo(&mut self, s: Window) {
-        if self.make_photo() {
-            self.photo_up = false;
-        }
+        self.make_photo();
         if self.photo_up || self.photo_blur.is_none() {
             return;
         }
@@ -1834,6 +1832,8 @@ impl Ui {
             wallpaper::vivid(&mut self.photo_img, blur.1);
             wallpaper::styled(&mut self.photo_img, blur.2, blur.3);
             self.photo_blur = Some(blur);
+            // (whoever had it made, the keyboard or the ledge too: the shade's copy is the old one now)
+            self.photo_up = false;
             return true;
         }
         false
