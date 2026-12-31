@@ -1099,7 +1099,7 @@ impl View for SettingsView {
                     }
                     if users.len() > 1 {
                         group(f, &mut y, "Switch account");
-                        note(f, &mut y, FaceId::Body, Ink::Dim, "Restarts the phone to the sign-in screen.");
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "Closes your apps and shows the sign-in screen.");
                         y += m / 2;
                         let r = Rect::new(bx, y, bw, bh);
                         f.button(at(r), Tone::Control, "Switch account", pressed == Some(Target::SwitchAccount));

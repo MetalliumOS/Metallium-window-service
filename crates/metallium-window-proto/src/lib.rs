@@ -189,7 +189,7 @@ pub mod op {
     /// From the lock screen only: the passphrase typed at that screen (in the scratch page, `arg` its length, as `LOCK_VERIFY`). Right, the session service deletes
     /// the account of this session (its files, its key, its name) and restarts the machine. Reply as `LOCK_VERIFY`.
     pub const REMOVE_CONFIRM: u8 = 49;
-    /// From the Settings app only, in a session that is not locked: end it and go to the sign-in screen (the machine restarts). Reply `[0, 0, 0]`.
+    /// From the Settings app only, in a session that is not locked: end it and go to the sign-in screen (the window service starts again; the machine does not restart). Reply `[0, 0, 0]`.
     pub const SIGN_OUT: u8 = 50;
     /// An app's window changes page: the window service moves the next picture of it in (`arg`: a `TRANSITION_*`), with what lies over it (its parts that
     /// scroll). The program draws the new page as usual and does nothing more. Reply `[0, 0, 0]`.

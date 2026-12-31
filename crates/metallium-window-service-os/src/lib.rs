@@ -89,6 +89,7 @@ pub struct Session {
 // the session service's calls (Metallium-kernel `programs/src/bin/sessiond.rs`)
 const SS_BEGIN: u64 = 1;
 const SS_SECRET: u64 = 2;
+const SS_LOGOUT: u64 = 3;
 const SS_STATUS: u64 = 4;
 /// `ACTIVE`: the newest session, `r[0] & 0xFF` 0 if there is one.
 const SS_ACTIVE: u64 = 5;
@@ -690,12 +691,9 @@ impl Os {
                 self.remove_armed = l.ask_remove(&mut InProc { os: self }, now, (uid != 0).then_some(shown.as_str()));
             }
         }
-        // Switch account: the session ends with a restart, and the sign-in screen offers the accounts
+        // Switch account: the session ends, and the sign-in screen offers the accounts
         if self.service.take_sign_out() && self.logged_in {
-            if let Some(power) = self.cfg.power {
-                metallium_driver_rt::println!("[window-service] signing out: the machine restarts");
-                svc(SYS_POWER, power, 1, 0, 0, 0);
-            }
+            self.sign_out();
         }
         l.step(&mut InProc { os: self }, now);
         if l.take_remove_cancel() {
@@ -716,6 +714,25 @@ impl Os {
             }
         }
         self.lock = Some(l);
+    }
+
+    /// End the session this screen logged in (its programs end, the user's files are sealed again), then end this task: the kernel builds the window service again,
+    /// clean of everything of that user, and it starts at the sign-in screen. Where the session cannot be ended, the machine restarts.
+    fn sign_out(&mut self) {
+        let me = svc(SYSINFO, 8, 0, 0, 0, 0)[1];
+        if let (0, r) = call(self.cfg.sessions, [SS_FROM, me, 0]) {
+            if r[0] & 0xFF == 0 && matches!(call(self.cfg.sessions, [SS_LOGOUT, (r[0] >> 8) & 0xFFFF, 0]), (0, a) if a[0] == SS_OK) {
+                metallium_driver_rt::println!("[window-service] signed out: starting again at the sign-in screen");
+                if let Some(power) = self.cfg.power {
+                    svc(SYS_POWER, power, 3, 4, 0, 0); // (the cable sees no files from here on)
+                }
+                metallium_driver_rt::exit(0);
+            }
+        }
+        metallium_driver_rt::println!("[window-service] the session did not end: the machine restarts");
+        if let Some(power) = self.cfg.power {
+            svc(SYS_POWER, power, 1, 0, 0, 0);
+        }
     }
 
     /// The name of the account `uid`, as the session service has it.
