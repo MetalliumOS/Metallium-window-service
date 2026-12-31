@@ -1554,6 +1554,27 @@ impl Ui {
 
     /// The shade's window, made once (and drawn: its picture is the whole screen's worth, with the wallpaper in it) and then kept at no size while the shade is
     /// shut, so a pull neither makes it nor draws it again. It is `None` only if the window service refused it.
+    /// The system's look, read again: if it is another, everything is drawn in it and it is kept for the next boot. Asked at a CONFIGURE and now and then, since
+    /// a change whose notice was missed would otherwise stay missed, and the old look be what is kept and brought back.
+    fn check_look(&mut self) {
+        let Ok(t) = self.win.theme() else { return };
+        if t == self.theme {
+            return;
+        }
+        let w = t.pack();
+        let saved = fs::write(THEME_PATH, format!("{:x} {:x} {:x} {:x}\n", w[0], w[1], w[2], w[3]).as_bytes()).is_ok();
+        println!("[systemui] a new look{}", if saved { ", saved" } else { " (not saved)" });
+        self.theme = t;
+        self.dirty = true;
+        self.kb.dirty = true;
+        self.layout();
+        if let Some(sh) = self.shade {
+            let h = self.shade_h;
+            self.draw_shade(sh, h);
+        }
+        self.draw_ledge();
+    }
+
     fn make_shade(&mut self) -> Option<Window> {
         if let Some(s) = self.parked.take() {
             return Some(s);
@@ -2044,23 +2065,8 @@ impl Ui {
                         println!("[systemui] brightness {b} % (from Settings){}", if saved { ", saved" } else { " (not saved)" });
                     }
                 }
-                // (a new look comes with a CONFIGURE: everything is drawn again in it, and it is kept for the next boot)
-                if let Ok(t) = self.win.theme() {
-                    if t != self.theme {
-                        let w = t.pack();
-                        let saved = fs::write(THEME_PATH, format!("{:x} {:x} {:x} {:x}\n", w[0], w[1], w[2], w[3]).as_bytes()).is_ok();
-                        println!("[systemui] a new look{}", if saved { ", saved" } else { " (not saved)" });
-                        self.theme = t;
-                        self.dirty = true;
-                        self.kb.dirty = true;
-                        self.layout();
-                        if let Some(sh) = self.shade {
-                            let h = self.shade_h;
-                            self.draw_shade(sh, h);
-                        }
-                        self.draw_ledge();
-                    }
-                }
+                // (a new look comes with a CONFIGURE)
+                self.check_look();
             }
             Event::Pointer { window, phase, x, y, .. } if window == self.bar.0 || self.shade.is_some_and(|s| s.0 == window) || self.ledge.is_some_and(|l| l.0 == window) => {
                 // (the shade covers the screen from the top, the bar too, so a window's y is the screen's; the ledge's is counted from its own top)
@@ -2254,6 +2260,7 @@ impl UIAbility for SystemUi {
             // (what runs now and then, not on every pass: when it is next due, in ticks)
             let (mut notes_at, mut ask_at, mut bar_at, mut battery_at) = (0u64, 0u64, 0u64, 0u64);
             let (mut rejoin, mut rejoin_at) = (Rejoin::default(), 0u64);
+            let mut look_at = 0u64;
             loop {
                 // (short waits while the shade moves, longer ones at rest; an event ends any wait at once)
                 let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some();
@@ -2305,6 +2312,10 @@ impl UIAbility for SystemUi {
                     ui.poll_ask();
                 }
                 // (not while the shade is down: the bar is cleared then, and drawing it again changes what is under the shade's kept picture, which is made again each time)
+                if now >= look_at && ui.pull.is_none() {
+                    look_at = now + 100;
+                    ui.check_look();
+                }
                 if now >= bar_at && ui.shade.is_none() && !ui.hidden {
                     bar_at = now + 500;
                     let (w, _) = ui.size;

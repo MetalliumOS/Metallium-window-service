@@ -1855,13 +1855,7 @@ impl Ui {
                     self.size = (cw as i32, ch as i32);
                     again = true;
                 }
-                if let Ok(t) = self.win.theme() {
-                    if Some(t) != *THEME.lock() {
-                        println!("[start] a new look");
-                        *THEME.lock() = Some(t);
-                        again = true;
-                    }
-                }
+                again |= self.new_look();
                 if again {
                     self.layout();
                 }
@@ -1897,7 +1891,22 @@ impl Ui {
         }
     }
 
+    /// The system's look, read again (at a CONFIGURE and now and then): whether it is another.
+    fn new_look(&mut self) -> bool {
+        match self.win.theme() {
+            Ok(t) if Some(t) != *THEME.lock() => {
+                println!("[start] a new look");
+                *THEME.lock() = Some(t);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn refresh(&mut self) {
+        if self.new_look() {
+            self.layout();
+        }
         self.apps_changed();
         self.load_live();
     }
