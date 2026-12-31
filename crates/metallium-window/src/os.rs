@@ -213,6 +213,10 @@ impl Windows {
         self.with(|c, t| c.usb_files(t, set))
     }
 
+    pub fn keep_logs(&self, set: Option<bool>) -> Result<Option<bool>, Error> {
+        self.with(|c, t| c.keep_logs(t, set))
+    }
+
     pub fn usb_control(&self, set: Option<bool>) -> Result<Option<bool>, Error> {
         self.with(|c, t| c.usb_control(t, set))
     }

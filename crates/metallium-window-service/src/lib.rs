@@ -250,6 +250,9 @@ pub struct WindowService<P: Pages> {
     usb_files: bool,
     /// A change of it that is yet to be kept.
     usb_files_want: Option<bool>,
+    /// Whether the system log is kept in files, as the session service last told it, and a change it has yet to be given.
+    logs: bool,
+    logs_want: Option<bool>,
     /// The Settings app asked for a restart into the boot loader, not yet passed to the machine.
     boot_loader_want: bool,
     /// The Settings app asked for a restart (`true`) or a shutdown (`false`), not yet passed to the machine.
@@ -401,6 +404,8 @@ impl<P: Pages> WindowService<P> {
             usb_want: None,
             usb_files: false,
             usb_files_want: None,
+            logs: false,
+            logs_want: None,
             boot_loader_want: false,
             power_want: None,
             remove_want: None,
@@ -680,6 +685,16 @@ impl<P: Pages> WindowService<P> {
     /// A restart (`true`) or a shutdown (`false`) asked for, once.
     pub fn take_power(&mut self) -> Option<bool> {
         self.power_want.take()
+    }
+
+    /// What the session service remembers of "Enable logs".
+    pub fn load_logs(&mut self, on: bool) {
+        self.logs = on;
+    }
+
+    /// A change of it asked for, once.
+    pub fn take_logs(&mut self) -> Option<bool> {
+        self.logs_want.take()
     }
 
     pub fn take_usb_control(&mut self) -> Option<bool> {
@@ -1005,6 +1020,17 @@ impl<P: Pages> WindowService<P> {
                 }
                 self.boot_loader_want = true;
                 return [0, 0, 0];
+            }
+            if (9..=11).contains(&arg) {
+                // (kept where there is a log to keep: the same machines that have the cable)
+                if self.usb == op::USB_NONE {
+                    return [0, op::USB_NONE as u64, 0];
+                }
+                if arg < 11 && !self.session_locked {
+                    self.logs = arg == 10;
+                    self.logs_want = Some(self.logs);
+                }
+                return [0, self.logs as u64, 0];
             }
             if (3..=5).contains(&arg) {
                 if self.usb == op::USB_NONE {

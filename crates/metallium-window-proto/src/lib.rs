@@ -178,7 +178,8 @@ pub mod op {
     /// state 0 off, 1 on, `USB_NONE` where the machine has no such switch. `arg` 3, 4, 5: the same for access to the user's files over the cable (MTP: off, on, asks); it is
     /// remembered for each account, and the machine is only told "on" while the session is unlocked. `arg` 6: restart the machine into its boot loader (fastboot),
     /// in a session that is not locked; refused (`E_PERM`) where there is no such cable or behind a lock.
-    /// `arg` 7 restarts the machine and 8 switches it off, also only in a session that is not locked.
+    /// `arg` 7 restarts the machine and 8 switches it off, also only in a session that is not locked. `arg` 9, 10, 11: whether the system log is kept in files (off, on, asks),
+    /// for the whole machine and remembered.
     pub const USB_CONTROL: u8 = 47;
     pub const USB_NONE: u8 = 2;
     /// From the Settings app only, in a session that is not locked: the user asks to delete their account. Nothing is deleted by this: the window service shows

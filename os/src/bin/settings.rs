@@ -215,6 +215,8 @@ enum Target {
     /// Developer options: the "USB control" switch.
     UsbControl,
     UsbFiles,
+    /// Developer options: keep the system log in files.
+    Logs,
     /// Developer options: restart into fastboot (the first tap asks, the second does it).
     BootLoader,
     /// Developer options: restart (the first tap asks, the second does it).
@@ -329,6 +331,8 @@ struct SettingsView {
     /// The "USB control" switch, read on the Developer page (`None`: the machine has none).
     usb: Option<bool>,
     usb_files: Option<bool>,
+    /// The system log is kept in files.
+    logs: Option<bool>,
     app: usize,
     pol: Option<ctl::Policy>,
     /// Its answers to the permissions the user is asked for, and whether it is asked at all.
@@ -450,6 +454,7 @@ impl SettingsView {
             if self.page == Page::Developer {
                 self.usb = s.usb_control(None).unwrap_or(None);
                 self.usb_files = s.usb_files(None).unwrap_or(None);
+                self.logs = s.keep_logs(None).unwrap_or(None);
             }
             if self.wifi.borrow().is_none() && !self.no_wifi {
                 match WifiLink::open(s) {
@@ -770,6 +775,7 @@ impl View for SettingsView {
         let apps = (!self.apps_list.is_empty()).then_some(self.apps_list.len());
         let usb = self.usb;
         let usb_files = self.usb_files;
+        let logs = self.logs;
         let confirm_boot = self.confirm_boot;
         let confirm_restart = self.confirm_restart;
         let confirm_off = self.confirm_off;
@@ -1157,6 +1163,17 @@ impl View for SettingsView {
                         hits.push((r, Target::UsbFiles));
                     }
                     y += r.h + m;
+                    let r = Rect::new(x, y, w, row_h);
+                    let why = match logs {
+                        Some(true) => "The system log is saved in the logs folder",
+                        Some(false) => "No logs are saved",
+                        None => "Not available on this device",
+                    };
+                    f.switch_row(at(r), "Enable logs", why, logs == Some(true), logs.is_some(), pressed == Some(Target::Logs));
+                    if logs.is_some() {
+                        hits.push((r, Target::Logs));
+                    }
+                    y += r.h + m;
                     if usb.is_some() {
                         let r = Rect::new(bx, y, bw, bh);
                         let label = if confirm_boot { "Tap again to restart to fastboot" } else { "Restart to fastboot" };
@@ -1262,7 +1279,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1389,6 +1406,14 @@ impl View for SettingsView {
                             };
                         }
                     }
+                    Some(Target::Logs) => {
+                        if let (Some(s), Some(on)) = (self.sys, self.logs) {
+                            match s.keep_logs(Some(!on)) {
+                                Ok(v) => self.logs = v,
+                                Err(_) => self.said = String::from("Logs could not be changed"),
+                            }
+                        }
+                    }
                     Some(Target::UsbFiles) => {
                         if let (Some(s), Some(on)) = (self.sys, self.usb_files) {
                             match s.usb_files(Some(!on)) {
@@ -1502,6 +1527,7 @@ impl UIAbility for Settings {
             from_developer: false,
             usb: None,
             usb_files: None,
+            logs: None,
             app: 0,
             pol: None,
             consent: None,

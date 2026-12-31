@@ -100,6 +100,7 @@ const SS_THEME_SET: u64 = 14;
 const SS_THEME_GET: u64 = 15;
 const SS_USB_SET: u64 = 16;
 const SS_FILES: u64 = 17;
+const SS_LOGS: u64 = 18;
 /// The screen task's slots for the Wi-Fi driver's pages (the board's platform grants them where there is Wi-Fi): its status page and its command
 /// page, both with the right to give them on, to the Settings app only.
 const SL_WIFI_STATUS: u64 = 27;
@@ -1278,6 +1279,15 @@ impl Os {
                             self.files_loaded = true;
                             self.service.load_usb_files(r[1] == 1);
                         }
+                    }
+                    if let (0, r) = call(self.cfg.sessions, [SS_LOGS | 2 << 8, 0, 0]) {
+                        self.service.load_logs(r[0] == SS_OK && r[1] == 1);
+                    }
+                }
+                if let Some(on) = self.service.take_logs() {
+                    if !matches!(call(self.cfg.sessions, [SS_LOGS | (on as u64) << 8, 0, 0]), (0, r) if r[0] == SS_OK) {
+                        self.service.load_logs(!on);
+                        metallium_driver_rt::println!("[window-service] the session service did not keep the logs switch");
                     }
                 }
                 if let Some(on) = self.service.take_usb_files() {

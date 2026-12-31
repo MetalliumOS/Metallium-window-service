@@ -407,6 +407,12 @@ impl Connection {
         check(t.call([word0(op::USB_CONTROL, 0, arg), 0, 0])).map(|r| (r[1] != op::USB_NONE as u64).then_some(r[1] == 1))
     }
 
+    /// Whether the system log is kept in files: set it (`Some`) and/or read it (`None` back: the machine has no such thing; the Settings app only).
+    pub fn keep_logs(&mut self, t: &mut dyn Transport, set: Option<bool>) -> Result<Option<bool>, Error> {
+        let arg = set.map_or(11, |on| 9 + on as u64);
+        check(t.call([word0(op::USB_CONTROL, 0, arg), 0, 0])).map(|r| (r[1] != op::USB_NONE as u64).then_some(r[1] == 1))
+    }
+
     /// Restart the machine into its boot loader (the Settings app only, see `op::USB_CONTROL`). The machine goes a few seconds later and stays there until a
     /// computer on the cable brings it back.
     pub fn boot_loader(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
