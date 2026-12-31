@@ -273,6 +273,34 @@ struct Tile {
 /// How long the tiles take to leave (ticks of 10 ms): the window service's latest delay and the time one takes.
 const WAVE_TICKS: u64 = 50;
 
+/// How long a tile takes to come onto start (pinned), and to go (unpinned: the same, backwards) (ticks), and the size it comes from (of 1000).
+const POP_TICKS: u64 = 22;
+const POP_FROM: i64 = 600;
+
+/// A tile coming onto start or going from it: whose, since when (`None`: not yet, the page is still on its way there) and which way.
+#[derive(Clone, Copy)]
+struct Pop {
+    app: u8,
+    t0: Option<u64>,
+    out: bool,
+    /// Its app is uninstalled: the list of apps is read again once the tile has gone.
+    removed: bool,
+}
+
+impl Pop {
+    /// How much of the tile is there (of 1000): quick at first and gentle as it arrives, and going the mirror of that.
+    fn shown(&self, now: u64) -> i64 {
+        let t = (self.t0.map_or(0, |t0| now.saturating_sub(t0)).min(POP_TICKS) * 1000 / POP_TICKS) as i64;
+        let t = if self.out { 1000 - t } else { t };
+        let left = 1000 - t;
+        1000 - left * left / 1000 * left / 1000
+    }
+
+    fn done(&self, now: u64) -> bool {
+        self.t0.is_some_and(|t0| now.saturating_sub(t0) >= POP_TICKS)
+    }
+}
+
 /// How long a live tile shows a face, and how long it takes to turn to the other (ticks).
 const FACE_TICKS: u64 = 600;
 const TURN_TICKS: u64 = 30;
@@ -522,6 +550,8 @@ struct Ui {
     /// The tile picked up, and the letters' grid or the menu: windows over the strips.
     held: Window,
     over: Window,
+    /// The tile being pinned or unpinned: drawn once, then only scaled and faded by the window service, which is what keeps it smooth.
+    ghost: Window,
     held_layer: Option<(i32, i32, u32, u32)>,
     /// Where the window over everything is now (none: it has no size).
     over_at: Option<(i32, i32, i32, i32)>,
@@ -562,6 +592,8 @@ struct Ui {
     second: Option<(u8, i32, i32)>,
     pinch: Option<Pinch>,
     menu: Option<Menu>,
+    /// A tile being pinned or unpinned.
+    pop: Option<Pop>,
     /// An app being removed that had to be closed first: it, and the tick to give up at.
     removing: Option<(u8, u64)>,
     letters: bool,
@@ -728,10 +760,15 @@ impl Ui {
         let local = |r: Rect| Rect::new(r.x, r.y - y0, r.w, r.h);
         // (every tile's place is open to the wallpaper, the one in hand's too: at rest that tile, drawn in its own window, looks as any other; while it is moved its
         // place shows where it will land, dimmed as the others are)
-        let holes: Vec<Rect> = self.rects.iter().map(|r| local(*r)).collect();
+        // (a tile on its way in or out is not drawn here: its place is empty, and the tile is a window of its own, `ghost`)
+        let gone = self.pop.and_then(|p| self.tiles.iter().position(|t| t.app == p.app));
+        let holes: Vec<Rect> = self.rects.iter().enumerate().filter(|(i, _)| Some(*i) != gone).map(|(_, r)| local(*r)).collect();
         fill_except(&mut l, local(band), &holes, BG);
         for (i, r) in self.rects.iter().enumerate() {
             if r.bottom() <= y0 || r.y >= y0 + PIECE {
+                continue;
+            }
+            if Some(i) == gone {
                 continue;
             }
             let r = local(*r);
@@ -1048,17 +1085,7 @@ impl Ui {
     fn bar_tap(&mut self, e: Edit) {
         let Some(i) = self.edit.filter(|&i| i < self.tiles.len()) else { return };
         match e {
-            Edit::Unpin => {
-                let t = self.tiles.remove(i);
-                println!("[start] {} unpinned", app_id(t.app));
-                // (the next tile is in hand, so several can go one after another; with none left the editor is over)
-                self.edit = if self.tiles.is_empty() { None } else { Some(i.min(self.tiles.len() - 1)) };
-                self.held_at = None;
-                self.repack();
-                self.stale(Some(Page::Start));
-                self.draw_held();
-                self.save();
-            }
+            Edit::Unpin => self.unpin(self.tiles[i].app),
             Edit::Resize => {
                 self.tiles[i].size = self.tiles[i].size.next();
                 self.repack();
@@ -1073,7 +1100,10 @@ impl Ui {
     /// Where the tile picked up shows (view coordinates): its place, or where the finger holds it.
     fn held_rect(&self) -> Option<Rect> {
         let e = self.edit?;
-        let r = self.rects[e];
+        let r = *self.rects.get(e)?;
+        if self.pop.is_some_and(|p| self.tiles.get(e).is_some_and(|t| t.app == p.app)) {
+            return None;
+        }
         Some(match self.held_at {
             Some((x, y)) => Rect::new(x, y, r.w, r.h),
             None => Rect::new(r.x + self.page_x(Page::Start), r.y - self.start_scroll.offset(), r.w, r.h),
@@ -1247,7 +1277,7 @@ impl Ui {
             Item::Uninstall => {
                 if metallium_programs::apps::remove(app_id(a)).is_ok() {
                     println!("[start] {} uninstalled", app_id(a));
-                    self.apps_changed();
+                    self.uninstalled(a);
                 } else {
                     // (it runs: closed first, and removed when it has ended)
                     let _ = metallium_programs::apps::close(app_id(a));
@@ -1703,22 +1733,140 @@ impl Ui {
     }
 
     fn toggle_pin(&mut self, a: u8) {
-        if let Some(i) = self.tiles.iter().position(|t| t.app == a) {
-            self.tiles.remove(i);
-            println!("[start] {} unpinned", app_id(a));
-            self.repack();
-        } else {
-            self.tiles.push(Tile { app: a, size: Size::Medium });
-            println!("[start] {} pinned", app_id(a));
-            self.repack();
-            if let Some(r) = self.rects.last().copied() {
-                let g = self.grid().g;
-                self.start_scroll.reveal(r.y, r.h + g);
-            }
-            self.slide_to = 0;
+        // (one still on its way is finished first)
+        self.end_pop();
+        if self.tiles.iter().any(|t| t.app == a) {
+            self.unpin(a);
+            return;
         }
+        self.tiles.push(Tile { app: a, size: Size::Medium });
+        println!("[start] {} pinned", app_id(a));
+        self.repack();
+        if let Some(r) = self.rects.last().copied() {
+            let g = self.grid().g;
+            self.start_scroll.reveal(r.y, r.h + g);
+        }
+        self.slide_to = 0;
+        self.pop = Some(Pop { app: a, t0: None, out: false, removed: false });
         self.stale(Some(Page::Start));
         self.save();
+    }
+
+    /// Take app `a`'s tile off start: where it is in sight it goes first, and the others close up after it.
+    fn unpin(&mut self, a: u8) {
+        if self.pop.is_some_and(|p| p.app == a && p.out) {
+            return;
+        }
+        self.end_pop();
+        let Some(i) = self.tiles.iter().position(|t| t.app == a) else { return };
+        println!("[start] {} off start", app_id(a));
+        self.pop = Some(Pop { app: a, t0: None, out: true, removed: false });
+        if self.slide != 0 || self.slide_to != 0 {
+            self.end_pop(); // (from the list of apps: there is no tile to watch)
+        } else {
+            // (its window covers it before its place is emptied)
+            if let Some(p) = self.pop.as_mut() {
+                p.t0 = Some(ticks());
+            }
+            self.draw_ghost();
+            if let Some(r) = self.rects.get(i).copied() {
+                self.stale_rect(r);
+            }
+            self.draw_held();
+            self.sync();
+        }
+    }
+
+    /// The tile coming or going, drawn once into its window as it looks on start (the wallpaper under its tint).
+    fn draw_ghost(&mut self) {
+        let Some(i) = self.pop.and_then(|p| self.tiles.iter().position(|t| t.app == p.app)) else { return };
+        let Some(r0) = self.rects.get(i).copied() else { return };
+        let (w, vh) = self.view();
+        let (x, y) = (r0.x, self.top() + r0.y - self.start_scroll.offset());
+        let r = Rect::new(0, 0, r0.w, r0.h);
+        let (sw, sh) = self.size;
+        let (iw, ih) = if sw * PHOTO_H >= sh * PHOTO_W { (sw, sw * PHOTO_H / PHOTO_W) } else { (sh * PHOTO_W / PHOTO_H, sh) };
+        let mut l = CommandList::new();
+        let _ = l.blit_scaled(ImageId(PHOTO_ID), Rect::new((sw - iw) / 2 - x, (sh - ih) / 2 - y, iw, ih), 0, 255);
+        let _ = l.fill_round(r, 0, tile_tint(self.tiles[i].app), th().tile_alpha as u32);
+        self.live_face(&mut l, r, i);
+        let _ = self.win.set_rect(self.ghost, 0, self.top(), w as u32, vh as u32);
+        let _ = self.win.set_layer_rect(self.ghost, (x, y, r.w as u32, r.h as u32));
+        self.place_ghost();
+        let _ = self.win.draw(self.ghost, &l, false);
+    }
+
+    /// The window of the tile coming or going: how big and how faded it is now.
+    fn place_ghost(&mut self) {
+        let Some(p) = self.pop else { return };
+        let Some(r) = self.tiles.iter().position(|t| t.app == p.app).and_then(|i| self.rects.get(i).copied()) else { return };
+        let shown = p.shown(ticks());
+        let s = POP_FROM + (1000 - POP_FROM) * shown / 1000;
+        let (w, h) = ((r.w as i64 * s / 1000) as i32, (r.h as i64 * s / 1000) as i32);
+        let y = self.top() + r.y - self.start_scroll.offset();
+        let _ = self.win.set_fade(self.ghost, (255 * (1000 - shown) / 1000) as u8);
+        let _ = self.win.set_scale(self.ghost, Some((r.x + (r.w - w) / 2, y + (r.h - h) / 2, w as u32, h as u32)));
+    }
+
+    /// App `a` is uninstalled: its tile goes as an unpinned one does, and then the list of apps is read again.
+    fn uninstalled(&mut self, a: u8) {
+        self.unpin(a);
+        match self.pop.as_mut().filter(|p| p.app == a && p.out) {
+            Some(p) => p.removed = true,
+            None => self.apps_changed(), // (it had no tile in sight)
+        }
+    }
+
+    /// Move the tile that is coming or going, once start is in its place.
+    fn step_pop(&mut self) -> bool {
+        let Some(mut p) = self.pop else { return false };
+        let now = ticks();
+        if p.t0.is_none() {
+            if self.slide != 0 || self.slide_to != 0 || self.start_scroll.moving(now) {
+                return false;
+            }
+            p.t0 = Some(now);
+            self.pop = Some(p);
+            self.draw_ghost();
+            return true;
+        }
+        if p.done(now) {
+            self.end_pop();
+        } else {
+            self.place_ghost();
+        }
+        false
+    }
+
+    /// The tile has arrived, or gone.
+    fn end_pop(&mut self) {
+        let Some(p) = self.pop.take() else { return };
+        if p.out {
+            if let Some(i) = self.tiles.iter().position(|t| t.app == p.app) {
+                self.tiles.remove(i);
+                // (in the editor the next tile comes to hand, so several can go one after another; with none left it is over)
+                self.edit = match self.edit {
+                    Some(_) if self.tiles.is_empty() => None,
+                    Some(e) if e > i => Some(e - 1),
+                    Some(e) => Some(e.min(self.tiles.len() - 1)),
+                    None => None,
+                };
+                self.held_at = None;
+                self.repack();
+                self.save();
+            }
+        }
+        self.stale(Some(Page::Start));
+        self.draw_held();
+        self.draw_over();
+        // (start has the tile, or has closed up, before the window goes)
+        self.sync();
+        let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
+        let _ = self.win.set_scale(self.ghost, None);
+        let _ = self.win.set_fade(self.ghost, 0);
+        if p.removed {
+            self.apps_changed();
+        }
     }
 
     fn long_press(&mut self, f: Finger) {
@@ -1775,7 +1923,7 @@ impl Ui {
             if metallium_programs::apps::remove(app_id(a)).is_ok() {
                 println!("[start] {} uninstalled", app_id(a));
                 self.removing = None;
-                self.apps_changed();
+                self.uninstalled(a);
             } else if now >= until {
                 println!("[start] {} did not close, so it was not uninstalled", app_id(a));
                 self.removing = None;
@@ -1800,6 +1948,7 @@ impl Ui {
                 }
             }
         }
+        moved |= self.step_pop();
         if moved {
             self.sync();
         }
@@ -1807,7 +1956,7 @@ impl Ui {
 
     fn busy(&self) -> bool {
         let now = ticks();
-        (self.turning() && !self.covered) || self.finger.is_some() || self.slide != self.slide_to || self.start_scroll.moving(now) || self.apps_scroll.moving(now)
+        (self.turning() && !self.covered) || self.finger.is_some() || self.slide != self.slide_to || self.start_scroll.moving(now) || self.apps_scroll.moving(now) || self.pop.is_some()
     }
 
     /// Back or home while start is up: what is open closes, then the app list goes back to start, and start to its top.
@@ -1844,6 +1993,7 @@ impl Ui {
         wallpaper::vivid(&mut img, blur.1);
         wallpaper::styled(&mut img, blur.2, blur.3);
         self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
+        let _ = self.win.upload_image(self.ghost, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
         match self.win.upload_image(self.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &img) {
             Ok(()) => {
                 self.photo_blur = Some(blur);
@@ -1997,7 +2147,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let mut made: Vec<Window> = Vec::new();
     let mut ok = true;
     let wall = win.create(Kind::Wallpaper, (0, 0), None).ok()?;
-    for _ in 0..POOL + 3 {
+    for _ in 0..POOL + 4 {
         match win.create(Kind::Home, (sw, PIECE as u32), None) {
             Ok(w) => made.push(w),
             Err(_) => ok = false,
@@ -2016,6 +2166,8 @@ fn setup() -> Option<(Windows, Ui)> {
     let over = made.pop()?;
     let held = made.pop()?;
     let touch = made.pop()?;
+    let ghost = made.pop()?;
+    let _ = win.set_title(ghost, "Tile coming or going");
     let _ = win.set_title(touch, "Start touch");
     let _ = win.set_title(over, "Start menu");
     let _ = win.set_title(held, "Tile in hand");
@@ -2034,6 +2186,7 @@ fn setup() -> Option<(Windows, Ui)> {
         pieces,
         held,
         over,
+        ghost,
         held_layer: None,
         over_at: None,
         bar_down: None,
@@ -2062,6 +2215,7 @@ fn setup() -> Option<(Windows, Ui)> {
         second: None,
         pinch: None,
         menu: None,
+        pop: None,
         removing: None,
         letters: false,
     };
