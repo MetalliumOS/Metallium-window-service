@@ -288,12 +288,15 @@ mod tests {
         assert_eq!(press(l, Key::Enter).0, Some((keymap::ENTER, 0)));
         assert_eq!(press(l, Key::Space).0, Some((keymap::SPACE, 0)));
         assert!(!press(l, Key::Symbols(false)).1.symbols);
-        // and they are drawn: the pressed one lighter
+        // and they are drawn, the ground first, then the keys: the pressed one in the accent, the others as they were
         let t = Theme::default();
         let k = keys(l, 1080);
         let a = draw(&t, l, &k, &[]);
         let b = draw(&t, l, &k, &[0]);
-        assert!(!a.is_empty() && a.commands()[0] != b.commands()[0]);
+        assert_eq!(a.commands()[0], b.commands()[0], "the same ground");
+        assert_ne!(a.commands()[1], b.commands()[1], "the first key, pressed");
+        assert_eq!(a.commands().len(), b.commands().len());
+        assert_eq!(a.commands()[2..], b.commands()[2..], "nothing else changes");
     }
 
     #[test]
