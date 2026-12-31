@@ -801,6 +801,8 @@ impl Lock {
             self.photo = Some(rgb.to_vec());
             self.photo_up = None;
             self.form_photo_up = None;
+            // (the lock's picture was drawn before there was a photo: without this its Magic waits for something else to change)
+            self.dirty = true;
         }
         let Some(wall) = self.wall else { return Err(-1000) };
         self.conn.upload_image_rgb(t, wall, 1, w, h, rgb).map_err(|e| e.0)?;

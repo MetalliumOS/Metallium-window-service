@@ -205,6 +205,8 @@ enum Target {
     /// The wallpaper treatment's button (opens its menu), and the button that puts the whole look back.
     Style,
     Reset,
+    /// Look & feel: apps' own tile tints off or on.
+    TileTints,
     /// Look & feel: the home screen's dock on or off.
     Dock,
     /// A network of the Wi-Fi page's list (its index on the status page).
@@ -959,6 +961,10 @@ impl View for SettingsView {
                     let r = Rect::new(x, y, w, row_h);
                     f.switch_row(at(r), "More tiles", "Six small tiles across instead of four", th.more_tiles(), true, pressed == Some(Target::Dock));
                     hits.push((r, Target::Dock));
+                    y += r.h;
+                    let r = Rect::new(x, y, w, row_h);
+                    f.switch_row(at(r), "Disable tile default tints", "Every tile takes your Magic color", !th.tile_tints(), true, pressed == Some(Target::TileTints));
+                    hits.push((r, Target::TileTints));
                     y += r.h + m;
                     let r = Rect::new(bx, y, bw, bh);
                     f.button(at(r), Tone::Control, "Reset look to defaults", pressed == Some(Target::Reset));
@@ -1236,7 +1242,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::BootLoader | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::BootLoader | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1274,6 +1280,14 @@ impl View for SettingsView {
                     }
                     Some(Target::Connect) => self.connect(),
                     Some(Target::Dock) => self.toggle_dock(),
+                    Some(Target::TileTints) => {
+                        if let Some(s) = self.sys {
+                            let now = s.theme().unwrap_or_default();
+                            if s.set_theme(&Theme { flags: now.flags ^ Theme::NO_TILE_TINTS, ..now }).is_err() {
+                                self.said = String::from("The tiles could not be changed");
+                            }
+                        }
+                    }
                     Some(Target::Reset) => self.reset_look(),
                     Some(Target::Style) => {
                         let r = self.hits.iter().find(|(_, t)| *t == Target::Style).map(|&(r, _)| Rect::new(r.x, r.y + self.area.y - self.scroll.offset(), r.w, r.h)).unwrap_or_default();

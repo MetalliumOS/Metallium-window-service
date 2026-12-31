@@ -512,6 +512,7 @@ fn back_home_and_recents_close_the_add_form_and_its_keys_stay_above_the_navigati
     let mut l = Lock::start(&mut h).unwrap();
     let (pw, ph) = (metallium_window::photo::W, metallium_window::photo::H);
     l.set_photo(&mut h, pw, ph, &vec![0x40; (pw * ph * 3) as usize]).unwrap();
+    assert!(l.dirty, "the screen is drawn again once it has the photo");
     for leave in 0..2 {
         l.open_add_user(&mut h);
         l.step(&mut h, 0);

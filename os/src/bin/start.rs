@@ -14,6 +14,7 @@ extern crate alloc;
 use alloc::{format, string::String, vec::Vec};
 use metallium_draw::{CommandList, FaceId, ImageId, Rect};
 use metallium_programs::app::*;
+use metallium_programs::apps::WidgetSize;
 use metallium_programs::async_rt::{self, timeout};
 use metallium_programs::sync::Mutex;
 use metallium_programs::*;
@@ -66,8 +67,12 @@ struct AppInfo {
     present: bool,
     /// Its own icon (`res/icon` in its package): shown in place of the name's first letter.
     icon: Option<&'static AppIcon>,
-    /// The icon has been asked for (once a start of this program, and again when the app's name changes).
+    /// The icon and the fixed size have been asked for (once a start of this program, and again when the app's name changes).
     asked: bool,
+    /// The size the app holds its tile to (`res/widget`, `apps::widget_size`): the user cannot resize it.
+    fixed: Option<Size>,
+    /// The app's own tile colour (`res/widget`).
+    tint: Option<u32>,
 }
 
 static APPS: Mutex<Vec<AppInfo>> = Mutex::new(Vec::new());
@@ -90,7 +95,7 @@ fn intern(id: &str) -> Option<u8> {
         return None;
     }
     let id = leak(id);
-    apps.push(AppInfo { id, name: id, present: false, icon: None, asked: false });
+    apps.push(AppInfo { id, name: id, present: false, icon: None, asked: false, fixed: None, tint: None });
     Some(apps.len() as u8 - 1)
 }
 
@@ -115,6 +120,16 @@ fn present_apps() -> Vec<u8> {
 }
 
 /// Ask the program manager which apps are installed. True when that changed; `None` when it did not answer.
+fn app_fixed(a: u8) -> Option<Size> {
+    APPS.lock().get(a as usize).and_then(|a| a.fixed)
+}
+
+/// The colour of `a`'s tile: the app's own, unless it has none or Look & feel has them off.
+fn tile_tint(a: u8) -> u32 {
+    let t = th();
+    t.tile_tints().then(|| APPS.lock().get(a as usize).and_then(|a| a.tint)).flatten().unwrap_or(t.accent)
+}
+
 fn refresh_apps() -> Option<bool> {
     let list = metallium_programs::apps::list().ok()?;
     let mut changed = false;
@@ -125,8 +140,18 @@ fn refresh_apps() -> Option<bool> {
         // (asked for before the list is locked: the manager is called)
         let ask = APPS.lock().get(i as usize).is_some_and(|a| !a.asked || !a.present || a.name != e.name);
         let icon = ask.then(|| metallium_programs::apps::icon(&e.id).and_then(|t| AppIcon::parse(&t)));
+        let widget = ask.then(|| metallium_programs::apps::widget(&e.id));
         let mut apps = APPS.lock();
         let a = &mut apps[i as usize];
+        if let Some(w) = widget {
+            let fixed = w.size.map(|s| match s {
+                WidgetSize::Small => Size::Small,
+                WidgetSize::Medium => Size::Medium,
+                WidgetSize::Wide => Size::Wide,
+            });
+            changed |= a.fixed != fixed || a.tint != w.tint;
+            (a.fixed, a.tint) = (fixed, w.tint);
+        }
         if let Some(icon) = icon {
             a.asked = true;
             if a.icon != icon.as_ref() {
@@ -149,7 +174,7 @@ fn refresh_apps() -> Option<bool> {
         let mut apps = APPS.lock();
         let a = &mut apps[i as usize];
         if !a.present {
-            (a.present, a.asked, a.name) = (true, true, "Clock");
+            (a.present, a.asked, a.name, a.fixed) = (true, true, "Clock", Some(Size::Wide));
             changed = true;
         }
     }
@@ -593,6 +618,12 @@ impl Ui {
     }
 
     fn repack(&mut self) {
+        // (an app's fixed size holds whatever the layout says, or a gesture asked)
+        for t in &mut self.tiles {
+            if let Some(s) = app_fixed(t.app) {
+                t.size = s;
+            }
+        }
         let gr = self.grid();
         let (rects, end) = pack(&self.tiles, &gr);
         self.rects = rects;
@@ -706,12 +737,12 @@ impl Ui {
             let r = local(*r);
             if Some(i) == self.edit {
                 if self.held_at.is_some() {
-                    let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
+                    let _ = l.fill_round(r, 0, tile_tint(self.tiles[i].app), t.tile_alpha as u32);
                     let _ = l.fill_blend(r, BG, DIMMED);
                 }
                 continue;
             }
-            let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
+            let _ = l.fill_round(r, 0, tile_tint(self.tiles[i].app), t.tile_alpha as u32);
             self.live_face(&mut l, r, i);
             if self.edit.is_some() {
                 let _ = l.fill_blend(r, BG, DIMMED);
@@ -929,7 +960,7 @@ impl Ui {
                     text(&mut l, sq.x + side / 8, sq.y + side - bb.h - side / 8, FaceId::Title, INK, alpha, s);
                 }
                 Row::App(a) => {
-                    let _ = l.fill_round(sq, 0, t.accent, t.tile_alpha as u32);
+                    let _ = l.fill_round(sq, 0, tile_tint(a), t.tile_alpha as u32);
                     let name = app_name(a);
                     let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
                     match app_icon(a) {
@@ -962,9 +993,16 @@ impl Ui {
         let w = self.size.0;
         let m = w / 22;
         let (bh, gap) = (self.row_h() * 3 / 4, m / 2);
-        let bw = (w - 2 * m - 2 * gap) / 3;
         let y = self.bar_h() - m - bh;
-        [Edit::Unpin, Edit::Resize, Edit::Done].map(|e| (Rect::new(m + e as i32 * (bw + gap), y, bw, bh), e))
+        // (a widget with one size has no Resize: the other two share the row)
+        let one_size = self.edit.and_then(|e| self.tiles.get(e)).is_some_and(|t| app_fixed(t.app).is_some());
+        let n = if one_size { 2 } else { 3 };
+        let bw = (w - 2 * m - (n - 1) * gap) / n;
+        [Edit::Unpin, Edit::Resize, Edit::Done].map(|e| {
+            let at = if one_size && e == Edit::Done { 1 } else { e as i32 };
+            let shown = if one_size && e == Edit::Resize { 0 } else { bw };
+            (Rect::new(m + at * (bw + gap), y, shown, bh), e)
+        })
     }
 
     /// The editor's bar, in the system's look: the app in hand and its tile's size, what can be done, and the buttons.
@@ -979,9 +1017,13 @@ impl Ui {
             let (th_h, body_h) = (ui::bounds(FaceId::Title, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
             f.text(m, m, FaceId::Title, ui::Ink::Primary, app_name(t.app));
             f.text_right(w - m, m + (th_h - body_h) * 2 / 3, FaceId::Body, ui::Ink::Secondary, t.size.name());
-            f.text(m, m + th_h + m / 3, FaceId::Body, ui::Ink::Dim, "Drag to move, pinch to resize");
+            let hint = if app_fixed(t.app).is_some() { "Drag to move; this widget has one size" } else { "Drag to move, pinch to resize" };
+            f.text(m, m + th_h + m / 3, FaceId::Body, ui::Ink::Dim, hint);
         }
         for (r, e) in self.bar_buttons() {
+            if r.w == 0 {
+                continue;
+            }
             let (label, tone) = match e {
                 Edit::Unpin => ("Unpin", ui::Tone::Control),
                 Edit::Resize => ("Resize", ui::Tone::Control),
@@ -1069,7 +1111,7 @@ impl Ui {
         let r0 = self.rects[e];
         let r = Rect::new(0, 0, r0.w, r0.h);
         let mut l = CommandList::new();
-        let _ = l.fill_round(r, 0, t.accent, if self.held_at.is_some() { 235 } else { t.tile_alpha as u32 });
+        let _ = l.fill_round(r, 0, tile_tint(self.tiles[e].app), if self.held_at.is_some() { 235 } else { t.tile_alpha as u32 });
         self.tile_face(&mut l, r, self.tiles[e]);
         self.held_layer = None;
         self.place_held();

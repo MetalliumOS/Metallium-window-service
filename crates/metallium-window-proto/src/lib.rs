@@ -499,6 +499,12 @@ impl Theme {
     pub fn more_tiles(&self) -> bool {
         self.flags & Self::MORE_TILES != 0
     }
+    /// `flags`: apps' own tile tints are not used; every tile takes the accent.
+    pub const NO_TILE_TINTS: u8 = 4;
+    /// Whether a tile takes its app's own tint, where it has one.
+    pub fn tile_tints(&self) -> bool {
+        self.flags & Self::NO_TILE_TINTS == 0
+    }
     /// The glass in this look, with corners of `radius` (0 square, as an app window's).
     pub fn glass(&self, radius: i32) -> GlassSpec {
         GlassSpec { radius: radius.clamp(0, 255) as u8, blur: self.blur, tint: self.tint, tint_alpha: self.tint_alpha, refract: 0, edge: self.edge, dispersion: 0, specular: 0, clarity: 0 }
