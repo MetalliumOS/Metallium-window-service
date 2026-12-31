@@ -1361,10 +1361,13 @@ impl View for SettingsView {
                         }
                         // Uninstall: not for the system's own programs (the shell, Settings, the picker)
                         let system = p.declared & (8 | 32) != 0 || matches!(self.apps_list.get(self.app).map(|a| a.0.as_str()), Some("settings" | "picker" | "start" | "systemui"));
-                        group(f, &mut y, "Storage");
+                        // (a child who may not uninstall is not offered it)
+                        if system || limits & child::UNINSTALL == 0 {
+                            group(f, &mut y, "Storage");
+                        }
                         if system {
                             note(f, &mut y, FaceId::Body, Ink::Dim, "A system app: it cannot be removed");
-                        } else {
+                        } else if limits & child::UNINSTALL == 0 {
                             let r = Rect::new(bx, y, bw, bh);
                             let label = if self.confirm_remove { "Tap again: delete the app and its data" } else { "Uninstall" };
                             f.button(at(r), if self.confirm_remove { Tone::Accent } else { Tone::Control }, label, pressed == Some(Target::Remove));
