@@ -269,6 +269,8 @@ pub struct WindowService<P: Pages> {
     front: Option<Option<u32>>,
     /// What the shell's bars take at the screen's top and bottom while an app is in front (`op::SET_INSETS`).
     insets: (i32, i32),
+    /// What the logged-in account may not do (`child::*`), 0 for anyone but a child.
+    limits: u64,
     /// The shell client that said Wi-Fi is connected (`op::NET_STATUS`); none: not connected, or that client is gone.
     online: Option<u32>,
     /// The window with a text field being typed in (`op::INPUT`), and what the shell was last told about the keyboard.
@@ -415,7 +417,7 @@ impl<P: Pages> WindowService<P> {
             battery: [0, 0],
             dirty: true,
             front: None,
-            insets: (0, 0), online: None,
+            insets: (0, 0), limits: 0, online: None,
             input: None,
             input_told: false,
             cards: Vec::new(),
@@ -728,6 +730,15 @@ impl<P: Pages> WindowService<P> {
         self.battery = [w[0], (w[1] & 0xFFFF_FFFF) | (w[2] & 0xFFFF) << 32];
     }
 
+    pub fn set_limits(&mut self, bits: u64) {
+        self.limits = bits;
+    }
+
+    /// Whether `client` is the Settings app.
+    pub fn is_settings(&self, client: u32) -> bool {
+        self.clients.iter().any(|c| c.id == client && c.settings)
+    }
+
     /// Whether Wi-Fi is connected, as the shell last said.
     pub fn online(&self) -> bool {
         self.online.is_some()
@@ -1020,6 +1031,10 @@ impl<P: Pages> WindowService<P> {
         if op == op::USB_CONTROL {
             // (the Settings app alone: not the shell, no other app)
             if !self.clients[ci].settings {
+                return [E_PERM, 0, 0];
+            }
+            // (a child without Developer options: nothing on that page is to be had, not from another way in either)
+            if self.limits & metallium_window_proto::child::DEVELOPER != 0 && matches!(arg, 0 | 1 | 6..=10) {
                 return [E_PERM, 0, 0];
             }
             if arg == 7 || arg == 8 {

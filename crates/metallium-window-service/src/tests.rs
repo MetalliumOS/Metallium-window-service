@@ -1855,3 +1855,22 @@ fn a_page_drawn_again_while_it_moves_in_goes_on_from_where_it_is() {
         t.draw(2, 0, &list_fill(SW, SH, 0xFF0000));
     }
 }
+
+#[test]
+fn a_child_without_developer_options_cannot_reach_its_switches_by_asking() {
+    let mut t = T::new();
+    t.client(2, false);
+    t.s.set_settings(2, true);
+    t.s.set_usb_control(Some(false));
+    t.s.set_limits(metallium_window_proto::child::DEVELOPER);
+    // USB control on and off, fastboot, restart, shut down, the logs on and off
+    for arg in [0, 1, 6, 7, 8, 9, 10] {
+        assert_eq!(t.req(2, op::USB_CONTROL, 0, arg, 0, 0)[0], E_PERM, "{arg}");
+    }
+    assert!(t.s.take_usb_control().is_none() && !t.s.take_boot_loader() && t.s.take_power().is_none());
+    // asking how they stand is fine
+    assert_eq!(t.req(2, op::USB_CONTROL, 0, 2, 0, 0)[0], 0);
+    t.s.set_limits(0);
+    assert_eq!(t.req(2, op::USB_CONTROL, 0, 1, 0, 0)[0], 0);
+    assert_eq!(t.s.take_usb_control(), Some(true));
+}

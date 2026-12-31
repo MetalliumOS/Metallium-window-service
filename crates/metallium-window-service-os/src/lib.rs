@@ -102,6 +102,9 @@ const SS_THEME_GET: u64 = 15;
 const SS_USB_SET: u64 = 16;
 const SS_FILES: u64 = 17;
 const SS_LOGS: u64 = 18;
+/// `CHILD` (`what << 8 | uid << 16`; 5: the sender's own session's blocked bits) and `APPS` (a child's apps, `stage << 8`).
+const SS_CHILD: u64 = 19;
+const SS_APPS: u64 = 20;
 /// The screen task's slots for the Wi-Fi driver's pages (the board's platform grants them where there is Wi-Fi): its status page and its command
 /// page, both with the right to give them on, to the Settings app only.
 const SL_WIFI_STATUS: u64 = 27;
@@ -1024,6 +1027,12 @@ impl Os {
                 self.service.set_front(if w[1] == 0 { None } else { Some(w[1] as u32) });
                 return [0, 0, 0];
             }
+            if Some(sender) == self.cfg.manager && o == op::MGR_APPS && self.cfg.sessions != 0 {
+                return match call(self.cfg.sessions, [SS_APPS | (arg & 0xFF) << 8, w[1], w[2]]) {
+                    (0, r) if r[0] == SS_OK => [0, 0, 0],
+                    _ => [E_INVAL, 0, 0],
+                };
+            }
             return if Some(sender) == self.cfg.manager && o == op::MGR_SET_SHELL {
                 // (the role: 0 none, 1 the desktop, a shell client, 2 the launcher, 3 the lock screen, 4 the Settings app)
                 self.service.connect(w[1] as u32, arg == 1);
@@ -1081,6 +1090,20 @@ impl Os {
                 return [E_NOENT, 0, 0];
             }
             return [0, st as u64, cmd as u64];
+        }
+        if o == op::CHILD {
+            if !self.service.is_settings(sender) || self.service.is_locked() || !self.logged_in || self.cfg.sessions == 0 {
+                return [E_PERM, 0, 0];
+            }
+            use metallium_window_proto::child::{ALLOW, BLOCK};
+            // (allow again is block with bit 16 of the uid)
+            let what = (arg & 0xFF) as u8;
+            let (what, allow) = if what == ALLOW { (BLOCK, 1u64 << 16) } else { (what.min(BLOCK), 0) };
+            let uid = (arg >> 8) & 0xFFFF;
+            return match call(self.cfg.sessions, [SS_CHILD | (what as u64) << 8 | (uid | allow) << 16, w[1], w[2]]) {
+                (0, r) if r[0] & 0xFF == SS_OK => [r[0] & !0xFF, r[1], r[2]],
+                _ => [E_PERM, 0, 0],
+            };
         }
         if o == op::USERS {
             // (the accounts for Settings: names and roles only, asked of the session service as the task that logged this tty's session in)
@@ -1297,6 +1320,7 @@ impl Os {
             // (the session service remembers the switch for each account)
             if !self.logged_in {
                 self.service.end_usb_files();
+                self.service.set_limits(0);
                 self.files_loaded = false;
             } else if self.cfg.sessions != 0 {
                 if !self.files_loaded {
@@ -1304,6 +1328,9 @@ impl Os {
                         if r[0] == SS_OK {
                             self.files_loaded = true;
                             self.service.load_usb_files(r[1] == 1);
+                            if let (0, m) = call(self.cfg.sessions, [SS_CHILD | 5 << 8, 0, 0]) {
+                                self.service.set_limits(if m[0] == SS_OK { m[1] } else { 0 });
+                            }
                         }
                     }
                     if let (0, r) = call(self.cfg.sessions, [SS_LOGS | 2 << 8, 0, 0]) {

@@ -259,6 +259,10 @@ impl Windows {
     pub fn wifi(&self) -> Result<(u64, u64), Error> {
         self.with(|c, t| c.wifi(t))
     }
+    /// What a child's account may do (see [`Connection::child`](crate::Connection::child)).
+    pub fn child(&self, what: u8, uid: u32, a: u64, b: u64) -> Result<[u64; 3], Error> {
+        self.with(|c, t| c.child(t, what, uid, a, b))
+    }
     /// The accounts (shell clients and the Settings app), in the order they were made.
     pub fn users(&self) -> Result<alloc::vec::Vec<crate::User>, Error> {
         let mut v = alloc::vec::Vec::new();

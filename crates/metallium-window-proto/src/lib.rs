@@ -25,6 +25,25 @@ pub const MAX_GLASS: usize = 24;
 pub const MAX_LIST_BYTES: usize = 256 * 1024;
 pub const MAX_TITLE: usize = 64;
 
+/// What an administrator may take from a child's account (`op::CHILD`): a bit set is not allowed.
+pub mod child {
+    pub const DEVELOPER: u64 = 1;
+    pub const STORAGE_INSTALL: u64 = 2;
+    pub const USB_INSTALL: u64 = 4;
+    pub const USB_FILES: u64 = 8;
+    pub const UNINSTALL: u64 = 16;
+    /// Changing what apps may do (the permission switches, and the question an app asks).
+    pub const PERMISSIONS: u64 = 32;
+    /// `op::CHILD`'s `what`: the bits and how many apps -> `[0, bits, apps]`; set the bits (`w1`); the app at index `w1` -> `[blocked << 8, id]`; its name -> `[0, name]`;
+    /// block the app `w1 w2`, or allow it again.
+    pub const GET: u8 = 0;
+    pub const SET: u8 = 1;
+    pub const APP: u8 = 2;
+    pub const NAME: u8 = 3;
+    pub const BLOCK: u8 = 4;
+    pub const ALLOW: u8 = 6;
+}
+
 pub mod op {
     /// `arg` = the protocol version → `[0, session page slot, screen size word]`.
     pub const HELLO: u8 = 1;
@@ -200,6 +219,9 @@ pub mod op {
     pub const LEAVE_TILE: u8 = 52;
     /// (shell clients only) `w1` = 1: Wi-Fi is connected to a network, 0: not; the lock screen's status bar shows it.
     pub const NET_STATUS: u8 = 53;
+    /// (the Settings app only, on a session that is not locked, and for an administrator's session: the session service checks) What a child's account may do:
+    /// `arg` = what | the child's uid << 8, `w1 w2` as below. See [`crate::child`].
+    pub const CHILD: u8 = 54;
     pub const LEAVE_GO: u64 = 1 << 16;
     /// From the right (a page opened), from the left (back to the one before), from below (a dialog, something brought up).
     pub const TRANSITION_FORWARD: u64 = 1;
@@ -216,6 +238,8 @@ pub mod op {
     /// From the manager only: which program's app is in front (`w1` = its task, 0 = none: the home screen shows). Only that program's app windows are shown; until the manager
     /// first says, the app window raised last is.
     pub const MGR_SET_FRONT: u8 = 98;
+    /// The program manager tells a child's apps (`arg` = the stage: 0 begin, 1 an id, 2 its name, 3 end; `w1 w2` the text), for [`CHILD`].
+    pub const MGR_APPS: u8 = 99;
 }
 
 /// The battery and the charger (`op::BATTERY`).

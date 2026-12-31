@@ -15,6 +15,7 @@ use metallium_draw::{FaceId, ImageId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::time::SystemTime;
 use metallium_programs::*;
+use metallium_window::proto::child;
 use metallium_window::proto::Battery;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::os::{connect, Windows};
@@ -56,6 +57,9 @@ enum Page {
     /// The packages in internal storage, and one of them (`SettingsView::package`) before it is installed.
     Install,
     Package,
+    /// The administrator's: the children's accounts, and one of them (`SettingsView::child`) with what it may do.
+    Children,
+    Child,
     /// A secured network's passphrase (the network is `SettingsView::join`).
     WifiJoin,
 }
@@ -72,6 +76,8 @@ impl Page {
             Page::Battery => "Battery",
             Page::Storage => "Storage",
             Page::Users => "Users",
+            Page::Children => "Child accounts",
+            Page::Child => "Child account",
             Page::Time => "Date & time",
             Page::About => "About",
             Page::Developer => "Developer options",
@@ -94,7 +100,7 @@ impl Page {
             Page::Bluetooth => Icon::Bluetooth,
             Page::Battery => Icon::Battery,
             Page::Storage => Icon::Storage,
-            Page::Users => Icon::User,
+            Page::Users | Page::Children | Page::Child => Icon::User,
             Page::Time => Icon::Time,
             Page::Apps | Page::App | Page::Install | Page::Package => Icon::Apps,
             Page::About | Page::Main => Icon::About,
@@ -104,7 +110,7 @@ impl Page {
 }
 
 /// The main page's groups of sections.
-const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Apps]), ("System", &[Page::Time, Page::About, Page::Developer])];
+const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Apps, Page::Children]), ("System", &[Page::Time, Page::About, Page::Developer])];
 
 /// How strong a network is heard, as the Wi-Fi symbol shows it (1 to 3).
 fn signal_level(dbm: i32) -> u8 {
@@ -116,7 +122,43 @@ fn signal_level(dbm: i32) -> u8 {
 }
 
 /// The main page's sections, in order.
-const SECTIONS: [Page; 12] = [Page::Wifi, Page::Display, Page::Look, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About, Page::Developer];
+const SECTIONS: [Page; 13] = [Page::Children, Page::Wifi, Page::Display, Page::Look, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About, Page::Developer];
+
+/// What a child's switches are for, in the order they show.
+const LIMITS: [(u64, &str); 6] = [(child::PERMISSIONS, "Change app permissions"), (child::DEVELOPER, "Developer options"), (child::STORAGE_INSTALL, "Install apps from storage"), (child::USB_INSTALL, "Install apps over USB"), (child::USB_FILES, "Computer access to files"), (child::UNINSTALL, "Uninstall apps")];
+
+/// A child's account as the administrator sees it: what is blocked, and its apps (id, name, blocked).
+#[derive(Clone, Default)]
+struct Child {
+    uid: u32,
+    name: String,
+    bits: u64,
+    apps: Vec<(String, String, bool)>,
+}
+
+impl Child {
+    fn blocked(&self) -> usize {
+        LIMITS.iter().filter(|l| self.bits & l.0 != 0).count() + self.apps.iter().filter(|a| a.2).count()
+    }
+
+    fn read(s: Windows, uid: u32, name: String) -> Option<Child> {
+        let [_, bits, n] = s.child(child::GET, uid, 0, 0).ok()?;
+        let text = |r: [u64; 3]| {
+            let mut raw = [0u8; 16];
+            raw[..8].copy_from_slice(&r[1].to_le_bytes());
+            raw[8..].copy_from_slice(&r[2].to_le_bytes());
+            let n = raw.iter().position(|&b| b == 0).unwrap_or(16);
+            String::from_utf8_lossy(&raw[..n]).into_owned()
+        };
+        let mut apps = Vec::new();
+        for i in 0..n.min(64) {
+            let id = s.child(child::APP, uid, i, 0).ok()?;
+            let name = s.child(child::NAME, uid, i, 0).ok()?;
+            apps.push((text(id), text(name), id[0] >> 8 & 1 != 0));
+        }
+        Some(Child { uid, name, bits, apps })
+    }
+}
 
 /// The glass's blur strength range of the slider (the look's `blur`; the system's own is 28).
 const BLUR_MIN: i32 = 4;
@@ -236,6 +278,10 @@ enum Target {
     /// Users: add a child's account; delete one (by its uid); sign out, to sign in as another.
     AddChild,
     DeleteChild(u8),
+    /// Child accounts: one of them (its uid); on its page, a switch of `LIMITS` and one of its apps (the index).
+    Child(u8),
+    Limit(u8),
+    ChildApp(u8),
     SwitchAccount,
     Disconnect,
     /// The Wi-Fi switch (the radio's use on or off).
@@ -312,6 +358,11 @@ struct SettingsView {
     /// several programs (a quarter of a second each), which a moving thumb would wait for.
     drag: Option<(Target, u8)>,
     users: Vec<User>,
+    /// The administrator's view of the children: all of them for the list, and the one whose page shows.
+    children: Vec<Child>,
+    /// What the administrator has taken from this account: what cannot be done is not offered.
+    limits: u64,
+    child: Child,
     /// The data partition: (free, total) bytes.
     space: Option<(u64, u64)>,
     /// A line about what just happened (an error, mostly).
@@ -391,6 +442,12 @@ impl SettingsView {
             w.transition(how);
         }
         self.page = p;
+        if matches!(p, Page::Apps | Page::App) {
+            self.limits = ctl::limits();
+        }
+        if p == Page::Children {
+            self.read_children();
+        }
         self.confirm_remove = false;
         self.confirm_boot = false;
         self.confirm_restart = false;
@@ -509,6 +566,12 @@ impl SettingsView {
                 Err(e) if self.tries == 1 || self.tries == 299 => println!("[settings] the users could not be read ({e:?})"),
                 Err(_) => {}
             }
+        }
+        if matches!(self.page, Page::Apps | Page::App) {
+            self.limits = ctl::limits();
+        }
+        if matches!(self.page, Page::Children | Page::Child) {
+            self.read_children();
         }
         self.space = fs::Fs::open().ok().and_then(|f| f.space().ok());
         if let Some(b) = self.sys.and_then(|s| s.battery().ok()) {
@@ -654,6 +717,26 @@ impl SettingsView {
         }
     }
 
+    /// Read the children and what each may do.
+    fn read_children(&mut self) {
+        let Some(s) = self.sys else { return };
+        if let Ok(u) = s.users() {
+            self.users = u;
+        }
+        self.children = self.users.iter().filter(|u| u.child).filter_map(|u| Child::read(s, u.uid, u.shown_name())).collect();
+    }
+
+    /// Change what the child of the page may do, and show what is now kept.
+    fn change_child(&mut self, what: u8, a: u64, b: u64) {
+        let Some(s) = self.sys else { return };
+        if s.child(what, self.child.uid, a, b).is_err() {
+            self.said = String::from("It could not be saved");
+        }
+        if let Some(c) = Child::read(s, self.child.uid, self.child.name.clone()) {
+            self.child = c;
+        }
+    }
+
     /// The summary under a section on the main page.
     fn summary(&self, p: Page) -> String {
         match p {
@@ -676,6 +759,12 @@ impl SettingsView {
                 1 => String::from("1 user"),
                 n => format!("{n} users"),
             },
+            Page::Children => match self.users.iter().filter(|u| u.child).count() {
+                0 => String::from("None yet"),
+                1 => String::from("1 child"),
+                n => format!("{n} children"),
+            },
+            Page::Child => String::new(),
             Page::Time => clock().map_or(String::from("Not set"), |(d, t)| format!("{t}, {d}")),
             Page::About => String::from("MetalliumOS"),
             Page::Developer => String::from("Running programs"),
@@ -751,9 +840,14 @@ impl View for SettingsView {
                 }
             }
         }
+        // (a child deleted: its page is over)
+        if self.page == Page::Child && !self.users.is_empty() && !self.users.iter().any(|u| u.child && u.uid == self.child.uid) {
+            self.return_to(Page::Children);
+        }
         let c = f.content();
         let title = match (self.page, self.join) {
             (Page::WifiJoin, Some(n)) => ssid_text(n.ssid()),
+            (Page::Child, _) => self.child.name.clone(),
             (Page::App, _) => self.apps_list.get(self.app).map_or(String::from("App"), |a| a.1.clone()),
             _ => String::from(self.page.title()),
         };
@@ -822,6 +916,8 @@ impl View for SettingsView {
         let confirm_restart = self.confirm_restart;
         let confirm_off = self.confirm_off;
         let running: Vec<(usize, String, ctl::State)> = self.running.iter().filter_map(|&(i, s)| self.apps_list.get(i).map(|a| (i, a.1.clone(), s))).collect();
+        let limits = self.limits;
+        let (children, shown_child) = (self.children.clone(), self.child.clone());
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
         let drag = self.drag;
         let power = *self.battery.borrow();
@@ -892,7 +988,8 @@ impl View for SettingsView {
                         group(f, &mut y, name);
                         // (Developer options, with USB control, is not a child's)
                         let child = users.iter().any(|u| u.you && u.child);
-                        for &p in pages.iter().filter(|&&p| !(child && p == Page::Developer)) {
+                        let admin = users.iter().any(|u| u.you && u.admin);
+                        for &p in pages.iter().filter(|&&p| !(child && p == Page::Developer) && (admin || p != Page::Children)) {
                             let r = Rect::new(x, y, w, row_h);
                             f.list_row(at(r), Some(p.icon()), p.title(), sum(p), "", opens, pressed == Some(Target::Open(p)));
                             hits.push((r, Target::Open(p)));
@@ -1081,22 +1178,6 @@ impl View for SettingsView {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The session service is not running");
                     }
                     later(f, &mut y, &["Recovery key", "Change passphrase"]);
-                    if users.iter().any(|u| u.you && u.admin) {
-                        group(f, &mut y, "Children");
-                        note(f, &mut y, FaceId::Body, Ink::Dim, "A child cannot add or delete accounts.");
-                        y += m / 2;
-                        let r = Rect::new(bx, y, bw, bh);
-                        f.button(at(r), Tone::Accent, "Add child account", pressed == Some(Target::AddChild));
-                        hits.push((r, Target::AddChild));
-                        y += bh + m / 2;
-                        for u in users.iter().filter(|u| u.child) {
-                            let r = Rect::new(bx, y, bw, bh);
-                            let t = Target::DeleteChild(u.uid as u8);
-                            f.button(at(r), Tone::Control, &format!("Delete {}'s account", u.shown_name()), pressed == Some(t));
-                            hits.push((r, t));
-                            y += bh + m / 2;
-                        }
-                    }
                     if users.len() > 1 {
                         group(f, &mut y, "Switch account");
                         note(f, &mut y, FaceId::Body, Ink::Dim, "Closes your apps and shows the sign-in screen.");
@@ -1116,6 +1197,59 @@ impl View for SettingsView {
                         hits.push((r, Target::DeleteAccount));
                         y += bh;
                     }
+                }
+                Page::Children => {
+                    note(f, &mut y, FaceId::Body, Ink::Dim, "Choose what each child may do.");
+                    y += m / 2;
+                    for c in &children {
+                        let r = Rect::new(x, y, w, row_h);
+                        let t = Target::Child(c.uid as u8);
+                        let said = match c.blocked() {
+                            0 => String::from("Everything allowed"),
+                            1 => String::from("1 thing blocked"),
+                            n => format!("{n} things blocked"),
+                        };
+                        f.list_row(at(r), Some(Icon::Letter), &c.name, &said, "", opens, pressed == Some(t));
+                        hits.push((r, t));
+                        y += row_h;
+                    }
+                    y += m / 2;
+                    let r = Rect::new(bx, y, bw, bh);
+                    f.button(at(r), Tone::Accent, "Add child account", pressed == Some(Target::AddChild));
+                    hits.push((r, Target::AddChild));
+                    y += bh;
+                }
+                Page::Child => {
+                    group(f, &mut y, "Allowed");
+                    for (i, (bit, name)) in LIMITS.iter().enumerate() {
+                        let r = Rect::new(x, y, w, row_h);
+                        let t = Target::Limit(i as u8);
+                        f.switch_row(at(r), name, "", shown_child.bits & bit == 0, true, pressed == Some(t));
+                        hits.push((r, t));
+                        y += row_h;
+                    }
+                    group(f, &mut y, "Apps");
+                    if shown_child.apps.is_empty() {
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "Its apps show here once it has signed in.");
+                    }
+                    for (i, (_, name, blocked)) in shown_child.apps.iter().enumerate() {
+                        let r = Rect::new(x, y, w, row_h);
+                        let t = Target::ChildApp(i as u8);
+                        f.switch_row(at(r), name, "", !blocked, true, pressed == Some(t));
+                        hits.push((r, t));
+                        y += row_h;
+                    }
+                    y += m / 2;
+                    note(f, &mut y, FaceId::Body, Ink::Dim, "Changes apply the next time it signs in.");
+                    if !said.is_empty() {
+                        note(f, &mut y, FaceId::Body, Ink::Dim, &said);
+                    }
+                    y += m / 2;
+                    let r = Rect::new(bx, y, bw, bh);
+                    let t = Target::DeleteChild(shown_child.uid as u8);
+                    f.button(at(r), Tone::Control, "Delete account", pressed == Some(t));
+                    hits.push((r, t));
+                    y += bh;
                 }
                 Page::Install => match &found {
                     None => note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer"),
@@ -1161,10 +1295,12 @@ impl View for SettingsView {
                     }
                 }
                 Page::Apps => {
-                    let r = Rect::new(x, y, w, row_h);
-                    f.list_row(at(r), Some(Icon::Storage), "Install from storage", "A .map file in internal storage", "", opens, pressed == Some(Target::InstallStorage));
-                    hits.push((r, Target::InstallStorage));
-                    y += row_h + m;
+                    if limits & child::STORAGE_INSTALL == 0 {
+                        let r = Rect::new(x, y, w, row_h);
+                        f.list_row(at(r), Some(Icon::Storage), "Install from storage", "A .map file in internal storage", "", opens, pressed == Some(Target::InstallStorage));
+                        hits.push((r, Target::InstallStorage));
+                        y += row_h + m;
+                    }
                     if apps_list.is_empty() {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer");
                     }
@@ -1180,6 +1316,10 @@ impl View for SettingsView {
                     Some(p) => {
                         let mut any = false;
                         group(f, &mut y, "Permissions");
+                        let may = limits & child::PERMISSIONS == 0;
+                        if !may {
+                            note(f, &mut y, FaceId::Body, Ink::Dim, "Only the administrator allows changing these.");
+                        }
                         // the permissions the user is asked for: allowed or not (a "no" can be changed here after the app stopped asking)
                         let asks = consent.filter(|c| c.1);
                         if let Some((c, _)) = asks {
@@ -1193,8 +1333,10 @@ impl View for SettingsView {
                                     ctl::Consent::DeniedOnce => "Not allowed (it may ask once more)",
                                     ctl::Consent::Denied => "Not allowed",
                                 };
-                                f.switch_row(at(r), perm.name(), what, *st == ctl::Consent::Allowed, true, pressed == Some(Target::Consent(k as u8)));
-                                hits.push((r, Target::Consent(k as u8)));
+                                f.switch_row(at(r), perm.name(), what, *st == ctl::Consent::Allowed, may, pressed == Some(Target::Consent(k as u8)));
+                                if may {
+                                    hits.push((r, Target::Consent(k as u8)));
+                                }
                                 y += row_h;
                             }
                         }
@@ -1205,8 +1347,10 @@ impl View for SettingsView {
                             }
                             any = true;
                             let r = Rect::new(x, y, w, row_h);
-                            f.switch_row(at(r), name, what, p.off & bit == 0, true, pressed == Some(Target::Perm(i as u8)));
-                            hits.push((r, Target::Perm(i as u8)));
+                            f.switch_row(at(r), name, what, p.off & bit == 0, may, pressed == Some(Target::Perm(i as u8)));
+                            if may {
+                                hits.push((r, Target::Perm(i as u8)));
+                            }
                             y += row_h;
                         }
                         if !any {
@@ -1369,7 +1513,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1438,6 +1582,25 @@ impl View for SettingsView {
                             if s.remove_user(uid).is_err() {
                                 self.said = String::from("The account cannot be deleted here");
                             }
+                        }
+                    }
+                    Some(Target::Child(uid)) => {
+                        if let Some(c) = self.children.iter().find(|c| c.uid == uid as u32) {
+                            self.child = c.clone();
+                            self.open(Page::Child);
+                        }
+                    }
+                    Some(Target::Limit(i)) => {
+                        let bit = LIMITS.get(i as usize).map_or(0, |l| l.0);
+                        self.change_child(child::SET, self.child.bits ^ bit, 0);
+                    }
+                    Some(Target::ChildApp(i)) => {
+                        if let Some((id, _, blocked)) = self.child.apps.get(i as usize) {
+                            let mut raw = [0u8; 16];
+                            let n = id.len().min(16);
+                            raw[..n].copy_from_slice(&id.as_bytes()[..n]);
+                            let what = if *blocked { child::ALLOW } else { child::BLOCK };
+                            self.change_child(what, u64::from_le_bytes(raw[..8].try_into().unwrap()), u64::from_le_bytes(raw[8..].try_into().unwrap()));
                         }
                     }
                     Some(Target::AddChild) => {
@@ -1570,6 +1733,10 @@ impl View for SettingsView {
                 self.return_to(Page::Apps);
                 true
             }
+            Page::Child => {
+                self.return_to(Page::Children);
+                true
+            }
             Page::Package => {
                 self.return_to(Page::Install);
                 true
@@ -1617,7 +1784,7 @@ impl UIAbility for Settings {
             volume: 60,
             sliding: None,
             drag: None,
-            users: Vec::new(),
+            users: Vec::new(), children: Vec::new(), limits: 0, child: Child::default(), 
             space: None,
             said: String::new(),
             stale: self.stale.clone(),

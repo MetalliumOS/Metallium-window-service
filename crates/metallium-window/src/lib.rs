@@ -535,6 +535,15 @@ impl Connection {
         Ok(Some(User { uid: (r[0] >> 8 & 0xFF) as u32, name: String::from_utf8_lossy(&raw[..n]).into_owned(), admin: flags & 1 != 0, logged_in: flags & 2 != 0, you: flags & 4 != 0, child: flags & 8 != 0 }))
     }
 
+    /// What a child's account may do (`op::CHILD`, the Settings app of an administrator): `what` as `proto::child`, the reply's first word without its status.
+    pub fn child(&mut self, t: &mut dyn Transport, what: u8, uid: u32, a: u64, b: u64) -> Result<[u64; 3], Error> {
+        let r = t.call([word0(op::CHILD, 0, what as u64 | (uid as u64 & 0xFFFF) << 8), a, b]);
+        if r[0] & 0xFF != 0 {
+            return Err(Error(r[0] as i64));
+        }
+        Ok(r)
+    }
+
     /// The Wi-Fi driver's pages for the Settings app (see `op::WIFI`): the slots of its status page and its command page.
     pub fn wifi(&mut self, t: &mut dyn Transport) -> Result<(u64, u64), Error> {
         check(t.call([word0(op::WIFI, 0, 0), 0, 0])).map(|r| (r[1], r[2]))
