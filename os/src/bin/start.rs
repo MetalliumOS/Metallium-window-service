@@ -276,8 +276,11 @@ const WAVE_TICKS: u64 = 50;
 /// How long a tile takes to come onto start (pinned), and to go (unpinned: the same, backwards) (ticks), and the size it comes from (of 1000).
 const POP_TICKS: u64 = 22;
 const POP_FROM: i64 = 600;
+/// How long the clock waits after the page is drawn again around it (ticks): that drawing takes several frames' time, which the movement would otherwise lose.
+const POP_SETTLE: u64 = 8;
 
-/// A tile coming onto start or going from it: whose, since when (`None`: not yet, the page is still on its way there) and which way.
+/// A tile coming onto start or going from it (or, `row`, an uninstalled app's line going from the list of apps): whose, since when (`None`: not yet, the page is
+/// still on its way there) and which way.
 #[derive(Clone, Copy)]
 struct Pop {
     app: u8,
@@ -285,6 +288,7 @@ struct Pop {
     out: bool,
     /// Its app is uninstalled: the list of apps is read again once the tile has gone.
     removed: bool,
+    row: bool,
 }
 
 impl Pop {
@@ -297,7 +301,7 @@ impl Pop {
     }
 
     fn done(&self, now: u64) -> bool {
-        self.t0.is_some_and(|t0| now.saturating_sub(t0) >= POP_TICKS)
+        self.t0.is_some_and(|t0| now >= t0 + POP_TICKS)
     }
 }
 
@@ -966,6 +970,7 @@ impl Ui {
         let bar = (side / 14).max(4);
         let ring = |sq: Rect| [Rect::new(sq.x, sq.y, sq.w, bar), Rect::new(sq.x, sq.bottom() - bar, sq.w, bar), Rect::new(sq.x, sq.y + bar, bar, sq.h - 2 * bar), Rect::new(sq.right() - bar, sq.y + bar, bar, sq.h - 2 * bar)];
         let mut holes: Vec<Rect> = Vec::new();
+        let gone = self.pop.filter(|p| p.row).map(|p| Row::App(p.app));
         for (i, row) in self.rows.iter().enumerate() {
             let y = self.rows_top() + i as i32 * rh - y0;
             if y + rh <= 0 || y >= PIECE {
@@ -973,13 +978,14 @@ impl Ui {
             }
             match row {
                 Row::Letter(_) => holes.extend(ring(square(y))),
+                Row::App(_) if Some(*row) == gone => {}
                 Row::App(_) => holes.push(square(y)),
             }
         }
         fill_except(&mut l, Rect::new(0, 0, w, PIECE), &holes, BG);
         for (i, row) in self.rows.iter().enumerate() {
             let y = self.rows_top() + i as i32 * rh - y0;
-            if y + rh <= 0 || y >= PIECE {
+            if y + rh <= 0 || y >= PIECE || Some(*row) == gone {
                 continue;
             }
             let sq = square(y);
@@ -996,20 +1002,7 @@ impl Ui {
                     let bb = ui::bounds(FaceId::Title, "a");
                     text(&mut l, sq.x + side / 8, sq.y + side - bb.h - side / 8, FaceId::Title, INK, alpha, s);
                 }
-                Row::App(a) => {
-                    let _ = l.fill_round(sq, 0, tile_tint(a), t.tile_alpha as u32);
-                    let name = app_name(a);
-                    let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
-                    match app_icon(a) {
-                        Some(icon) => {
-                            let s = side * 64 / 100;
-                            icon.draw(&mut l, Rect::new(sq.x + (side - s) / 2, sq.y + (side - s) / 2, s, s), INK);
-                        }
-                        None => centred(&mut l, sq, FaceId::Title, INK, 255, &first),
-                    }
-                    let b = ui::bounds(FaceId::Title, name);
-                    text(&mut l, m + side + m, y + (rh - b.h) / 2, FaceId::Title, INK, alpha, name);
-                }
+                Row::App(a) => self.app_line(&mut l, a, sq, y, alpha),
             }
             // (a pressed letter's outline dims; a pressed app's square stays as it is)
             if lit && matches!(row, Row::Letter(_)) {
@@ -1019,6 +1012,23 @@ impl Ui {
             }
         }
         l
+    }
+
+    /// An app's line in the list, its top at `y`: its square `sq` (left open in the page) under its tint with its symbol, and its name.
+    fn app_line(&self, l: &mut CommandList, a: u8, sq: Rect, y: i32, alpha: u32) {
+        let (m, rh, side) = (self.size.0 / 24, self.row_h(), sq.w);
+        let _ = l.fill_round(sq, 0, tile_tint(a), th().tile_alpha as u32);
+        let name = app_name(a);
+        let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
+        match app_icon(a) {
+            Some(icon) => {
+                let s = side * 64 / 100;
+                icon.draw(l, Rect::new(sq.x + (side - s) / 2, sq.y + (side - s) / 2, s, s), INK);
+            }
+            None => centred(l, sq, FaceId::Title, INK, 255, &first),
+        }
+        let b = ui::bounds(FaceId::Title, name);
+        text(l, m + side + m, y + (rh - b.h) / 2, FaceId::Title, INK, alpha, name);
     }
 
     /// The editor's bar at the bottom of the view: its height, and its buttons in its own coordinates.
@@ -1747,7 +1757,7 @@ impl Ui {
             self.start_scroll.reveal(r.y, r.h + g);
         }
         self.slide_to = 0;
-        self.pop = Some(Pop { app: a, t0: None, out: false, removed: false });
+        self.pop = Some(Pop { app: a, t0: None, out: false, removed: false, row: false });
         self.stale(Some(Page::Start));
         self.save();
     }
@@ -1760,56 +1770,86 @@ impl Ui {
         self.end_pop();
         let Some(i) = self.tiles.iter().position(|t| t.app == a) else { return };
         println!("[start] {} off start", app_id(a));
-        self.pop = Some(Pop { app: a, t0: None, out: true, removed: false });
+        self.pop = Some(Pop { app: a, t0: None, out: true, removed: false, row: false });
         if self.slide != 0 || self.slide_to != 0 {
             self.end_pop(); // (from the list of apps: there is no tile to watch)
         } else {
             // (its window covers it before its place is emptied)
-            if let Some(p) = self.pop.as_mut() {
-                p.t0 = Some(ticks());
-            }
             self.draw_ghost();
             if let Some(r) = self.rects.get(i).copied() {
                 self.stale_rect(r);
             }
             self.draw_held();
             self.sync();
+            self.start_pop_clock();
         }
     }
 
-    /// The tile coming or going, drawn once into its window as it looks on start (the wallpaper under its tint).
+    /// Where the tile (or the list's line) coming or going is on the screen.
+    fn pop_rect(&self) -> Option<Rect> {
+        let p = self.pop?;
+        if p.row {
+            let i = self.rows.iter().position(|&r| r == Row::App(p.app))?;
+            return Some(Rect::new(self.page_x(Page::Apps), self.top() + self.rows_top() + i as i32 * self.row_h() - self.apps_scroll.offset(), self.size.0, self.row_h()));
+        }
+        let r = *self.rects.get(self.tiles.iter().position(|t| t.app == p.app)?)?;
+        Some(Rect::new(r.x, self.top() + r.y - self.start_scroll.offset(), r.w, r.h))
+    }
+
+    /// The tile (or line) coming or going, drawn once into its window as it looks on its page (the wallpaper under the tint).
     fn draw_ghost(&mut self) {
-        let Some(i) = self.pop.and_then(|p| self.tiles.iter().position(|t| t.app == p.app)) else { return };
-        let Some(r0) = self.rects.get(i).copied() else { return };
+        let (Some(p), Some(at)) = (self.pop, self.pop_rect()) else { return };
         let (w, vh) = self.view();
-        let (x, y) = (r0.x, self.top() + r0.y - self.start_scroll.offset());
-        let r = Rect::new(0, 0, r0.w, r0.h);
+        let r = Rect::new(0, 0, at.w, at.h);
         let (sw, sh) = self.size;
         let (iw, ih) = if sw * PHOTO_H >= sh * PHOTO_W { (sw, sw * PHOTO_H / PHOTO_W) } else { (sh * PHOTO_W / PHOTO_H, sh) };
+        let photo = Rect::new((sw - iw) / 2 - at.x, (sh - ih) / 2 - at.y, iw, ih);
         let mut l = CommandList::new();
-        let _ = l.blit_scaled(ImageId(PHOTO_ID), Rect::new((sw - iw) / 2 - x, (sh - ih) / 2 - y, iw, ih), 0, 255);
-        let _ = l.fill_round(r, 0, tile_tint(self.tiles[i].app), th().tile_alpha as u32);
-        self.live_face(&mut l, r, i);
+        if p.row {
+            let side = at.h - 2 * (at.h / 10);
+            let sq = Rect::new(sw / 24, (at.h - side) / 2, side, side);
+            let _ = l.fill_blend(r, BG, 255);
+            let _ = l.push_clip(sq);
+            let _ = l.blit_scaled(ImageId(PHOTO_ID), photo, 0, 255);
+            let _ = l.pop_clip();
+            self.app_line(&mut l, p.app, sq, 0, 255);
+        } else {
+            let Some(i) = self.tiles.iter().position(|t| t.app == p.app) else { return };
+            let _ = l.blit_scaled(ImageId(PHOTO_ID), photo, 0, 255);
+            let _ = l.fill_round(r, 0, tile_tint(p.app), th().tile_alpha as u32);
+            self.live_face(&mut l, r, i);
+        }
         let _ = self.win.set_rect(self.ghost, 0, self.top(), w as u32, vh as u32);
-        let _ = self.win.set_layer_rect(self.ghost, (x, y, r.w as u32, r.h as u32));
+        let _ = self.win.set_layer_rect(self.ghost, (at.x, at.y, at.w as u32, at.h as u32));
         self.place_ghost();
         let _ = self.win.draw(self.ghost, &l, false);
     }
 
-    /// The window of the tile coming or going: how big and how faded it is now.
+    /// The window of what is coming or going: how big and how faded it is now.
     fn place_ghost(&mut self) {
-        let Some(p) = self.pop else { return };
-        let Some(r) = self.tiles.iter().position(|t| t.app == p.app).and_then(|i| self.rects.get(i).copied()) else { return };
+        let (Some(p), Some(r)) = (self.pop, self.pop_rect()) else { return };
         let shown = p.shown(ticks());
         let s = POP_FROM + (1000 - POP_FROM) * shown / 1000;
         let (w, h) = ((r.w as i64 * s / 1000) as i32, (r.h as i64 * s / 1000) as i32);
-        let y = self.top() + r.y - self.start_scroll.offset();
         let _ = self.win.set_fade(self.ghost, (255 * (1000 - shown) / 1000) as u8);
-        let _ = self.win.set_scale(self.ghost, Some((r.x + (r.w - w) / 2, y + (r.h - h) / 2, w as u32, h as u32)));
+        let _ = self.win.set_scale(self.ghost, Some((r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w as u32, h as u32)));
     }
 
     /// App `a` is uninstalled: its tile goes as an unpinned one does, and then the list of apps is read again.
     fn uninstalled(&mut self, a: u8) {
+        if self.front() == Page::Apps && self.slide == self.slide_to && self.rows.contains(&Row::App(a)) {
+            self.end_pop();
+            self.pop = Some(Pop { app: a, t0: None, out: true, removed: true, row: true });
+            self.draw_ghost();
+            let rh = self.row_h();
+            let y = self.rows_top() + self.rows.iter().position(|&r| r == Row::App(a)).unwrap_or(0) as i32 * rh;
+            for pc in &mut self.pieces {
+                pc.stale |= matches!(pc.at, Some((Page::Apps, k)) if y < (k + 1) * PIECE && y + rh > k * PIECE);
+            }
+            self.sync();
+            self.start_pop_clock();
+            return;
+        }
         self.unpin(a);
         match self.pop.as_mut().filter(|p| p.app == a && p.out) {
             Some(p) => p.removed = true,
@@ -1817,18 +1857,25 @@ impl Ui {
         }
     }
 
+    /// Its window is drawn and the page around it: the movement starts once that has had time to show.
+    fn start_pop_clock(&mut self) {
+        if let Some(p) = self.pop.as_mut() {
+            p.t0 = Some(ticks() + POP_SETTLE);
+        }
+    }
+
     /// Move the tile that is coming or going, once start is in its place.
     fn step_pop(&mut self) -> bool {
-        let Some(mut p) = self.pop else { return false };
+        let Some(p) = self.pop else { return false };
         let now = ticks();
         if p.t0.is_none() {
             if self.slide != 0 || self.slide_to != 0 || self.start_scroll.moving(now) {
                 return false;
             }
-            p.t0 = Some(now);
-            self.pop = Some(p);
             self.draw_ghost();
-            return true;
+            self.sync();
+            self.start_pop_clock();
+            return false;
         }
         if p.done(now) {
             self.end_pop();
@@ -1841,7 +1888,7 @@ impl Ui {
     /// The tile has arrived, or gone.
     fn end_pop(&mut self) {
         let Some(p) = self.pop.take() else { return };
-        if p.out {
+        if p.out && !p.row {
             if let Some(i) = self.tiles.iter().position(|t| t.app == p.app) {
                 self.tiles.remove(i);
                 // (in the editor the next tile comes to hand, so several can go one after another; with none left it is over)
@@ -1856,17 +1903,17 @@ impl Ui {
                 self.save();
             }
         }
-        self.stale(Some(Page::Start));
+        if p.removed {
+            self.apps_changed();
+        }
+        self.stale(if p.row { Some(Page::Apps) } else { Some(Page::Start) });
         self.draw_held();
         self.draw_over();
-        // (start has the tile, or has closed up, before the window goes)
+        // (the page has the tile, or has closed up, before the window goes)
         self.sync();
         let _ = self.win.set_rect(self.ghost, 0, 0, 0, 0);
         let _ = self.win.set_scale(self.ghost, None);
         let _ = self.win.set_fade(self.ghost, 0);
-        if p.removed {
-            self.apps_changed();
-        }
     }
 
     fn long_press(&mut self, f: Finger) {
