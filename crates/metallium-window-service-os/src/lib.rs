@@ -1244,6 +1244,10 @@ impl Os {
         }
         // the "USB control" switch: the kernel holds it (`POWER` op 3, with the power right); told what the Settings app asked, then read back
         if let Some(power) = self.cfg.power {
+            // ("Restart to fastboot" in Developer options: `POWER` op 2)
+            if self.service.take_boot_loader() {
+                svc(SYS_POWER, power, 2, 0, 0, 0);
+            }
             let want = self.service.take_usb_control();
             if let Some(on) = want {
                 svc(SYS_POWER, power, 3, on as u64, 0, 0);

@@ -407,6 +407,12 @@ impl Connection {
         check(t.call([word0(op::USB_CONTROL, 0, arg), 0, 0])).map(|r| (r[1] != op::USB_NONE as u64).then_some(r[1] == 1))
     }
 
+    /// Restart the machine into its boot loader (the Settings app only, see `op::USB_CONTROL`). The machine goes a few seconds later and stays there until a
+    /// computer on the cable brings it back.
+    pub fn boot_loader(&mut self, t: &mut dyn Transport) -> Result<(), Error> {
+        check(t.call([word0(op::USB_CONTROL, 0, 6), 0, 0])).map(|_| ())
+    }
+
     /// The screen's brightness in percent: set it (`Some`) and/or read it (see `op::BRIGHTNESS`; shell clients only).
     pub fn brightness(&mut self, t: &mut dyn Transport, set: Option<u8>) -> Result<u8, Error> {
         let arg = set.map_or(0, |p| p.min(100) as u64 | 1 << 8);

@@ -213,6 +213,8 @@ enum Target {
     /// Developer options: the "USB control" switch.
     UsbControl,
     UsbFiles,
+    /// Developer options: restart into fastboot (the first tap asks, the second does it).
+    BootLoader,
     /// Users: delete this account (the window service's own screen asks for the passphrase).
     DeleteAccount,
     /// Users: add a child's account; delete one (by its uid); sign out, to sign in as another.
@@ -327,6 +329,8 @@ struct SettingsView {
     consent: Option<([Option<ctl::Consent>; 7], bool)>,
     /// The Uninstall button was tapped once (the next tap does it).
     confirm_remove: bool,
+    /// "Restart to fastboot" was tapped once.
+    confirm_boot: bool,
     /// The battery as last asked.
     battery: Rc<RefCell<Option<Battery>>>,
 }
@@ -354,6 +358,7 @@ impl SettingsView {
         }
         self.page = p;
         self.confirm_remove = false;
+        self.confirm_boot = false;
         self.scroll = Scroll::new();
         self.end = 0;
         self.said.clear();
@@ -753,6 +758,7 @@ impl View for SettingsView {
         let apps = (!self.apps_list.is_empty()).then_some(self.apps_list.len());
         let usb = self.usb;
         let usb_files = self.usb_files;
+        let confirm_boot = self.confirm_boot;
         let running: Vec<(usize, String, ctl::State)> = self.running.iter().filter_map(|&(i, s)| self.apps_list.get(i).map(|a| (i, a.1.clone(), s))).collect();
         let (bright, volume, users, space, said) = (self.bright, self.volume, self.users.clone(), self.space, self.said.clone());
         let drag = self.drag;
@@ -1133,6 +1139,16 @@ impl View for SettingsView {
                         hits.push((r, Target::UsbFiles));
                     }
                     y += r.h + m;
+                    if usb.is_some() {
+                        let r = Rect::new(bx, y, bw, bh);
+                        let label = if confirm_boot { "Tap again to restart to fastboot" } else { "Restart to fastboot" };
+                        f.button(at(r), if confirm_boot { Tone::Accent } else { Tone::Control }, label, pressed == Some(Target::BootLoader));
+                        hits.push((r, Target::BootLoader));
+                        y += r.h + m;
+                        if confirm_boot {
+                            note(f, &mut y, FaceId::Body, Ink::Dim, "The phone stays in fastboot until a computer brings it back");
+                        }
+                    }
                     group(f, &mut y, "Running programs");
                     if running.is_empty() {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer");
@@ -1220,7 +1236,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::BootLoader | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1304,6 +1320,17 @@ impl View for SettingsView {
                                 Ok(v) => self.usb = v,
                                 Err(_) => self.said = String::from("USB control could not be changed"),
                             }
+                        }
+                    }
+                    Some(Target::BootLoader) => {
+                        if !self.confirm_boot {
+                            self.confirm_boot = true;
+                        } else if let Some(s) = self.sys {
+                            self.confirm_boot = false;
+                            self.said = match s.boot_loader() {
+                                Ok(()) => String::from("Restarting to fastboot..."),
+                                Err(_) => String::from("Cannot restart to fastboot here"),
+                            };
                         }
                     }
                     Some(Target::UsbFiles) => {
@@ -1423,6 +1450,7 @@ impl UIAbility for Settings {
             pol: None,
             consent: None,
             confirm_remove: false,
+            confirm_boot: false,
             battery: Rc::new(RefCell::new(None)),
         };
         view.refresh();

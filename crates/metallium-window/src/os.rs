@@ -216,6 +216,9 @@ impl Windows {
     pub fn usb_control(&self, set: Option<bool>) -> Result<Option<bool>, Error> {
         self.with(|c, t| c.usb_control(t, set))
     }
+    pub fn boot_loader(&self) -> Result<(), Error> {
+        self.with(|c, t| c.boot_loader(t))
+    }
     pub fn brightness(&self, set: Option<u8>) -> Result<u8, Error> {
         self.with(|c, t| c.brightness(t, set))
     }
