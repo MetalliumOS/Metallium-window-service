@@ -1,6 +1,6 @@
-# GPU compositor plan
+# GPU compositor
 
-Status: stages 0-2 and 4 done (2026-12-17): every frame is a scene. Target: the OnePlus 6T (Adreno 630). Where the display driver keeps no pictures (QEMU), or when the GPU refuses a scene, the CPU draws the same scenes (`SoftScene`).
+Every frame is a scene, drawn by the GPU (written for an Adreno 630). Where the display driver keeps no pictures (QEMU), or when the GPU refuses a scene, the CPU draws the same scenes (`SoftScene`).
 
 ## Why
 
@@ -17,17 +17,13 @@ Phones compose differently: every window is a picture in GPU memory, and the GPU
 - **Pictures of hidden windows** are kept while the pool has room, so recents and going back to an app cost nothing; the one left longest ago goes first when a shown window needs the space. A second pool above 4 GiB adds to the first.
 - **No caching.** Kept layer and page pictures, glass memos, backdrop hashes, prebuild, damage rectangles and the CPU-composed screen are gone (stage 4). The black-over-white trick still gives each window picture its transparency until stage 3.
 
-## Stages (each one tested on the phone before the next)
+## Not done
 
-0. **A larger pool.** Map the GPU's block (slot 30) before the display buffers so a large block finds room (the kernel places big mappings at random in a 512 MiB window; seven 10 MiB buffers placed first break it up). Raise `IMAGE_PAGES` (192-256 MiB). Check that everything still works as before.
-1. **Pictures and scene in the driver.** A picture allocator (allocate and free, not the bump pointer), ops to make, resize and free a picture and to upload changed parts into it, and `GPU_SCENE`: the list above, drawn into the offscreen picture, copied out and flipped. A self-test scene first.
-2. **The service on the scene.** (Done; first behind a build flag, now always.) each window is drawn into its own picture when it changes (over black and over white at first, for transparency), and every frame becomes a scene. The CPU draws the same scenes for QEMU and as a fallback.
-3. **A canvas with alpha** in `metallium-gfx` / `metallium-draw-soft`, so a window is drawn once with transparency.
-4. **Remove the caching** (layer and page slots, memos, prebuild, restores, the `damage_hi` split) and simplify `SET_LAYER` / `SET_PAGE` to moving pictures. (Done in the service; the display driver still answers the old `GPU_GLASS` and `GPU_LAYER` ops, which nothing uses now.)
-5. **Polish.** Smooth (anti-aliased) rounded edges (a new shader), several draws in one GPU submission, a scanout pitch the GPU can draw into directly, the colour fringe and rim of the glass.
+- **A canvas with alpha** in `metallium-gfx` / `metallium-draw-soft`, so that a window is drawn once with transparency. Until then each window picture is drawn over black and over white, which together give its transparency.
+- **The driver's old ops.** The display driver still answers `GPU_GLASS` and `GPU_LAYER`, which the window service no longer uses.
+- **Pane polish.** The colour fringe, the bright rim line and the sharp-to-blurred fade of a glass pane are not drawn by the GPU.
 
-## Risks
+## Care
 
 - A GPU hang resets the phone with no log: every new GPU step is small and is tried in a self-test before the compositor uses it.
-- `alloc_contig` must find the larger pool below 4 GiB at boot.
-- Rounded corners are geometry (a triangle fan) until stage 5, so their edges are not smoothed.
+- The picture pool is contiguous memory below 4 GiB taken at boot; a second pool above 4 GiB adds to it.

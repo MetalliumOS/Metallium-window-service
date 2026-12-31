@@ -100,7 +100,7 @@ const SS_THEME_SET: u64 = 14;
 const SS_THEME_GET: u64 = 15;
 const SS_USB_SET: u64 = 16;
 const SS_FILES: u64 = 17;
-/// The screen task's slots for the Wi-Fi driver's pages (the board's platform grants them where there is Wi-Fi; Metallium-fajita): its status page and its command
+/// The screen task's slots for the Wi-Fi driver's pages (the board's platform grants them where there is Wi-Fi): its status page and its command
 /// page, both with the right to give them on, to the Settings app only.
 const SL_WIFI_STATUS: u64 = 27;
 const SL_WIFI_CMD: u64 = 28;
@@ -290,9 +290,9 @@ fn driver_speaks(ep: u64, op: u64, ours: u64) -> Result<(), u64> {
 }
 
 /// `GPU_PICTURE` and `GPU_SCENE` (the display driver's window pictures and frames: see `docs/gpu-compositor.md`).
-/// The panel's brightness, `w1` percent (the display driver's `GPU_BACKLIGHT`, Metallium-fajita's `user/src/gpu.rs`; it obeys the screen task only).
+/// The panel's brightness, `w1` percent (the display driver's `GPU_BACKLIGHT`, the board overlay's `user/src/gpu.rs`; it obeys the screen task only).
 const GPU_BACKLIGHT: u64 = 42;
-/// A quarter-size picture of the screen from the display driver, in the memory the kernel shares (slot `SNAP_SLOT`; the Metallium-fajita driver's `GPU_SNAPSHOT`): the capture's source,
+/// A quarter-size picture of the screen from the display driver, in the memory the kernel shares (slot `SNAP_SLOT`; the board's display driver's `GPU_SNAPSHOT`): the capture's source,
 /// where reading the frame buffers from here costs 40 ms (they are write-combining).
 const GPU_SNAPSHOT: u64 = 50;
 /// How long the idle screen task waits in the input driver for a touch or a key (milliseconds; an event ends it at once). A program's request waits for it, so it is short.
