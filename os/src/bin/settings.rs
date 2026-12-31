@@ -53,6 +53,9 @@ enum Page {
     /// The installed programs, and one program's permissions (`SettingsView::app`).
     Apps,
     App,
+    /// The packages in internal storage, and one of them (`SettingsView::package`) before it is installed.
+    Install,
+    Package,
     /// A secured network's passphrase (the network is `SettingsView::join`).
     WifiJoin,
 }
@@ -74,6 +77,7 @@ impl Page {
             Page::Developer => "Developer options",
             Page::Apps => "Apps",
             Page::App => "App",
+            Page::Install | Page::Package => "Install from storage",
             Page::WifiJoin => "Join",
         }
     }
@@ -92,7 +96,7 @@ impl Page {
             Page::Storage => Icon::Storage,
             Page::Users => Icon::User,
             Page::Time => Icon::Time,
-            Page::Apps | Page::App => Icon::Apps,
+            Page::Apps | Page::App | Page::Install | Page::Package => Icon::Apps,
             Page::About | Page::Main => Icon::About,
             Page::Developer => Icon::Code,
         }
@@ -209,6 +213,10 @@ enum Target {
     TileTints,
     /// Look & feel: the home screen's dock on or off.
     Dock,
+    /// Apps: the page of packages in internal storage; one of them; and installing it.
+    InstallStorage,
+    Package(u8),
+    Install,
     /// A network of the Wi-Fi page's list (its index on the status page).
     Network(u8),
     Scan,
@@ -328,6 +336,9 @@ struct SettingsView {
     running: Vec<(usize, ctl::State)>,
     /// The App page was opened from the Developer page: back goes there.
     from_developer: bool,
+    /// What the last look through internal storage found (`None`: to be looked for), and the one shown.
+    found: Option<Vec<ctl::StoragePackage>>,
+    package: usize,
     /// The "USB control" switch, read on the Developer page (`None`: the machine has none).
     usb: Option<bool>,
     usb_files: Option<bool>,
@@ -401,6 +412,22 @@ impl SettingsView {
         self.pol = ctl::policy(id);
     }
 
+    /// The package page's Install button: the manager checks the file again and installs it.
+    fn install(&mut self) {
+        let Some(p) = self.found.as_ref().and_then(|l| l.get(self.package)).cloned() else { return };
+        let status = ctl::install_from_storage(self.package);
+        println!("[settings] install {} from storage: {status}", p.id);
+        self.found = None;
+        if status == 0 {
+            self.apps_list.clear();
+            self.return_to(Page::Apps);
+            self.said = format!("{} was installed", p.name);
+        } else {
+            self.return_to(Page::Install);
+            self.said = String::from(ctl::install_refusal(status));
+        }
+    }
+
     /// The app page's Uninstall button: the first tap asks, the second removes the app and its data.
     fn remove(&mut self) {
         let Some((id, name)) = self.apps_list.get(self.app).cloned() else { return };
@@ -447,6 +474,9 @@ impl SettingsView {
             }
             self.pol = self.apps_list.get(self.app).and_then(|(id, _)| ctl::policy(id));
             self.consent = self.apps_list.get(self.app).and_then(|(id, _)| ctl::consents(id));
+        }
+        if self.page == Page::Install && self.found.is_none() {
+            self.found = ctl::storage_packages();
         }
         if self.sliding.is_none() {
             if let Some(v) = audio::master_volume() {
@@ -650,7 +680,7 @@ impl SettingsView {
             Page::About => String::from("MetalliumOS"),
             Page::Developer => String::from("Running programs"),
             Page::Apps => String::from("Permissions"),
-            Page::Main | Page::WifiJoin | Page::App => String::new(),
+            Page::Main | Page::WifiJoin | Page::App | Page::Install | Page::Package => String::new(),
         }
     }
 }
@@ -700,6 +730,9 @@ impl View for SettingsView {
         // (pulled down: the list of apps is read again too)
         if matches!(self.page, Page::Apps | Page::Storage | Page::Developer) {
             self.apps_list.clear();
+        }
+        if self.page == Page::Install {
+            self.found = None;
         }
         SettingsView::refresh(self);
     }
@@ -798,6 +831,7 @@ impl View for SettingsView {
         let field = self.field.clone();
         let join = self.join;
         let (apps_list, pol, consent) = (self.apps_list.clone(), self.pol, self.consent);
+        let (found, package) = (self.found.clone(), self.package);
         let sum = |p: Page| SECTIONS.iter().position(|&s| s == p).map_or("", |i| summaries[i].as_str());
         let (th_h, body_h) = (line_h(FaceId::Title), line_h(FaceId::Body));
         f.scrolled(area, &mut scroll, self.end.max(1), |f, top| {
@@ -1083,7 +1117,54 @@ impl View for SettingsView {
                         y += bh;
                     }
                 }
+                Page::Install => match &found {
+                    None => note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer"),
+                    Some(list) if list.is_empty() => note(f, &mut y, FaceId::Body, Ink::Dim, "No .map files in internal storage"),
+                    Some(list) => {
+                        for (i, p) in list.iter().enumerate() {
+                            let name = if p.name.is_empty() { &p.file } else { &p.name };
+                            let what = match p.status {
+                                0 if p.installed => format!("Version {}, replaces the installed app", p.version),
+                                0 => format!("Version {}", p.version),
+                                s => String::from(ctl::install_refusal(s)),
+                            };
+                            let r = Rect::new(x, y, w, row_h);
+                            f.list_row(at(r), Some(Icon::Letter), name, &what, "", if p.status == 0 { opens } else { RowLook { dim: true, ..look } }, pressed == Some(Target::Package(i as u8)));
+                            if p.status == 0 {
+                                hits.push((r, Target::Package(i as u8)));
+                            }
+                            y += row_h;
+                        }
+                    }
+                },
+                Page::Package => {
+                    if let Some(p) = found.as_ref().and_then(|l| l.get(package)) {
+                        info(f, &mut y, "Name", &p.name);
+                        info(f, &mut y, "Id", &p.id);
+                        info(f, &mut y, "Version", &p.version);
+                        info(f, &mut y, "File", &p.file);
+                        group(f, &mut y, "Asks for");
+                        let asks: Vec<&str> = ctl::ASKS.iter().enumerate().filter(|(k, _)| p.asks >> k & 1 != 0).map(|(_, n)| *n).collect();
+                        if asks.is_empty() {
+                            note(f, &mut y, FaceId::Body, Ink::Dim, "Nothing beyond showing a window");
+                        }
+                        for name in asks {
+                            f.list_row(at(Rect::new(x, y, w, line)), None, name, "", "", look, false);
+                            y += line;
+                        }
+                        y += m;
+                        note(f, &mut y, FaceId::Body, Ink::Dim, "Install only apps you trust");
+                        let r = Rect::new(bx, y, bw, bh);
+                        f.button(at(r), Tone::Accent, if p.installed { "Replace" } else { "Install" }, pressed == Some(Target::Install));
+                        hits.push((r, Target::Install));
+                        y += bh;
+                    }
+                }
                 Page::Apps => {
+                    let r = Rect::new(x, y, w, row_h);
+                    f.list_row(at(r), Some(Icon::Storage), "Install from storage", "A .map file in internal storage", "", opens, pressed == Some(Target::InstallStorage));
+                    hits.push((r, Target::InstallStorage));
+                    y += row_h + m;
                     if apps_list.is_empty() {
                         note(f, &mut y, FaceId::Body, Ink::Dim, "The program manager did not answer");
                     }
@@ -1288,7 +1369,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1436,6 +1517,15 @@ impl View for SettingsView {
                         self.app = i as usize;
                         self.open(Page::App);
                     }
+                    Some(Target::InstallStorage) => {
+                        self.found = None;
+                        self.open(Page::Install);
+                    }
+                    Some(Target::Package(i)) => {
+                        self.package = i as usize;
+                        self.open(Page::Package);
+                    }
+                    Some(Target::Install) => self.install(),
                     Some(Target::Perm(i)) => self.toggle(i as usize),
                     Some(Target::Consent(k)) => self.toggle_consent(k as usize),
                     Some(Target::Remove) => self.remove(),
@@ -1474,6 +1564,14 @@ impl View for SettingsView {
             Page::Main => false,
             Page::App => {
                 self.return_to(if self.from_developer { Page::Developer } else { Page::Apps });
+                true
+            }
+            Page::Install => {
+                self.return_to(Page::Apps);
+                true
+            }
+            Page::Package => {
+                self.return_to(Page::Install);
                 true
             }
             Page::WifiJoin => {
@@ -1534,6 +1632,8 @@ impl UIAbility for Settings {
             apps_list: Vec::new(),
             running: Vec::new(),
             from_developer: false,
+            found: None,
+            package: 0,
             usb: None,
             usb_files: None,
             logs: None,
