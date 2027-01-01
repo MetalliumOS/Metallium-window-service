@@ -241,6 +241,8 @@ pub struct WindowService<P: Pages> {
     particles_rest: u64,
     particles_since: Option<(u64, usize)>,
     particles_ready: bool,
+    /// How far the particles' swaying has got, in hundredths of a millisecond: it goes as fast as they drift.
+    particles_sway: u64,
     particles_frame: bool,
     /// The wallpaper's picture (its number, and the colours and moment it was painted for), and when its pools last moved.
     wall_pic: Option<(u8, Option<(u16, u16, u8, u64)>)>,
@@ -473,6 +475,7 @@ impl<P: Pages> WindowService<P> {
             particles_rest: 0,
             particles_since: None,
             particles_ready: false,
+            particles_sway: 0,
             particles_frame: false,
             wall_pic: None,
             wall_at: 0,

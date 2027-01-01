@@ -425,6 +425,7 @@ pub struct Theme {
     /// Where the particles drift, in steps of [`Theme::DIRECTION_STEP`] degrees clockwise from straight up.
     pub particle_direction: u8,
     /// How fast they drift, in percent of the system's own speed.
+    /// In percent, 1 to 250; [`Theme::PARTICLES_STILL`]: they stand still.
     pub particle_speed: u8,
     /// How strong the strongest of them are, in percent of solid.
     pub particle_opacity: u8,
@@ -612,6 +613,8 @@ impl Theme {
     }
     /// The particles' speed in the system's own look, and the step of their direction in degrees.
     pub const PARTICLE_SPEED: u8 = 1;
+    /// `particle_speed` for 0 % (0 itself is a look kept from before there was a speed).
+    pub const PARTICLES_STILL: u8 = 255;
     pub const PARTICLE_OPACITY: u8 = 70;
     /// How soft they are in the system\'s own look.
     pub const PARTICLE_BLUR: u8 = 200;

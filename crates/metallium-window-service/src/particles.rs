@@ -301,12 +301,21 @@ impl<P: Pages> WindowService<P> {
     /// The particles move, if it is their time: a frame is wanted.
     pub(crate) fn animate_particles(&mut self, now_ms: u64) {
         let ready = self.theme.particles() && self.settle(now_ms);
+        // (there from now on: shown even if they stand still)
+        self.dirty |= ready && !self.particles_ready;
         self.particles_ready = ready;
-        if !ready || now_ms < self.particles_rest || now_ms / STEP_MS == self.particles_at / STEP_MS || !self.magic_shows() {
+        let pace = match self.theme.particle_speed {
+            Theme::PARTICLES_STILL => 0,
+            v => v as u64,
+        };
+        if !ready || pace == 0 || now_ms < self.particles_rest || now_ms / STEP_MS == self.particles_at / STEP_MS || !self.magic_shows() {
             return;
         }
         // (how far they have come, across and down: gathered as time goes by, so that a change of speed or direction turns them where they are)
-        let far = now_ms.saturating_sub(self.particles_at).min(100) as i64 * self.theme.particle_speed as i64;
+        let passed = now_ms.saturating_sub(self.particles_at).min(100);
+        let far = (passed * pace) as i64;
+        // (the sway slows with the drift: at a low speed it was nearly all that moved, and went as fast as ever. No faster than it was for a high one)
+        self.particles_sway += passed * pace.min(100);
         let step = self.theme.particle_direction;
         self.particles_way.0 += far * sine(step);
         self.particles_way.1 -= far * sine(step + 6);
@@ -394,7 +403,7 @@ impl<P: Pages> WindowService<P> {
         let speed = 12 + (own_size.min(largest).max(3) as u64) * 3 + r(1) % 20;
         // (it sways as it goes: a smooth wave of its own length, made of two half parabolas)
         let period = 3000 + r(3) % 4000;
-        let p = ((self.clock + r(4) * period / 10_000) % period * 2000 / period) as i64;
+        let p = ((self.particles_sway / 100 + r(4) * period / 10_000) % period * 2000 / period) as i64;
         let (half, sign) = if p < 1000 { (p, 1) } else { (p - 1000, -1) };
         let sway = sign * half * (1000 - half) / 250 * (8 + r(5) % 28) as i64 / 1000;
         // (on its way, round the field's edges and back; it sways across the way)

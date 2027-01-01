@@ -2243,3 +2243,21 @@ fn a_grid_of_magic_squares_has_each_particle_whole_and_once_under_the_writing() 
     assert!(t.s.window_particles(&mut f, home, (0, 0), crate::Rect::new(0, 0, SW, SH), None, &mut entries));
     assert!(!entries.is_empty() && entries.len() <= 100, "one for each particle at most, however many squares: {}", entries.len());
 }
+
+#[test]
+fn slow_particles_sway_slowly_too_and_still_ones_not_at_all() {
+    let mut t = T::new();
+    t.client(3, true);
+    t.s.set_launcher(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x000000));
+    for (speed, most) in [(1u8, 2_000u64), (Theme::PARTICLES_STILL, 0)] {
+        t.s.load_theme(Theme { particle_speed: speed, wall_speed: 0, ..Theme::default() }.pack());
+        let before = t.s.particles_sway;
+        // (ten seconds: at 1 % the sway gets as far as a tenth of a second's at 100 %)
+        for step in 1..=150 {
+            t.s.animate(100_000 * speed as u64 + step * 66);
+        }
+        assert!((t.s.particles_sway - before) / 100 <= most / 10, "speed {speed}: {}", t.s.particles_sway - before);
+    }
+}
