@@ -115,6 +115,7 @@ pub struct Lock {
     photo_up: Option<(u8, u8, u8, u32)>,
     /// The same for the add form's window: a window draws only from its own pictures.
     form_photo_up: Option<(u8, u8, u8, u32)>,
+    wall_key: Option<(u8, u8, u8, u32)>,
     /// Backspace held: its repeat is armed (the next step sets the time) and when it repeats next (milliseconds since boot).
     repeat_arm: bool,
     /// The keyboard is put away (the navigation bar's arrowhead); a tap on a field brings it back. A finger is on the arrowhead.
@@ -147,16 +148,6 @@ pub struct Lock {
     notice: Option<(&'static str, &'static str)>,
 }
 
-/// An accent button that is Magic (see [`form::accent_glass`]), lit while a finger is on it.
-fn magic_button(f: &mut ui::Frame, th: &Theme, r: Rect, label: &str, down: bool, backdrop: Option<(metallium_draw::ImageId, Rect)>) {
-    let l = f.list();
-    form::accent_glass(l, th, r, backdrop);
-    if down {
-        let _ = l.fill_blend(r, th.ink, 40);
-    }
-    ui::label_centred(l, r, FaceId::Title, th.ink, Ink::Primary.alpha(th), label);
-}
-
 impl Lock {
     /// Connect to the service and make the lock window (no size: unlocked). The caller has made this client the lock screen.
     pub fn start(t: &mut dyn Transport) -> Result<Lock, Error> {
@@ -176,6 +167,7 @@ impl Lock {
             photo: None,
             photo_up: None,
             form_photo_up: None,
+            wall_key: None,
             size: (sw as i32, sh as i32),
             locked: false,
             text: Vec::new(),
@@ -596,14 +588,20 @@ impl Lock {
 
     /// What the lock window shows now.
     fn picture(&mut self, t: &mut dyn Transport, now: u64) -> CommandList {
+        // (as an app's page is drawn: once to learn where its controls leave it open, then with the black page round those places)
+        let (_, holes) = self.page(t, now, &[]);
+        self.page(t, now, &holes).0
+    }
+
+    fn page(&mut self, t: &mut dyn Transport, now: u64, holes: &[Rect]) -> (CommandList, Vec<Rect>) {
         let (w, h) = self.size;
         let th = self.theme;
         self.minute = now / 60_000;
         let p = self.plan();
         let k = self.kb_rect();
-        let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), th);
-        // (the background is black, whatever is under: no glass, no photo)
-        let _ = f.list().fill(Rect::new(0, 0, w, h), ui::PAGE);
+        // (the toolkit's controls, over the wallpaper as an app's are: the system's look is theirs, not one of this screen's own)
+        let mut f = self.frame(th);
+        ui::fill_page(f.list(), Rect::new(0, 0, w, h), holes);
         // (the system's bars: the status bar, with nothing to pull down, and below, `draw_bars`)
         bars::status(&mut f, w, bars::status_h(h), self.online, self.time, self.power);
         let typing = !(self.notice.is_some() || self.logged_in() || self.removed);
@@ -617,7 +615,7 @@ impl Lock {
         let sq = Rect::new(p.x, p.y0, p.side, p.side);
         // (what is in the accent here is Magic, as everywhere: the blurred wallpaper under the tint)
         let backdrop = self.backdrop(t, self.w);
-        form::accent_glass(f.list(), &th, sq, backdrop);
+        f.button(sq, Tone::Accent, "", false);
         let inset = p.side / 5;
         f.icon(Rect::new(sq.x + inset, sq.y + inset, p.side - 2 * inset, p.side - 2 * inset), self.symbol(), Ink::Primary);
         let title_h = ui::measure(p.face, "Ag").1;
@@ -638,9 +636,10 @@ impl Lock {
         let _ = f.list().pop_clip();
         if !typing {
             // (nothing to type: no fields, no keys. After a login it is "Welcome" alone until the desktop is there: an empty field with a cursor would invite another passphrase)
+            let open = f.holes().to_vec();
             let mut l = f.into_list();
             self.draw_bars(&mut l);
-            return l;
+            return (l, open);
         }
         let (_, field) = self.fields();
         let on_again = self.login.as_ref().is_some_and(|l| l.on_again && !l.done);
@@ -671,14 +670,10 @@ impl Lock {
         for i in 0..self.choices() {
             let u = &self.accounts[i];
             let chosen = self.account().is_some_and(|c| c.uid == u.uid);
-            if chosen {
-                magic_button(&mut f, &th, self.choice_rect(i), &u.shown_name(), false, backdrop);
-            } else {
-                f.button(self.choice_rect(i), Tone::Control, &u.shown_name(), false);
-            }
+            f.button(self.choice_rect(i), if chosen { Tone::Accent } else { Tone::Control }, &u.shown_name(), false);
         }
         if let Some(b) = self.go_rect() {
-            magic_button(&mut f, &th, b, self.go_label(), self.go_down, backdrop);
+            f.button(b, Tone::Accent, self.go_label(), self.go_down);
         }
         if let Some(b) = self.cancel_rect() {
             f.button(b, Tone::Control, "Cancel", self.cancel_down);
@@ -689,6 +684,7 @@ impl Lock {
         if let Some(b) = self.switch_rect() {
             f.button(b, Tone::Control, "Switch user", false);
         }
+        let open = f.holes().to_vec();
         let mut l = f.into_list();
         // the keys: the system's keyboard
         if !self.kb_hidden {
@@ -699,7 +695,17 @@ impl Lock {
             kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
         }
         self.draw_bars(&mut l);
-        l
+        (l, open)
+    }
+
+    /// A frame for the lock screen's windows: over the wallpaper where there is one to be over.
+    fn frame(&self, th: Theme) -> ui::Frame {
+        let f = ui::Frame::new((self.size.0 as u32, self.size.1 as u32), (0, 0), th);
+        if self.photo.is_some() {
+            f.over_wallpaper()
+        } else {
+            f
+        }
     }
 
     /// The blurred wallpaper for the keyboard's lit keys, in the lock window's pictures (made again when the look changes): the image and where it lies on the screen.
@@ -811,16 +817,36 @@ impl Lock {
             // (the lock's picture was drawn before there was a photo: without this its Magic waits for something else to change)
             self.dirty = true;
         }
+        self.wall_key = None;
+        self.draw_wall(t)
+    }
+
+    /// The login screen's wallpaper as the look has it (blurred, vivid, styled), as the home screen draws its own: made again when the look changed.
+    fn draw_wall(&mut self, t: &mut dyn Transport) -> Result<(), i64> {
+        use metallium_window::photo;
         let Some(wall) = self.wall else { return Err(-1000) };
-        self.conn.upload_image_rgb(t, wall, 1, w, h, rgb).map_err(|e| e.0)?;
+        self.theme = self.conn.theme(t).unwrap_or(self.theme);
+        let th = self.theme;
+        let key = (th.blur, th.vibrancy, th.style, th.style_color());
+        if self.wall_key == Some(key) {
+            return Ok(());
+        }
         let (sw, sh) = self.size;
+        let (w, h) = (photo::W, photo::H);
+        let Some(px) = self.photo.as_ref() else { return Err(-1000) };
+        let mut img = photo::blurred(px, th.blur, sw);
+        photo::vivid(&mut img, th.vibrancy);
+        photo::styled(&mut img, th.style, th.accent);
+        self.conn.upload_image(t, wall, 1, w, h, &img).map_err(|e| e.0)?;
         let (iw, ih) = if sw * h >= sh * w { (sw, sw * h / w) } else { (sh * w / h, sh) };
         let mut l = CommandList::new();
         let _ = l.gradient_v(Rect::new(0, 0, sw, sh), 0x0B0F2A, 0x05060F);
         let _ = l.push_clip(Rect::new(0, 0, sw, sh));
         let _ = l.blit_scaled(metallium_draw::ImageId(1), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
         let _ = l.pop_clip();
-        self.conn.draw(t, wall, &l, false).map_err(|e| e.0)
+        self.conn.draw(t, wall, &l, false).map_err(|e| e.0)?;
+        self.wall_key = Some(key);
+        Ok(())
     }
 
     /// Backspace held: the first repeat after `REPEAT_AFTER_MS`, then one every `REPEAT_EVERY_MS`, while the finger stays on the key.

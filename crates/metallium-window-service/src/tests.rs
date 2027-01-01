@@ -2047,3 +2047,25 @@ fn a_window_with_magic_under_it_shows_the_wallpaper_not_the_app() {
     t.compose();
     assert_eq!((t.px(50, 10), t.px(50, 60)), (0x3366CC, 0x111111));
 }
+
+#[test]
+fn what_the_lock_screen_leaves_open_shows_the_wallpaper_never_the_session() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.client(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x3366CC));
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.s.set_front(Some(1));
+    t.s.set_lockscreen(2, true);
+    assert_eq!(t.create(2, 0, Kind::Lock, SW as u32, SH as u32), 0);
+    assert_eq!(t.req(2, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32))[0], 0);
+    // (black over the lower half only: the upper half is open, as at a button)
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, SH / 2, SW, SH / 2), 0x000000).unwrap();
+    t.draw(2, 0, &l);
+    t.compose();
+    assert_eq!((t.px(50, 40), t.px(50, SH - 5)), (0x3366CC, 0x000000));
+}

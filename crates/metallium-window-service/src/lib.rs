@@ -1806,9 +1806,10 @@ impl<P: Pages> WindowService<P> {
         if w.kind == Kind::Wallpaper && self.is_lockscreen(w.client) && self.has_wallpaper() {
             return false;
         }
-        // (locked, with the lock screen gone: the wallpaper only, until it is back)
-        if self.session_locked && self.locked().is_none() {
-            return matches!(w.kind, Kind::Wallpaper | Kind::Lock);
+        // (locked: the wallpaper and the lock screen only. The lock screen's Magic is open to what is under it, which is never to be the session's apps; and
+        // with the lock screen gone, until it is back, the wallpaper alone)
+        if self.session_locked {
+            return matches!(w.kind, Kind::Wallpaper | Kind::Lock) || self.is_lockscreen(w.client);
         }
         let top = self.top_app();
         let recents = !self.cards.is_empty();

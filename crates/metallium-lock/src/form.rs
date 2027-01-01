@@ -8,21 +8,6 @@ use super::*;
 const FORM_MS: u64 = 250;
 const FORM_RISE: i32 = 12;
 
-/// The wallpaper, blurred, under the accent's tint over `r`, as the accent's squares and buttons are in Settings; solid accent where there is no wallpaper.
-pub(crate) fn accent_glass(l: &mut CommandList, th: &Theme, r: Rect, backdrop: Option<(metallium_draw::ImageId, Rect)>) {
-    match backdrop {
-        Some((id, at)) => {
-            let _ = l.push_clip(r);
-            let _ = l.blit_scaled(id, at, 0, 255);
-            let _ = l.fill_round(r, 0, th.accent, th.tile_alpha as u32);
-            let _ = l.pop_clip();
-        }
-        None => {
-            let _ = l.fill(r, th.accent);
-        }
-    }
-}
-
 /// The form's state: what was typed in its three fields, which one is typed in, what it says under them, and, once the account is made, its name and recovery key.
 #[derive(Default)]
 pub(crate) struct AddUser {
@@ -173,23 +158,25 @@ impl Lock {
     pub(crate) fn draw_form(&mut self, t: &mut dyn Transport) {
         let Some(form) = self.form.filter(|_| self.adding.is_some()) else { return };
         let backdrop = self.backdrop(t, form);
-        let l = self.form_picture(backdrop);
+        // (twice, as the lock screen's page: the black goes round where the controls are open)
+        let (_, holes) = self.form_picture(backdrop, &[]);
+        let (l, _) = self.form_picture(backdrop, &holes);
         let _ = self.conn.draw(t, form, &l, false);
         self.dirty = false;
     }
 
     /// The form as it looks now.
-    pub(crate) fn form_picture(&self, backdrop: Option<(metallium_draw::ImageId, Rect)>) -> CommandList {
-        let Some(a) = self.adding.as_ref() else { return CommandList::new() };
+    pub(crate) fn form_picture(&self, backdrop: Option<(metallium_draw::ImageId, Rect)>, holes: &[Rect]) -> (CommandList, Vec<Rect>) {
+        let Some(a) = self.adding.as_ref() else { return (CommandList::new(), Vec::new()) };
         let th = self.theme;
         let (w, h) = self.size;
         let (x, fw, y0, side, _, _, gap) = self.form_plan();
         let f = self.form_fields();
         let (cancel, add) = self.form_buttons();
-        let mut ui_f = ui::Frame::new((w as u32, h as u32), (0, 0), th);
-        let _ = ui_f.list().fill(Rect::new(0, 0, w, h), ui::PAGE);
+        let mut ui_f = self.frame(th);
+        ui::fill_page(ui_f.list(), Rect::new(0, 0, w, h), holes);
         let sq = Rect::new(x, y0, side, side);
-        accent_glass(ui_f.list(), &th, sq, backdrop);
+        ui_f.button(sq, Tone::Accent, "", false);
         let inset = side / 5;
         ui_f.icon(Rect::new(x + inset, y0 + inset, side - 2 * inset, side - 2 * inset), Icon::User, Ink::Primary);
         let title = if a.made.is_some() { "Account added" } else { "Add child account" };
@@ -215,9 +202,9 @@ impl Lock {
                 ui_f.text(x, y, FaceId::Body, Ink::Secondary, line);
                 y += bh + 8;
             }
-            accent_glass(ui_f.list(), &th, add, backdrop);
-            ui::label_centred(ui_f.list(), add, FaceId::Title, th.ink, Ink::Primary.alpha(&th), "Done");
-            return ui_f.into_list();
+            ui_f.button(add, Tone::Accent, "Done", false);
+            let open = ui_f.holes().to_vec();
+            return (ui_f.into_list(), open);
         }
         for (i, r) in f.iter().enumerate() {
             // (as every text field of the system: the toolkit's body, accent edge on the one typed in, and the cursor)
@@ -247,9 +234,9 @@ impl Lock {
             }
         }
         ui_f.button(cancel, Tone::Control, "Cancel", false);
-        accent_glass(ui_f.list(), &th, add, backdrop);
-        ui::label_centred(ui_f.list(), add, FaceId::Title, th.ink, Ink::Primary.alpha(&th), "Add");
+        ui_f.button(add, Tone::Accent, "Add", false);
         let k = self.kb_rect();
+        let open = ui_f.holes().to_vec();
         let mut l = ui_f.into_list();
         if !a.note.is_empty() {
             // (under the buttons; where the keyboard is in the way, under the heading)
@@ -262,7 +249,7 @@ impl Lock {
         let pressed: Vec<usize> = self.pressed.into_iter().collect();
         let top = k.y - (w / 90).max(4);
         kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
-        l
+        (l, open)
     }
 
     /// A finger on the form: the keys, the fields and the buttons.

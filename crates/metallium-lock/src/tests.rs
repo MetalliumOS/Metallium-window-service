@@ -610,7 +610,7 @@ fn preview() {
             l.form_key(&mut h, Key::Char(c as char));
         }
         // (the form is another window's picture: what the service was given for it)
-        let list = l.form_picture(None);
+        let list = l.form_picture(None, &[]).0;
         save_list(&std::format!("child{tag}"), list, size);
         // setting up, the storage's passphrase, a notice
         let mut h = fresh(size);

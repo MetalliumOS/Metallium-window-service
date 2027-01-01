@@ -423,7 +423,7 @@ extern "C" fn host_hole(ctx: *mut c_void, r: paint::Area) {
 }
 
 /// The page: black over `area` but `holes`, where what the window service shows under the window's list (a surface, the wallpaper) is seen.
-pub(crate) fn fill_page(l: &mut CommandList, area: Rect, holes: &[Rect]) {
+pub fn fill_page(l: &mut CommandList, area: Rect, holes: &[Rect]) {
     fill_but(l, area, holes, PAGE);
 }
 
