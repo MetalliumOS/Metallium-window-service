@@ -209,6 +209,9 @@ impl Windows {
     pub fn battery(&self) -> Result<Option<metallium_window_proto::Battery>, Error> {
         self.with(|c, t| c.battery(t))
     }
+    pub fn app_shown(&self) -> Result<u64, Error> {
+        self.with(|c, t| c.app_shown(t))
+    }
     pub fn remove_user(&self, uid: u8) -> Result<(), Error> {
         self.with(|c, t| c.remove_user(t, uid))
     }

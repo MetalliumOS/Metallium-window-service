@@ -130,6 +130,8 @@ impl Images for Pics {
 }
 
 struct Win {
+    /// How many lists it has been given (`op::APP_SHOWN`).
+    lists: u32,
     pics: Pics,
     id: u32,
     client: u32,
@@ -1270,6 +1272,9 @@ impl<P: Pages> WindowService<P> {
         if op == op::BATTERY {
             return [0, self.battery[0], self.battery[1]];
         }
+        if op == op::APP_SHOWN {
+            return if shell { [0, self.app_shown(), 0] } else { [E_PERM, 0, 0] };
+        }
         if op == op::VIBRATE {
             // (no window: the machine's motor; only a client that has a window, the shell always)
             if !shell && !self.wins.iter().any(|x| x.client == self.clients[ci].id) {
@@ -1587,14 +1592,17 @@ impl<P: Pages> WindowService<P> {
                 [0, 0, 0]
             }
             op::LEAVE_TILE => {
-                if self.wins[wi].kind != Kind::Home || !self.is_launcher(self.wins[wi].client) {
-                    return [E_INVAL, 0, 0];
-                }
+                // (the launcher's home, or an overlay of the shell's: its action center)
+                let over = match self.wins[wi].kind {
+                    Kind::Home if self.is_launcher(self.wins[wi].client) => None,
+                    Kind::Overlay if shell => Some(self.wins[wi].id),
+                    _ => return [E_INVAL, 0, 0],
+                };
                 let (x, y) = split_pos(w[1]);
                 let (tw, th) = split_size(w[2]);
                 let (sw, sh) = self.screen;
                 let tile = rect_of(x, y, tw as i32, th as i32).intersect(&Rect::new(0, 0, sw, sh));
-                self.leave_tile(tile, arg & 0xFFFF, arg & op::LEAVE_GO != 0);
+                self.leave_tile(tile, arg & 0xFFFF, arg & op::LEAVE_GO != 0, over);
                 [0, 0, 0]
             }
             op::MAGIC_UNDER => {
@@ -1788,6 +1796,7 @@ impl<P: Pages> WindowService<P> {
             frame: None,
             magic: Default::default(),
             upload: None,
+            lists: 0,
             pics: Pics::default(),
             glass: [None; MAX_GLASS],
             shadow: [None; MAX_GLASS],
@@ -1866,6 +1875,7 @@ impl<P: Pages> WindowService<P> {
         }
         let new = Frame::new(list, &self.wins[wi].pics, &SoftMeasure);
         let win = &mut self.wins[wi];
+        win.lists = win.lists.wrapping_add(1);
         // (what of its picture changed, in its own coordinates: only that is drawn again. An image uploaded or dropped has the whole picture drawn again by itself
         // (`redraw_window`), so a list over a large picture need not be)
         let local: Option<Vec<Rect>> = win.frame.as_ref().map(|old| old.diff_images_kept(&new).into_iter().map(|r| Rect::new(r.x, r.y, r.w, r.h)).collect());
@@ -1911,6 +1921,12 @@ impl<P: Pages> WindowService<P> {
     fn top_app(&self) -> Option<u32> {
         let front = self.front;
         self.wins.iter().filter(|w| w.kind == Kind::App && front.is_none_or(|f| f == Some(w.client)) && !self.dismissed.contains(&w.client)).max_by_key(|w| w.stamp).map(|w| w.id)
+    }
+
+    /// See `op::APP_SHOWN`.
+    fn app_shown(&self) -> u64 {
+        let top = self.top_app().and_then(|id| self.wins.iter().find(|w| w.id == id));
+        top.filter(|w| w.frame.is_some()).map_or(0, |w| (w.id as u64) << 32 | w.lists as u64)
     }
 
     /// Where recents shows the app window `w`, the card's corners and how far its text has faded: only a program's last raised app window has its card.

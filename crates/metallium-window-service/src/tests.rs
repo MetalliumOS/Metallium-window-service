@@ -2418,3 +2418,57 @@ fn magic_letters_of_an_overlay_show_the_wallpaper_and_not_the_app_behind() {
     };
     assert_eq!(shown(0xFFFFFF), shown(0x000000), "what the app shows does not come through the letter");
 }
+
+#[test]
+fn the_shell_hears_when_the_app_in_front_has_drawn() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    let shown = |t: &mut T| t.req(3, op::APP_SHOWN, 0, 0, 0, 0)[1];
+    t.create(1, 0, Kind::App, 0, 0);
+    t.s.set_front(Some(1));
+    assert_eq!(shown(&mut t), 0, "a window with nothing in it is not yet shown");
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    let first = shown(&mut t);
+    assert_ne!(first, 0);
+    assert_eq!(shown(&mut t), first, "nothing new was drawn");
+    t.draw(1, 0, &list_fill(SW, SH, 0x222222));
+    assert_ne!(shown(&mut t), first);
+    t.s.set_front(None);
+    assert_eq!(shown(&mut t), 0);
+    assert_eq!(t.req(1, op::APP_SHOWN, 0, 0, 0, 0)[0], E_PERM, "the shell's alone");
+}
+
+#[test]
+fn the_shells_overlay_swings_away_before_the_app_comes_in() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0xAA0000));
+    assert_eq!(t.create(3, 0, Kind::Overlay, SW as u32, SH as u32), 0);
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 0, &list_fill(SW, SH, 0x00BB00));
+    t.s.animate(1000);
+    t.compose();
+    let tile = (SW / 4, SH / 4, SW / 2, SH / 4);
+    assert_eq!(t.req(1, op::LEAVE_TILE, 0, op::LEAVE_GO, pos_word(0, 0), size_word(10, 10))[0], E_INVAL, "not for an app");
+    assert_eq!(t.req(3, op::LEAVE_TILE, 0, op::LEAVE_GO, pos_word(tile.0, tile.1), size_word(tile.2 as u32, tile.3 as u32))[0], 0);
+    t.s.set_front(Some(1));
+    let mut now = 1000;
+    let mut run = |t: &mut T, ms: u64| {
+        for _ in 0..ms / 16 {
+            now += 16;
+            t.s.animate(now);
+            t.compose();
+        }
+    };
+    run(&mut t, 600);
+    let (x, y) = (tile.0 + tile.2 / 2, tile.1 + tile.3 / 2);
+    assert_eq!(t.px(x, y), 0, "the tile has gone from its place");
+    assert_eq!(t.px(2, 2), 0x00BB00, "the rest of the overlay stays until the shell takes it away");
+    // (the shell takes it away: the app fades in)
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(0, 0));
+    run(&mut t, 600);
+    assert_eq!((t.px(2, 2), t.px(x, y)), (0xAA0000, 0xAA0000));
+}

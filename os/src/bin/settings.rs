@@ -818,7 +818,21 @@ impl View for SettingsView {
 
     fn draw(&mut self, f: &mut Frame) {
         // (an app's page asked for from outside: opened before anything is drawn; back from it is the list of apps)
-        let wanted = self.want.borrow_mut().take();
+        let mut wanted = self.want.borrow_mut().take();
+        // (a radio's page, from its quick action held down)
+        if let Some(p) = match wanted.as_deref() {
+            Some("page:wifi") => Some(Page::Wifi),
+            Some("page:bluetooth") => Some(Page::Bluetooth),
+            _ => None,
+        } {
+            wanted = None;
+            if self.page != p {
+                self.open(p);
+                if let Some(w) = self.win.borrow().as_ref() {
+                    w.transition(app::Transition::Fade);
+                }
+            }
+        }
         if let Some(id) = wanted {
             self.apps_list = ctl::installed();
             if let Some(i) = self.apps_list.iter().position(|a| a.0 == id) {
@@ -1723,7 +1737,7 @@ impl UIAbility for Settings {
         *slot.borrow_mut() = Some(w.clone());
         self.win = Some(w);
     }
-    /// The home screen asks for an app's page (`handles = app.settings main`; the data is the app's id).
+    /// The home screen asks for an app's page (`handles = app.settings main`; the data is the app's id, or `page:wifi` or `page:bluetooth`).
     fn on_intent(&mut self, _ctx: &AppContext, intent: &metallium_programs::intents::Intent) {
         if intent.action != "app.settings" {
             return;

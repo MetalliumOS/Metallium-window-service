@@ -1,5 +1,8 @@
 //! The launch wave (`op::LEAVE_TILE`): as the launcher starts an app its tiles swing out towards the viewer one after another, all hinged on the screen's left
 //! edge (a turnstile), and the app comes in once they are gone. The service draws it from the pictures it already has: the home screen is not drawn again.
+//!
+//! The shell does the same with its action center as it opens an app from there. That one lies over everything: its tiles turn over all that is shown, and
+//! the app comes in once the shell has taken the center away.
 
 use crate::particles::SCENE_ENTRIES;
 use crate::scene::Entry;
@@ -25,6 +28,8 @@ pub(crate) struct Wave {
     tiles: Vec<(Rect, u64)>,
     ms: u64,
     last: u64,
+    /// The shell's window the tiles are of (its action center); `None`: home's, the launcher's.
+    over: Option<u32>,
     /// Every tile has been told: the wave runs.
     going: bool,
     /// The app has been let in (its fade has begun).
@@ -39,7 +44,7 @@ impl Wave {
 
 impl<P: Pages> WindowService<P> {
     /// A tile of the wave; `go`: the last one, the wave sets off.
-    pub(crate) fn leave_tile(&mut self, rect: Rect, delay: u64, go: bool) {
+    pub(crate) fn leave_tile(&mut self, rect: Rect, delay: u64, go: bool, over: Option<u32>) {
         // (a wave that has set off is done with: this is the next one)
         if self.wave.as_ref().is_some_and(|w| w.going) {
             self.wave = None;
@@ -48,8 +53,19 @@ impl<P: Pages> WindowService<P> {
         if wave.tiles.len() < MAX_TILES && !rect.is_empty() {
             wave.tiles.push((rect, delay.min(MAX_DELAY_MS)));
         }
+        wave.over = over;
         wave.going = go;
         self.dirty |= go;
+    }
+
+    /// Whether the wave is of a window over everything, and so is drawn over everything.
+    pub(crate) fn wave_over_all(&self) -> bool {
+        self.wave.as_ref().is_some_and(|w| w.going && w.over.is_some())
+    }
+
+    /// Whether the window `id` of the shell's is gone from the screen.
+    fn wave_source_gone(&self, id: u32) -> bool {
+        self.wins.iter().find(|w| w.id == id).is_none_or(|w| w.rect.is_empty())
     }
 
     /// Whether an app coming in still waits for the tiles to be gone.
@@ -68,7 +84,9 @@ impl<P: Pages> WindowService<P> {
         }
         // (the tiles are gone: the app in front, once it has drawn, fades in as a page asked for does)
         let top = self.top_app();
-        if !wave.released && wave.ms >= wave.end() {
+        // (from the action center: once the shell has taken it away as well)
+        let covered = wave.over.is_some_and(|id| !self.wave_source_gone(id));
+        if !wave.released && wave.ms >= wave.end() && !covered {
             if let Some(w) = self.wins.iter_mut().find(|w| Some(w.id) == top && w.frame.is_some()) {
                 w.slide = Some(crate::Slide { kind: op::TRANSITION_FADE, waiting: false, ms: 0, last: 0, over_black: true });
                 wave.released = true;
@@ -129,6 +147,10 @@ impl<P: Pages> WindowService<P> {
         self.wave_drawn = false;
         self.wave_made.clear();
         let Some(wave) = self.wave.as_ref().filter(|w| w.going && self.cards.is_empty()) else { return ok };
+        let over = wave.over;
+        if over.is_some_and(|id| self.wave_source_gone(id)) {
+            return ok;
+        }
         let mut turning: Vec<(Rect, u64)> = wave.tiles.iter().map(|&(tile, delay)| (tile, wave.ms.saturating_sub(delay).min(LEAVE_MS))).collect();
         if turning.iter().all(|t| t.1 >= LEAVE_MS) {
             // (all gone: only their places stay black)
@@ -164,8 +186,9 @@ impl<P: Pages> WindowService<P> {
                 let src = Rect::new(of(seen.x), of(seen.y), of(seen.w), of(seen.h));
                 entries.push(Entry::faded(Entry::turned_scaled(id, src, seen, turn, DISTANCE * sw, sh / 2), fade));
             }
-            for kind in [Kind::Wallpaper, Kind::Home] {
-                for (i, w) in self.wins.iter().enumerate().filter(|(_, w)| w.kind == kind) {
+            let kinds: &[Kind] = if over.is_some() { &[Kind::Overlay] } else { &[Kind::Wallpaper, Kind::Home] };
+            for &kind in kinds {
+                for (i, w) in self.wins.iter().enumerate().filter(|(_, w)| w.kind == kind && over.is_none_or(|id| w.id == id)) {
                     let (at, shows, _) = self.scene_place(i);
                     // (what this window has of the tile: a strip of home holds only part of the view it shows in)
                     let Some((_, pw, ph)) = w.scene.pic else { continue };

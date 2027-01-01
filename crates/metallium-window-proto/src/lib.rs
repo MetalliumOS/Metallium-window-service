@@ -184,6 +184,9 @@ pub mod op {
     /// Any client, no window: the battery and the charger as the input driver last told the window service (asked every two seconds): `[0, w1, w2]`, read with
     /// [`Battery::from_words`]; a machine without a battery answers zeros.
     pub const BATTERY: u8 = 44;
+    /// From a shell client, no window: how the app in front stands: `[0, w1, 0]`, `w1` 0 while it has drawn nothing (or none is in front), else its window
+    /// in the high half and how many pictures it has had in the low: a change says it has drawn again. The shell keeps the action center up until then.
+    pub const APP_SHOWN: u8 = 58;
     /// Move several of the caller's scrolled parts at once, in one request and one frame: `arg` = how many (up to `MAX_LAYER_MOVES`); the session page's scratch holds four words for each:
     /// the window's number, x, y and a size word, as `SET_LAYER` takes them (no rounding, no sliding). `window` = the first of them. Each is checked as `SET_LAYER` checks it.
     pub const SET_LAYERS: u8 = 45;
@@ -213,7 +216,8 @@ pub mod op {
     pub const TRANSITION: u8 = 51;
     /// From the launcher's home window, as it starts an app, once for each tile on the screen: the tile leaves (turns away on its left edge as it fades) `arg` ms after
     /// the first one was told: `w1` a position word and `w2` a size word naming its place on the screen. The app fades in once every tile is gone; home is whole again
-    /// the next time it shows (or after a while, if no app comes). `arg` with [`LEAVE_GO`] set: the last tile, they set off. Reply `[0, 0, 0]`.
+    /// the next time it shows (or after a while, if no app comes). From an overlay of the shell's (its action center) the same, over everything, and the app
+    /// fades in once the overlay is gone too. `arg` with [`LEAVE_GO`] set: the last tile, they set off. Reply `[0, 0, 0]`.
     pub const LEAVE_TILE: u8 = 52;
     /// (shell clients only) `w1` = 1: Wi-Fi is connected to a network, 0: not; the lock screen's status bar shows it.
     pub const NET_STATUS: u8 = 53;

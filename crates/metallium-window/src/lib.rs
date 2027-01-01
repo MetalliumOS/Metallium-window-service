@@ -411,6 +411,11 @@ impl Connection {
         check(t.call([word0(op::BATTERY, 0, 0), 0, 0])).map(|r| metallium_window_proto::Battery::from_words(r[1], r[2]))
     }
 
+    /// How the app in front stands (`op::APP_SHOWN`, the shell only): 0 until it has drawn, then a number that changes with each picture.
+    pub fn app_shown(&mut self, t: &mut dyn Transport) -> Result<u64, Error> {
+        check(t.call([word0(op::APP_SHOWN, 0, 0), 0, 0])).map(|r| r[1])
+    }
+
     /// The machine's "USB control" switch: set it (`Some`) and/or read it (`None` back: the machine has none; the Settings app only, see `op::USB_CONTROL`).
     pub fn usb_control(&mut self, t: &mut dyn Transport, set: Option<bool>) -> Result<Option<bool>, Error> {
         let arg = set.map_or(2, |on| on as u64);

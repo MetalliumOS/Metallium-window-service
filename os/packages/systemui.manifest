@@ -6,4 +6,5 @@ class = interactive
 role = desktop
 ability = main ui bin/systemui
 permission = allfiles
+sends = app.settings
 threads = 2

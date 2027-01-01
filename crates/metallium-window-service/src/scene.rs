@@ -233,7 +233,7 @@ impl<P: Pages> WindowService<P> {
             }
             black = self.black_over(i).or(black);
             // (the launch wave goes over home, under whatever is over home)
-            if !waved && !matches!(self.wins[i].kind, Kind::Wallpaper | Kind::Home) {
+            if !waved && !self.wave_over_all() && !matches!(self.wins[i].kind, Kind::Wallpaper | Kind::Home) {
                 ok &= self.wave_entries(gpu, &mut entries);
                 waved = true;
             }

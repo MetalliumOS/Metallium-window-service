@@ -312,6 +312,66 @@ fn rec_part_file(number: u32, part: u32, size: (u32, u32)) -> Option<fs::File> {
 }
 /// The tiles that act once when touched instead of toggling: Lock and Add user.
 const LOCK_TILE: usize = 3;
+/// The radios' tiles act when the finger lifts: held instead (and not moved), they open their page in Settings.
+const WIFI_TILE: usize = 0;
+const AIRPLANE_TILE: usize = 2;
+const HOLD_TICKS: u64 = 50;
+/// How long a radio's tile shows what was asked for before it follows what the driver says.
+const RADIO_SETTLE: u64 = 300;
+/// An app opened from the action center: its pieces leave as home's tiles do (`WAVE_TICKS`), then the app is asked for; the center stays, black, until the app
+/// has drawn, and `LEAVE_MOST` at most.
+const WAVE_TICKS: u64 = 50;
+const LEAVE_SETTLE: u64 = 5;
+const LEAVE_MOST: u64 = 150;
+
+/// What is opened from the action center.
+enum Open {
+    /// Settings, on a radio's page.
+    Page(&'static str),
+    Notification(String, u32),
+}
+
+struct Leaving {
+    /// What to open once the pieces are gone, and when; then `None`.
+    open: Option<(Open, u64)>,
+    /// What the app in front showed as it was asked for, and when to stop waiting for it to draw.
+    was: u64,
+    until: u64,
+}
+
+/// The quick actions that are radios. Airplane mode switches Wi-Fi off and back: it is the only radio that is ever on (the cellular radio is left off, and
+/// there is no Bluetooth driver).
+#[derive(Default)]
+struct Radios {
+    airplane: bool,
+    /// Whether Wi-Fi was on when airplane mode began: it is switched on again when it ends.
+    wifi_before: bool,
+    /// Until when the Wi-Fi tile shows what was asked for.
+    until: u64,
+}
+
+impl Radios {
+    /// The tile `i` was tapped: what to tell the Wi-Fi driver (`Some(on)`), if anything. `on`: whether Wi-Fi is on.
+    fn tap(&mut self, i: usize, on: bool) -> Option<bool> {
+        match i {
+            WIFI_TILE => {
+                self.airplane &= on;
+                Some(!on)
+            }
+            AIRPLANE_TILE => {
+                self.airplane = !self.airplane;
+                if self.airplane {
+                    self.wifi_before = on;
+                    on.then_some(false)
+                } else {
+                    self.wifi_before.then_some(true)
+                }
+            }
+            // (Bluetooth: nothing to switch)
+            _ => None,
+        }
+    }
+}
 /// Tiles a row.
 const ROW: usize = TILES.len();
 /// The rows of tiles, and how far down one row is from the last (the side, its label and a gap).
@@ -337,6 +397,22 @@ struct Rejoin {
 
 impl Rejoin {
     /// Whether Wi-Fi is connected to a network, as last read.
+    fn wifi_on(&mut self) -> Option<bool> {
+        use metallium_wifi::page::State;
+        let l = self.link.as_mut()?;
+        l.read();
+        l.heard.then(|| !matches!(l.now.state, State::Off | State::Broken))
+    }
+
+    /// Switch Wi-Fi on or off. On: a saved network is looked for at once.
+    fn switch(&mut self, on: bool) {
+        use metallium_wifi::page as wp;
+        let Some(l) = self.link.as_mut() else { return };
+        l.send(wp::Command::new(0, if on { wp::Op::On } else { wp::Op::Off }));
+        (self.tries, self.at, self.scan_at, self.wait) = (0, 0, 0, 0);
+        println!("[systemui] Wi-Fi switched {} from the action center", if on { "on" } else { "off" });
+    }
+
     fn connected(&self) -> bool {
         self.link.as_ref().is_some_and(|l| l.heard && l.now.state == metallium_wifi::page::State::Connected)
     }
@@ -444,6 +520,11 @@ struct Ui {
     /// A finger went down on the open shade at a side edge (where it is): a swipe inward is back, which closes the shade (the shade lies over the gesture bar's side strips).
     back_from: Option<i32>,
     tiles: [bool; TILES.len()],
+    /// A radio's tile under a finger that has not moved: which, where it went down and when. And one tapped, for the main loop to act on.
+    held: Option<(usize, i32, i32, u64)>,
+    tapped: Option<usize>,
+    /// An app is being opened from the action center.
+    leaving: Option<Leaving>,
     /// Wi-Fi is connected to a network: the status bar shows its symbol.
     online: bool,
     /// The screen recording, when it starts (ticks; a moment after the tap, so that the shade has gone from the screen), and the second the bar last showed.
@@ -890,6 +971,106 @@ impl Ui {
         (y0, y0 + b.h + 40, Rect::new(w - margin - b.w - 30, y0 - 30, b.w + 60, b.h + 60))
     }
 
+    /// A radio's tile held long enough: the action center closes and Settings comes to the front on that radio's page.
+    fn step_hold(&mut self) {
+        let Some((i, _, _, t0)) = self.held else { return };
+        if ticks().saturating_sub(t0) < HOLD_TICKS {
+            return;
+        }
+        self.held = None;
+        self.pull = None;
+        self.tap_at = None;
+        let _ = self.win.vibrate(25, 60);
+        let pane = self.shade_panes()[i];
+        self.leave_for(Open::Page(if i == 1 { "page:bluetooth" } else { "page:wifi" }), pane);
+    }
+
+    /// Something on the action center opens an app: the center's pieces swing away as home's tiles do, the one at `chosen` last, and then it is opened.
+    fn leave_for(&mut self, open: Open, chosen: Rect) {
+        let Some(s) = self.shade else { return };
+        let (w, h) = self.size;
+        let (side, margin, gap) = tile_geom(w);
+        let ty = self.tiles_y();
+        let slider = self.slider();
+        let (y0, y1, _) = self.notes_geom();
+        let th = ui::bounds(FaceId::Title, "Ag").h;
+        // the header, the quick actions, the brightness, the notifications' heading and each of them
+        let mut pieces = alloc::vec![Rect::new(0, self.bar_h, w, ty - self.bar_h)];
+        pieces.extend((0..TILES.len()).map(|i| Rect::new(margin + i as i32 * (side + gap), ty, side, side)));
+        pieces.push(Rect::new(0, slider.y - th - 40, w, slider.h + th + 56));
+        pieces.push(Rect::new(0, y0 - 16, w, y1 - y0 + 16));
+        let notes = self.notes.len().min(10) as i32;
+        pieces.extend((0..notes.max(1)).map(|i| Rect::new(0, y1 + i * NOTE_STEP, w, NOTE_H)));
+        for (n, &r) in pieces.iter().enumerate() {
+            let go = if n + 1 == pieces.len() { metallium_window::proto::op::LEAVE_GO } else { 0 };
+            // (as a turnstile: the ones furthest from the hinge and highest first, the one touched after all the others)
+            let delay = if r.intersect(&chosen) == chosen { 260 } else { 130 * (w - r.right()).max(0) / w + 60 * r.y / h };
+            let _ = self.win.leave_tile(s, (r.x, r.y, r.w as u32, r.h as u32), delay as u64 | go);
+        }
+        if let Some(l) = self.ledge {
+            let _ = self.win.set_rect(l, 0, 0, 0, 0);
+        }
+        self.leaving = Some(Leaving { open: Some((open, ticks() + WAVE_TICKS)), was: 0, until: 0 });
+    }
+
+    /// Open it. False when the system would not.
+    fn open_now(&mut self, open: Open) -> bool {
+        match open {
+            // (`sends = app.settings` in the manifest)
+            Open::Page(page) => {
+                let intent = metallium_programs::intents::Intent::new("app.settings").to("settings").data(page).foreground(true);
+                let r = metallium_programs::intents::send_through(metallium_programs::ability::PROGRAM_EP_SLOT, &intent);
+                if let Err(e) = &r {
+                    println!("[systemui] Settings did not take {page} ({e:?})");
+                }
+                r.is_ok()
+            }
+            Open::Notification(app, id) => {
+                let r = metallium_programs::notifications::tap(metallium_programs::ctl::SHELL_CTL_SLOT, &app, id);
+                match &r {
+                    Ok(()) => println!("[systemui] notification of {app} opened"),
+                    Err(e) => println!("[systemui] notification of {app} not opened ({e:?})"),
+                }
+                r.is_ok()
+            }
+        }
+    }
+
+    fn step_leave(&mut self) {
+        let Some(mut l) = self.leaving.take() else { return };
+        // (closed by hand meanwhile: that is the user's)
+        if self.target == 0 {
+            return;
+        }
+        let now = ticks();
+        if let Some((open, at)) = l.open.take() {
+            if now < at {
+                l.open = Some((open, at));
+            } else if self.open_now(open) {
+                (l.was, l.until) = (self.win.app_shown().unwrap_or(0), now + LEAVE_MOST);
+            } else {
+                self.target = 0;
+                return;
+            }
+            self.leaving = Some(l);
+            return;
+        }
+        let is = self.win.app_shown().unwrap_or(0);
+        if is != 0 && is != l.was {
+            // (drawn: a moment for it to be on the screen's next picture, and no longer waiting for another)
+            (l.was, l.until) = (0, l.until.min(now + LEAVE_SETTLE));
+        }
+        if now < l.until {
+            self.leaving = Some(l);
+            return;
+        }
+        // (gone at once: the pieces have left it black, and the app fades in from that)
+        self.shade_h = 0;
+        self.target = 0;
+        self.dirty = true;
+        self.place_shade();
+    }
+
     /// A tap on the action center that was not a pull, at (x, y): on a notification it goes to its app (and the action center closes); on "clear all" every
     /// notification that can go, goes.
     fn shade_tap(&mut self, x: i32, y: i32) {
@@ -906,11 +1087,8 @@ impl Ui {
             let i = ((y - y1) / NOTE_STEP) as usize;
             if (y - y1) % NOTE_STEP < NOTE_H && i < self.notes.len().min(10) {
                 let n = &self.notes[i];
-                match notifications::tap(SHELL_CTL_SLOT, &n.app, n.id) {
-                    Ok(()) => println!("[systemui] notification of {} opened", n.app),
-                    Err(e) => println!("[systemui] notification of {} not opened ({e:?})", n.app),
-                }
-                self.target = 0;
+                let card = Rect::new(0, y1 + i as i32 * NOTE_STEP, self.size.0, NOTE_H);
+                self.leave_for(Open::Notification(n.app.clone(), n.id), card);
             }
         }
     }
@@ -1654,7 +1832,7 @@ impl Ui {
         let (w, _) = self.size;
         let _ = h;
         // the picture is laid out for the full height and drawn once: while it moves only the window's size changes
-        if !self.dirty {
+        if !self.dirty || self.leaving.is_some() {
             return;
         }
         // (a picture the window already has is not drawn again while the finger or the animation moves the shade: that is a whole screen of pixels for the GPU in the middle
@@ -2148,6 +2326,9 @@ impl Ui {
                 // (the shade covers the screen from the top, the bar too, so a window's y is the screen's; the ledge's is counted from its own top)
                 let on_ledge = self.ledge.is_some_and(|l| l.0 == window);
                 let sy = if on_ledge { self.ledge_y + y } else { y };
+                if self.leaving.is_some() {
+                    return;
+                }
                 match phase {
                     Phase::Down => {
                         // (on the slider, a finger sets the brightness and does not move the shade)
@@ -2209,13 +2390,15 @@ impl Ui {
                                         self.dirty = true;
                                         return;
                                     }
-                                    self.tiles[i] = !self.tiles[i];
-                                    self.dirty = true;
+                                    if self.shade_h >= self.full() {
+                                        self.held = Some((i, x, y, ticks()));
+                                    }
                                 }
                             }
                         }
                     }
                     Phase::Move if self.sliding => self.slide_to(x),
+                    Phase::Move if self.held.is_some_and(|h| (x - h.1).abs() <= SLOP && (y - h.2).abs() <= SLOP) => {}
                     Phase::Move if self.back_from.is_some() => {}
                     Phase::Up | Phase::Cancel if self.back_from.is_some() => {
                         let (w, _) = self.size;
@@ -2232,6 +2415,7 @@ impl Ui {
                         println!("[systemui] brightness {} %{}", self.bright, if saved { ", saved" } else { " (not saved)" });
                     }
                     Phase::Move => {
+                        self.held = None;
                         if let Some((y0, h0)) = self.pull {
                             let h = (h0 + sy - y0).clamp(0, self.full());
                             if h != self.shade_h && (sy - y0).abs() > 6 {
@@ -2244,6 +2428,11 @@ impl Ui {
                         }
                     }
                     Phase::Up | Phase::Cancel => {
+                        if let Some((i, ..)) = self.held.take() {
+                            if phase == Phase::Up {
+                                self.tapped = Some(i);
+                            }
+                        }
                         let tap = self.tap_at.take();
                         if let (Some((tx, ty)), Some((_, h0)), Phase::Up) = (tap, self.pull, phase) {
                             if self.shade_h == h0 && h0 == self.full() {
@@ -2302,7 +2491,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [false; TILES.len()], held: None, tapped: None, leaving: None, rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -2347,11 +2536,12 @@ impl UIAbility for SystemUi {
             let (mut notes_at, mut ask_at, mut bar_at, mut battery_at) = (0u64, 0u64, 0u64, 0u64);
             let (mut rejoin, mut rejoin_at) = (Rejoin::default(), 0u64);
             let mut look_at = 0u64;
+            let (mut radios, mut radio_at) = (Radios::default(), 0u64);
             loop {
                 // (short waits while the shade moves, longer ones at rest; an event ends any wait at once)
                 let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some() || ui.cards_moving();
                 // (the parked shade is made after the last one went: at once, so a pull does not wait for it; the bars hide again when the reveal runs out)
-                let due = (ui.shade.is_none() && ui.parked.is_none()) || (ui.fullscreen && ticks() < ui.reveal_until);
+                let due = ui.leaving.is_some() || (ui.shade.is_none() && ui.parked.is_none()) || (ui.fullscreen && ticks() < ui.reveal_until);
                 // (a recording's frames come at most every CAPTURE_MIN_MS = 100 ms: a look every 50 ms misses none; the short wait is for the delay before it starts)
                 let wait = if ui.cards_moving() { 1 } else if moving || ui.rec_at != 0 || due { 2 } else if ui.rec.is_some() { 5 } else { 25 };
                 if let Ok(e) = timeout(wait, win.next_event()).await {
@@ -2361,6 +2551,8 @@ impl UIAbility for SystemUi {
                     }
                 }
                 ui.flush();
+                ui.step_hold();
+                ui.step_leave();
                 ui.step();
                 if !moving {
                     ui.warm_shade();
@@ -2389,6 +2581,32 @@ impl UIAbility for SystemUi {
                 if now >= battery_at {
                     battery_at = now + 200;
                     ui.poll_battery();
+                }
+                if let Some(i) = ui.tapped.take() {
+                    let was = radios.airplane;
+                    let on = ui.tiles[WIFI_TILE];
+                    if let Some(want) = rejoin.wifi_on().and_then(|_| radios.tap(i, on)) {
+                        rejoin.switch(want);
+                        ui.tiles[WIFI_TILE] = want;
+                        radios.until = now + RADIO_SETTLE;
+                        ui.dirty = true;
+                    } else if i == AIRPLANE_TILE && radios.airplane == was {
+                        // (no Wi-Fi to switch: the mode is still the user's to set)
+                        radios.airplane = !was;
+                    }
+                    ui.tiles[AIRPLANE_TILE] = radios.airplane;
+                    ui.dirty = true;
+                }
+                // (the tiles follow the driver, whoever switched it: Settings does too)
+                if now >= radio_at && now >= radios.until {
+                    radio_at = now + 30;
+                    if let Some(on) = rejoin.wifi_on() {
+                        radios.airplane &= !on;
+                        if (ui.tiles[WIFI_TILE], ui.tiles[AIRPLANE_TILE]) != (on, radios.airplane) {
+                            (ui.tiles[WIFI_TILE], ui.tiles[AIRPLANE_TILE]) = (on, radios.airplane);
+                            ui.dirty = true;
+                        }
+                    }
                 }
                 if now >= rejoin_at {
                     rejoin_at = now + 300;
