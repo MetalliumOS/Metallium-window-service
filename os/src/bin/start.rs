@@ -2108,6 +2108,10 @@ impl Ui {
             }
             Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
         }
+        // (while a colour is being dragged the next is already there: its round makes the copies)
+        if self.win.theme().is_ok_and(|n| (n.blur, n.vibrancy, n.style, n.style_color()) != blur) {
+            return;
+        }
         self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
         let _ = self.win.upload_image(self.ghost, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
         let _ = self.win.upload_image(self.held, PHOTO_ID, PHOTO_W, PHOTO_H, &img);

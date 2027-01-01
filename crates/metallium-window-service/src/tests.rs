@@ -2069,3 +2069,41 @@ fn what_the_lock_screen_leaves_open_shows_the_wallpaper_never_the_session() {
     t.compose();
     assert_eq!((t.px(50, 40), t.px(50, SH - 5)), (0x3366CC, 0x000000));
 }
+
+#[test]
+fn a_look_that_changes_the_wallpaper_waits_for_the_launchers_picture() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.s.set_launcher(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    let picture = |t: &mut T| {
+        let id = metallium_window_proto::MAGIC_IMAGE as u64;
+        assert_eq!(t.req(3, op::IMAGE_BEGIN, 0, id, 1, 1)[0], 0);
+        assert_eq!(t.req(3, op::IMAGE_CHUNK, 0, 4, 0, 0)[0], 0);
+        assert_eq!(t.req(3, op::IMAGE_COMMIT, 0, 0, 0, 0)[0], 0);
+    };
+    picture(&mut t);
+    let read = |t: &mut T, c: u32| {
+        let (a, b) = (t.req(c, op::THEME, 0, 0, 0, 0), t.req(c, op::THEME, 0, 1, 0, 0));
+        Theme::unpack([a[1], a[2], b[1], b[2]])
+    };
+    let new = Theme { accent: 0xFF8800, ..Theme::default() };
+    let w = new.pack();
+    t.events(1);
+    t.events(3);
+    assert_eq!(t.req(3, op::SET_THEME, 0, 0, w[0], w[1])[0], 0);
+    assert_eq!(t.req(3, op::SET_THEME, 0, 1, w[2], w[3])[0], 0);
+    assert_eq!(read(&mut t, 1), Theme::default(), "the app keeps the old look");
+    assert_eq!(read(&mut t, 3), new, "the launcher makes the wallpaper of the new one");
+    assert!(!t.events(1).iter().any(|e| matches!(e, Event::Configure { .. })));
+    assert!(t.events(3).iter().any(|e| matches!(e, Event::Configure { .. })));
+    t.draw(1, 0, &list_fill(SW, SH, 0x00FF00));
+    picture(&mut t);
+    assert!(!t.s.needs_frame(), "nothing is shown until the app in front has drawn in the new look");
+    t.draw(1, 0, &list_fill(SW, SH, 0x0000FF));
+    assert!(t.s.needs_frame());
+    assert_eq!(read(&mut t, 1), new, "the picture is there: both change together");
+    assert!(t.events(1).iter().any(|e| matches!(e, Event::Configure { .. })));
+}

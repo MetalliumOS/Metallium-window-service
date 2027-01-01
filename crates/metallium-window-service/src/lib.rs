@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use metallium_draw::{wire, Frame, ImageId, ImageRef, Images};
 use metallium_draw_soft::{render_at, SoftMeasure};
 use metallium_gfx::{Canvas, Rect};
+use metallium_window_proto::MAGIC_IMAGE;
 use metallium_window_proto::*;
 
 pub use metallium_glass as glass;
@@ -244,6 +245,9 @@ pub struct WindowService<P: Pages> {
     clock: u64,
     /// The client that has the picture held (`op::HOLD`), and until when at most.
     held: Option<(u32, u64)>,
+    /// The app in front, told of a look whose wallpaper has arrived, has yet to draw in it: nothing is shown until it has (or until then), so that wallpaper and
+    /// tint change in one frame.
+    look_drawn: Option<(u32, u64)>,
     focus: Option<u32>,
     /// Which window each finger (or the mouse) went down on: its moves and its end go there.
     capture: Vec<(u8, u32)>,
@@ -301,6 +305,8 @@ pub struct WindowService<P: Pages> {
     /// The system's look (`op::THEME`), and the first half of a new one the shell is sending (`op::SET_THEME`).
     theme: Theme,
     theme_half: Option<[u64; 2]>,
+    /// A look that changes the wallpaper, waiting for the launcher to show it (and until when): everybody else keeps the old one until then.
+    theme_next: Option<(Theme, u64)>,
     /// The session is locked: set when the lock screen locks (its window given a size), cleared only by a passphrase the session service accepted ([`Self::unlock`]).
     /// Kept here, not by the lock screen: a lock screen that stops (a crash, an update) does not unlock the session. While it is locked and no lock window shows,
     /// nothing but the wallpaper is on the screen and nothing gets a touch or a key; a lock screen that comes back is told to lock (Configure state bit 3).
@@ -364,6 +370,10 @@ fn part_of(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Imag
 /// The shadow under a recents card (the shell's floating panels').
 /// How long an app (or the home screen) takes to fade in or out as it opens or closes.
 const FADE_MS: u64 = 220;
+/// How long a new look waits for the launcher's wallpaper at most.
+const LOOK_WAIT_MS: u64 = 2000;
+/// And how long the screen is held for the app in front to draw in it.
+const LOOK_DRAW_MS: u64 = 200;
 /// The most of it one step takes. A frame can be late by a lot (a new app's first picture takes some 100 to 250 ms to draw, and the service may have slept since the
 /// last step): the fade then takes that much longer instead of jumping.
 const FADE_STEP_MS: u64 = 32;
@@ -418,6 +428,7 @@ impl<P: Pages> WindowService<P> {
             particles_pic: None,
             clock: 0,
             held: None,
+            look_drawn: None,
             focus: None,
             capture: Vec::new(),
             grab: None,
@@ -448,6 +459,7 @@ impl<P: Pages> WindowService<P> {
             dismissed: Vec::new(),
             theme: Theme::default(),
             theme_half: None,
+            theme_next: None,
             session_locked: false,
         }
     }
@@ -482,6 +494,10 @@ impl<P: Pages> WindowService<P> {
     /// not be read): the one replaces the other as soon as it has drawn. Whether something is still fading (the next frame is wanted).
     pub fn animate(&mut self, now_ms: u64) -> bool {
         self.clock = now_ms;
+        // (a launcher that makes no new picture keeps nobody waiting)
+        if self.theme_next.is_some_and(|n| now_ms >= n.1) {
+            self.show_look();
+        }
         self.animate_particles(now_ms);
         let first = self.anim_at == 0;
         let dt = if first { 0 } else { now_ms.saturating_sub(self.anim_at).min(FADE_STEP_MS) };
@@ -736,6 +752,42 @@ impl<P: Pages> WindowService<P> {
         self.usb = on.map_or(op::USB_NONE, |v| v as u8);
     }
 
+    /// A new look from the shell or Settings. One that changes the wallpaper (the accent in its style, its blur) is told to the launcher first: its picture
+    /// takes a moment to make, and a tint that changes before it does is seen as two colours one after the other. The rest follow as the picture arrives.
+    fn set_look(&mut self, new: Theme) {
+        let picture = |t: &Theme| (t.blur, t.vibrancy, t.style, t.style_color());
+        let photo = self.wins.iter().any(|w| w.kind == Kind::Wallpaper && self.is_launcher(w.client) && w.pics.image(ImageId(MAGIC_IMAGE)).is_some());
+        if !photo || picture(&new) == picture(&self.theme) {
+            self.theme_next = Some((new, 0));
+            self.show_look();
+            return;
+        }
+        // (a colour dragged: the wait is the first one's, so that it ends)
+        let until = self.theme_next.map_or(self.clock + LOOK_WAIT_MS, |n| n.1);
+        self.theme_next = Some((new, until));
+        for i in 0..self.wins.len() {
+            if self.is_launcher(self.wins[i].client) {
+                self.wins[i].told = None;
+            }
+        }
+        self.relayout();
+    }
+
+    /// The waiting look is everybody's.
+    fn show_look(&mut self) {
+        let Some((new, until)) = self.theme_next.take() else { return };
+        // (`until` 0: a look with no picture to wait for, which nobody need wait to see)
+        let front = self.top_app().and_then(|t| self.wins.iter().find(|w| w.id == t)).map(|w| w.client);
+        self.look_drawn = front.filter(|_| until != 0).map(|c| (c, self.clock + LOOK_DRAW_MS));
+        self.theme = new;
+        // (every window is told again: the apps draw with the new look; their glass follows in `relayout`)
+        for x in &mut self.wins {
+            x.told = None;
+        }
+        self.dirty = true;
+        self.relayout();
+    }
+
     /// Take a look kept from before (the login screen shows it before anybody has set one).
     pub fn load_theme(&mut self, w: [u64; 4]) {
         self.theme = Theme::unpack(w);
@@ -963,7 +1015,9 @@ impl<P: Pages> WindowService<P> {
             return [0, 0, 0];
         }
         if op == op::THEME {
-            let w4 = self.theme.pack();
+            // (a look still waiting for its wallpaper: the launcher makes that wallpaper, and who sets the look goes on from it)
+            let theme = self.theme_next.filter(|_| self.clients[ci].launcher || self.clients[ci].settings).map_or(self.theme, |n| n.0);
+            let w4 = theme.pack();
             return match arg {
                 0 => [0, w4[0], w4[1]],
                 1 => [0, w4[2], w4[3]],
@@ -977,13 +1031,7 @@ impl<P: Pages> WindowService<P> {
             match (arg, self.theme_half.take()) {
                 (0, _) => self.theme_half = Some([w[1], w[2]]),
                 (1, Some(first)) => {
-                    self.theme = Theme::unpack([first[0], first[1], w[1], w[2]]);
-                    // (every window is told again: the apps draw with the new look; their glass follows in `relayout`)
-                    for x in &mut self.wins {
-                        x.told = None;
-                    }
-                    self.dirty = true;
-                    self.relayout();
+                    self.set_look(Theme::unpack([first[0], first[1], w[1], w[2]]));
                 }
                 _ => return [E_INVAL, 0, 0],
             }
@@ -1274,10 +1322,13 @@ impl<P: Pages> WindowService<P> {
                 if up.3.len() != (up.1 as usize) * (up.2 as usize) {
                     return [E_INVAL, 0, 0];
                 }
-                let pics = &mut self.wins[wi].pics;
-                pics.done.retain(|d| d.0 != up.0);
-                pics.done.push(up);
+                self.wins[wi].pics.done.retain(|d| d.0 != up.0);
+                let wall = up.0 == MAGIC_IMAGE && self.wins[wi].kind == Kind::Wallpaper && self.is_launcher(self.wins[wi].client);
+                self.wins[wi].pics.done.push(up);
                 self.redraw_window(wi);
+                if wall {
+                    self.show_look();
+                }
                 [0, 0, 0]
             }
             op::IMAGE_DROP => {
@@ -1678,6 +1729,9 @@ impl<P: Pages> WindowService<P> {
         }
         win.magic = particles::Magic::of(&new.list, &win.pics, self.theme.tile_alpha);
         win.frame = Some(new);
+        if win.kind == Kind::App && self.look_drawn.is_some_and(|h| h.0 == win.client) {
+            self.look_drawn = None;
+        }
         // (the new page has come: it sets off. Drawn again on its way, it goes on from where it is: a page often changes at once, the keyboard gone or a status come in)
         if let Some(s) = win.slide.as_mut().filter(|s| s.waiting) {
             s.waiting = false;
@@ -2168,7 +2222,7 @@ impl<P: Pages> WindowService<P> {
 
     /// Whether the app in front has the picture held (`op::HOLD`), by the clock `animate` was last given.
     fn holding(&self) -> bool {
-        self.held.is_some_and(|h| self.clock < h.1)
+        self.held.into_iter().chain(self.look_drawn).any(|h| self.clock < h.1)
     }
 }
 
