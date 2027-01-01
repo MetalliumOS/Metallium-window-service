@@ -9,7 +9,7 @@ use metallium_gfx::Rect;
 use metallium_window_proto::Theme;
 
 /// How many screen pixels a pixel of the picture stands for, each way.
-const SCALE: i32 = 20;
+pub(crate) const SCALE: i32 = 20;
 /// How often the pools move, in milliseconds.
 pub(crate) const STEP_MS: u64 = 66;
 
@@ -91,6 +91,7 @@ impl<P: Pages> WindowService<P> {
             let px = gradient(w, h, Theme::rgb(now.0), Theme::rgb(now.1), now.2, now.3 * STEP_MS);
             let sent = gpu.upload(id, (0, 0), w, h, &px);
             self.wall_pic = Some((id, sent.then_some(now)));
+            self.wall_px = px;
             if !sent {
                 return None;
             }

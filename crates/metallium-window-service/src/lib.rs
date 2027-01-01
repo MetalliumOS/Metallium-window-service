@@ -247,8 +247,10 @@ pub struct WindowService<P: Pages> {
     wall_at: u64,
     /// How far the pools have drifted (milliseconds at the system's own speed).
     wall_way: u64,
+    /// The wallpaper's pixels as last painted (for the colour a particle is over).
+    wall_px: Vec<u32>,
     /// The dot's picture and the blur it was drawn with.
-    particles_pic: Option<(u8, u8)>,
+    particles_pic: Option<(u8, Option<(u8, u16, u16)>)>,
     /// The time `animate` was last given (ms).
     clock: u64,
     /// The client that has the picture held (`op::HOLD`), and until when at most.
@@ -466,6 +468,7 @@ impl<P: Pages> WindowService<P> {
             wall_pic: None,
             wall_at: 0,
             wall_way: 0,
+            wall_px: Vec::new(),
             particles_pic: None,
             clock: 0,
             held: None,

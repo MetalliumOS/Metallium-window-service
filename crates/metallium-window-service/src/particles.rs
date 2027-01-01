@@ -6,12 +6,14 @@ use crate::scene::{Entry, SceneGpu, OPAQUE};
 use crate::{Kind, Pages, Rect, SoftMeasure, WindowService};
 use alloc::vec::Vec;
 use metallium_draw::{Cmd, CommandList, Images};
-use metallium_window_proto::MAGIC_IMAGE;
+use metallium_window_proto::{Theme, MAGIC_IMAGE};
 
 /// How many there are, how often they move (milliseconds), the size of the dot's picture, and the most entries a scene has.
 const COUNT: u64 = 100;
 const STEP_MS: u64 = 33;
 const DOT: i32 = 24;
+/// The dots lie side by side in one picture, one for each of this many colours between the wallpaper's two.
+const TINTS: i32 = 8;
 const SCENE_ENTRIES: usize = 256;
 /// Of those, how many at most go over Magic that windows paint themselves, and how many a small piece of it (a button, a slider) has of its own, as few of the others cross it.
 const OVER_WINDOWS: usize = 120;
@@ -161,8 +163,23 @@ fn dot_part(part: Rect, d: Rect) -> Rect {
     Rect::new((part.x - d.x) * DOT / d.w, (part.y - d.y) * DOT / d.h, (part.w * DOT / d.w).max(1), (part.h * DOT / d.h).max(1))
 }
 
-/// A white dot, premultiplied, as soft as `blur` (0 to 200) says: from a sharp disc, by way of solid in the middle and gone at the rim (50) and all glow (100), to a faint haze.
-fn dot(blur: u8) -> alloc::vec::Vec<u32> {
+/// `a` and `b` mixed, `k` of [`TINTS`] - 1 of the way from the first to the second.
+fn between(a: u32, b: u32, k: i32) -> u32 {
+    let mix = |s: u32| ((a >> s & 255) * (TINTS - 1 - k) as u32 + (b >> s & 255) * k as u32) / (TINTS - 1) as u32;
+    mix(16) << 16 | mix(8) << 8 | mix(0)
+}
+
+/// The colour a particle over `c` lights it to: `c` screened by itself (brighter, of the same hue, never white unless `c` is).
+fn screened(c: u32) -> u32 {
+    let of = |s: u32| {
+        let c = c >> s & 255;
+        255 - (255 - c) * (255 - c) / 255
+    };
+    of(16) << 16 | of(8) << 8 | of(0)
+}
+
+/// A dot of colour `tint` (`0xRRGGBB`), premultiplied, as soft as `blur` (0 to 200) says: from a sharp disc, by way of solid in the middle and gone at the rim (50) and all glow (100), to a faint haze.
+fn dot(blur: u8, tint: u32) -> alloc::vec::Vec<u32> {
     let b = blur.min(200) as i64;
     let c = DOT - 1;
     (0..DOT * DOT)
@@ -179,7 +196,8 @@ fn dot(blur: u8) -> alloc::vec::Vec<u32> {
                 let glow = a * a / 255;
                 glow + (glow * a / 255 - glow) * (b - 100) / 100
             } as u32;
-            a << 24 | a << 16 | a << 8 | a
+            let of = |s: u32| (tint >> s & 255) * a / 255;
+            a << 24 | of(16) << 16 | of(8) << 8 | of(0)
         })
         .collect()
 }
@@ -284,24 +302,47 @@ impl<P: Pages> WindowService<P> {
         core::mem::take(&mut self.particles_frame)
     }
 
-    /// The dot's picture; `None` when there is no picture to spare, or the GPU refused it (then `ok` is false).
+    /// The dots' picture ([`TINTS`] side by side, each a screen of one of the colours from the wallpaper's first to its second); `None` when there is no
+    /// picture to spare, or the GPU refused it (then `ok` is false).
     fn dot_picture(&mut self, gpu: &mut dyn SceneGpu, ok: &mut bool) -> Option<u8> {
-        let blur = self.theme.particle_blur;
-        if self.particles_pic.map(|p| p.1) != Some(blur) {
+        let now = (self.theme.particle_blur, self.theme.color_a, self.theme.color_b);
+        if self.particles_pic.map(|p| p.1) != Some(Some(now)) {
             let id = match self.particles_pic {
                 Some((id, _)) => id,
-                None => self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, DOT, DOT))? as u8,
+                None => self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, DOT * TINTS, DOT))? as u8,
             };
             self.scene_ids[id as usize] = true;
-            if !gpu.upload(id, (0, 0), DOT, DOT, &dot(blur)) {
-                // (drawn again next time)
-                self.particles_pic = Some((id, u8::MAX));
-                *ok = false;
-                return None;
+            for k in 0..TINTS {
+                let tint = screened(between(Theme::rgb(now.1), Theme::rgb(now.2), k));
+                if !gpu.upload(id, (k * DOT, 0), DOT, DOT, &dot(now.0, tint)) {
+                    // (drawn again next time)
+                    self.particles_pic = Some((id, None));
+                    *ok = false;
+                    return None;
+                }
             }
-            self.particles_pic = Some((id, blur));
+            self.particles_pic = Some((id, Some(now)));
         }
         self.particles_pic.map(|p| p.0)
+    }
+
+    /// Where in the dots' picture the dot for a particle at `d` of the screen begins: the one of the wallpaper's colour there.
+    fn tint_at(&self, d: Rect) -> i32 {
+        let (w, h) = ((self.screen.0 / crate::wallpaper::SCALE).max(8), (self.screen.1 / crate::wallpaper::SCALE).max(8));
+        if self.wall_px.len() != (w * h) as usize {
+            return 0;
+        }
+        let x = ((d.x + d.w / 2) * w / self.screen.0.max(1)).clamp(0, w - 1);
+        let y = ((d.y + d.h / 2) * h / self.screen.1.max(1)).clamp(0, h - 1);
+        // (how far along from the first colour to the second the pixel there is)
+        let (p, a, b) = (self.wall_px[(y * w + x) as usize], Theme::rgb(self.theme.color_a), Theme::rgb(self.theme.color_b));
+        let of = |c: u32, s: u32| (c >> s & 255) as i64;
+        let (mut along, mut whole) = (0, 0);
+        for s in [16, 8, 0] {
+            along += (of(p, s) - of(a, s)) * (of(b, s) - of(a, s));
+            whole += (of(b, s) - of(a, s)) * (of(b, s) - of(a, s));
+        }
+        ((along * (TINTS - 1) as i64 + whole / 2) / whole.max(1)).clamp(0, TINTS as i64 - 1) as i32 * DOT
     }
 
     /// Particle `i` within `field` as it is now: its square and what is left of its strength (a fade, out of 255).
@@ -339,7 +380,7 @@ impl<P: Pages> WindowService<P> {
         let mut flakes = Vec::new();
         for i in 0..COUNT.min(SCENE_ENTRIES.saturating_sub(entries.len()) as u64) {
             let (d, fade) = self.flake(i, screen, i32::MAX);
-            flakes.push(Entry::faded(Entry::scaled(id, Rect::new(0, 0, DOT, DOT), d, true), fade));
+            flakes.push(Entry::faded(Entry::scaled(id, Rect::new(self.tint_at(d), 0, DOT, DOT), d, true), fade));
         }
         entries.splice(at..at, flakes);
         ok
@@ -355,12 +396,14 @@ impl<P: Pages> WindowService<P> {
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
         for i in 0..IN_CARD {
             let (f, fade) = self.flake(i, screen, i32::MAX);
+            let tint = self.tint_at(f);
             let f = Self::fit_in_card(f, d, screen);
             let part = f.intersect(&d).intersect(&screen);
             if part.is_empty() || entries.len() + CARD_SPARE >= SCENE_ENTRIES {
                 continue;
             }
-            entries.push(Entry::faded(Entry::scaled(id, dot_part(part, f), part, true), fade));
+            let src = dot_part(part, f);
+            entries.push(Entry::faded(Entry::scaled(id, Rect::new(src.x + tint, src.y, src.w, src.h), part, true), fade));
         }
         ok
     }
@@ -384,12 +427,14 @@ impl<P: Pages> WindowService<P> {
         let clear: Vec<Rect> = w.magic.clear.iter().flat_map(|&r| pulled(r, pull, height)).map(|r| fitted(moved(r))).collect();
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
         let mut put = |d: Rect, fade: u8, on: Rect| {
+            let tint = self.tint_at(d);
             let (d, on) = (fitted(d), fitted(on).intersect(&screen));
             let part = d.intersect(&on);
             if part.is_empty() || *used >= OVER_WINDOWS || entries.len() >= SCENE_ENTRIES || clear.iter().any(|c| !c.intersect(&d).is_empty()) {
                 return;
             }
-            entries.push(Entry::faded(Entry::scaled(id, dot_part(part, d), part, true), fade));
+            let src = dot_part(part, d);
+            entries.push(Entry::faded(Entry::scaled(id, Rect::new(src.x + tint, src.y, src.w, src.h), part, true), fade));
             *used += 1;
         };
         // (a place left open shows the particles behind it already: only a thin strip, a slider or the refresh bar, which few of them cross, has some of its
