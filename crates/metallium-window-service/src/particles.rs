@@ -28,9 +28,7 @@ fn cell(k: i32, level: i32) -> (i32, i32) {
     (n % ACROSS * DOT, n / ACROSS * DOT)
 }
 const SCENE_ENTRIES: usize = 256;
-/// Of those, how many at most go over Magic that windows paint themselves (the letters' grid is many squares).
-const OVER_WINDOWS: usize = 180;
-/// How many drift in a recents card (as thick as on the screen, the card being smaller), and the scene's entries left for what comes after.
+/// How many drift in a recents card (as thick as on the screen, the card being smaller), and the scene's entries that particles leave for what comes after.
 const IN_CARD: u64 = 40;
 const CARD_SPARE: usize = 60;
 /// How long after a session's tiles or first app have drawn the particles come.
@@ -181,16 +179,6 @@ fn dot_src(tint: (i32, i32), d: Rect, part: Rect) -> Rect {
 /// The entry that draws `part` of a particle lying at `d`.
 fn dot_entry(id: u8, tint: (i32, i32), d: Rect, part: Rect) -> [u32; 8] {
     Entry::scaled_fine(id, dot_src(tint, d, part), part, true)
-}
-
-/// What of `part` may be drawn with writing at `clear` on it: the writing is cut out of the particle, which goes on round it. A particle that went as a whole
-/// when any of it came to a letter blinked.
-fn round_writing(part: Rect, clear: &[Rect]) -> Vec<(Rect, Rect)> {
-    let mut pieces = alloc::vec![(part, part)];
-    for &c in clear {
-        cover(&mut pieces, c);
-    }
-    pieces
 }
 
 /// `a` and `b` mixed, `k` of [`TINTS`] - 1 of the way from the first to the second.
@@ -476,52 +464,36 @@ impl<P: Pages> WindowService<P> {
         ok
     }
 
-    /// The particles over the Magic window `i` paints itself, put after its own entries: `at` is where its list's origin is on the screen, `shows` what of it is
-    /// seen, `used` how many such entries the scene has so far. The same particles as over the wallpaper, cut to the window's Magic, none drawn over what is
-    /// written or drawn on it (that is cut out of them). `fit`: the window is in a recents card, and what is here on the screen shows there (the card, and the place on the screen it stands for).
+    /// The particles of the Magic window `i` paints itself. **Called after the window's wallpaper quads and before its picture**, which is open where it
+    /// paints Magic and covers them everywhere else, with its writing over them: the same particles as over the wallpaper, each whole and once. (They were
+    /// drawn over the picture, cut to each piece of Magic and round the writing: a grid of squares made more pieces than a scene holds, and which were left
+    /// out changed from frame to frame: flicker.) `at` is where the list's origin is on the screen, `shows` what of the window is seen. `fit`: the window is
+    /// in a recents card, and what is here on the screen shows there (the card, and the place on the screen it stands for).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn window_particles(&mut self, gpu: &mut dyn SceneGpu, i: usize, at: (i32, i32), shows: Rect, fit: Option<(Rect, Rect)>, used: &mut usize, entries: &mut Vec<[u32; 8]>) -> bool {
+    pub(crate) fn window_particles(&mut self, gpu: &mut dyn SceneGpu, i: usize, at: (i32, i32), shows: Rect, fit: Option<(Rect, Rect)>, entries: &mut Vec<[u32; 8]>) -> bool {
         let mut ok = true;
         let w = &self.wins[i];
-        if !self.theme.particles() || !self.particles_ready || w.kind == Kind::Wallpaper || (w.magic.at.is_empty()) {
+        if !self.theme.particles() || !self.particles_ready || w.kind == Kind::Wallpaper || w.magic.at.is_empty() {
             return ok;
         }
         let Some(id) = self.dot_picture(gpu, &mut ok) else { return ok };
         let w = &self.wins[i];
-        let moved = |r: Rect| Rect::new(r.x + at.0, r.y + at.1, r.w, r.h);
-        // (a pulled page's Magic and writing have moved down with it)
-        let (pull, height) = if w.kind == Kind::App { (w.pull, w.scene.pic.map_or(0, |p| p.2)) } else { ((0, 0), 0) };
-        let fitted = |r: Rect| fit.map_or(r, |(card, from)| Self::fit_in_card(r, card, from));
-        let clear: Vec<Rect> = w.magic.clear.iter().flat_map(|&r| pulled(r, pull, height)).map(|r| fitted(moved(r))).collect();
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
-        let mut put = |d: Rect, level: i32, on: Rect| {
-            let tint = self.tint_at(d, level);
-            let (d, on) = (fitted(d), fitted(on).intersect(&screen));
-            let part = d.intersect(&on);
-            if part.is_empty() {
-                return;
-            }
-            for (piece, _) in round_writing(part, &clear) {
-                if *used >= OVER_WINDOWS || entries.len() >= SCENE_ENTRIES {
-                    return;
-                }
-                entries.push(dot_entry(id, tint, d, piece));
-                *used += 1;
-            }
-        };
-        // (a place left open shows the particles behind it already. Painted Magic hides the ones behind it: the screen's are drawn over it, however small it
-        // is. There are no others: particles of a shape's own went where its shape went, along with a slider's thumb)
-        for &(r, _) in &w.magic.at {
-          for r in pulled(r, pull, height) {
-            let on = moved(r).intersect(&shows).intersect(&screen);
-            if on.is_empty() {
+        // (a pulled page's Magic has moved down with it)
+        let (pull, height) = if w.kind == Kind::App { (w.pull, w.scene.pic.map_or(0, |p| p.2)) } else { ((0, 0), 0) };
+        let seen = shows.intersect(&screen);
+        let painted: Vec<Rect> = w.magic.at.iter().flat_map(|a| pulled(a.0, pull, height)).map(|r| Rect::new(r.x + at.0, r.y + at.1, r.w, r.h).intersect(&seen)).filter(|r| !r.is_empty()).collect();
+        let fitted = |r: Rect| fit.map_or(r, |(card, from)| Self::fit_in_card(r, card, from));
+        for k in 0..COUNT {
+            let (d, level) = self.flake(k, screen, i32::MAX);
+            if !painted.iter().any(|p| !p.intersect(&d).is_empty()) {
                 continue;
             }
-            for k in 0..COUNT {
-                let (d, level) = self.flake(k, screen, i32::MAX);
-                put(d, level, on);
+            let tint = self.tint_at(d, level);
+            let (d, part) = (fitted(d), fitted(d.intersect(&seen)).intersect(&screen));
+            if !part.is_empty() && entries.len() + CARD_SPARE < SCENE_ENTRIES {
+                entries.push(dot_entry(id, tint, d, part));
             }
-          }
         }
         ok
     }
@@ -559,20 +531,6 @@ mod tests {
             let (sx, sy) = ((e[2] & 0xFFFF) as i32, (e[2] >> 16) as i32);
             let want = cut * DOT * Entry::FINE / d.w;
             assert_eq!((sx - tint.0 * Entry::FINE, sy - tint.1 * Entry::FINE), (want, want), "cut {cut}");
-        }
-    }
-
-    #[test]
-    fn writing_is_cut_out_of_a_particle_which_does_not_blink() {
-        // (a particle passing over a letter a pixel at a time: what is drawn of it changes by a strip at a time, never all at once)
-        let letter = Rect::new(200, 0, 40, 60);
-        let mut before = None;
-        for x in 0..400 {
-            let part = Rect::new(x, 0, 150, 150);
-            let area: i32 = round_writing(part, &[letter]).iter().map(|p| p.0.w * p.0.h).sum();
-            assert!(area >= part.w * part.h - letter.w * letter.h);
-            assert!(before.map_or(true, |b: i32| (area - b).abs() <= letter.h), "x {x}");
-            before = Some(area);
         }
     }
 

@@ -2217,3 +2217,29 @@ fn a_tile_leaving_takes_the_wallpaper_with_it() {
     t.compose();
     assert_eq!(t.px(SW / 8, SH / 2), shown);
 }
+
+#[test]
+fn a_grid_of_magic_squares_has_each_particle_whole_and_once_under_the_writing() {
+    let mut t = T::new();
+    t.client(3, true);
+    t.s.set_launcher(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x000000));
+    assert_eq!(t.create(3, 1, Kind::Home, SW as u32, SH as u32), 0);
+    t.req(3, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    // (black, with many small squares of Magic painted into it, as the letters' grid)
+    let mut l = list_fill(SW, SH, 0x000000);
+    for k in 0..48 {
+        l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), DRect::new(k % 6 * (SW / 6), k / 6 * (SH / 8), SW / 6 - 2, SH / 8 - 2), 0, 255).unwrap();
+    }
+    t.draw(3, 1, &l);
+    for step in 1..20 {
+        t.s.animate(step * 500);
+        t.compose();
+    }
+    let home = t.s.wins.iter().position(|w| w.kind == Kind::Home).unwrap();
+    let mut entries = Vec::new();
+    let mut f = SoftFrame { soft: &mut t.soft, buf: &mut t.buf, stride: SW as usize, size: (SW, SH) };
+    assert!(t.s.window_particles(&mut f, home, (0, 0), crate::Rect::new(0, 0, SW, SH), None, &mut entries));
+    assert!(!entries.is_empty() && entries.len() <= 100, "one for each particle at most, however many squares: {}", entries.len());
+}

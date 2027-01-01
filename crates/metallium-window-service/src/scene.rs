@@ -212,7 +212,6 @@ impl<P: Pages> WindowService<P> {
         let over = move |left: u8| Entry::faded(Entry::fill(0, Rect::new(0, 0, bw, bh)), 255 - left);
         // (where the particles go: over the wallpaper, under what comes after it)
         let (mut walled, mut over_wall) = (false, None::<usize>);
-        let mut over_magic = 0;
         for &i in &order {
             if self.wins[i].kind == Kind::Wallpaper {
                 walled = true;
@@ -295,6 +294,7 @@ impl<P: Pages> WindowService<P> {
                 }
                 let on = map(shows);
                 self.magic_entries(gpu, i, &|r| map(Rect::new(r.x + at.0, r.y + at.1, r.w, r.h)), on, &mut entries);
+                ok &= self.window_particles(gpu, i, at, shows, Some((hc, Rect::new(0, 0, sw, sh))), &mut entries);
                 let w = &self.wins[i];
                 if let Some((id, pw, ph)) = w.scene.pic {
                     let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
@@ -310,6 +310,8 @@ impl<P: Pages> WindowService<P> {
             }
             // an app's part that scrolls (a layer over its app window), in the app's card: only what of it shows, fitted into the card as the app window is
             if let (Some((card, _, pr)), true) = (self.popup_card_of(w), w.layer_rect.is_some() && w.scale.is_none()) {
+                ok &= self.window_particles(gpu, i, at, shows, Some((card, pr)), &mut entries);
+                let w = &self.wins[i];
                 if let (Some((id, pw, ph)), false) = (w.scene.pic, shows.is_empty()) {
                     let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
                     if !src.is_empty() {
@@ -320,7 +322,6 @@ impl<P: Pages> WindowService<P> {
                         }
                     }
                 }
-                ok &= self.window_particles(gpu, i, at, shows, Some((card, pr)), &mut over_magic, &mut entries);
                 continue;
             }
             // (one the launcher scales itself, the overview's pages: its scaled place fitted into the home card)
@@ -363,17 +364,18 @@ impl<P: Pages> WindowService<P> {
                     }
                 }
                 self.magic_entries(gpu, i, &|r| Rect::new(d.x + r.x * d.w / size.0.max(1), d.y + r.y * d.h / size.1.max(1), r.w * d.w / size.0.max(1), r.h * d.h / size.1.max(1)), d, &mut entries);
+                // (an app in its card, and a window its client has fitted somewhere (the letters' grid as it opens), keep the particles of their Magic)
+                let w = &self.wins[i];
+                if (card.is_some() && w.kind == Kind::App) || (card.is_none() && w.scale.is_some()) {
+                    let from = Rect::new(at.0, at.1, size.0, size.1);
+                    ok &= self.window_particles(gpu, i, at, shows, Some((d, from)), &mut entries);
+                }
                 let w = &self.wins[i];
                 if let (Some((id, pw, ph)), false) = (w.scene.pic, d.intersect(&screen).is_empty()) {
                     entries.push(Entry::scaled(id, Rect::new(0, 0, pw, ph), d, blended(w)));
                     if let Some((cid, _, _)) = w.scene.content {
                         entries.push(Entry::faded(Entry::scaled(cid, Rect::new(0, 0, pw, ph), d, true), w.text_fade));
                     }
-                }
-                // (an app in its card, and a window its client has fitted somewhere (the letters' grid as it opens), keep the particles over their Magic)
-                if (card.is_some() && w.kind == Kind::App) || (card.is_none() && w.scale.is_some()) {
-                    let from = Rect::new(at.0, at.1, size.0, size.1);
-                    ok &= self.window_particles(gpu, i, at, shows, Some((d, from)), &mut over_magic, &mut entries);
                 }
                 continue;
             }
@@ -417,6 +419,7 @@ impl<P: Pages> WindowService<P> {
             // (and where it paints Magic itself; a pulled page's has moved down with it)
             let pull = if self.wins[i].kind == Kind::App { self.wins[i].pull } else { (0, 0) };
             self.magic_entries(gpu, i, &|r| Rect::new(r.x + at.0, r.y + at.1 + if r.y >= pull.0 { pull.1 } else { 0 }, r.w, r.h), shows, &mut entries);
+            ok &= self.window_particles(gpu, i, at, shows, None, &mut entries);
             let w = &self.wins[i];
             // its surface: over the glass, under what its list draws
             if let Some((sid, sr)) = w.surface.as_ref().and_then(|s| s.pic.map(|p| (p, s))) {
@@ -464,8 +467,6 @@ impl<P: Pages> WindowService<P> {
                     }
                 }
             }
-            // (particles over what Magic it paints itself, under the windows after it)
-            ok &= self.window_particles(gpu, i, at, shows, None, &mut over_magic, &mut entries);
         }
         if let Some((_, left)) = black {
             entries.push(over(left));
