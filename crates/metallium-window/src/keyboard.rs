@@ -245,13 +245,11 @@ impl Pad {
     }
 
     /// The keyboard drawn into `f`: `ground` black, and each key (`keys` in the window's coordinates) one of the toolkit's buttons, so that it looks as the
-    /// system does: a key under a finger is what a pressed button is (over the wallpaper, Magic), an active shift grey.
+    /// system does: a key under a finger is what a pressed button is (lighter), an active shift grey.
     pub fn draw(&self, f: &mut ui::Frame, keys: &[(Rect, Key)], ground: Rect) {
         let pressed = |i: usize| self.down.iter().any(|d| d.1 == i);
         let shifted = |k: Key| k == Key::Shift && self.layer.shift;
-        // (the ground is left open where a button will be Magic)
-        let open: Vec<Rect> = if f.is_over_wallpaper() { keys.iter().enumerate().filter(|&(i, k)| pressed(i) || shifted(k.1)).map(|(_, k)| k.0).collect() } else { Vec::new() };
-        ui::fill_page(f.list(), ground, &open);
+        ui::fill_page(f.list(), ground, &[]);
         let ink = f.theme().ink;
         for (i, &(r, k)) in keys.iter().enumerate() {
             let tone = if shifted(k) {
@@ -374,10 +372,10 @@ mod tests {
         let (x, y) = mid(k[0].0);
         let a = p.touch(&k, 1, Phase::Down, x, y, 0);
         assert!(a.buzz && a.changed && a.key.is_none() && !p.idle());
-        // over the wallpaper the key under the finger is Magic (left open in the page), and no other
+        // over the wallpaper no key is Magic, not even the one under the finger: nothing is left open
         let mut f = ui::Frame::new((1080, 800), (0, 0), ui::Theme::default()).over_wallpaper();
         p.draw(&mut f, &k, Rect::new(0, 0, 1080, 800));
-        assert_eq!(f.holes(), [k[0].0]);
+        assert!(f.holes().is_empty());
         assert_eq!(p.touch(&k, 1, Phase::Up, x, y, 10).key, Some(Key::Char('q')));
         assert!(p.idle());
         // backspace: at once, then again while held

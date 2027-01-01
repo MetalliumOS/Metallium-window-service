@@ -1095,18 +1095,12 @@ impl Ui {
         let (large, body) = (ui::bounds(FaceId::Large, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
         f.text(m, top + m, FaceId::Large, ui::Ink::Primary, app_name(t.app));
         f.text_right(w - m, top + m + (large - body) * 2 / 3, FaceId::Body, ui::Ink::Secondary, t.size.name());
-        // (buttons as every card's: Magic while a finger is on one)
         for (r, e) in self.card_buttons() {
             let label = match e {
                 Edit::Done => "Done",
             };
             let down = self.bar_down == Some(e);
             f.button(r, ui::Tone::Control, label, down);
-            if down {
-                let l = f.list();
-                self.magic(l, r, 0);
-                ui::label_centred(l, r, if r.h >= 120 { FaceId::Large } else { FaceId::Title }, INK, 255, label);
-            }
         }
         let _ = self.win.draw(c.win, &f.into_list(), false);
     }

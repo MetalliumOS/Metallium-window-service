@@ -176,7 +176,7 @@ impl Lock {
         let mut ui_f = self.frame(th);
         ui::fill_page(ui_f.list(), Rect::new(0, 0, w, h), holes);
         let sq = Rect::new(x, y0, side, side);
-        ui_f.button(sq, Tone::Accent, "", false);
+        ui_f.magic_tile(sq);
         let inset = side / 5;
         ui_f.icon(Rect::new(x + inset, y0 + inset, side - 2 * inset, side - 2 * inset), Icon::User, Ink::Primary);
         let title = if a.made.is_some() { "Account added" } else { "Add child account" };

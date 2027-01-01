@@ -1874,21 +1874,6 @@ impl Ui {
         }
     }
 
-    /// A regular button that is Magic while a finger is on it: the wallpaper, where it lies on the screen, as Magic is. For the cards under the status bar.
-    fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool) {
-        f.button(r, ui::Tone::Control, label, down);
-        let (at, l) = (self.photo_at(), f.list());
-        if !down {
-            return;
-        }
-        let _ = l.push_clip(r);
-        let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y, at.w, at.h), 0, 255);
-        let _ = l.fill_round(r, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
-        let _ = l.pop_clip();
-        // (the label again, over the Magic: the toolkit's size and place for it)
-        ui::label_centred(l, r, if r.h >= 120 { FaceId::Large } else { FaceId::Title }, INK, 255, label);
-    }
-
     fn draw_ask(&mut self) {
         let Some(a) = self.ask.as_ref() else { return };
         let (w, _) = self.size;
@@ -1899,7 +1884,7 @@ impl Ui {
         text(f.list(), m, a.pop.pad + m, FaceId::Large, INK, 255, &a.lines[0]);
         text(f.list(), m, a.pop.pad + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
         for (i, (r, s)) in [(no, "Don't allow"), (yes, "Allow")].into_iter().enumerate() {
-            self.magic_button(&mut f, r, s, a.down == Some(i));
+            f.button(r, ui::Tone::Control, s, a.down == Some(i));
         }
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
@@ -1979,7 +1964,7 @@ impl Ui {
         f.card(Rect::new(0, 0, w, ch));
         f.text(m, a.pop.pad + m, FaceId::Large, Ink::Primary, "Battery low");
         f.text(m, a.pop.pad + m + 90, FaceId::Body, Ink::Secondary, &format!("{} % left. Connect the charger.", a.percent));
-        self.magic_button(&mut f, a.ok, "OK", a.down);
+        f.button(a.ok, ui::Tone::Control, "OK", a.down);
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
 

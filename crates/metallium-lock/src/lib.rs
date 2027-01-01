@@ -600,7 +600,7 @@ impl Lock {
         let note_below = self.kb_hidden || note_y + body_h + 8 <= k.y;
         // the heading: a square of Magic with the symbol, the title beside it and the line under that (as the account's row in Settings, larger)
         let sq = Rect::new(p.x, p.y0, p.side, p.side);
-        f.button(sq, Tone::Accent, "", false);
+        f.magic_tile(sq);
         let inset = p.side / 5;
         f.icon(Rect::new(sq.x + inset, sq.y + inset, p.side - 2 * inset, p.side - 2 * inset), self.symbol(), Ink::Primary);
         let title_h = ui::measure(p.face, "Ag").1;

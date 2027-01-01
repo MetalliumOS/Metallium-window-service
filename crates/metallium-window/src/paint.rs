@@ -282,19 +282,9 @@ fn outline(h: &Host, r: Area, w: i32, color: u32) {
     h.fill(area(r.x + r.w - w, r.y + w, w, (r.h - 2 * w).max(0)), 0, color, 255);
 }
 
-/// A control's body: square and solid. The strong one, over the wallpaper, is as Start's tiles are; so is any other while pressed (without a wallpaper, the accent).
+/// A control's body: square and solid, never Magic; lighter under a finger.
 pub extern "C" fn tile(h: &Host, s: &Style, r: Area, tone: u32, pressed: u32) {
-    let pressed = pressed != 0;
-    // (a plain or a card button under a finger is Magic: the strong grey tint over the wallpaper, as the strong button is at rest)
-    if (tone == TONE_ACCENT || pressed) && s.wallpaper != 0 {
-        h.hole(r);
-        h.fill(r, 0, s.plain, s.magic);
-        if pressed && tone == TONE_ACCENT {
-            outline(h, r, (r.w.min(r.h) / 20).max(6), PAGE);
-        }
-        return;
-    }
-    let color = match (tone, pressed) {
+    let color = match (tone, pressed != 0) {
         (TONE_ACCENT, false) => s.plain,
         (TONE_ACCENT, true) => mix(s.plain, 0xFFFFFF, 60),
         (_, true) => s.plain,
@@ -890,7 +880,13 @@ pub extern "C" fn list_row(h: &Host, s: &Style, r: Area, icon_id: u32, title: St
     let mut x = r.x + pad;
     if icon_id != 0 {
         if !plain {
-            tile(h, s, sq, TONE_ACCENT, 0);
+            // (the symbol's square is Magic: it is no button)
+            if s.wallpaper != 0 {
+                h.hole(sq);
+                h.fill(sq, 0, s.plain, s.magic);
+            } else {
+                h.fill(sq, 0, s.plain, 255);
+            }
         }
         let ink = mix(PAGE, s.ink, strength(PRIMARY));
         if icon_id & 0xFF == ICON_LETTER {

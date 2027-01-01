@@ -748,7 +748,8 @@ impl Frame {
         asked(|p, h| (p.metric)(h, &style, which))
     }
 
-    /// A button: a square body with `label` in its middle, Magic while pressed; the strong button (the one action that matters most) as Magic.
+    /// A button: a square grey body with `label` in its middle, lighter while pressed; the strong button (the one action that matters most) is a lighter grey.
+    /// A button is never Magic.
     pub fn button(&mut self, r: Rect, tone: Tone, label: &str, pressed: bool) {
         let tone = tone_of(tone);
         self.paint(|p, h, s| (p.button)(h, s, area(r), tone, pressed as u32, paint::Str::new(label)));
@@ -1212,19 +1213,21 @@ mod tests {
             metallium_draw::Cmd::FillRound { alpha, .. } => alpha,
             ref c => panic!("{c:?}"),
         };
-        let mut f = Frame::new((1080, 2340), (0, 0), t);
-        f.button(r, Tone::Accent, "Go", false);
-        assert_eq!(alpha(&mut f), 255, "a dialog's stays solid");
-        assert!(f.holes().is_empty());
+        for (tone, pressed) in [(Tone::Accent, false), (Tone::Accent, true), (Tone::Control, true), (Tone::Card, true)] {
+            let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
+            f.button(r, tone, "Go", pressed);
+            assert_eq!(alpha(&mut f), 255, "a button is solid, pressed or not");
+            assert!(f.holes().is_empty(), "and never open to the wallpaper");
+        }
         let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
-        f.button(r, Tone::Accent, "Go", false);
+        f.magic_tile(r);
         assert_eq!(alpha(&mut f), Theme::MAGIC_MARK as u32);
         assert_eq!(f.holes(), &[r]);
         // in a part that scrolls, drawn apart: the page is cut out under the part, and the piece brings its own with the hole
         let area = Rect::new(0, 200, 1080, 1000);
         let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper().layered();
         let mut s = Scroll::new();
-        f.scrolled(area, &mut s, 800, |f, top| f.button(Rect::new(100, top + 50, 400, 120), Tone::Accent, "Go", false));
+        f.scrolled(area, &mut s, 800, |f, top| f.magic_tile(Rect::new(100, top + 50, 400, 120)));
         assert_eq!(f.holes(), &[Rect::new(0, 200, 1080, 1000)]);
         let (_, parts) = f.into_parts();
         assert!(matches!(parts[0].list.commands()[0], metallium_draw::Cmd::FillRound { .. } | metallium_draw::Cmd::Fill { .. }));
@@ -1235,7 +1238,7 @@ mod tests {
         let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper().layered().remembering(known);
         f.scrolled(area, &mut s, 800, |f, top| {
             drawn += 1;
-            f.button(Rect::new(100, top + 50, 400, 120), Tone::Accent, "Go", false)
+            f.magic_tile(Rect::new(100, top + 50, 400, 120))
         });
         let (_, again) = f.into_parts();
         assert_eq!(drawn, 2, "two pieces cover the part, each drawn once");
