@@ -100,11 +100,16 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// The entry that shows the wallpaper in `r` of the screen, as if it all lay behind: `pic` from [`wallpaper_pic`](Self::wallpaper_pic).
-    pub(crate) fn wallpaper_entry(&self, (id, w, h): (u8, i32, i32), r: Rect) -> [u32; 8] {
+    pub(crate) fn wallpaper_entry(&self, pic: (u8, i32, i32), r: Rect) -> [u32; 8] {
+        Entry::scaled_fine(pic.0, self.wallpaper_src(pic, r), r, false)
+    }
+
+    /// What of the wallpaper's picture lies behind `r` of the screen, in 64ths of a pixel.
+    pub(crate) fn wallpaper_src(&self, (_, w, h): (u8, i32, i32), r: Rect) -> Rect {
         let (sw, sh) = (self.screen.0.max(1), self.screen.1.max(1));
         let (w, h) = (w * Entry::FINE, h * Entry::FINE);
         let (x, y) = (r.x * w / sw, r.y * h / sh);
-        Entry::scaled_fine(id, Rect::new(x, y, (r.right() * w / sw - x).max(1), (r.bottom() * h / sh - y).max(1)), r, false)
+        Rect::new(x, y, (r.right() * w / sw - x).max(1), (r.bottom() * h / sh - y).max(1))
     }
 
     /// Where window `i` paints Magic itself, the wallpaper, under what it draws: `map` says where a rectangle of the window lies on the screen, `shows` what

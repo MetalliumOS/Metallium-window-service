@@ -2187,3 +2187,33 @@ fn a_locked_screen_never_draws_the_app_that_was_open() {
     }
     assert!(!t.s.draw_order().contains(&app));
 }
+
+#[test]
+fn a_tile_leaving_takes_the_wallpaper_with_it() {
+    let mut t = T::new();
+    t.client(3, true);
+    t.s.set_launcher(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    // (a flat wallpaper, painted by the system behind the window's Magic)
+    let colour = Theme::color(210, 50);
+    t.s.load_theme(Theme { color_a: colour, color_b: colour, flags: Theme::NO_PARTICLES, ..Theme::default() }.pack());
+    let mut l = CommandList::new();
+    l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), DRect::new(0, 0, SW, SH), 0, 255).unwrap();
+    assert_eq!(t.draw(3, 0, &l), 0);
+    // (home over it: black, the left half open as a tile is)
+    assert_eq!(t.create(3, 1, Kind::Home, SW as u32, SH as u32), 0);
+    t.req(3, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    let mut home = CommandList::new();
+    home.fill(DRect::new(SW / 2, 0, SW / 2, SH), 0x000000).unwrap();
+    t.draw(3, 1, &home);
+    t.s.animate(1000);
+    t.compose();
+    let shown = t.px(SW / 4, SH / 2);
+    assert_ne!(shown, 0);
+    // (a tile over the left half sets off; a little way into its turn it still shows the wallpaper, not black)
+    assert_eq!(t.req(3, op::LEAVE_TILE, 1, op::LEAVE_GO, pos_word(0, 0), size_word((SW / 2) as u32, SH as u32))[0], 0);
+    t.s.animate(1016);
+    t.s.animate(1116);
+    t.compose();
+    assert_eq!(t.px(SW / 8, SH / 2), shown);
+}

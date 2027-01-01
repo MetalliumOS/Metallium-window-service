@@ -170,13 +170,17 @@ fn spread(blur: u8) -> i32 {
     100 + (blur.min(200) as i32 - 50).max(0) * 2
 }
 
-/// The entry that draws `part` of a particle lying at `d`, its dot at `tint` of the dots' picture. **Every particle is drawn through here.** The source is
-/// given in 64ths of a texel: the dot is stretched many times over, so a cut rounded to whole texels makes what is left of a particle jump as it moves (it
-/// flickered where Magic cuts particles: a slider, the letters' squares).
-fn dot_entry(id: u8, tint: (i32, i32), d: Rect, part: Rect) -> [u32; 8] {
+/// What of the dots' picture shows in `part` of a particle lying at `d`, its dot at `tint`. **Every particle's picture is cut here.** In 64ths of a texel:
+/// the dot is stretched many times over, so a cut rounded to whole texels makes what is left of a particle jump as it moves (it flickered where Magic cuts
+/// particles: a slider, the letters' squares).
+fn dot_src(tint: (i32, i32), d: Rect, part: Rect) -> Rect {
     let of = |v: i32, size: i32| (v as i64 * (DOT * Entry::FINE) as i64 / size.max(1) as i64) as i32;
-    let src = Rect::new(tint.0 * Entry::FINE + of(part.x - d.x, d.w), tint.1 * Entry::FINE + of(part.y - d.y, d.h), of(part.w, d.w).max(1), of(part.h, d.h).max(1));
-    Entry::scaled_fine(id, src, part, true)
+    Rect::new(tint.0 * Entry::FINE + of(part.x - d.x, d.w), tint.1 * Entry::FINE + of(part.y - d.y, d.h), of(part.w, d.w).max(1), of(part.h, d.h).max(1))
+}
+
+/// The entry that draws `part` of a particle lying at `d`.
+fn dot_entry(id: u8, tint: (i32, i32), d: Rect, part: Rect) -> [u32; 8] {
+    Entry::scaled_fine(id, dot_src(tint, d, part), part, true)
 }
 
 /// What of `part` may be drawn with writing at `clear` on it: the writing is cut out of the particle, which goes on round it. A particle that went as a whole
@@ -231,8 +235,8 @@ fn dot(blur: u8, tint: u32) -> alloc::vec::Vec<u32> {
 impl<P: Pages> WindowService<P> {
     /// Whether Magic may be on the screen: at home, or an app in front whose page is open somewhere.
     pub(crate) fn magic_shows(&self) -> bool {
-        // (recents' cards have theirs)
-        if !self.cards.is_empty() {
+        // (recents' cards have theirs, and so have the tiles leaving as an app is started)
+        if !self.cards.is_empty() || self.wave_holds() {
             return true;
         }
         if self.wins.iter().any(|w| w.kind != Kind::Wallpaper && !(w.magic.at.is_empty() && w.magic.open.is_empty()) && self.is_shown(w)) {
@@ -428,6 +432,26 @@ impl<P: Pages> WindowService<P> {
             flakes.push(dot_entry(id, (x, y), d, d));
         }
         entries.splice(at..at, flakes);
+        ok
+    }
+
+    /// The particles on a tile that is leaving (the launch wave), turned with it: those over the wallpaper in `tile`. No more than leaves the scene
+    /// `spare` entries.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn turned_particles(&mut self, gpu: &mut dyn SceneGpu, tile: Rect, turn: (u32, u32), dist: i32, cy: i32, spare: usize, entries: &mut Vec<[u32; 8]>) -> bool {
+        let mut ok = true;
+        if !self.theme.particles() || !self.particles_ready {
+            return ok;
+        }
+        let Some(id) = self.dot_picture(gpu, &mut ok) else { return ok };
+        let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
+        for i in 0..COUNT {
+            let (d, level) = self.flake(i, screen, i32::MAX);
+            let part = d.intersect(&tile).intersect(&screen);
+            if !part.is_empty() && entries.len() + spare < SCENE_ENTRIES {
+                entries.push(Entry::turned_scaled(id, dot_src(self.tint_at(d, level), d, part), part, turn, dist, cy));
+            }
+        }
         ok
     }
 

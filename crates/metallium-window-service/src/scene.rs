@@ -79,6 +79,14 @@ impl Entry {
         e
     }
 
+    /// [`turned`](Self::turned) with the part of the picture stretched to lie flat over `flat`: `src` is in [`FINE`](Self::FINE)ths of a pixel.
+    pub fn turned_scaled(id: u8, src: Rect, flat: Rect, turn: (u32, u32), dist: i32, cy: i32) -> [u32; 8] {
+        let mut e = Self::turned(id, src, (flat.x, flat.y), turn, dist, cy);
+        e[0] |= 1 << 17;
+        e[7] = flat.w as u32 & 0xFFFF | (flat.h as u32 & 0xFFFF) << 16;
+        e
+    }
+
     /// A glass pane over `r` (blur, tint, corner radius, rim).
     pub fn glass(r: Rect, g: &GlassSpec) -> [u32; 8] {
         let k = g.blur as u32 | (g.radius as u32 & 0xFF) << 8 | (g.edge as u32 & 0xFF) << 16 | (g.refract as i8 as u8 as u32) << 24;
@@ -220,7 +228,7 @@ impl<P: Pages> WindowService<P> {
             black = self.black_over(i).or(black);
             // (the launch wave goes over home, under whatever is over home)
             if !waved && !matches!(self.wins[i].kind, Kind::Wallpaper | Kind::Home) {
-                self.wave_entries(&mut entries);
+                ok &= self.wave_entries(gpu, &mut entries);
                 waved = true;
             }
             // (the opening and closing fade and the client's own, together: what is left of one, scaled by what is left of the other)
@@ -462,7 +470,7 @@ impl<P: Pages> WindowService<P> {
             entries.push(over(left));
         }
         if !waved {
-            self.wave_entries(&mut entries);
+            ok &= self.wave_entries(gpu, &mut entries);
         }
         // windows opening or closing: their pictures and glass faded by how far they have (a picture's pixels scaled, a pane's tint, blur and rim)
         let veil_at = |idx: usize| veils.iter().rev().find(|v| v.0 <= idx).map_or(0, |v| v.1);

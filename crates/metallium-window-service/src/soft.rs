@@ -209,7 +209,9 @@ impl SceneGpu for SoftFrame<'_> {
                         ok = false;
                         continue;
                     };
-                    let ((sx, sy), (x, y), (w, h)) = (size(e[2]), place(e[3]), size(e[4]));
+                    let ((sx, sy), (x, y), (sw, sh)) = (size(e[2]), place(e[3]), size(e[4]));
+                    // (bit 17: the part in 64ths of a pixel, stretched to `e[7]`'s size)
+                    let (fine, (w, h)) = if e[0] >> 17 & 1 == 1 { (64, size(e[7])) } else { (1, (sw, sh)) };
                     let keep = 255 - (e[0] >> 24);
                     let faded: Vec<u32> = p.iter().map(|&q| scale_px(q, keep)).collect();
                     let (sin, cos) = ((e[5] & 0xFFFF) as f32 / 32767.0, (e[5] >> 16) as f32 / 32767.0);
@@ -222,7 +224,7 @@ impl SceneGpu for SoftFrame<'_> {
                         };
                         let ((l, s), (r, _)) = (col(d), col(d + step));
                         let top = (cy + (y as f32 - cy) * s) as i32;
-                        self.scaled(&faded, *pw, *ph, (sx + d, sy, step, h), 1, (l, top, r - l, (h as f32 * s) as i32), true);
+                        self.scaled(&faded, *pw, *ph, (sx + d * sw / w.max(1), sy, (step * sw / w.max(1)).max(1), sh), fine, (l, top, r - l, (h as f32 * s) as i32), true);
                     }
                 }
                 2 => {
