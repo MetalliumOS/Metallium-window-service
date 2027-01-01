@@ -452,7 +452,7 @@ impl Theme {
         // (no byte is left for the size: its seven bits go where the style and the direction leave theirs unused; 0 there is a look kept before it)
         let size = (self.particle_size / Self::SIZE_STEP).min(127) as u64;
         [
-            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | (self.wallpaper as u64 & 0xF) << 44 | (self.style as u64 & 0xF) << 48 | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | ((self.wallpaper as u64 + Self::WALLPAPER_KEPT) & 0xF) << 44 | (self.style as u64 & 0xF) << 48 | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
             // (the blur one more than it is, so that 0 is a look kept before there was one)
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24 | (self.particle_blur.min(200) as u64 + 1) << 56,
             rgb(self.control) | rgb(self.accent) << 24 | (self.tile_alpha as u64) << 48 | (self.vibrancy as u64) << 56,
@@ -466,7 +466,10 @@ impl Theme {
             tint: rgb(w[0] >> 8),
             tint_alpha: (w[0] >> 32) as u8,
             edge: (w[0] >> 40) as u8 & 0xF,
-            wallpaper: (w[0] >> 44) as u8 & 0xF,
+            wallpaper: match (w[0] >> 44) & 0xF {
+                2 => 1,
+                v => v.saturating_sub(Self::WALLPAPER_KEPT) as u8,
+            },
             ink: rgb(w[1]),
             ink_alpha: ((w[1] >> 24) as u32).to_le_bytes(),
             control: rgb(w[2]),
@@ -507,8 +510,11 @@ impl Theme {
     pub const STYLES: [&'static str; 2] = ["Normal", "Burn"];
     /// [`Theme::STYLES`]' "Burn": the accent burnt into the wallpaper.
     pub const BURN: u8 = 1;
-    /// The wallpapers that come with the system, by their names (0 is the system's own).
-    pub const WALLPAPERS: [&'static str; 4] = ["Fuji", "Indigo", "PB-X200", "Spring"];
+    /// The wallpapers that come with the system, by their names (the first is the system's own).
+    pub const WALLPAPERS: [&'static str; 2] = ["Indigo", "PB-X200"];
+    /// In the packed words a wallpaper is this much more than its index: below it are the numbers of a look kept while there were four (Fuji, Indigo,
+    /// PB-X200, Spring), of which Indigo and PB-X200 are left.
+    const WALLPAPER_KEPT: u64 = 4;
     /// What the treated wallpaper is made from: when this is the same, it need not be made again.
     pub fn picture(&self) -> (u8, u8, u8, u32, u8) {
         (self.blur, self.vibrancy, self.style, self.style_color(), self.wallpaper)
@@ -949,7 +955,7 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, wallpaper: 3, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: Theme::BURN };
+        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, wallpaper: 1, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: Theme::BURN };
         assert_eq!(Theme::unpack(u.pack()), u);
         // a look kept before the squares had choices of their own gets the system's
         let mut old = u.pack();

@@ -503,18 +503,13 @@ pub struct Os {
     busy_user: Option<[u64; 2]>,
 }
 
-/// The photo wallpaper the login screen shows (blurred by the lock window's glass) until the session's launcher has its own up: the same photo, 540 x 1170, raw 24-bit RGB.
-const PHOTO: &[u8] = include_bytes!("../../../os/share/wallpaper.rgb");
-/// The other wallpapers Look & feel offers, small: the login screen shows the chosen one too.
-const CHOICES: [&[u8]; 3] = [include_bytes!("../../../os/share/wallpaper-indigo.rgb"), include_bytes!("../../../os/share/wallpaper-pbx200.rgb"), include_bytes!("../../../os/share/wallpaper-spring.rgb")];
-const PHOTO_W: i32 = 540;
-const PHOTO_H: i32 = 1170;
+/// The wallpapers Look & feel offers, small: the login screen shows the chosen one, as the session's launcher does.
+const WALLPAPERS: [&[u8]; 2] = [include_bytes!("../../../os/share/wallpaper-indigo.rgb"), include_bytes!("../../../os/share/wallpaper-pbx200.rgb")];
 
-/// Give the lock screen its photo (once, as it starts).
+/// Give the lock screen its wallpapers (once, as it starts).
 fn photo(os: &mut Os) {
     if let Some(mut l) = os.lock.take() {
-        l.set_choices(&CHOICES);
-        let r = l.set_photo(&mut InProc { os: &mut *os }, PHOTO_W, PHOTO_H, PHOTO);
+        let r = l.set_wallpapers(&mut InProc { os: &mut *os }, &WALLPAPERS);
         metallium_driver_rt::println!("[window-service] the login screen's wallpaper: {r:?}");
         os.lock = Some(l);
     }

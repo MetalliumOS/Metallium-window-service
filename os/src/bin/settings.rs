@@ -174,12 +174,12 @@ const OPACITY_MIN: i32 = 10;
 const OPACITY_MAX: i32 = 255;
 const VIBRANCY_MAX: i32 = 200;
 /// The particles' speed range of its slider (percent), and the direction's: in steps of `Theme::DIRECTION_STEP`, up in the middle, clockwise to the right.
-const SPEED_MIN: i32 = 5;
+const SPEED_MIN: i32 = 1;
 const SPEED_MAX: i32 = 250;
 const STRENGTH_MIN: i32 = 10;
 const SOFT_MAX: i32 = 200;
 const SIZE_MIN: i32 = 25;
-const SIZE_MAX: i32 = 300;
+const SIZE_MAX: i32 = 600;
 const TURN: i32 = 360 / Theme::DIRECTION_STEP;
 
 /// The menu of the wallpaper styles (`menu_chosen`'s tag).
@@ -1202,7 +1202,8 @@ impl View for SettingsView {
                     y += th_h + m / 2;
                     let count = Theme::WALLPAPERS.len() as i32;
                     let gap = m / 2;
-                    let pw = (w - 2 * pad - (count - 1) * gap) / count;
+                    // (four to a row's width, however few there are)
+                    let pw = (w - 2 * pad - 3 * gap) / 4;
                     let ph = pw * wallpaper::PHOTO_H / wallpaper::PHOTO_W;
                     for i in 0..count {
                         let r = Rect::new(x + pad + i * (pw + gap), y, pw, ph);

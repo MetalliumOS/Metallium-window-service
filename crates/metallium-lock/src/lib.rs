@@ -110,10 +110,8 @@ pub struct Lock {
     remove_other: Option<String>,
     /// The lock screen's own wallpaper window (for the login screen, where the launcher has none yet), if the service gave it.
     wall: Option<Window>,
-    /// The wallpaper photo's bytes (for the keyboard's lit keys), and the look its blurred copy in the lock window was made with.
-    photo: Option<Vec<u8>>,
-    /// The other wallpapers the look may name (from 1), small.
-    choices: &'static [&'static [u8]],
+    /// The wallpapers the look may name, small (none until they are given), and the look the blurred copy in the lock window was made with.
+    wallpapers: &'static [&'static [u8]],
     wall_key: Option<(u8, u8, u8, u32, u8)>,
     /// The keyboard is put away (the navigation bar's arrowhead); a tap on a field brings it back. A finger is on the arrowhead.
     kb_hidden: bool,
@@ -160,8 +158,7 @@ impl Lock {
             conn,
             w,
             wall,
-            photo: None,
-            choices: &[],
+            wallpapers: &[],
             wall_key: None,
             size: (sw as i32, sh as i32),
             locked: false,
@@ -689,7 +686,7 @@ impl Lock {
     /// A frame for the lock screen's windows: over the wallpaper where there is one to be over.
     fn frame(&self, th: Theme) -> ui::Frame {
         let f = ui::Frame::new((self.size.0 as u32, self.size.1 as u32), (0, 0), th);
-        if self.photo.is_some() {
+        if !self.wallpapers.is_empty() {
             f.over_wallpaper()
         } else {
             f
@@ -730,19 +727,12 @@ impl Lock {
         act.key
     }
 
-    /// The other wallpapers the look may name (its `wallpaper`, from 1): each a third of the photo's size each way, raw 24-bit RGB.
-    pub fn set_choices(&mut self, small: &'static [&'static [u8]]) {
-        self.choices = small;
-        self.wall_key = None;
-    }
-
-    /// The photo wallpaper (`w` x `h`, raw 24-bit RGB) behind the login screen: scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
-    pub fn set_photo(&mut self, t: &mut dyn Transport, w: i32, h: i32, rgb: &[u8]) -> Result<(), i64> {
-        if (w, h) == (metallium_window::photo::W, metallium_window::photo::H) && rgb.len() == (w * h * 3) as usize {
-            self.photo = Some(rgb.to_vec());
-            // (the lock's picture was drawn before there was a photo: without this its Magic waits for something else to change)
-            self.dirty = true;
-        }
+    /// The wallpapers behind the login screen, as the look names them (`wallpaper`): each a third of the photo's size each way, raw 24-bit RGB. The chosen
+    /// one is scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
+    pub fn set_wallpapers(&mut self, t: &mut dyn Transport, small: &'static [&'static [u8]]) -> Result<(), i64> {
+        self.wallpapers = small;
+        // (the lock's picture was drawn before there was a wallpaper: without this its Magic waits for something else to change)
+        self.dirty = true;
         self.wall_key = None;
         self.draw_wall(t)
     }
@@ -759,9 +749,12 @@ impl Lock {
         }
         let (sw, sh) = self.size;
         let (w, h) = (photo::W, photo::H);
-        let Some(px) = self.photo.as_ref() else { return Err(-1000) };
-        let chosen = (th.wallpaper as usize).checked_sub(1).and_then(|i| self.choices.get(i)).map(|s| photo::enlarged(s, w as usize / 3, h as usize / 3)).filter(|p| !p.is_empty());
-        let mut img = photo::blurred(chosen.as_ref().unwrap_or(px), th.blur, sw);
+        let Some(small) = self.wallpapers.get(th.wallpaper as usize).or(self.wallpapers.first()) else { return Err(-1000) };
+        let px = photo::enlarged(small, w as usize / 3, h as usize / 3);
+        if px.is_empty() {
+            return Err(-1000);
+        }
+        let mut img = photo::blurred(&px, th.blur, sw);
         photo::vivid(&mut img, th.vibrancy);
         photo::styled(&mut img, th.style, th.accent);
         self.conn.upload_image(t, wall, 1, w, h, &img).map_err(|e| e.0)?;
