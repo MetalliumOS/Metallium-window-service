@@ -700,6 +700,21 @@ impl Frame {
         let _ = self.list.fill_round(r, 0, accent, alpha);
     }
 
+    /// A picture to choose among others (a wallpaper): `image` filling `r`, lighter under the finger, framed in ink when it is the chosen one.
+    pub fn picture_choice(&mut self, r: Rect, image: metallium_draw::ImageId, chosen: bool, pressed: bool) {
+        let _ = self.list.blit_scaled(image, r, 0, 255);
+        let ink = self.theme.ink;
+        if pressed {
+            let _ = self.list.fill_round(r, 0, ink, self.theme.pressed as u32);
+        }
+        if chosen {
+            let t = (r.w / 32).max(3);
+            for edge in [Rect::new(r.x, r.y, r.w, t), Rect::new(r.x, r.y + r.h - t, r.w, t), Rect::new(r.x, r.y + t, t, r.h - 2 * t), Rect::new(r.x + r.w - t, r.y + t, t, r.h - 2 * t)] {
+                let _ = self.list.fill_round(edge, 0, ink, 255);
+            }
+        }
+    }
+
     /// A control's body (a key, a square): as the toolkit image (or the built-in painter, [`crate::paint`]) draws it.
     pub fn tile(&mut self, r: Rect, tone: Tone, pressed: bool) {
         let tone = tone_of(tone);

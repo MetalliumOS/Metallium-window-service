@@ -112,7 +112,9 @@ pub struct Lock {
     wall: Option<Window>,
     /// The wallpaper photo's bytes (for the keyboard's lit keys), and the look its blurred copy in the lock window was made with.
     photo: Option<Vec<u8>>,
-    wall_key: Option<(u8, u8, u8, u32)>,
+    /// The other wallpapers the look may name (from 1), small.
+    choices: &'static [&'static [u8]],
+    wall_key: Option<(u8, u8, u8, u32, u8)>,
     /// The keyboard is put away (the navigation bar's arrowhead); a tap on a field brings it back. A finger is on the arrowhead.
     kb_hidden: bool,
     down_held: bool,
@@ -159,6 +161,7 @@ impl Lock {
             w,
             wall,
             photo: None,
+            choices: &[],
             wall_key: None,
             size: (sw as i32, sh as i32),
             locked: false,
@@ -727,6 +730,12 @@ impl Lock {
         act.key
     }
 
+    /// The other wallpapers the look may name (its `wallpaper`, from 1): each a third of the photo's size each way, raw 24-bit RGB.
+    pub fn set_choices(&mut self, small: &'static [&'static [u8]]) {
+        self.choices = small;
+        self.wall_key = None;
+    }
+
     /// The photo wallpaper (`w` x `h`, raw 24-bit RGB) behind the login screen: scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
     pub fn set_photo(&mut self, t: &mut dyn Transport, w: i32, h: i32, rgb: &[u8]) -> Result<(), i64> {
         if (w, h) == (metallium_window::photo::W, metallium_window::photo::H) && rgb.len() == (w * h * 3) as usize {
@@ -744,14 +753,15 @@ impl Lock {
         let Some(wall) = self.wall else { return Err(-1000) };
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
         let th = self.theme;
-        let key = (th.blur, th.vibrancy, th.style, th.style_color());
+        let key = th.picture();
         if self.wall_key == Some(key) {
             return Ok(());
         }
         let (sw, sh) = self.size;
         let (w, h) = (photo::W, photo::H);
         let Some(px) = self.photo.as_ref() else { return Err(-1000) };
-        let mut img = photo::blurred(px, th.blur, sw);
+        let chosen = (th.wallpaper as usize).checked_sub(1).and_then(|i| self.choices.get(i)).map(|s| photo::enlarged(s, w as usize / 3, h as usize / 3)).filter(|p| !p.is_empty());
+        let mut img = photo::blurred(chosen.as_ref().unwrap_or(px), th.blur, sw);
         photo::vivid(&mut img, th.vibrancy);
         photo::styled(&mut img, th.style, th.accent);
         self.conn.upload_image(t, wall, 1, w, h, &img).map_err(|e| e.0)?;

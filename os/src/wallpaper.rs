@@ -10,9 +10,31 @@ pub const PHOTO_W: i32 = 540;
 pub const PHOTO_H: i32 = 1170;
 pub const PHOTO_ID: u32 = metallium_window::proto::MAGIC_IMAGE;
 
-/// The photo's file as it is (three bytes a pixel: kept that way, a quarter smaller than as words, while start lives).
-pub fn photo_bytes() -> Option<Vec<u8>> {
-    fs::read(PHOTO_PATH).ok().filter(|b| b.len() == (PHOTO_W * PHOTO_H * 3) as usize)
+/// The other wallpapers (the look's `wallpaper`, from 1): soft designs, kept at a third of the size each way.
+const SMALL_PATHS: [&str; 3] = ["/system/usr/share/desktop/wallpaper-indigo.rgb", "/system/usr/share/desktop/wallpaper-pbx200.rgb", "/system/usr/share/desktop/wallpaper-spring.rgb"];
+pub const SMALL_W: i32 = PHOTO_W / 3;
+pub const SMALL_H: i32 = PHOTO_H / 3;
+
+fn read(path: &str, w: i32, h: i32) -> Option<Vec<u8>> {
+    fs::read(path).ok().filter(|b| b.len() == (w * h * 3) as usize)
+}
+
+/// Wallpaper `i` of the look at the photo's size (three bytes a pixel: kept that way, a quarter smaller than as words, while start lives). One that is not
+/// there is the system's own.
+pub fn photo_bytes(i: u8) -> Option<Vec<u8>> {
+    let small = (i as usize).checked_sub(1).and_then(|i| SMALL_PATHS.get(i)).and_then(|p| read(p, SMALL_W, SMALL_H));
+    match small {
+        Some(s) => Some(metallium_window::photo::enlarged(&s, SMALL_W as usize, SMALL_H as usize)),
+        None => read(PHOTO_PATH, PHOTO_W, PHOTO_H),
+    }
+}
+
+/// Wallpaper `i` small, for a preview or a picker: its bytes and size.
+pub fn small(i: u8) -> Option<(Vec<u8>, i32, i32)> {
+    match (i as usize).checked_sub(1).and_then(|i| SMALL_PATHS.get(i)) {
+        Some(p) => read(p, SMALL_W, SMALL_H).map(|b| (b, SMALL_W, SMALL_H)),
+        None => read(PHOTO_PATH, PHOTO_W, PHOTO_H).map(|b| shrunk(&b)),
+    }
 }
 
 /// The photo shrunk to a third each way (180 x 390: a small copy for a preview, so that blurring it again for every step of a slider is cheap): its bytes and size.

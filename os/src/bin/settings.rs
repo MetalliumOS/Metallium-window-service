@@ -32,6 +32,8 @@ mod wallpaper;
 
 /// The picture number of the look's preview in the page's window.
 const PREVIEW_ID: u32 = metallium_window::proto::MAGIC_IMAGE;
+/// The picture numbers of the wallpaper picker's small pictures (from this one on): plain pictures, not Magic.
+const THUMB_ID: u32 = 0x100;
 
 /// The note under what has nothing behind it yet.
 const NOT_YET: &str = "Not implemented yet";
@@ -276,6 +278,8 @@ fn color_name(rgb: u32) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Target {
     Open(Page),
+    /// A wallpaper of the Look page's picker.
+    Wallpaper(u8),
     /// The main page's row of who is logged in (it opens Users).
     Account,
     Brightness,
@@ -384,7 +388,10 @@ struct SettingsView {
     /// The Look page's preview: the wallpaper shrunk (read once), what the picture in the window was made for (blur, vibrancy, style, accent if the style uses it, width) and its size.
     preview_src: Option<(Vec<u8>, i32, i32)>,
     preview_tried: bool,
-    preview_key: Option<(u8, u8, u8, u32, i32)>,
+    preview_key: Option<(u8, u8, u8, u32, u8, i32)>,
+    /// Which wallpaper `preview_src` is, and whether the picker's small pictures are in the window.
+    preview_of: u8,
+    thumbs: bool,
     preview: Option<(i32, i32)>,
     sys: Option<Windows>,
     page: Page,
@@ -685,7 +692,7 @@ impl SettingsView {
         self.redraw();
     }
 
-    /// The whole look back to the system's own: accent, glass, blur, squares' opacity, vibrancy and style (the home screen's choices stay).
+    /// The whole look back to the system's own: wallpaper, accent, glass, blur, squares' opacity, vibrancy and style (the home screen's choices stay).
     fn reset_look(&mut self) {
         let Some(s) = self.sys else { return };
         let now = s.theme().unwrap_or_default();
@@ -700,13 +707,14 @@ impl SettingsView {
     /// The wallpaper in the look as it is now, in the window's pictures, for the Advanced page's preview: made again only when the look's blur, vibrancy or style (or the accent, for the
     /// brand style) changed, from a small copy of the photo.
     fn ensure_preview(&mut self, th: &Theme, screen_w: i32) {
-        let key = (th.blur, th.vibrancy, th.style, th.style_color(), screen_w);
+        let key = (th.blur, th.vibrancy, th.style, th.style_color(), th.wallpaper, screen_w);
         if self.preview_key == Some(key) {
             return;
         }
-        if !self.preview_tried {
+        if !self.preview_tried || self.preview_of != th.wallpaper {
             self.preview_tried = true;
-            self.preview_src = wallpaper::photo_bytes().map(|b| wallpaper::shrunk(&b));
+            self.preview_of = th.wallpaper;
+            self.preview_src = wallpaper::small(th.wallpaper);
         }
         let Some((px, w, h)) = self.preview_src.as_ref() else { return };
         let mut img = wallpaper::blurred_sized(px, *w as usize, *h as usize, th.blur, screen_w);
@@ -720,6 +728,36 @@ impl SettingsView {
             self.preview_key = Some(key);
             self.preview = Some((*w, *h));
         }
+    }
+
+    /// The picker's pictures: each wallpaper small, as it is, in the window's pictures (sent once).
+    fn ensure_thumbs(&mut self) {
+        if self.thumbs {
+            return;
+        }
+        let (Some(window), Some(windows)) = (self.win.borrow().as_ref().and_then(|a| a.window()), connect()) else { return };
+        let mut all = true;
+        for i in 0..Theme::WALLPAPERS.len() {
+            let Some((rgb, w, h)) = wallpaper::small(i as u8) else { continue };
+            let img: Vec<u32> = rgb.chunks_exact(3).map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+            all &= windows.upload_image(window, THUMB_ID + i as u32, w, h, &img).is_ok();
+        }
+        self.thumbs = all;
+    }
+
+    /// The wallpaper `i` (an index into `Theme::WALLPAPERS`) from the picker.
+    fn set_wallpaper(&mut self, i: u8) {
+        let Some(s) = self.sys else { return };
+        let now = s.theme().unwrap_or_default();
+        if i as usize >= Theme::WALLPAPERS.len() || now.wallpaper == i {
+            return;
+        }
+        if s.set_theme(&Theme { wallpaper: i, ..now }).is_err() {
+            self.said = String::from("The wallpaper could not be changed");
+        } else {
+            println!("[settings] wallpaper {}", Theme::WALLPAPERS[i as usize]);
+        }
+        self.redraw();
     }
 
     fn wifi_send(&mut self, c: wp::Command) {
@@ -907,6 +945,9 @@ impl View for SettingsView {
                 f.text(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, Ink::Primary, letter);
             }
             top = y + medium + m;
+        }
+        if self.page == Page::Look {
+            self.ensure_thumbs();
         }
         // Advanced has one there too: a wide tile with the whole of Magic on it, which follows a slider under the finger
         if self.page == Page::Advanced {
@@ -1147,6 +1188,21 @@ impl View for SettingsView {
                     f.magic_slider(at(r), ui::magic_value(set));
                     hits.push((r.inflate(16), Target::Magic));
                     y += r.h + m;
+                    let now = self.sys.and_then(|s| s.theme().ok()).map_or(th.wallpaper, |t| t.wallpaper);
+                    f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Wallpaper");
+                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, Theme::WALLPAPERS.get(now as usize).copied().unwrap_or_default());
+                    y += th_h + m / 2;
+                    let count = Theme::WALLPAPERS.len() as i32;
+                    let gap = m / 2;
+                    let pw = (w - 2 * pad - (count - 1) * gap) / count;
+                    let ph = pw * wallpaper::PHOTO_H / wallpaper::PHOTO_W;
+                    for i in 0..count {
+                        let r = Rect::new(x + pad + i * (pw + gap), y, pw, ph);
+                        let t = Target::Wallpaper(i as u8);
+                        f.picture_choice(at(r), ImageId(THUMB_ID + i as u32), now == i as u8, pressed == Some(t));
+                        hits.push((r, t));
+                    }
+                    y += ph + m;
                     let r = Rect::new(x, y, w, line);
                     f.list_row(at(r), None, "Advanced", "", "Magic, style, tile tints", opens, pressed == Some(Target::Open(Page::Advanced)));
                     hits.push((r, Target::Open(Page::Advanced)));
@@ -1564,7 +1620,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::TileTints | Target::Particles | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::TileTints | Target::Particles | Target::Style | Target::Reset | Target::Wallpaper(_)));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1618,6 +1674,7 @@ impl View for SettingsView {
                         }
                     }
                     Some(Target::Reset) => self.reset_look(),
+                    Some(Target::Wallpaper(i)) => self.set_wallpaper(i),
                     Some(Target::Style) => {
                         let r = self.hits.iter().find(|(_, t)| *t == Target::Style).map(|&(r, _)| Rect::new(r.x, r.y + self.area.y - self.scroll.offset(), r.w, r.h)).unwrap_or_default();
                         if let Some(w) = self.win.borrow().as_ref() {
@@ -1835,6 +1892,8 @@ impl UIAbility for Settings {
             preview_src: None,
             preview_tried: false,
             preview_key: None,
+            preview_of: 0,
+            thumbs: false,
             preview: None,
             page: Page::Main,
             area: Rect::default(),

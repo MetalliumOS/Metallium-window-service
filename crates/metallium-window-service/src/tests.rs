@@ -331,6 +331,19 @@ fn an_uploaded_image_is_drawn_and_replaced_and_dropped() {
     assert_eq!(upload(&mut t, 7, 250, 100, &std::vec![0x00FF00u32; 250 * 100]), 0);
     t.compose();
     assert_eq!(t.px(10, 10), 0x00FF00);
+    // a part of the window that scrolls (a layer of its own) draws the window's pictures too: the ones sent before it was drawn, and a new one after
+    assert_eq!(t.req(1, op::CREATE, 1, Kind::Popup as u64, size_word(SW as u32, SH as u32), 1)[0], 0);
+    let mut part = CommandList::new();
+    part.blit_scaled(metallium_draw::ImageId(7), DRect::new(0, 0, SW, SH), 0, 255).unwrap();
+    t.draw(1, 1, &part);
+    assert_eq!(t.req(1, op::SET_LAYER, 1, 1, pos_word(0, 0), size_word(SW as u32, SH as u32))[0], 0);
+    assert_eq!(t.req(1, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32))[0], 0);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0x00FF00, "the part shows the window's picture");
+    assert_eq!(upload(&mut t, 7, 250, 100, &std::vec![0x0000FFu32; 250 * 100]), 0);
+    t.compose();
+    assert_eq!(t.px(10, 10), 0x0000FF, "and its new one");
+    assert_eq!(t.req(1, op::DESTROY, 1, 0, 0, 0)[0], 0);
     // too big, or not what it said: refused, and what was there stays
     assert_eq!(upload(&mut t, 8, 4000, 4000, &[]), E_NOSPC);
     assert_ne!(upload(&mut t, 9, 10, 10, &std::vec![0u32; 99]), 0);

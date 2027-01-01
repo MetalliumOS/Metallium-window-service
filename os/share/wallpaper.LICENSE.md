@@ -16,3 +16,7 @@ It does not allow:
 - compiling Unsplash photos to replicate a similar or competing service.
 
 The photo is not covered by this repository's own licence. The full terms are at https://unsplash.com/license.
+
+# wallpaper-indigo.rgb, wallpaper-pbx200.rgb, wallpaper-spring.rgb
+
+The "Indigo", "PB-X200" and "Spring" wallpapers are MetalliumOS's own designs (not photographs from Unsplash), under the same licence as this repository: Apache-2.0 OR MIT. Each is the phone design scaled down to 180 x 390, raw 24-bit RGB.

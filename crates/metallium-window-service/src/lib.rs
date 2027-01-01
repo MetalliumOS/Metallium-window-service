@@ -108,7 +108,8 @@ struct Client {
 /// The images a window uploaded.
 #[derive(Default)]
 struct Pics {
-    done: Vec<(u32, i32, i32, Vec<u32>)>,
+    /// (id, w, h, pixels: shared with the window's layers, see `share_pictures`)
+    done: Vec<(u32, i32, i32, alloc::rc::Rc<Vec<u32>>)>,
     /// (id, w, h, pixels so far, a byte left over from a chunk)
     up: Option<(u32, i32, i32, Vec<u32>)>,
 }
@@ -755,7 +756,7 @@ impl<P: Pages> WindowService<P> {
     /// A new look from the shell or Settings. One that changes the wallpaper (the accent in its style, its blur) is told to the launcher first: its picture
     /// takes a moment to make, and a tint that changes before it does is seen as two colours one after the other. The rest follow as the picture arrives.
     fn set_look(&mut self, new: Theme) {
-        let picture = |t: &Theme| (t.blur, t.vibrancy, t.style, t.style_color());
+        let picture = |t: &Theme| t.picture();
         let photo = self.wins.iter().any(|w| w.kind == Kind::Wallpaper && self.is_launcher(w.client) && w.pics.image(ImageId(MAGIC_IMAGE)).is_some());
         if !photo || picture(&new) == picture(&self.theme) {
             self.theme_next = Some((new, 0));
@@ -1324,7 +1325,8 @@ impl<P: Pages> WindowService<P> {
                 }
                 self.wins[wi].pics.done.retain(|d| d.0 != up.0);
                 let wall = up.0 == MAGIC_IMAGE && self.wins[wi].kind == Kind::Wallpaper && self.is_launcher(self.wins[wi].client);
-                self.wins[wi].pics.done.push(up);
+                self.wins[wi].pics.done.push((up.0, up.1, up.2, alloc::rc::Rc::new(up.3)));
+                self.share_pictures(wi);
                 self.redraw_window(wi);
                 if wall {
                     self.show_look();
@@ -1332,8 +1334,13 @@ impl<P: Pages> WindowService<P> {
                 [0, 0, 0]
             }
             op::IMAGE_DROP => {
-                self.wins[wi].pics.done.retain(|d| d.0 != arg as u32);
+                let gone = arg as u32;
+                self.wins[wi].pics.done.retain(|d| d.0 != gone);
                 self.redraw_window(wi);
+                for c in self.parts_of(wi) {
+                    self.wins[c].pics.done.retain(|d| d.0 != gone);
+                    self.redraw_window(c);
+                }
                 [0, 0, 0]
             }
             op::SET_GLASS => {
@@ -1707,11 +1714,42 @@ impl<P: Pages> WindowService<P> {
         self.dirty = true;
     }
 
+    /// The windows that are parts of window `wi` (a page's parts that scroll, drawn apart: `op::SET_LAYER`).
+    fn parts_of(&self, wi: usize) -> Vec<usize> {
+        let (client, num) = (self.wins[wi].client, self.wins[wi].num);
+        (0..self.wins.len()).filter(|&j| j != wi && self.wins[j].client == client && self.wins[j].parent == Some(num)).collect()
+    }
+
+    /// Window `wi`'s pictures are its parts' too: a picture a page draws is the same one wherever the page is cut (the app knows nothing of the parts).
+    fn share_pictures(&mut self, wi: usize) {
+        let mine: Vec<_> = self.wins[wi].pics.done.iter().map(|d| (d.0, d.1, d.2, d.3.clone())).collect();
+        for c in self.parts_of(wi) {
+            let mut changed = false;
+            for d in &mine {
+                let done = &mut self.wins[c].pics.done;
+                if !done.iter().any(|h| h.0 == d.0 && alloc::rc::Rc::ptr_eq(&h.3, &d.3)) {
+                    done.retain(|h| h.0 != d.0);
+                    done.push(d.clone());
+                    changed = true;
+                }
+            }
+            if changed && self.wins[c].frame.is_some() {
+                self.redraw_window(c);
+            }
+        }
+    }
+
     fn show(&mut self, wi: usize, bytes: &[u8], frame: bool) -> [u64; 3] {
         let list = match wire::decode(bytes, MAX_COMMANDS, MAX_DATA) {
             Ok(l) => l,
             Err(_) => return [E_INVAL, 0, 0],
         };
+        if let Some(p) = self.wins[wi].parent {
+            let client = self.wins[wi].client;
+            if let Some(main) = self.wins.iter().position(|w| w.client == client && w.num == p) {
+                self.share_pictures(main);
+            }
+        }
         let new = Frame::new(list, &self.wins[wi].pics, &SoftMeasure);
         let win = &mut self.wins[wi];
         // (what of its picture changed, in its own coordinates: only that is drawn again. An image uploaded or dropped has the whole picture drawn again by itself

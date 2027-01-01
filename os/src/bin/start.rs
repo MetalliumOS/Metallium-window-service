@@ -37,7 +37,7 @@ mod clock;
 /// The system's own widget: a tile with the time and the date. It is no program: it is listed with the apps so that it can be pinned, sized and unpinned as they
 /// are, and a tap on it opens Settings.
 const CLOCK_ID: &str = "clock";
-use wallpaper::{blurred, photo_bytes, PHOTO_H, PHOTO_ID, PHOTO_W};
+use wallpaper::{blurred, PHOTO_H, PHOTO_ID, PHOTO_W};
 
 /// The page's colour (8.1's dark theme), and the text on it.
 const BG: u32 = 0x000000;
@@ -563,7 +563,9 @@ struct Ui {
     wall: Window,
     /// The photo as read, and the blur it was last uploaded with (none: not yet).
     photo: Option<Vec<u8>>,
-    photo_blur: Option<(u8, u8, u8, u32)>,
+    photo_blur: Option<(u8, u8, u8, u32, u8)>,
+    /// Which wallpaper `photo` is.
+    photo_of: u8,
     /// The photo blurred as `photo_base_blur` says, before the vibrancy: kept so that the vibrancy slider does not blur it again.
     photo_base: Vec<u32>,
     photo_base_blur: Option<u8>,
@@ -2086,9 +2088,14 @@ impl Ui {
     /// The photo, blurred as the look says, to the wallpaper window: when the blur differs from the one it was sent with.
     fn upload_photo(&mut self) {
         let t = th();
-        let blur = (t.blur, t.vibrancy, t.style, t.style_color());
+        let blur = t.picture();
         if self.photo_blur == Some(blur) {
             return;
+        }
+        if self.photo_of != t.wallpaper || self.photo.is_none() {
+            self.photo = wallpaper::photo_bytes(t.wallpaper);
+            self.photo_of = t.wallpaper;
+            self.photo_base_blur = None;
         }
         let Some(px) = self.photo.as_ref() else { return };
         let t0 = ticks();
@@ -2109,7 +2116,7 @@ impl Ui {
             Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
         }
         // (while a colour is being dragged the next is already there: its round makes the copies)
-        if self.win.theme().is_ok_and(|n| (n.blur, n.vibrancy, n.style, n.style_color()) != blur) {
+        if self.win.theme().is_ok_and(|n| n.picture() != blur) {
             return;
         }
         self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
@@ -2298,6 +2305,7 @@ fn setup() -> Option<(Windows, Ui)> {
         wall,
         photo: None,
         photo_blur: None,
+            photo_of: 0,
         photo_base: Vec::new(),
         photo_base_blur: None,
         touch,
@@ -2360,11 +2368,10 @@ impl UIAbility for Start {
                     None => async_rt::sleep(30).await,
                 }
             };
-            ui.photo = photo_bytes();
+            ui.layout();
             if ui.photo.is_none() {
                 println!("[start] no wallpaper file");
             }
-            ui.layout();
             println!("[start] up; {} tiles; apps: {}", ui.tiles.len(), present_apps().iter().map(|&a| app_id(a)).collect::<Vec<_>>().join(", "));
             let mut listed = ticks();
             loop {

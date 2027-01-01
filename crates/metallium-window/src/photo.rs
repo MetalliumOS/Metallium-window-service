@@ -5,6 +5,36 @@ use alloc::vec::Vec;
 pub const W: i32 = 540;
 pub const H: i32 = 1170;
 
+/// A small photo of `w` x `h` enlarged to the system photo's size (bilinear, with an ordered dither so that a slow gradient has no bands). The wallpapers
+/// that are soft all over are kept small.
+pub fn enlarged(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (tw, th) = (W as usize, H as usize);
+    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+        return Vec::new();
+    }
+    // (where a target pixel's middle falls in the source: the two pixels it lies between and how far along, of 256)
+    let at = |i: usize, to: usize, from: usize| {
+        let p = ((2 * i as i64 + 1) * from as i64 * 128 / to as i64 - 128).clamp(0, (from as i64 - 1) * 256) as usize;
+        (p >> 8, (p >> 8).min(from - 1).saturating_add(1).min(from - 1), (p & 255) as u32)
+    };
+    const BAYER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    let mut out = Vec::with_capacity(tw * th * 3);
+    for y in 0..th {
+        let (y0, y1, fy) = at(y, th, h);
+        for x in 0..tw {
+            let (x0, x1, fx) = at(x, tw, w);
+            let d = BAYER[y & 3][x & 3] * 4096 + 2048;
+            for c in 0..3 {
+                let v = |x: usize, y: usize| rgb[(y * w + x) * 3 + c] as u32;
+                let top = v(x0, y0) * (256 - fx) + v(x1, y0) * fx;
+                let bottom = v(x0, y1) * (256 - fx) + v(x1, y1) * fx;
+                out.push(((top * (256 - fy) + bottom * fy + d) >> 16).min(255) as u8);
+            }
+        }
+    }
+    out
+}
+
 /// The photo blurred as Look & feel's glass blur says (`blur`, in screen pixels on a screen `screen_w` wide): three box blurs each way, near enough a
 /// gaussian. The tiles show the wallpaper, so this is how blurred they are; done once a look, not every frame.
 pub fn blurred(rgb: &[u8], blur: u8, screen_w: i32) -> Vec<u32> {
