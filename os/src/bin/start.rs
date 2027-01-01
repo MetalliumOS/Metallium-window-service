@@ -2099,16 +2099,18 @@ impl Ui {
         let mut img = self.photo_base.clone();
         wallpaper::vivid(&mut img, blur.1);
         wallpaper::styled(&mut img, blur.2, blur.3);
-        self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
-        let _ = self.win.upload_image(self.ghost, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
-        let _ = self.win.upload_image(self.held, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
+        // (the wallpaper itself first: it is what is seen, under home's tiles and every app's Magic; the other windows' copies after it)
+        let made = ticks() - t0;
         match self.win.upload_image(self.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &img) {
             Ok(()) => {
                 self.photo_blur = Some(blur);
-                println!("[start] wallpaper blurred {}, vibrancy {}, style {} and uploaded in {} ticks", blur.0, blur.1, blur.2, ticks() - t0);
+                println!("[start] wallpaper blurred {}, vibrancy {}, style {}: made in {made} ticks, shown after {}", blur.0, blur.1, blur.2, ticks() - t0);
             }
             Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
         }
+        self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
+        let _ = self.win.upload_image(self.ghost, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
+        let _ = self.win.upload_image(self.held, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
     }
 
     /// Everything again: the size or the look changed.

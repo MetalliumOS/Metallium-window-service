@@ -54,6 +54,15 @@ pub fn blurred_sized(rgb: &[u8], w: usize, h: usize, blur: u8, screen_w: i32) ->
 /// accent is taken halfway to white, and for the dodge halved: a strong accent would leave black, or white, and no picture.
 pub fn styled(px: &mut [u32], style: u8, accent: u32) {
     let (ar, ag, ab) = ((accent >> 16 & 255) as i32, (accent >> 8 & 255) as i32, (accent & 255) as i32);
+    // (a blend is each channel's own: worked out once for its 256 values, not for every pixel, so that a change of the accent shows at once)
+    if (4..=10).contains(&style) {
+        let table = |c: i32| core::array::from_fn::<u8, 256, _>(|a| blend(style, a as i32, c).clamp(0, 255) as u8);
+        let (tr, tg, tb) = (table(ar), table(ag), table(ab));
+        for p in px.iter_mut() {
+            *p = (tr[(*p >> 16 & 255) as usize] as u32) << 16 | (tg[(*p >> 8 & 255) as usize] as u32) << 8 | tb[(*p & 255) as usize] as u32;
+        }
+        return;
+    }
     for p in px.iter_mut() {
         let (r, g, b) = ((*p >> 16 & 255) as i32, (*p >> 8 & 255) as i32, (*p & 255) as i32);
         let l = (r * 299 + g * 587 + b * 114) / 1000;
@@ -64,7 +73,6 @@ pub fn styled(px: &mut [u32], style: u8, accent: u32) {
                 let duo = |a: i32| if l < 128 { a * l / 128 } else { a + (255 - a) * (l - 128) / 128 };
                 (duo(ar), duo(ag), duo(ab))
             }
-            4..=10 => (blend(style, r, ar), blend(style, g, ag), blend(style, b, ab)),
             // (the accent's colour with the photo's light and dark)
             11 => {
                 let al = (ar * 299 + ag * 587 + ab * 114) / 1000;

@@ -688,6 +688,18 @@ impl Frame {
         let _ = self.list.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, self.theme.ink, ink.alpha(&self.theme), s);
     }
 
+    /// A tile as home's are: the page left open to the wallpaper (and what drifts over it) under `accent` at the look's tint. For a preview of tiles, in a window
+    /// [over the wallpaper](Self::over_wallpaper); elsewhere it is `accent` alone.
+    pub fn magic_tile(&mut self, r: Rect, accent: u32) {
+        let alpha = if self.wallpaper {
+            self.holes.push(r);
+            self.theme.tile_alpha as u32
+        } else {
+            255
+        };
+        let _ = self.list.fill_round(r, 0, accent, alpha);
+    }
+
     /// A control's body (a key, a square): as the toolkit image (or the built-in painter, [`crate::paint`]) draws it.
     pub fn tile(&mut self, r: Rect, tone: Tone, pressed: bool) {
         let tone = tone_of(tone);

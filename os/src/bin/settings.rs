@@ -697,7 +697,7 @@ impl SettingsView {
         self.redraw();
     }
 
-    /// The wallpaper in the look as it is now, in the window's pictures, for the preview tiles: made again only when the look's blur, vibrancy or style (or the accent, for the
+    /// The wallpaper in the look as it is now, in the window's pictures, for the Advanced page's preview: made again only when the look's blur, vibrancy or style (or the accent, for the
     /// brand style) changed, from a small copy of the photo.
     fn ensure_preview(&mut self, th: &Theme, screen_w: i32) {
         let key = (th.blur, th.vibrancy, th.style, th.style_color(), screen_w);
@@ -889,32 +889,21 @@ impl View for SettingsView {
         let m = f.margin();
         let safe = f.safe();
         let mut top = top;
-        // The Look page's preview is a fixed band under the title (the scrolling part below it is drawn in layers that have no pictures of their own, and it stays in view while a
-        // slider below is dragged): a miniature of the home screen's first tiles, 70% across, the wallpaper laid out as on the screen and each tile showing the part behind it.
+        // The Look page's preview is a fixed band under the title (it stays in view while a slider below is dragged): home's first tiles in small, 70% across.
         if self.page == Page::Look {
-            let th = *f.theme();
             let pw = c.w * 70 / 100;
-            self.ensure_preview(&th, c.w);
-            let shown = dragged(th, self.drag);
+            let shown = dragged(*f.theme(), self.drag);
             let gap = (pw / 90).max(3);
             let small = (pw - 3 * gap) / 4;
             let medium = 2 * small + gap;
             let (x, y) = (c.x + (c.w - pw) / 2, top + m / 2);
-            if let Some((ipw, iph)) = self.preview {
-                let tiles = [(Rect::new(x, y, medium, medium), "A", true), (Rect::new(x + medium + gap, y, small, small), "B", false), (Rect::new(x + medium + gap + small + gap, y, small, small), "C", false), (Rect::new(x + medium + gap, y + small + gap, small, small), "D", false), (Rect::new(x + medium + gap + small + gap, y + small + gap, small, small), "E", false)];
-                let (sw, sh) = (pw + 2 * gap, (pw + 2 * gap) * iph / ipw);
-                let (iw, ih) = if sw * iph >= sh * ipw { (sw, sw * iph / ipw) } else { (sh * ipw / iph, sh) };
-                let (ix, iy) = (x - gap - (iw - sw) / 2, y - pw / 8 - (ih - sh) / 2);
-                for (r, letter, big) in tiles {
-                    let _ = f.list().push_clip(r);
-                    let _ = f.list().blit_scaled(ImageId(PREVIEW_ID), Rect::new(ix, iy, iw, ih), 0, 255);
-                    let _ = f.list().pop_clip();
-                    // own drawing: a preview of the home screen's tiles over the wallpaper
-                    let _ = f.list().fill_round(r, 0, shown.accent, shown.tile_alpha as u32);
-                    let face = if big { FaceId::Large } else { FaceId::Body };
-                    let b = ui::bounds(face, letter);
-                    f.text(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, Ink::Primary, letter);
-                }
+            let tiles = [(Rect::new(x, y, medium, medium), "A", true), (Rect::new(x + medium + gap, y, small, small), "B", false), (Rect::new(x + medium + gap + small + gap, y, small, small), "C", false), (Rect::new(x + medium + gap, y + small + gap, small, small), "D", false), (Rect::new(x + medium + gap + small + gap, y + small + gap, small, small), "E", false)];
+            for (r, letter, big) in tiles {
+                // (as home's tiles are: the wallpaper itself and its particles, not a picture of them)
+                f.magic_tile(r, shown.accent);
+                let face = if big { FaceId::Large } else { FaceId::Body };
+                let b = ui::bounds(face, letter);
+                f.text(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, Ink::Primary, letter);
             }
             top = y + medium + m;
         }
