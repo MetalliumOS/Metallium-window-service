@@ -201,6 +201,9 @@ const REMOVE_WAIT: u64 = 500;
 
 /// The editor's card: how long it takes to come or go (ticks of 10 ms) and how far above its place it begins (percent of its height), as the system's other cards.
 const CARD_TICKS: u64 = 20;
+/// How long the letters' grid takes to open, and how small it begins (percent).
+const LETTERS_TICKS: u64 = 18;
+const LETTERS_FROM: i32 = 90;
 const CARD_RISE_PCT: i32 = 33;
 
 /// The editor's card, a window of its own over the status bar.
@@ -563,6 +566,8 @@ struct Ui {
     held_layer: Option<(i32, i32, u32, u32)>,
     /// Where the window over everything is now (none: it has no size).
     over_at: Option<(i32, i32, i32, i32)>,
+    /// The letters' grid on its way in: when it began.
+    letters_in: Option<u64>,
     /// The editor's button under a finger.
     bar_down: Option<Edit>,
     /// The editor's card, while home is edited and as it goes.
@@ -1291,6 +1296,15 @@ impl Ui {
         self.sync_card();
         let want = (self.letters || self.menu.is_some()).then_some((0, top, w, vh));
         if want != self.over_at {
+            // (the letters' grid opens from nothing, a little small: set before it is first shown; anything else is there at once, as it is)
+            if want.is_some() && self.letters {
+                self.letters_in = Some(ticks());
+                self.zoom_letters(0);
+            } else {
+                self.letters_in = None;
+                let _ = self.win.set_scale(self.over, None);
+                let _ = self.win.set_fade(self.over, 0);
+            }
             let r = want.unwrap_or((0, 0, 0, 0));
             let _ = self.win.set_rect(self.over, r.0, r.1, r.2 as u32, r.3 as u32);
             self.over_at = want;
@@ -1302,7 +1316,7 @@ impl Ui {
         let mut l = CommandList::new();
         if self.letters {
             let have: Vec<char> = self.rows.iter().filter_map(|r| if let Row::Letter(c) = r { Some(*c) } else { None }).collect();
-            let _ = l.fill_blend(Rect::new(0, 0, w, vh), BG, 220);
+            let _ = l.fill(Rect::new(0, 0, w, vh), 0x000000);
             let (s, g) = self.letter_cell();
             for (k, c) in LETTERS.chars().enumerate() {
                 let r = Rect::new(m + (k as i32 % 4) * (s + g), m + (k as i32 / 4) * (s + g), s, s);
@@ -1327,6 +1341,27 @@ impl Ui {
             }
         }
         let _ = self.win.draw(self.over, &l, false);
+    }
+
+    /// The letters' grid `e` thousandths of the way in: fading up as it grows to its place.
+    fn zoom_letters(&mut self, e: i32) {
+        let (w, vh) = self.view();
+        let pct = LETTERS_FROM + (100 - LETTERS_FROM) * e / 1000;
+        let (sw, sh) = (w * pct / 100, vh * pct / 100);
+        let _ = self.win.set_scale(self.over, Some(((w - sw) / 2, self.top() + (vh - sh) / 2, sw as u32, sh as u32)));
+        let _ = self.win.set_fade(self.over, (255 - 255 * e / 1000) as u8);
+    }
+
+    fn step_letters(&mut self) {
+        let Some(t0) = self.letters_in else { return };
+        let t = ticks().saturating_sub(t0);
+        if t >= LETTERS_TICKS {
+            self.letters_in = None;
+            let _ = self.win.set_scale(self.over, None);
+            let _ = self.win.set_fade(self.over, 0);
+        } else {
+            self.zoom_letters(ui::ease_out((t * 1000 / LETTERS_TICKS) as i32));
+        }
     }
 
     fn letter_cell(&self) -> (i32, i32) {
@@ -1961,6 +1996,7 @@ impl Ui {
 
     /// One tick: the scrolls and the slide move the strips (only their layers), a long press, and a tile held near an edge scrolls start under it.
     fn step(&mut self) {
+        self.step_letters();
         let now = ticks();
         let mut moved = false;
         for p in [Page::Start, Page::Apps] {
@@ -2025,7 +2061,7 @@ impl Ui {
 
     fn busy(&self) -> bool {
         let now = ticks();
-        (self.turning() && !self.covered) || self.finger.is_some() || self.slide != self.slide_to || self.start_scroll.moving(now) || self.apps_scroll.moving(now) || self.pop.is_some() || self.card.is_some_and(|c| !c.settled)
+        (self.turning() && !self.covered) || self.finger.is_some() || self.slide != self.slide_to || self.start_scroll.moving(now) || self.apps_scroll.moving(now) || self.pop.is_some() || self.card.is_some_and(|c| !c.settled) || self.letters_in.is_some()
     }
 
     /// Back or home while start is up: what is open closes, then the app list goes back to start, and start to its top.
@@ -2230,6 +2266,7 @@ fn setup() -> Option<(Windows, Ui)> {
         ghost,
         held_layer: None,
         over_at: None,
+        letters_in: None,
         bar_down: None,
         card: None,
         under: 0,

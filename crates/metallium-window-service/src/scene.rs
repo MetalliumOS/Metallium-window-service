@@ -370,7 +370,8 @@ impl<P: Pages> WindowService<P> {
                         entries.push(Entry::faded(Entry::scaled(cid, Rect::new(0, 0, pw, ph), d, true), w.text_fade));
                     }
                 }
-                if card.is_some() && w.kind == Kind::App {
+                // (an app in its card, and a window its client has fitted somewhere (the letters' grid as it opens), keep the particles over their Magic)
+                if (card.is_some() && w.kind == Kind::App) || (card.is_none() && w.scale.is_some()) {
                     let from = Rect::new(at.0, at.1, size.0, size.1);
                     ok &= self.window_particles(gpu, i, at, shows, Some((d, from)), &mut over_magic, &mut entries);
                 }
