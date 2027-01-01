@@ -1,7 +1,7 @@
 //! The MetalliumOS look, for apps (`metallium_window::ui`), in the manner of Windows 10 Mobile's dark theme: a black page ([`PAGE`]), white text in a few strengths
-//! ([`Ink`]), square grey buttons that go lighter when pressed, pill switches, thin sliders, bordered text boxes, the user's accent for what is on.
+//! ([`Ink`]), square grey buttons that go lighter when pressed, pill switches, thin sliders, bordered text boxes, Magic (the wallpaper showing through) for what is on.
 //!
-//! The look is the system's, not the app's: the window service keeps it ([`Theme`], `op::THEME`: the accent is the user's) and every app draws with a [`Frame`], which
+//! The look is the system's, not the app's: the window service keeps it ([`Theme`], `op::THEME`) and every app draws with a [`Frame`], which
 //! has the look of the moment. When the look changes, the app is told (a CONFIGURE) and draws again with the new one: no app has the design's values in its code. The
 //! bars of the shell lie over the window's top and bottom: [`Frame::safe`] is the rest, and [`Frame::content`] that less the screens' side margin.
 use crate::paint;
@@ -26,7 +26,7 @@ pub const CONTROL: u32 = 0x333333;
 pub const TRACK: u32 = 0x4D4D4D;
 /// A control's body while pressed.
 pub const PRESSED: u32 = 0x666666;
-/// A text box: dark with a grey border and white text at rest; while typed in, white with the accent round it and black text.
+/// A text box: dark with a grey border and white text at rest; while typed in, white with a grey edge and black text.
 pub const FIELD: u32 = 0x000000;
 pub const FIELD_BORDER: u32 = 0x7A7A7A;
 pub const FIELD_FOCUSED: u32 = 0xFFFFFF;
@@ -94,7 +94,7 @@ impl Tone {
     pub fn color(self, t: &Theme) -> u32 {
         match self {
             Tone::Control => CONTROL,
-            Tone::Accent => t.accent,
+            Tone::Accent => Theme::PLAIN,
             Tone::Card => CHROME,
         }
     }
@@ -121,26 +121,10 @@ pub fn slider_value_fine(r: Rect, x: i32) -> u16 {
     ((x - r.x) as i64 * 10_000 / r.w.max(1) as i64).clamp(0, 10_000) as u16
 }
 
-/// The colour a [`Frame::magic_slider`] at `value` (0 to 100) stands for.
-pub fn magic_color(value: u8) -> u32 {
-    paint::magic_color(value as u32)
-}
-
-/// Where a [`Frame::magic_slider`] stands for `color`: at the value whose colour is nearest.
-pub fn magic_value(color: u32) -> u8 {
-    let far = |c: u32| (0..3).map(|k| ((c >> (k * 8) & 0xFF) as i32 - (color >> (k * 8) & 0xFF) as i32).pow(2)).sum::<i32>();
-    (0..=100u8).min_by_key(|&v| far(magic_color(v))).unwrap_or(0)
-}
-
 /// [`Frame::slider_height`] without a frame: for where a finger is looked for.
 pub fn slider_height() -> i32 {
     let style = style(&Theme::default(), (0, 0), false);
     asked(|p, h| (p.metric)(h, &style, paint::SLIDER_HEIGHT))
-}
-
-/// The accent as text colour: the accent lifted toward white until it can be read on the glass (a dark accent such as #52307C cannot be, as it is).
-pub fn accent_ink(t: &Theme) -> u32 {
-    paint::readable(t.accent)
 }
 
 pub fn polygon(l: &mut CommandList, px: &[(i32, i32)], color: u32, alpha: u32) {
@@ -205,7 +189,7 @@ pub fn measure(face: FaceId, s: &str) -> (i32, i32) {
     (b.w, b.h)
 }
 
-/// The body of a text field in `r` drawn into `l` as [`Frame::text_field`] draws it (a control's body; while `focused` with an accent edge): the rectangle its text goes in. Also
+/// The body of a text field in `r` drawn into `l` as [`Frame::text_field`] draws it (a control's body; while `focused` with its edge): the rectangle its text goes in. Also
 /// what the lock screen's fields are drawn with, so that every text field of the system looks alike.
 pub fn field_body(l: &mut CommandList, t: &Theme, r: Rect, focused: bool) -> Rect {
     let style = style(t, (r.w, r.h), false);
@@ -220,7 +204,7 @@ pub fn field_cursor(l: &mut CommandList, _t: &Theme, r: Rect, x: i32) {
 
 /// The look as the painters take it, for a window of `size`.
 fn style(t: &Theme, size: (i32, i32), wallpaper: bool) -> paint::Style {
-    paint::Style { accent: t.accent, ink: t.ink, tile_alpha: t.tile_alpha as u32, ink_alpha: t.ink_alpha.map(|a| a as u32), wallpaper: wallpaper as u32, width: size.0, height: size.1 }
+    paint::Style { plain: Theme::PLAIN, ink: t.ink, magic: Theme::MAGIC_MARK as u32, ink_alpha: t.ink_alpha.map(|a| a as u32), wallpaper: wallpaper as u32, width: size.0, height: size.1 }
 }
 
 /// Run a painter with `list` and `holes` as what it draws into (`visible`: what of its holes counts).
@@ -361,6 +345,10 @@ unsafe fn text_of<'a>(s: paint::Str) -> &'a str {
 extern "C" fn host_label(ctx: *mut c_void, x: i32, y: i32, face: u32, color: u32, alpha: u32, s: paint::Str) {
     // SAFETY: see `canvas` and `text_of`.
     let (c, s) = unsafe { (canvas(ctx), text_of(s)) };
+    // (Magic letters cut the page: a part that scrolls has to bring its own page for that, which an empty hole asks for)
+    if color == Theme::MAGIC_INK {
+        c.holes.push(Rect::default());
+    }
     let _ = c.list.label(x, y, face_of(face), color, alpha, s);
 }
 
@@ -476,7 +464,6 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        let theme = theme.shown();
         Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
     }
 
@@ -518,7 +505,7 @@ impl Frame {
         self
     }
 
-    /// The same frame, its window lying over the wallpaper (an app's, from `os::app`): the accent's controls are then holes in the page with the accent's tint over the
+    /// The same frame, its window lying over the wallpaper (an app's, from `os::app`): the Magic controls are then holes in the page, open to the
     /// wallpaper, as Start's tiles are. Without it (a dialog, a panel of the shell's) they are solid: a hole there would show whatever app is under it.
     pub fn over_wallpaper(mut self) -> Frame {
         self.wallpaper = true;
@@ -615,12 +602,12 @@ impl Frame {
         let _ = self.list.pop_clip();
     }
 
-    /// The system's look this frame is drawn in: for colours of shapes the toolkit has no call for (`ink`, `accent`, ...).
+    /// The system's look this frame is drawn in: for colours of shapes the toolkit has no call for (`ink`, ...).
     pub fn theme(&self) -> &Theme {
         &self.theme
     }
 
-    /// A tone's colour, as [`tile`](Self::tile) draws it: pressed, a lighter grey (the accent a little lighter).
+    /// A tone's colour, as [`tile`](Self::tile) draws it: pressed, a lighter grey (the strong one's grey a little lighter).
     pub fn color(&self, tone: Tone, pressed: bool) -> u32 {
         let c = tone.color(&self.theme);
         match (pressed, tone) {
@@ -689,16 +676,27 @@ impl Frame {
         let _ = self.list.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, self.theme.ink, ink.alpha(&self.theme), s);
     }
 
-    /// A tile as home's are: the page left open to the wallpaper (and what drifts over it) under `accent` at the look's tint. For a preview of tiles, in a window
-    /// [over the wallpaper](Self::over_wallpaper); elsewhere it is `accent` alone.
-    pub fn magic_tile(&mut self, r: Rect, accent: u32) {
+    /// A tile as home's are: the page left open to the wallpaper (and what drifts over it). For a preview of tiles, in a window
+    /// [over the wallpaper](Self::over_wallpaper); elsewhere it is grey.
+    pub fn magic_tile(&mut self, r: Rect) {
         let alpha = if self.wallpaper {
             self.holes.push(r);
-            self.theme.tile_alpha as u32
+            Theme::MAGIC_MARK as u32
         } else {
             255
         };
-        let _ = self.list.fill_round(r, 0, accent, alpha);
+        let _ = self.list.fill_round(r, 0, Theme::PLAIN, alpha);
+    }
+
+    /// The colour for text and symbols the app draws as Magic, into [`list`](Self::list): the wallpaper shows through their shapes. Without a wallpaper
+    /// under the window it is the ink.
+    pub fn magic_ink(&mut self) -> u32 {
+        if !self.wallpaper {
+            return self.theme.ink;
+        }
+        // (an empty hole: a part that scrolls then brings its own page, which the letters can cut)
+        self.holes.push(Rect::default());
+        Theme::MAGIC_INK
     }
 
     /// A picture to choose among others (a wallpaper): `image` filling `r`, lighter under the finger, framed in ink when it is the chosen one.
@@ -735,7 +733,7 @@ impl Frame {
         asked(|p, h| (p.metric)(h, &style, which))
     }
 
-    /// A button: a square body with `label` in its middle, Magic while pressed; the accent's button (the one action that matters most) in the accent.
+    /// A button: a square body with `label` in its middle, Magic while pressed; the strong button (the one action that matters most) as Magic.
     pub fn button(&mut self, r: Rect, tone: Tone, label: &str, pressed: bool) {
         let tone = tone_of(tone);
         self.paint(|p, h, s| (p.button)(h, s, area(r), tone, pressed as u32, paint::Str::new(label)));
@@ -758,10 +756,10 @@ impl Frame {
     }
 
     /// A [`slider`](Self::slider) on a card, in a window of its own, with the Magic of the sliders on a page: the wallpaper's picture (`image`, lying at `at` in
-    /// window coordinates) under the accent's tint, on the line up to the thumb and on the thumb.
+    /// window coordinates) on the line up to the thumb and on the thumb.
     pub fn slider_magic(&mut self, r: Rect, value: u8, image: metallium_draw::ImageId, at: Rect) {
         self.slider(r, value);
-        let (accent, alpha) = (self.theme.accent, self.theme.tile_alpha as u32);
+        let (plain, alpha) = (Theme::PLAIN, Theme::MAGIC_MARK as u32);
         for a in asked(|_, h| paint::slider_accent(h, area(r), value as u32)) {
             let part = Rect::new(a.x, a.y, a.w, a.h);
             if part.is_empty() {
@@ -769,14 +767,9 @@ impl Frame {
             }
             let _ = self.list.push_clip(part);
             let _ = self.list.blit_scaled(image, at, 0, 255);
-            let _ = self.list.fill_round(part, 0, accent, alpha);
+            let _ = self.list.fill_round(part, 0, plain, alpha);
             let _ = self.list.pop_clip();
         }
-    }
-
-    /// The Magic colour's slider: colours fading into one another ([`magic_color`] says which `value` is).
-    pub fn magic_slider(&mut self, r: Rect, value: u8) {
-        self.paint(|p, h, s| (p.magic_slider)(h, s, area(r), value as u32));
     }
 
     /// How high every slider is drawn (in the middle of the rectangle given to it): lay sliders out this high.
@@ -816,7 +809,7 @@ impl Frame {
         self.paint(|p, h, s| (p.row)(h, s, area(r), Str::new(title), Str::new(summary), Str::new(value), switch, enabled as u32, pressed as u32));
     }
 
-    /// A row of a list with a symbol at its left ([`Icon`]; `None`: none), on a small square of the accent (`plain`: the symbol alone); `chevron`: an arrow at its
+    /// A row of a list with a symbol at its left ([`Icon`]; `None`: none), on a small square of Magic (`plain`: the symbol alone); `chevron`: an arrow at its
     /// right, for a row that opens something; `dim`: one that cannot be used. A thin line under it with `divider`.
     #[allow(clippy::too_many_arguments)]
     pub fn list_row(&mut self, r: Rect, icon: Option<Icon>, title: &str, summary: &str, value: &str, look: RowLook, pressed: bool) {
@@ -832,7 +825,7 @@ impl Frame {
         self.paint(|p, h, s| (p.icon)(h, s, area(r), icon.number(), color));
     }
 
-    /// A group's heading in a list at (x, y): small, in the accent; returns its height.
+    /// A group's heading in a list at (x, y): small, and Magic over the wallpaper; returns its height.
     pub fn heading(&mut self, x: i32, y: i32, s: &str) -> i32 {
         self.paint(|p, h, st| (p.heading)(h, st, x, y, paint::Str::new(s)))
     }
@@ -858,7 +851,7 @@ impl Frame {
         self.paint(|p, h, st| (p.section)(h, st, x, y, paint::Str::new(s)))
     }
 
-    /// A text field in `r`: its text (or `hint`, dimmed, while it is empty) on a control's body; while it is being typed in, an accent edge and the cursor, and the
+    /// A text field in `r`: its text (or `hint`, dimmed, while it is empty) on a control's body; while it is being typed in, an edge and the cursor, and the
     /// keyboard comes up for it. Longer text than fits scrolls so that the cursor stays in sight.
     pub fn text_field(&mut self, r: Rect, field: &TextField, hint: &str) {
         use paint::Str;
@@ -1197,7 +1190,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_accent_control_is_a_hole_only_over_the_wallpaper() {
+    fn a_strong_control_is_a_hole_only_over_the_wallpaper() {
         let t = Theme::default();
         let r = Rect::new(100, 300, 400, 120);
         let alpha = |f: &mut Frame| match f.list().commands()[0] {
@@ -1210,7 +1203,7 @@ mod tests {
         assert!(f.holes().is_empty());
         let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
         f.button(r, Tone::Accent, "Go", false);
-        assert_eq!(alpha(&mut f), t.tile_alpha as u32);
+        assert_eq!(alpha(&mut f), Theme::MAGIC_MARK as u32);
         assert_eq!(f.holes(), &[r]);
         // in a part that scrolls, drawn apart: the page is cut out under the part, and the piece brings its own with the hole
         let area = Rect::new(0, 200, 1080, 1000);
@@ -1396,17 +1389,17 @@ mod tests {
         let g = t.glass(0);
         assert_eq!((g.blur, g.tint, g.tint_alpha, g.edge, g.radius), (50, 0x0B1020, 70, 1, 0));
         assert_eq!(t.glass(999).radius, 255);
-        assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (CONTROL, 0x52307C, CHROME));
+        assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (CONTROL, Theme::PLAIN, CHROME));
         assert_eq!(mix(0x000000, 0xFFFFFF, 255), 0xFFFFFF);
         assert_eq!(mix(0x3B4660, 0xFFFFFF, 0), 0x3B4660);
         assert!(Ink::Primary.alpha(&t) > Ink::Secondary.alpha(&t) && Ink::Secondary.alpha(&t) > Ink::Dim.alpha(&t) && Ink::Dim.alpha(&t) > Ink::Disabled.alpha(&t));
         // another look: the same calls draw in its colours
-        let orange = Theme { accent: 0xFF8800, ink: 0x101010, ..t };
+        let orange = Theme { ink: 0x101010, ..t };
         let mut f = Frame::new((400, 400), (0, 0), orange);
         f.tile(Rect::new(0, 0, 90, 90), Tone::Accent, false);
         f.text(10, 200, FaceId::Title, Ink::Dim, "a");
         let l = f.into_list();
-        assert!(matches!(l.commands()[0], metallium_draw::Cmd::FillRound { color: 0xFF8800, .. }));
+        assert!(matches!(l.commands()[0], metallium_draw::Cmd::FillRound { color: Theme::PLAIN, .. }));
         assert!(matches!(l.commands()[1], metallium_draw::Cmd::Label { color: 0x101010, alpha: 170, .. }));
         let mut l = CommandList::new();
         polygon(&mut l, &[(1, 2), (3, 4), (5, 2)], 0xFFFFFF, 255);
@@ -1414,23 +1407,6 @@ mod tests {
         let mut f = Frame::new((400, 400), (0, 0), t);
         f.button(Rect::new(10, 10, 150, 150), Tone::Accent, "=", true);
         assert!(!f.into_list().is_empty());
-    }
-}
-
-#[cfg(test)]
-mod magic_tests {
-    use super::*;
-
-    #[test]
-    fn every_magic_colour_is_found_again_where_the_slider_stands_for_it() {
-        for v in 0..=100 {
-            assert_eq!(magic_color(magic_value(magic_color(v))), magic_color(v));
-        }
-        // (between two neighbours lies a colour in between, not a jump)
-        for v in 0..100 {
-            let (a, b) = (magic_color(v), magic_color(v + 1));
-            assert!((0..3).all(|k| ((a >> (k * 8) & 0xFF) as i32 - (b >> (k * 8) & 0xFF) as i32).abs() <= 9), "{v}");
-        }
     }
 }
 

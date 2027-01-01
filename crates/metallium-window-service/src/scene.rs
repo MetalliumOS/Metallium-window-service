@@ -137,6 +137,9 @@ fn classify(px: &[u32], r: Rect, tiles: &mut [u8], cols: i32) {
     }
 }
 
+/// How much white lies over the wallpaper in Magic letters (of 255).
+const MAGIC_VEIL: u32 = 115;
+
 impl<P: Pages> WindowService<P> {
     /// Where window `i` shows on the screen in a scene: its picture's place (the window's (0, 0)), the part of the screen it shows, and the size its picture needs.
     pub(crate) fn scene_place(&self, i: usize) -> ((i32, i32), Rect, (i32, i32)) {
@@ -706,6 +709,16 @@ impl<P: Pages> WindowService<P> {
         // (the part of `r` anything is drawn in, in the part's own coordinates)
         let Some(b) = bounds.map(|b| b.intersect(&r)).filter(|b| !b.is_empty()) else { return black };
         let b = Rect::new(b.x - r.x, b.y - r.y, b.w, b.h);
+        // (Magic letters are not drawn with the rest: they are cut out of it afterwards, by their shapes)
+        let magic = list.commands().iter().any(crate::is_magic_ink).then(|| (crate::but_magic_ink(list), crate::magic_ink_alone(list)));
+        let mut mask = Vec::new();
+        if let Some((_, alone)) = &magic {
+            mask = alloc::vec![0u32; n];
+            let mut canvas = Canvas::new(&mut mask, r.w, r.h, r.w);
+            canvas.set_clip(b);
+            render_at(alone, &self.wins[i].pics, &mut canvas, -r.x, -r.y);
+        }
+        let list = magic.as_ref().map_or(list, |m| &m.0);
         let mut white = alloc::vec![0x00FF_FFFFu32; n];
         for buf in [&mut black, &mut white] {
             let mut canvas = Canvas::new(buf, r.w, r.h, r.w);
@@ -717,6 +730,11 @@ impl<P: Pages> WindowService<P> {
             let row = (y * r.w) as usize;
             for x in (row + b.x as usize)..(row + b.right() as usize) {
                 black[x] = premultiplied(black[x], white[x]);
+                let cut = mask.get(x).map_or(0, |m| m >> 8 & 255);
+                if cut != 0 {
+                    // (the letter lifted toward white over the wallpaper it shows, so that it reads on a dark one)
+                    black[x] = [0, 8, 16, 24].iter().fold(0, |p, &s| p | ((black[x] >> s & 255) * (255 - cut) + MAGIC_VEIL * cut) / 255 << s);
+                }
             }
         }
         black

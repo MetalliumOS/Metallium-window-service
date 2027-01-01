@@ -35,7 +35,7 @@ enum Target {
     Share,
 }
 
-const BUTTONS: [(&str, Tone); 4] = [("Control", Tone::Control), ("Accent", Tone::Accent), ("Card", Tone::Card), ("Large button", Tone::Accent)];
+const BUTTONS: [(&str, Tone); 4] = [("Control", Tone::Control), ("Strong", Tone::Accent), ("Card", Tone::Card), ("Large button", Tone::Accent)];
 
 /// The menus' tags.
 const MENU_BUTTON: u32 = 1;
@@ -251,14 +251,12 @@ impl View for ToolkitView {
             y += rh + m / 2;
             y += f.section(x, top + y, "A SECTION HEADING") + m / 2;
             f.slider(at(Rect::new(x, y, w, rh / 2)), 60);
-            y += rh / 2 + m;
-            f.magic_slider(at(Rect::new(x, y, w, rh / 2)), 35);
             y += rh / 2 + m * 2;
 
             // Tones
             y = heading(f, x, top, y, "Tones", m);
             for (row, press) in [false, true].iter().enumerate() {
-                for (i, (name, tone)) in [("Control", Tone::Control), ("Accent", Tone::Accent), ("Card", Tone::Card)].iter().enumerate() {
+                for (i, (name, tone)) in [("Control", Tone::Control), ("Strong", Tone::Accent), ("Card", Tone::Card)].iter().enumerate() {
                     let r = Rect::new(x + i as i32 * (bw + gap), y, bw, 120);
                     f.tile(at(r), *tone, *press);
                     let label = if *press { format!("{name}, pressed") } else { String::from(*name) };
@@ -315,7 +313,7 @@ impl View for ToolkitView {
 
             // The look
             y = heading(f, x, top, y, "The look", m);
-            for (name, color) in [("Ink", th.ink), ("Accent", th.accent), ("Control", th.control), ("Card", th.card), ("Glass tint", th.tint)] {
+            for (name, color) in [("Ink", th.ink), ("Control", th.control), ("Card", th.card), ("Glass tint", th.tint)] {
                 let s = line_h(FaceId::Title) + 16;
                 f.swatch(Rect::new(x, top + y, s, s), color, false);
                 f.text(x + s + 24, top + y + 8, FaceId::Title, Ink::Primary, name);

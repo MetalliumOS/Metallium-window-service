@@ -12,10 +12,11 @@
 #![allow(unsafe_code)]
 use crate::scroll::{Scroll, TouchOut};
 use core::ffi::c_void;
+use metallium_window_proto::Theme;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"MTLUIKIT");
-pub const VERSION: u64 = 4;
+pub const VERSION: u64 = 5;
 /// Where the image is put, from the start of the application's image (the loader's window is 8 MiB; an app is far smaller).
 pub const OFFSET: usize = 7 << 20;
 
@@ -96,12 +97,12 @@ pub struct Host {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Style {
-    pub accent: u32,
+    pub plain: u32,
     pub ink: u32,
-    pub tile_alpha: u32,
+    pub magic: u32,
     /// The strengths of text (of 255): primary, secondary, dim, disabled.
     pub ink_alpha: [u32; 4],
-    /// The window lies over the wallpaper (an app's): the accent is a hole in the page.
+    /// The window lies over the wallpaper (an app's): Magic is a hole in the page.
     pub wallpaper: u32,
     /// The window's size (how thick outlines are, how wide margins).
     pub width: i32,
@@ -159,12 +160,10 @@ pub struct Painter {
     pub icon: extern "C" fn(&Host, &Style, Area, which: u32, color: u32),
     /// A row of a list with a symbol at its left: see [`list_row`].
     pub list_row: extern "C" fn(&Host, &Style, Area, icon: u32, title: Str, summary: Str, value: Str, flags: u32, pressed: u32),
-    /// A group's heading in a list, small, in the accent; its height.
+    /// A group's heading in a list, small, Magic over the wallpaper; its height.
     pub heading: extern "C" fn(&Host, &Style, x: i32, y: i32, s: Str) -> i32,
     /// The figure a page is about, large, with a line under it; its height.
     pub hero: extern "C" fn(&Host, &Style, x: i32, y: i32, figure: Str, caption: Str) -> i32,
-    /// The slider of the Magic colour: see [`magic_slider`].
-    pub magic_slider: extern "C" fn(&Host, &Style, Area, value: u32),
     /// [`slider_fine`]: a slider at a value of 0 to 10 000.
     pub slider_fine: extern "C" fn(&Host, &Style, Area, value: u32),
 }
@@ -198,7 +197,6 @@ pub const BUILT_IN: Painter = Painter {
     list_row,
     heading,
     hero,
-    magic_slider,
     slider_fine,
 };
 
@@ -284,42 +282,42 @@ fn outline(h: &Host, r: Area, w: i32, color: u32) {
     h.fill(area(r.x + r.w - w, r.y + w, w, (r.h - 2 * w).max(0)), 0, color, 255);
 }
 
-/// A control's body: square and solid. The accent's, over the wallpaper, is as Start's tiles are; so is any other while pressed (without a wallpaper, the accent).
+/// A control's body: square and solid. The strong one, over the wallpaper, is as Start's tiles are; so is any other while pressed (without a wallpaper, the accent).
 pub extern "C" fn tile(h: &Host, s: &Style, r: Area, tone: u32, pressed: u32) {
     let pressed = pressed != 0;
-    // (a plain or a card button under a finger is Magic: the accent's tint over the wallpaper, as the accent's button is at rest)
+    // (a plain or a card button under a finger is Magic: the strong grey tint over the wallpaper, as the strong button is at rest)
     if (tone == TONE_ACCENT || pressed) && s.wallpaper != 0 {
         h.hole(r);
-        h.fill(r, 0, s.accent, s.tile_alpha);
+        h.fill(r, 0, s.plain, s.magic);
         if pressed && tone == TONE_ACCENT {
             outline(h, r, (r.w.min(r.h) / 20).max(6), PAGE);
         }
         return;
     }
     let color = match (tone, pressed) {
-        (TONE_ACCENT, false) => s.accent,
-        (TONE_ACCENT, true) => mix(s.accent, 0xFFFFFF, 60),
-        (_, true) => s.accent,
+        (TONE_ACCENT, false) => s.plain,
+        (TONE_ACCENT, true) => mix(s.plain, 0xFFFFFF, 60),
+        (_, true) => s.plain,
         (TONE_CARD, false) => CHROME,
         _ => CONTROL,
     };
     h.fill(r, 0, color, 255);
 }
 
-/// An on/off switch, square. Off, an outline with its knob at the left; on, filled with the accent (over the wallpaper, a hole with the accent over it), the knob at the right.
+/// An on/off switch, square. Off, an outline with its knob at the left; on, filled grey (over the wallpaper, a hole with the accent over it), the knob at the right.
 pub extern "C" fn switch(h: &Host, s: &Style, r: Area, on: u32, enabled: u32) {
     let (on, a) = (on != 0, if enabled != 0 { 255 } else { s.ink_alpha[DISABLED] });
     let ink = mix(PAGE, s.ink, a);
     if on && s.wallpaper != 0 {
         h.hole(r);
-        h.fill(r, 0, s.accent, s.tile_alpha * a / 255);
+        h.fill(r, 0, s.plain, s.magic * a / 255);
     } else if on {
-        h.fill(r, 0, mix(PAGE, s.accent, a), 255);
+        h.fill(r, 0, mix(PAGE, s.plain, a), 255);
     } else if enabled != 0 && s.wallpaper != 0 {
-        // (off: an outline of the blurred wallpaper under the accent's tint, as strong as on's, black in the middle)
+        // (off: an outline of the blurred wallpaper as Magic is, as strong as on's, black in the middle)
         let w = (r.h / 8).max(3);
         h.hole(r);
-        h.fill(r, 0, s.accent, s.tile_alpha);
+        h.fill(r, 0, s.plain, s.magic);
         // (the black goes round the square, which is the same wallpaper and tint as the outline)
         let k = r.h / 2;
         let pad = (r.h - k) / 2;
@@ -339,9 +337,9 @@ pub extern "C" fn switch(h: &Host, s: &Style, r: Area, on: u32, enabled: u32) {
     h.fill(area(kx, r.y + pad, k, k), 0, knob, 255);
 }
 
-/// A slider (0 to 100): a line, the accent up to the value, and a square thumb standing across it. Over the wallpaper the hole is all of `r`, whatever the value (so
+/// A slider (0 to 100): a line, filled up to the value, and a square thumb standing across it. Over the wallpaper the hole is all of `r`, whatever the value (so
 /// that dragging does not move it), and the page is painted back round the line and the thumb.
-/// What of a [`slider`] in `r` is in the accent: the line left of the thumb, and the thumb.
+/// What of a [`slider`] in `r` is Magic: the line left of the thumb, and the thumb.
 pub(crate) fn slider_accent(h: &Host, r: Area, value: u32) -> [Area; 2] {
     let r = slider_area(h, r);
     let th = line_height(r.h);
@@ -364,8 +362,8 @@ pub extern "C" fn slider_fine(h: &Host, s: &Style, r: Area, value: u32) {
     let tx = (r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw);
     let thumb = area(tx, r.y, tw, r.h);
     if s.wallpaper == 0 {
-        // (the accent lifted so that a dark one shows on black)
-        let c = readable(s.accent);
+        // (the grey lifted so that a dark one shows on black)
+        let c = readable(s.plain);
         h.fill(area(r.x, y, r.w, th), 0, PRESSED, 255);
         h.fill(area(r.x, y, fw, th), 0, c, 255);
         h.fill(thumb, 0, c, 255);
@@ -378,49 +376,11 @@ pub extern "C" fn slider_fine(h: &Host, s: &Style, r: Area, value: u32) {
     h.fill(area(r.x, y + th, tx - r.x, r.y + r.h - y - th), 0, PAGE, 255);
     h.fill(area(right, r.y, r.x + r.w - right, r.h), 0, PAGE, 255);
     h.fill(area(right, y, r.x + r.w - right, th), 0, PRESSED, 255);
-    h.fill(area(r.x, y, tx - r.x, th), 0, s.accent, s.tile_alpha);
-    h.fill(thumb, 0, s.accent, s.tile_alpha);
+    h.fill(area(r.x, y, tx - r.x, th), 0, s.plain, s.magic);
+    h.fill(thumb, 0, s.plain, s.magic);
 }
 
-/// The colour a [`magic_slider`] stands for at `value` (0 to 100): once round the hues, red to red, as strong and as dark at every one, so white text reads on it.
-pub fn magic_color(value: u32) -> u32 {
-    hue_color(value.min(100) * 359 / 100)
-}
-
-fn hue_color(hue: u32) -> u32 {
-    const HIGH: u32 = 168;
-    const LOW: u32 = 48;
-    let (part, f) = (hue / 60 % 6, (hue % 60) * (HIGH - LOW) / 60);
-    let (r, g, b) = match part {
-        0 => (HIGH, LOW + f, LOW),
-        1 => (HIGH - f, HIGH, LOW),
-        2 => (LOW, HIGH, LOW + f),
-        3 => (LOW, HIGH - f, HIGH),
-        4 => (LOW + f, LOW, HIGH),
-        _ => (HIGH, LOW, HIGH - f),
-    };
-    r << 16 | g << 8 | b
-}
-
-/// The slider of the Magic colour (0 to 100): the slider's shape with the colours fading into one another along its line, and a thumb of the colour under it.
-/// Every pixel is its own (no holes): the colours show whatever the look is.
-pub extern "C" fn magic_slider(h: &Host, _s: &Style, r: Area, value: u32) {
-    // (narrow strips, close enough in colour to read as one fade)
-    const STRIPS: i32 = 120;
-    let r = slider_area(h, r);
-    let th = line_height(r.h);
-    let y = r.y + (r.h - th) / 2;
-    for i in 0..STRIPS {
-        let (x0, x1) = (r.x + r.w * i / STRIPS, r.x + r.w * (i + 1) / STRIPS);
-        h.fill(area(x0, y, x1 - x0, th), 0, hue_color(i as u32 * 359 / (STRIPS as u32 - 1)), 255);
-    }
-    // (the thumb is the ordinary slider's, in the colour under it: it stands out of the line by its height alone)
-    let tw = (r.h / 3).max(8);
-    let tx = (r.x + r.w * value.min(100) as i32 / 100 - tw / 2).clamp(r.x, r.x + r.w - tw);
-    h.fill(area(tx, r.y, tw, r.h), 0, magic_color(value), 255);
-}
-
-/// The accent lifted toward white until it can be read on black.
+/// A colour lifted toward white until it can be read on black.
 pub fn readable(c: u32) -> u32 {
     let (r, g, b) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
     let luma = (r * 299 + g * 587 + b * 114) / 1000;
@@ -534,11 +494,11 @@ const FIELD: u32 = 0x000000;
 const FIELD_BORDER: u32 = 0x7A7A7A;
 const FIELD_FOCUSED: u32 = 0xFFFFFF;
 
-/// A text box: square, dark with a grey border; while typed in, white with the accent round it.
+/// A text box: square, dark with a grey border; while typed in, white with a grey edge.
 pub extern "C" fn field_body(h: &Host, s: &Style, r: Area, focused: u32) -> Area {
     let focused = focused != 0;
     h.fill(r, 0, if focused { FIELD_FOCUSED } else { FIELD }, 255);
-    outline(h, r, (r.w.max(r.h * 4) / 190).max(3), if focused { s.accent } else { FIELD_BORDER });
+    outline(h, r, (r.w.max(r.h * 4) / 190).max(3), if focused { s.plain } else { FIELD_BORDER });
     let pad = (r.h / 4).max(12);
     area(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h)
 }
@@ -641,13 +601,13 @@ pub extern "C" fn progress(h: &Host, s: &Style, r: Area, done: u32) {
     let w = (r.w as i64 * done.min(1000) as i64 / 1000) as i32;
     if s.wallpaper == 0 {
         h.fill(r, 0, CHROME, 255);
-        h.fill(area(r.x, r.y, w, r.h), 0, readable(s.accent), 255);
+        h.fill(area(r.x, r.y, w, r.h), 0, readable(s.plain), 255);
         return;
     }
-    // (the part done is Magic: the page is left open there, with the accent's tint over what shows)
+    // (the part done is Magic: the page is left open there, with the strong grey tint over what shows)
     let part = area(r.x, r.y, w, r.h);
     h.hole(part);
-    h.fill(part, 0, s.accent, s.tile_alpha);
+    h.fill(part, 0, s.plain, s.magic);
     h.fill(area(r.x + w, r.y, r.w - w, r.h), 0, CHROME, 255);
 }
 
@@ -908,7 +868,7 @@ fn fill_round_hole(h: &Host, r: Area, hole: Area, color: u32) {
     h.fill(area(hole.x + hole.w, hole.y, r.x + r.w - hole.x - hole.w, hole.h), 0, color, 255);
 }
 
-/// A row of a list: at its left a symbol on a small square of the accent (as Start's tiles are; `icon` 0: none, and the text starts where a plain row's does), then
+/// A row of a list: at its left a symbol on a small square of Magic (as Start's tiles are; `icon` 0: none, and the text starts where a plain row's does), then
 /// the title and under it the summary; at its right the value and, with [`ROW_CHEVRON`], an arrow. Lit while pressed.
 pub extern "C" fn list_row(h: &Host, s: &Style, r: Area, icon_id: u32, title: Str, summary: Str, value: Str, flags: u32, pressed: u32) {
     // (the room at the sides and the symbol's size go by a whole row's height, whatever this one's: a low row's text starts where a high one's does)
@@ -977,9 +937,10 @@ pub extern "C" fn list_row(h: &Host, s: &Style, r: Area, icon_id: u32, title: St
     }
 }
 
-/// A group's heading in a list: small, in the accent made readable.
+/// A group's heading in a list: small, and Magic where the page lies over the wallpaper (the wallpaper shows through its letters).
 pub extern "C" fn heading(h: &Host, s: &Style, x: i32, y: i32, text: Str) -> i32 {
-    h.label(x, y, BODY, readable(s.accent), 255, text);
+    let color = if s.wallpaper != 0 { Theme::MAGIC_INK } else { s.ink };
+    h.label(x, y, BODY, color, 255, text);
     h.height(BODY)
 }
 

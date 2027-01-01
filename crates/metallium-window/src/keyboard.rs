@@ -245,7 +245,7 @@ impl Pad {
     }
 
     /// The keyboard drawn into `f`: `ground` black, and each key (`keys` in the window's coordinates) one of the toolkit's buttons, so that it looks as the
-    /// system does: a key under a finger is what a pressed button is (over the wallpaper, Magic), an active shift the accent's.
+    /// system does: a key under a finger is what a pressed button is (over the wallpaper, Magic), an active shift grey.
     pub fn draw(&self, f: &mut ui::Frame, keys: &[(Rect, Key)], ground: Rect) {
         let pressed = |i: usize| self.down.iter().any(|d| d.1 == i);
         let shifted = |k: Key| k == Key::Shift && self.layer.shift;

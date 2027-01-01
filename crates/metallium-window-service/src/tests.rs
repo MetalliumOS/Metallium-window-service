@@ -775,7 +775,7 @@ fn the_settings_app_may_set_the_brightness_and_the_look_and_other_apps_may_not()
     assert_eq!(t.req(2, op::BRIGHTNESS, 0, 3 << 8 | 45, 0, 0), [0, 45, 0], "a step of a finger on the slider");
     assert_eq!(t.s.take_brightness(), Some(45), "the screen follows at once");
     assert!(!t.events(3).iter().any(|e| matches!(e, Event::Configure { .. })), "but the shell is not told of every step");
-    let w = Theme { accent: 0x2266FF, ..Theme::default() }.pack();
+    let w = Theme { control: 0x2266FF, ..Theme::default() }.pack();
     assert_eq!(t.req(1, op::SET_THEME, 0, 0, w[0], w[1])[0], E_PERM);
     assert_eq!(t.req(2, op::SET_THEME, 0, 0, w[0], w[1])[0], 0);
     assert_eq!(t.req(2, op::SET_THEME, 0, 1, w[2], w[3])[0], 0);
@@ -1195,7 +1195,7 @@ fn the_system_look_is_the_window_services_and_the_shell_changes_it_for_every_app
     };
     assert_eq!(read(&mut t, 1), Theme::default(), "any app reads the look; it is the design until the shell says otherwise");
     assert_eq!(t.s.wins.iter().find(|w| w.kind == Kind::App).map(|w| w.glass[0].is_none()), Some(true), "no glass under an app's window: its page is black");
-    let new = Theme { accent: 0xFF8800, tint: 0x200810, ..Theme::default() };
+    let new = Theme { control: 0xFF8800, tint: 0x200810, ..Theme::default() };
     let w = new.pack();
     assert_eq!(t.req(1, op::SET_THEME, 0, 0, w[0], w[1])[0], E_PERM, "an app may not change the look");
     t.events(1);
@@ -2102,7 +2102,7 @@ fn a_look_that_changes_the_wallpaper_waits_for_the_launchers_picture() {
         let (a, b) = (t.req(c, op::THEME, 0, 0, 0, 0), t.req(c, op::THEME, 0, 1, 0, 0));
         Theme::unpack([a[1], a[2], b[1], b[2]])
     };
-    let new = Theme { accent: 0xFF8800, style: Theme::BURN, ..Theme::default() };
+    let new = Theme { vibrancy: 150, ..Theme::default() };
     let w = new.pack();
     t.events(1);
     t.events(3);
@@ -2119,4 +2119,28 @@ fn a_look_that_changes_the_wallpaper_waits_for_the_launchers_picture() {
     assert!(t.s.needs_frame());
     assert_eq!(read(&mut t, 1), new, "the picture is there: both change together");
     assert!(t.events(1).iter().any(|e| matches!(e, Event::Configure { .. })));
+}
+
+#[test]
+fn magic_letters_cut_the_page_and_the_wallpaper_shows_through_them() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    // a black page with a square symbol drawn as Magic in it, over a plain green wallpaper of the launcher's
+    t.client(3, true);
+    t.s.set_launcher(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x00FF00));
+    let mut l = list_fill(SW, SH, 0x000000);
+    let square = [(10 * 16, 10 * 16), (60 * 16, 10 * 16), (60 * 16, 60 * 16), (10 * 16, 60 * 16)];
+    l.poly(&square, Theme::MAGIC_INK, 255).unwrap();
+    assert_eq!(t.draw(1, 0, &l), 0);
+    t.s.set_front(Some(1));
+    let (mut soft, mut buf) = (SoftScene::default(), std::vec![0u32; (SW * SH) as usize]);
+    assert!(t.s.compose_scene(&mut SoftFrame { soft: &mut soft, buf: &mut buf, stride: SW as usize, size: (SW, SH) }));
+    let at = |x: i32, y: i32| buf[(y * SW + x) as usize] & 0xFFFFFF;
+    assert_eq!(at(100, 100), 0x000000, "the page");
+    let inside = at(35, 35);
+    // the wallpaper's green, lifted toward white
+    assert!((inside >> 8 & 255) > 240 && (90..=140).contains(&(inside >> 16 & 255)) && (inside >> 16 & 255) == (inside & 255), "{inside:06x}");
 }

@@ -1,4 +1,4 @@
-//! The wallpaper photo as the look shows it (blurred, vivid, styled): what the tiles, the shade and the keyboard's lit keys have behind their tint.
+//! The wallpaper photo as the look shows it (blurred, vivid): what the tiles, the shade and the keyboard's lit keys have behind their tint.
 use alloc::vec::Vec;
 
 /// The system photo's size (three bytes a pixel in its file).
@@ -79,23 +79,6 @@ pub fn blurred_sized(rgb: &[u8], w: usize, h: usize, blur: u8, screen_w: i32) ->
     a
 }
 
-/// The photo treated as `style` says (an index into the look's `STYLES`: 0 as it is, 1 with `accent` burnt into it as photo editors do). The accent is
-/// taken halfway to white: a strong accent would leave black, and no picture.
-pub fn styled(px: &mut [u32], style: u8, accent: u32) {
-    if style != 1 {
-        return;
-    }
-    // (each channel's own: worked out once for its 256 values, not for every pixel, so that a change of the accent shows at once)
-    let table = |shift: u32| {
-        let light = (((accent >> shift & 255) as i32 + 255) / 2).max(1);
-        core::array::from_fn::<u8, 256, _>(|a| (255 - (255 - a as i32) * 255 / light).clamp(0, 255) as u8)
-    };
-    let (tr, tg, tb) = (table(16), table(8), table(0));
-    for p in px.iter_mut() {
-        *p = (tr[(*p >> 16 & 255) as usize] as u32) << 16 | (tg[(*p >> 8 & 255) as usize] as u32) << 8 | tb[(*p & 255) as usize] as u32;
-    }
-}
-
 /// Every pixel's colour pushed away from its grey (`vibrancy` percent: 100 leaves the photo as it is, 0 makes it grey, 200 doubles the saturation).
 pub fn vivid(px: &mut [u32], vibrancy: u8) {
     if vibrancy == 100 {
@@ -107,20 +90,5 @@ pub fn vivid(px: &mut [u32], vibrancy: u8) {
         let l = (r * 299 + g * 587 + b * 114) / 1000;
         let f = |c: i32| (l + (c - l) * k / 100).clamp(0, 255) as u32;
         *p = f(r) << 16 | f(g) << 8 | f(b);
-    }
-}
-
-#[cfg(test)]
-mod style_tests {
-    use super::*;
-
-    #[test]
-    fn burn_changes_the_photo_and_normal_does_not() {
-        let photo = [0x000000u32, 0x406080, 0xC0A060, 0xFFFFFF];
-        for style in 0..2u8 {
-            let mut px = photo;
-            styled(&mut px, style, 0x52307C);
-            assert_eq!(px == photo, style == 0, "style {style}");
-        }
     }
 }

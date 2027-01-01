@@ -410,21 +410,16 @@ pub struct Theme {
     /// Text and symbols on the glass, and their strengths: primary, secondary, dim, disabled.
     pub ink: u32,
     pub ink_alpha: [u8; 4],
-    /// A control at rest, on (the accent), and a card.
+    /// A control at rest, and a card.
     pub control: u32,
-    pub accent: u32,
     pub card: u32,
     /// How much white goes over a control under the finger (of 255), and a card's corners.
     pub pressed: u8,
     pub card_radius: u8,
     /// Choices of the home screen's that go with the look ([`Theme::NO_DOCK`]).
     pub flags: u8,
-    /// How much of the accent lies over the blurred wallpaper in the shell's squares (tiles, the app list's squares, the quick actions), of 255: the squares' opacity.
-    pub tile_alpha: u8,
     /// How vivid the wallpaper shows through those squares, in percent (100 as the photo is, 0 grey, 200 twice as saturated).
     pub vibrancy: u8,
-    /// How the wallpaper is treated in those squares: an index into [`Theme::STYLES`] (0 as the photo is).
-    pub style: u8,
     /// Where the particles drift, in steps of [`Theme::DIRECTION_STEP`] degrees clockwise from straight up.
     pub particle_direction: u8,
     /// How fast they drift, in percent of the system's own speed.
@@ -441,7 +436,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: Theme::STYLE, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, wallpaper: 0 }
+        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, vibrancy: Theme::VIBRANCY, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, wallpaper: 0 }
     }
 }
 
@@ -452,10 +447,10 @@ impl Theme {
         // (no byte is left for the size: its seven bits go where the style and the direction leave theirs unused; 0 there is a look kept before it)
         let size = (self.particle_size / Self::SIZE_STEP).min(127) as u64;
         [
-            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | ((self.wallpaper as u64 + Self::WALLPAPER_KEPT) & 0xF) << 44 | (self.style as u64 & 0xF) << 48 | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | ((self.wallpaper as u64 + Self::WALLPAPER_KEPT) & 0xF) << 44 | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
             // (the blur one more than it is, so that 0 is a look kept before there was one)
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24 | (self.particle_blur.min(200) as u64 + 1) << 56,
-            rgb(self.control) | rgb(self.accent) << 24 | (self.tile_alpha as u64) << 48 | (self.vibrancy as u64) << 56,
+            rgb(self.control) | (self.vibrancy as u64) << 56,
             rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | ((self.flags | Self::HAS_SQUARES) as u64) << 40 | (self.particle_direction as u64 & 0x1F) << 48 | (size >> 4) << 53 | (self.particle_speed as u64) << 56,
         ]
     }
@@ -473,19 +468,13 @@ impl Theme {
             ink: rgb(w[1]),
             ink_alpha: ((w[1] >> 24) as u32).to_le_bytes(),
             control: rgb(w[2]),
-            accent: rgb(w[2] >> 24),
             card: rgb(w[3]),
             pressed: (w[3] >> 24) as u8,
             card_radius: (w[3] >> 32) as u8,
-            flags: (w[3] >> 40) as u8 & !Self::HAS_SQUARES,
-            // (a look kept before these two existed has neither: the system's own)
-            tile_alpha: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 48) as u8 } else { Self::TILE_ALPHA },
+            // (4 and 8 were switches of the accent color, which is gone)
+            flags: (w[3] >> 40) as u8 & !(Self::HAS_SQUARES | 4 | 8),
+            // (a look kept before there was a vibrancy has the system's own)
             vibrancy: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 56) as u8 } else { Self::VIBRANCY },
-            // (a look kept while there were more styles: Burn was the fifth of them, and the others are gone)
-            style: match (w[0] >> 48) as u8 & 0xF {
-                1 | 4 if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 => Self::BURN,
-                _ => 0,
-            },
             particle_direction: ((w[3] >> 48) as u8 & 0x1F) % (360 / Self::DIRECTION_STEP) as u8,
             particle_size: match ((w[0] >> 52) & 0xF | ((w[3] >> 53) & 7) << 4) as u16 {
                 0 => Self::PARTICLE_SIZE,
@@ -506,33 +495,26 @@ impl Theme {
             },
         }
     }
-    /// The treatments of the wallpaper in the squares, by name (the Look & feel page's menu): the photo as it is, lighter, darker, grey, in the accent's colours, sepia, inverted.
-    pub const STYLES: [&'static str; 2] = ["Normal", "Burn"];
-    /// [`Theme::STYLES`]' "Burn": the accent burnt into the wallpaper.
-    pub const BURN: u8 = 1;
     /// The wallpapers that come with the system, by their names (the first is the system's own).
     pub const WALLPAPERS: [&'static str; 2] = ["Indigo", "PB-X200"];
     /// In the packed words a wallpaper is this much more than its index: below it are the numbers of a look kept while there were four (Fuji, Indigo,
     /// PB-X200, Spring), of which Indigo and PB-X200 are left.
     const WALLPAPER_KEPT: u64 = 4;
     /// What the treated wallpaper is made from: when this is the same, it need not be made again.
-    pub fn picture(&self) -> (u8, u8, u8, u32, u8) {
-        (self.blur, self.vibrancy, self.style, self.style_color(), self.wallpaper)
+    pub fn picture(&self) -> (u8, u8, u8) {
+        (self.blur, self.vibrancy, self.wallpaper)
     }
-    /// The accent where the style is made with it ("Burn"), else 0: what of the accent the treated wallpaper depends on.
-    pub fn style_color(&self) -> u32 {
-        if self.style == Self::BURN {
-            self.accent
-        } else {
-            0
-        }
-    }
-    /// The squares' opacity and the wallpaper's vibrancy in the system's own look.
-    pub const TILE_ALPHA: u8 = 115;
+    /// The wallpaper's vibrancy in the system's own look.
     pub const VIBRANCY: u8 = 100;
-    /// The wallpaper's treatment in the system's own look: "Normal" (an index into [`Theme::STYLES`]).
-    pub const STYLE: u8 = 0;
-    /// In the packed `flags` only: the words carry `tile_alpha` and `vibrancy` (never in `flags` itself).
+    /// Where a list paints Magic (the page left open to the wallpaper), it fills the place with [`Theme::PLAIN`] this strong (of 255): it cannot be seen,
+    /// and tells the window service where Magic is.
+    pub const MAGIC_MARK: u8 = 1;
+    /// The colour of text and symbols drawn as Magic: the wallpaper shows through their shapes. (The renderer takes it for white; the window service
+    /// knows it by its top byte.)
+    pub const MAGIC_INK: u32 = 0x01FF_FFFF;
+    /// The colour of what is on, or matters most, where there is no wallpaper to show through it.
+    pub const PLAIN: u32 = 0x5A5A5A;
+    /// In the packed `flags` only: the words carry `vibrancy` (never in `flags` itself).
     const HAS_SQUARES: u8 = 0x80;
     /// The glass tint made vibrant: the same hue, more saturated and much lighter (a dark navy tint becomes a clear blue). Buttons and cards are drawn in it, translucent, over the
     /// window's blurred glass, so they read as panes of the same glass in a livelier colour of the panel's own. A grey tint stays grey.
@@ -605,29 +587,6 @@ impl Theme {
     pub const PARTICLE_DIRECTION: u8 = 9;
     pub const DIRECTION_STEP: i32 = 15;
 
-    /// `flags`: apps' own tile tints are not used; every tile takes the accent.
-    pub const NO_TILE_TINTS: u8 = 4;
-    /// `flags`: the accent color is off.
-    pub const NO_ACCENT: u8 = 8;
-    /// What stands in for the accent on solid controls while it is off.
-    pub const PLAIN: u32 = 0x5A5A5A;
-    /// Whether the accent color is used.
-    pub fn accent_on(&self) -> bool {
-        self.flags & Self::NO_ACCENT == 0
-    }
-    /// The look as it is drawn. With the accent off, Magic is the wallpaper in its own colours (no tint, and no style made with the accent) and solid
-    /// accent controls are grey. Never the look to keep or set: the accent and the tint stay what they were, for when it is on again.
-    pub fn shown(&self) -> Theme {
-        if self.accent_on() {
-            return *self;
-        }
-        // (a tint of 1 in 255, not none: it still marks where Magic is, and cannot be seen)
-        Theme { accent: Self::PLAIN, tile_alpha: 1, style: 0, ..*self }
-    }
-    /// Whether a tile takes its app's own tint, where it has one.
-    pub fn tile_tints(&self) -> bool {
-        self.flags & Self::NO_TILE_TINTS == 0
-    }
     /// The glass in this look, with corners of `radius` (0 square, as an app window's).
     pub fn glass(&self, radius: i32) -> GlassSpec {
         GlassSpec { radius: radius.clamp(0, 255) as u8, blur: self.blur, tint: self.tint, tint_alpha: self.tint_alpha, refract: 0, edge: self.edge, dispersion: 0, specular: 0, clarity: 0 }
@@ -955,12 +914,12 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, wallpaper: 1, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: Theme::BURN };
+        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, wallpaper: 1, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, vibrancy: 150 };
         assert_eq!(Theme::unpack(u.pack()), u);
         // a look kept before the squares had choices of their own gets the system's
         let mut old = u.pack();
         old[3] &= !((Theme::HAS_SQUARES as u64) << 40);
-        assert_eq!(Theme::unpack(old), Theme { tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: 0, ..u });
+        assert_eq!(Theme::unpack(old), Theme { vibrancy: Theme::VIBRANCY, ..u });
         assert_eq!(t.glass(0).tint_alpha, 70);
     }
 

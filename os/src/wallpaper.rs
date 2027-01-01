@@ -26,4 +26,4 @@ pub fn photo_bytes(i: u8) -> Option<Vec<u8>> {
 }
 
 /// The blur and the look's treatments (the toolkit's: the lock screen's keyboard uses them too).
-pub use metallium_window::photo::{blurred, blurred_sized, styled, vivid};
+pub use metallium_window::photo::{blurred, blurred_sized, vivid};

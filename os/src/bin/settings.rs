@@ -1,6 +1,6 @@
 #![no_std]
 #![no_main]
-// Settings: the system's settings, a list of sections as Android's, each a page of its own. What works is real: the screen's brightness and the system's accent
+// Settings: the system's settings, a list of sections as Android's, each a page of its own. What works is real: the screen's brightness and the system's look
 // (through the window service, kept for the next boot by SystemUI), the users (the list), the data partition's space, the clock, and what the machine
 // is. What has nothing behind it yet (sound, Bluetooth, the battery, setting the clock, the recovery key) is shown with a note that says so. Wi-Fi: the
 // Wi-Fi service's networks and connecting, where the machine has one.
@@ -20,7 +20,7 @@ use metallium_window::proto::Battery;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::os::{connect, Windows};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{self, Edit, Frame, Icon, Ink, Menu, RowLook, Scroll, TextField, Theme, Tone, Touch};
+use metallium_window::ui::{self, Edit, Frame, Icon, Ink, RowLook, Scroll, TextField, Theme, Tone, Touch};
 use metallium_window::User;
 use metallium_wifi::page::{self as wp, Failure, State as WState};
 
@@ -43,7 +43,7 @@ enum Page {
     Main,
     Wifi,
     Display,
-    /// The system's look: the accent and the glass's tint.
+    /// The system's look.
     Look,
     Sound,
     Bluetooth,
@@ -64,8 +64,8 @@ enum Page {
     Child,
     /// A secured network's passphrase (the network is `SettingsView::join`).
     WifiJoin,
-    /// The look's finer settings, opened from its page: blur, tint, vibrancy, the wallpaper's style and the tiles' own tints.
-    Advanced,
+    /// The look's finer settings, opened from its page: particles, blur and vibrancy.
+    Particles,
 }
 
 impl Page {
@@ -89,7 +89,7 @@ impl Page {
             Page::App => "App",
             Page::Install | Page::Package => "Install from storage",
             Page::WifiJoin => "Join",
-            Page::Advanced => "Advanced",
+            Page::Particles => "Particles",
         }
     }
 }
@@ -100,7 +100,7 @@ impl Page {
         match self {
             Page::Wifi | Page::WifiJoin => Icon::Wifi(0),
             Page::Display => Icon::Display,
-            Page::Look | Page::Advanced => Icon::Look,
+            Page::Look | Page::Particles => Icon::Look,
             Page::Sound => Icon::Sound,
             Page::Bluetooth => Icon::Bluetooth,
             Page::Battery => Icon::Battery,
@@ -169,9 +169,7 @@ impl Child {
 const BLUR_MIN: i32 = 4;
 const BLUR_MAX: i32 = 160;
 
-/// The squares' opacity range of its slider (the look's `tile_alpha`, of 255; the system's own is 60), and the wallpaper's vibrancy range (percent; the system's own is 100).
-const OPACITY_MIN: i32 = 10;
-const OPACITY_MAX: i32 = 255;
+/// The wallpaper's vibrancy range of its slider (percent; the system's own is 100).
 const VIBRANCY_MAX: i32 = 200;
 /// The particles' speed range of its slider (percent), and the direction's: in steps of `Theme::DIRECTION_STEP`, up in the middle, clockwise to the right.
 const SPEED_MIN: i32 = 1;
@@ -182,8 +180,6 @@ const SIZE_MIN: i32 = 25;
 const SIZE_MAX: i32 = 600;
 const TURN: i32 = 360 / Theme::DIRECTION_STEP;
 
-/// The menu of the wallpaper styles (`menu_chosen`'s tag).
-const MENU_STYLE: u32 = 1;
 
 /// What the charger is doing, in words.
 fn charge_state(b: &Battery) -> &'static str {
@@ -198,9 +194,7 @@ fn charge_state(b: &Battery) -> &'static str {
 /// `th` as the look slider under the finger would make it.
 fn dragged(th: Theme, drag: Option<(Target, u8)>) -> Theme {
     match drag {
-        Some((Target::Magic, v)) => Theme { accent: ui::magic_color(v), ..th },
         Some((Target::Blur, v)) => Theme { blur: blur_of(v as i32), ..th },
-        Some((Target::Opacity, v)) => Theme { tile_alpha: opacity_of(v as i32), ..th },
         Some((Target::Vibrancy, v)) => Theme { vibrancy: vibrancy_of(v as i32), ..th },
         Some((Target::Direction, v)) => Theme { particle_direction: direction_of(v as i32), ..th },
         Some((Target::Speed, v)) => Theme { particle_speed: speed_of(v as i32), ..th },
@@ -239,47 +233,14 @@ fn blur_of(pct: i32) -> u8 {
     (BLUR_MIN + pct.clamp(0, 100) * (BLUR_MAX - BLUR_MIN) / 100) as u8
 }
 
-fn opacity_of(pct: i32) -> u8 {
-    (OPACITY_MIN + pct.clamp(0, 100) * (OPACITY_MAX - OPACITY_MIN) / 100) as u8
-}
-
 fn vibrancy_of(pct: i32) -> u8 {
     (pct.clamp(0, 100) * VIBRANCY_MAX / 100) as u8
 }
-
-/// The hue of `rgb` in degrees (0 for a grey).
-fn hue(rgb: u32) -> i32 {
-    let (r, g, b) = ((rgb >> 16 & 0xFF) as i32, (rgb >> 8 & 0xFF) as i32, (rgb & 0xFF) as i32);
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    if max == min {
-        return 0;
-    }
-    let d = max - min;
-    let h = if max == r { 60 * (g - b) / d } else if max == g { 120 + 60 * (b - r) / d } else { 240 + 60 * (r - g) / d };
-    h.rem_euclid(360)
-}
-
-/// A colour's name, by its hue.
-fn color_name(rgb: u32) -> &'static str {
-    match hue(rgb) {
-        15..=44 => "Orange",
-        45..=69 => "Yellow",
-        70..=159 => "Green",
-        160..=194 => "Teal",
-        195..=249 => "Blue",
-        250..=289 => "Purple",
-        290..=344 => "Pink",
-        _ => "Red",
-    }
-}
-
 
 /// What can be touched.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Target {
     Open(Page),
-    /// The Look page's switch that turns the accent color off.
-    NoAccent,
     /// A wallpaper of the Look page's picker.
     Wallpaper(u8),
     /// The main page's row of who is logged in (it opens Users).
@@ -287,25 +248,18 @@ enum Target {
     Brightness,
     /// The system volume's slider (Sound).
     Volume,
-    /// The Magic colour's slider on the Look page.
-    Magic,
     /// The glass's blur (how many passes: its strength) slider on the Look page.
     Blur,
-    /// The squares' opacity and the wallpaper's vibrancy sliders on the Look page.
-    Opacity,
     Vibrancy,
-    /// Advanced: the particles' direction, speed, opacity, blur and size sliders.
+    /// Particles page: the particles' direction, speed, opacity, blur and size sliders.
     Direction,
     Speed,
     Strength,
     Softness,
     Size,
-    /// The wallpaper treatment's button (opens its menu), and the button that puts the whole look back.
-    Style,
+    /// The button that puts the whole look back.
     Reset,
-    /// Look & feel: apps' own tile tints off or on.
-    TileTints,
-    /// Advanced: particles on Magic.
+    /// Particles page: particles on Magic.
     Particles,
     /// Apps: the page of packages in internal storage; one of them; and installing it.
     InstallStorage,
@@ -387,10 +341,10 @@ fn ssid_text(b: &[u8]) -> String {
 
 struct SettingsView {
     win: Rc<RefCell<Option<AppWindow>>>,
-    /// The Look page's preview: the wallpaper shrunk (read once), what the picture in the window was made for (blur, vibrancy, style, accent if the style uses it, width) and its size.
+    /// The Look page's preview: the wallpaper shrunk (read once), what the picture in the window was made for (blur, vibrancy, wallpaper, width) and its size.
     preview_src: Option<(Vec<u8>, i32, i32)>,
     preview_tried: bool,
-    preview_key: Option<(u8, u8, u8, u32, u8, i32)>,
+    preview_key: Option<(u8, u8, u8, i32)>,
     /// Which wallpaper `preview_src` is, and whether the picker's small pictures are in the window.
     preview_of: u8,
     thumbs: bool,
@@ -673,32 +627,17 @@ impl SettingsView {
             if s.set_theme(&new).is_err() {
                 self.said = String::from("The look could not be changed");
             } else {
-                println!("[settings] look: magic {:06x}, blur {}, tint {}, vibrancy {}", new.accent, new.blur, new.tile_alpha, new.vibrancy);
+                println!("[settings] look: blur {}, vibrancy {}", new.blur, new.vibrancy);
             }
         }
         self.redraw();
     }
 
-    /// The wallpaper treatment `i` (an index into `Theme::STYLES`) from its menu.
-    fn set_style(&mut self, i: usize) {
-        let Some(s) = self.sys else { return };
-        let now = s.theme().unwrap_or_default();
-        if i >= Theme::STYLES.len() || now.style == i as u8 {
-            return;
-        }
-        if s.set_theme(&Theme { style: i as u8, ..now }).is_err() {
-            self.said = String::from("The look could not be changed");
-        } else {
-            println!("[settings] wallpaper style {}", Theme::STYLES[i]);
-        }
-        self.redraw();
-    }
-
-    /// The whole look back to the system's own: wallpaper, accent, glass, blur, squares' opacity, vibrancy and style (the home screen's choices stay).
+    /// The whole look back to the system's own: wallpaper, glass, blur and vibrancy (the home screen's choices stay).
     fn reset_look(&mut self) {
         let Some(s) = self.sys else { return };
         let now = s.theme().unwrap_or_default();
-        if s.set_theme(&Theme { flags: now.flags & !Theme::NO_ACCENT, ..Theme::default() }).is_err() {
+        if s.set_theme(&Theme { flags: now.flags, ..Theme::default() }).is_err() {
             self.said = String::from("The look could not be changed");
         } else {
             println!("[settings] the look is back to the system's own");
@@ -706,10 +645,10 @@ impl SettingsView {
         self.redraw();
     }
 
-    /// The wallpaper in the look as it is now, in the window's pictures, for the Advanced page's preview: made again only when the look's blur, vibrancy or style (or the accent, for the
-    /// brand style) changed, from a small copy of the photo.
+    /// The wallpaper in the look as it is now, in the window's pictures, for the Particles page's preview: made again only when the look's blur, vibrancy or
+    /// wallpaper changed, from its small copy.
     fn ensure_preview(&mut self, th: &Theme, screen_w: i32) {
-        let key = (th.blur, th.vibrancy, th.style, th.style_color(), th.wallpaper, screen_w);
+        let key = (th.blur, th.vibrancy, th.wallpaper, screen_w);
         if self.preview_key == Some(key) {
             return;
         }
@@ -721,7 +660,6 @@ impl SettingsView {
         let Some((px, w, h)) = self.preview_src.as_ref() else { return };
         let mut img = wallpaper::blurred_sized(px, *w as usize, *h as usize, th.blur, screen_w);
         wallpaper::vivid(&mut img, th.vibrancy);
-        wallpaper::styled(&mut img, th.style, th.accent);
         let up = match (self.win.borrow().as_ref().and_then(|a| a.window()), connect()) {
             (Some(window), Some(windows)) => windows.upload_image(window, PREVIEW_ID, *w, *h, &img).is_ok(),
             _ => false,
@@ -820,10 +758,7 @@ impl SettingsView {
                 None => String::from("Not available"),
             },
             Page::Display => format!("Brightness {} %", self.bright),
-            Page::Look => {
-                let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
-                if t.accent_on() { format!("{} accent", color_name(t.accent)) } else { String::from("No accent color") }
-            }
+            Page::Look => String::from(Theme::WALLPAPERS.get(self.sys.and_then(|s| s.theme().ok()).unwrap_or_default().wallpaper as usize).copied().unwrap_or_default()),
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth => String::from(NOT_YET),
             Page::Battery => (*self.battery.borrow()).map_or(String::from("Not available"), |b| format!("{} %, {}", b.percent, charge_state(&b).to_lowercase())),
@@ -843,7 +778,7 @@ impl SettingsView {
             Page::About => String::from("MetalliumOS"),
             Page::Developer => String::from("Running programs"),
             Page::Apps => String::from("Permissions"),
-            Page::Main | Page::WifiJoin | Page::Advanced | Page::App | Page::Install | Page::Package => String::new(),
+            Page::Main | Page::WifiJoin | Page::Particles | Page::App | Page::Install | Page::Package => String::new(),
         }
     }
 }
@@ -939,9 +874,7 @@ impl View for SettingsView {
             let tiles = [(Rect::new(x, y, medium, medium), "A", true), (Rect::new(x + medium + gap, y, small, small), "B", false), (Rect::new(x + medium + gap + small + gap, y, small, small), "C", false), (Rect::new(x + medium + gap, y + small + gap, small, small), "D", false), (Rect::new(x + medium + gap + small + gap, y + small + gap, small, small), "E", false)];
             for (r, letter, big) in tiles {
                 // (as home's tiles are: the wallpaper itself and its particles, not a picture of them)
-                // (the accent the system has, not the one under the finger: the tint and the wallpaper's style change together, as the finger lifts)
-                let accent = f.theme().accent;
-                f.magic_tile(r, accent);
+                f.magic_tile(r);
                 let face = if big { FaceId::Large } else { FaceId::Body };
                 let b = ui::bounds(face, letter);
                 f.text(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, Ink::Primary, letter);
@@ -951,8 +884,8 @@ impl View for SettingsView {
         if self.page == Page::Look {
             self.ensure_thumbs();
         }
-        // Advanced has one there too: a wide tile with the whole of Magic on it, which follows a slider under the finger
-        if self.page == Page::Advanced {
+        // Particles has one there too: a wide tile with the whole of Magic on it, which follows a slider under the finger
+        if self.page == Page::Particles {
             let shown = dragged(*f.theme(), self.drag);
             self.ensure_preview(&shown, c.w);
             if let Some((ipw, iph)) = self.preview {
@@ -961,8 +894,6 @@ impl View for SettingsView {
                 let _ = f.list().push_clip(r);
                 let _ = f.list().blit_scaled(ImageId(PREVIEW_ID), Rect::new(r.x - (iw - r.w) / 2, r.y - (ih - r.h) / 2, iw, ih), 0, 255);
                 let _ = f.list().pop_clip();
-                // own drawing: the tint over the miniature of the wallpaper, as a tile has it
-                let _ = f.list().fill_round(r, 0, shown.accent, shown.tile_alpha as u32);
                 top = r.y + r.h + m;
             }
         }
@@ -1180,22 +1111,6 @@ impl View for SettingsView {
                     later(f, &mut y, &["Text size", "Screen timeout"]);
                 }
                 Page::Look => {
-                    let shown = dragged(th, drag);
-                    f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Accent color");
-                    // (under no finger, the accent last set, which the page's own look may not have caught up with: the knob stays where it was let go)
-                    let set = if drag.is_some() { shown.accent } else { self.sys.and_then(|s| s.theme().ok()).map_or(shown.accent, |t| t.accent) };
-                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, if th.accent_on() { color_name(set) } else { "Off" });
-                    y += th_h + m / 2;
-                    if th.accent_on() {
-                        let r = Rect::new(x + pad, y, w - 2 * pad, row_h / 2);
-                        f.magic_slider(at(r), ui::magic_value(set));
-                        hits.push((r.inflate(16), Target::Magic));
-                        y += r.h + m;
-                    }
-                    let r = Rect::new(x, y, w, row_h);
-                    f.switch_row(at(r), "Disable accent color", "The wallpaper keeps its own colors", !th.accent_on(), true, pressed == Some(Target::NoAccent));
-                    hits.push((r, Target::NoAccent));
-                    y += r.h + m;
                     let now = self.sys.and_then(|s| s.theme().ok()).map_or(th.wallpaper, |t| t.wallpaper);
                     f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Wallpaper");
                     f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, Theme::WALLPAPERS.get(now as usize).copied().unwrap_or_default());
@@ -1213,8 +1128,8 @@ impl View for SettingsView {
                     }
                     y += ph + m;
                     let r = Rect::new(x, y, w, line);
-                    f.list_row(at(r), None, "Advanced", "", "Magic, style, tile tints", opens, pressed == Some(Target::Open(Page::Advanced)));
-                    hits.push((r, Target::Open(Page::Advanced)));
+                    f.list_row(at(r), None, "Particles", "", "Particles and Magic", opens, pressed == Some(Target::Open(Page::Particles)));
+                    hits.push((r, Target::Open(Page::Particles)));
                     y += r.h;
                     y += m;
                     let r = Rect::new(bx, y, bw, bh);
@@ -1222,15 +1137,8 @@ impl View for SettingsView {
                     hits.push((r, Target::Reset));
                     y += r.h;
                 }
-                Page::Advanced => {
+                Page::Particles => {
                     let shown = dragged(th, drag);
-                    // Magic: how strongly the glass blurs what is behind it; how much of the accent lies over the wallpaper in the squares; how vivid the wallpaper shows through them
-                    group(f, &mut y, "Magic");
-                    slide(f, &mut y, &mut hits, "Blur", &format!("{}", shown.blur), ((shown.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
-                    if th.accent_on() {
-                        slide(f, &mut y, &mut hits, "Tint", &format!("{} %", shown.tile_alpha as i32 * 100 / 255), ((shown.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
-                    }
-                    slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", shown.vibrancy), (shown.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
                     let r = Rect::new(x, y, w, row_h);
                     f.switch_row(at(r), "Particles", "Light drifting up through Magic", th.particles(), true, pressed == Some(Target::Particles));
                     hits.push((r, Target::Particles));
@@ -1242,15 +1150,10 @@ impl View for SettingsView {
                         slide(f, &mut y, &mut hits, "Particle blur", &format!("{} %", shown.particle_blur), (shown.particle_blur as i32 * 100 / SOFT_MAX).clamp(0, 100) as u8, Target::Softness);
                         slide(f, &mut y, &mut hits, "Particle size", &format!("{} %", shown.particle_size), ((shown.particle_size as i32 - SIZE_MIN) * 100 / (SIZE_MAX - SIZE_MIN)).clamp(0, 100) as u8, Target::Size);
                     }
-                    // how the wallpaper is treated in the squares: a row that opens a menu of the styles
-                    let r = Rect::new(x, y, w, line);
-                    f.list_row(at(r), None, "Style", "", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal"), opens, pressed == Some(Target::Style));
-                    hits.push((r, Target::Style));
-                    y += r.h;
-                    let r = Rect::new(x, y, w, row_h);
-                    f.switch_row(at(r), "Disable tile default tints", "Every tile takes your accent color", !th.tile_tints(), true, pressed == Some(Target::TileTints));
-                    hits.push((r, Target::TileTints));
-                    y += r.h;
+                    // Magic: how strongly the glass blurs what is behind it; how vivid the wallpaper shows through them
+                    group(f, &mut y, "Magic");
+                    slide(f, &mut y, &mut hits, "Blur", &format!("{}", shown.blur), ((shown.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
+                    slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", shown.vibrancy), (shown.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
                 }
                 Page::Sound => {
                     slide(f, &mut y, &mut hits, "Volume", &format!("{volume} %"), volume, Target::Volume);
@@ -1605,7 +1508,7 @@ impl View for SettingsView {
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
-                Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
+                Target::Blur | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -1616,12 +1519,12 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Blur | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
-                        Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
+                        Target::Blur | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
@@ -1631,7 +1534,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::TileTints | Target::Particles | Target::Style | Target::Reset | Target::Wallpaper(_) | Target::NoAccent));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset | Target::Wallpaper(_) ));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1668,22 +1571,6 @@ impl View for SettingsView {
                         }
                     }
                     Some(Target::Connect) => self.connect(),
-                    Some(Target::TileTints) => {
-                        if let Some(s) = self.sys {
-                            let now = s.theme().unwrap_or_default();
-                            if s.set_theme(&Theme { flags: now.flags ^ Theme::NO_TILE_TINTS, ..now }).is_err() {
-                                self.said = String::from("The tiles could not be changed");
-                            }
-                        }
-                    }
-                    Some(Target::NoAccent) => {
-                        if let Some(s) = self.sys {
-                            let now = s.theme().unwrap_or_default();
-                            if s.set_theme(&Theme { flags: now.flags ^ Theme::NO_ACCENT, ..now }).is_err() {
-                                self.said = String::from("The accent color could not be changed");
-                            }
-                        }
-                    }
                     Some(Target::Particles) => {
                         if let Some(s) = self.sys {
                             let now = s.theme().unwrap_or_default();
@@ -1694,126 +1581,6 @@ impl View for SettingsView {
                     }
                     Some(Target::Reset) => self.reset_look(),
                     Some(Target::Wallpaper(i)) => self.set_wallpaper(i),
-                    Some(Target::Style) => {
-                        let r = self.hits.iter().find(|(_, t)| *t == Target::Style).map(|&(r, _)| Rect::new(r.x, r.y + self.area.y - self.scroll.offset(), r.w, r.h)).unwrap_or_default();
-                        if let Some(w) = self.win.borrow().as_ref() {
-                            let mut menu = Menu::new(MENU_STYLE);
-                            for name in Theme::STYLES {
-                                menu = menu.item(name);
-                            }
-                            w.show_menu((r.x + r.w / 2, r.y + r.h / 2), menu);
-                        }
-                    }
-                    Some(Target::DeleteAccount) => {
-                        if let Some(s) = self.sys {
-                            if s.remove_user(0).is_err() {
-                                self.said = String::from("The account cannot be deleted here");
-                            }
-                        }
-                    }
-                    Some(Target::DeleteChild(uid)) => {
-                        if let Some(s) = self.sys {
-                            if s.remove_user(uid).is_err() {
-                                self.said = String::from("The account cannot be deleted here");
-                            }
-                        }
-                    }
-                    Some(Target::Child(uid)) => {
-                        if let Some(c) = self.children.iter().find(|c| c.uid == uid as u32) {
-                            self.child = c.clone();
-                            self.open(Page::Child);
-                        }
-                    }
-                    Some(Target::Limit(i)) => {
-                        let bit = LIMITS.get(i as usize).map_or(0, |l| l.0);
-                        self.change_child(child::SET, self.child.bits ^ bit, 0);
-                    }
-                    Some(Target::ChildApp(i)) => {
-                        if let Some((id, _, blocked)) = self.child.apps.get(i as usize) {
-                            let mut raw = [0u8; 16];
-                            let n = id.len().min(16);
-                            raw[..n].copy_from_slice(&id.as_bytes()[..n]);
-                            let what = if *blocked { child::ALLOW } else { child::BLOCK };
-                            self.change_child(what, u64::from_le_bytes(raw[..8].try_into().unwrap()), u64::from_le_bytes(raw[8..].try_into().unwrap()));
-                        }
-                    }
-                    Some(Target::AddChild) => {
-                        let w = self.win.borrow().as_ref().and_then(|a| a.window());
-                        if let (Some(s), Some(w)) = (self.sys, w) {
-                            if s.add_user(w).is_err() {
-                                self.said = String::from("An account cannot be added here");
-                            }
-                        }
-                    }
-                    Some(Target::SwitchAccount) => {
-                        if let Some(s) = self.sys {
-                            if s.sign_out().is_err() {
-                                self.said = String::from("Cannot sign out here");
-                            }
-                        }
-                    }
-                    Some(Target::UsbControl) => {
-                        if let (Some(s), Some(on)) = (self.sys, self.usb) {
-                            match s.usb_control(Some(!on)) {
-                                Ok(v) => self.usb = v,
-                                Err(_) => self.said = String::from("USB control could not be changed"),
-                            }
-                        }
-                    }
-                    Some(Target::BootLoader) => {
-                        if !self.confirm_boot {
-                            self.confirm_boot = true;
-                        } else if let Some(s) = self.sys {
-                            self.confirm_boot = false;
-                            self.said = match s.boot_loader() {
-                                Ok(()) => String::from("Restarting to fastboot..."),
-                                Err(_) => String::from("Cannot restart to fastboot here"),
-                            };
-                        }
-                    }
-                    Some(Target::Restart) => {
-                        if !self.confirm_restart {
-                            self.confirm_restart = true;
-                        } else if let Some(s) = self.sys {
-                            self.confirm_restart = false;
-                            self.said = match s.restart() {
-                                Ok(()) => String::from("Restarting..."),
-                                Err(_) => String::from("Cannot restart here"),
-                            };
-                        }
-                    }
-                    Some(Target::ShutDown) => {
-                        if !self.confirm_off {
-                            self.confirm_off = true;
-                        } else if let Some(s) = self.sys {
-                            self.confirm_off = false;
-                            self.said = match s.shut_down() {
-                                Ok(()) => String::from("Shutting down..."),
-                                Err(_) => String::from("Cannot shut down here"),
-                            };
-                        }
-                    }
-                    Some(Target::Logs) => {
-                        if let (Some(s), Some(on)) = (self.sys, self.logs) {
-                            match s.keep_logs(Some(!on)) {
-                                Ok(v) => self.logs = v,
-                                Err(_) => self.said = String::from("Logs could not be changed"),
-                            }
-                        }
-                    }
-                    Some(Target::UsbFiles) => {
-                        if let (Some(s), Some(on)) = (self.sys, self.usb_files) {
-                            match s.usb_files(Some(!on)) {
-                                Ok(v) => self.usb_files = v,
-                                Err(_) => self.said = String::from("Storage access could not be changed"),
-                            }
-                        }
-                    }
-                    Some(Target::App(i)) => {
-                        self.from_developer = self.page == Page::Developer;
-                        self.app = i as usize;
-                        self.open(Page::App);
-                    }
                     Some(Target::InstallStorage) => {
                         self.found = None;
                         self.open(Page::Install);
@@ -1832,13 +1599,6 @@ impl View for SettingsView {
             }
             Touch::None => matches!(phase, Phase::Up | Phase::Cancel) && self.pressed.take().is_some(),
         }
-    }
-
-    fn menu_chosen(&mut self, tag: u32, item: usize) -> bool {
-        if tag == MENU_STYLE {
-            self.set_style(item);
-        }
-        true
     }
 
     fn key(&mut self, code: u32, down: bool, mods: u32) -> bool {
@@ -1875,7 +1635,7 @@ impl View for SettingsView {
                 self.return_to(Page::Install);
                 true
             }
-            Page::Advanced => {
+            Page::Particles => {
                 self.return_to(Page::Look);
                 true
             }

@@ -71,15 +71,13 @@ struct AppInfo {
     asked: bool,
     /// The size the app holds its tile to (`res/widget`, `apps::widget_size`): the user cannot resize it.
     fixed: Option<Size>,
-    /// The app's own tile colour (`res/widget`).
-    tint: Option<u32>,
 }
 
 static APPS: Mutex<Vec<AppInfo>> = Mutex::new(Vec::new());
 static THEME: Mutex<Option<Theme>> = Mutex::new(None);
 
 fn th() -> Theme {
-    THEME.lock().unwrap_or_default().shown()
+    THEME.lock().unwrap_or_default()
 }
 
 fn leak(s: &str) -> &'static str {
@@ -95,7 +93,7 @@ fn intern(id: &str) -> Option<u8> {
         return None;
     }
     let id = leak(id);
-    apps.push(AppInfo { id, name: id, present: false, icon: None, asked: false, fixed: None, tint: None });
+    apps.push(AppInfo { id, name: id, present: false, icon: None, asked: false, fixed: None });
     Some(apps.len() as u8 - 1)
 }
 
@@ -124,12 +122,6 @@ fn app_fixed(a: u8) -> Option<Size> {
     APPS.lock().get(a as usize).and_then(|a| a.fixed)
 }
 
-/// The colour of `a`'s tile: the app's own, unless it has none or Look & feel has them off.
-fn tile_tint(a: u8) -> u32 {
-    let t = th();
-    t.tile_tints().then(|| APPS.lock().get(a as usize).and_then(|a| a.tint)).flatten().unwrap_or(t.accent)
-}
-
 fn refresh_apps() -> Option<bool> {
     let list = metallium_programs::apps::list().ok()?;
     let mut changed = false;
@@ -149,8 +141,8 @@ fn refresh_apps() -> Option<bool> {
                 WidgetSize::Medium => Size::Medium,
                 WidgetSize::Wide => Size::Wide,
             });
-            changed |= a.fixed != fixed || a.tint != w.tint;
-            (a.fixed, a.tint) = (fixed, w.tint);
+            changed |= a.fixed != fixed;
+            a.fixed = fixed;
         }
         if let Some(icon) = icon {
             a.asked = true;
@@ -563,7 +555,7 @@ struct Ui {
     wall: Window,
     /// The photo as read, and the blur it was last uploaded with (none: not yet).
     photo: Option<Vec<u8>>,
-    photo_blur: Option<(u8, u8, u8, u32, u8)>,
+    photo_blur: Option<(u8, u8, u8)>,
     /// Which wallpaper `photo` is.
     photo_of: u8,
     /// The photo blurred as `photo_base_blur` says, before the vibrancy: kept so that the vibrancy slider does not blur it again.
@@ -812,11 +804,11 @@ impl Ui {
             let r = local(*r);
             if Some(i) == self.edit {
                 if self.held_at.is_some() {
-                    let _ = l.fill_round(r, 0, tile_tint(self.tiles[i].app), t.tile_alpha as u32);
+                    let _ = l.fill_round(r, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
                 }
                 continue;
             }
-            let _ = l.fill_round(r, 0, tile_tint(self.tiles[i].app), t.tile_alpha as u32);
+            let _ = l.fill_round(r, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
             self.live_face(&mut l, r, i);
         }
         let a = self.all_apps_rect();
@@ -986,7 +978,7 @@ impl Ui {
         text(l, r.x + pad, r.y + r.h - b.h - pad, FaceId::Caption, INK, 255, name);
     }
 
-    /// The app list's strip `k`: dark, with the letters' squares and the apps' squares cut out as the tiles are (the blurred wallpaper shows through, under the accent's tint), and the names.
+    /// The app list's strip `k`: dark, with the letters' squares and the apps' squares cut out as the tiles are (the blurred wallpaper shows through, as Magic is), and the names.
     fn draw_apps_piece(&self, k: i32) -> CommandList {
         let t = th();
         let w = self.size.0;
@@ -1026,7 +1018,7 @@ impl Ui {
                     let mut b = [0u8; 4];
                     // (the outline shows the blurred wallpaper under a tile's tint)
                     for bar in ring(sq) {
-                        let _ = l.fill_round(bar, 0, t.accent, t.tile_alpha as u32);
+                        let _ = l.fill_round(bar, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
                     }
                     let s = c.to_ascii_uppercase().encode_utf8(&mut b);
                     let bb = ui::bounds(FaceId::Title, "A");
@@ -1047,7 +1039,7 @@ impl Ui {
     /// An app's line in the list, its top at `y`: its square `sq` (left open in the page) under its tint with its symbol, and its name.
     fn app_line(&self, l: &mut CommandList, a: u8, sq: Rect, y: i32, alpha: u32) {
         let (m, rh, side) = (self.size.0 / 24, self.row_h(), sq.w);
-        let _ = l.fill_round(sq, 0, tile_tint(a), th().tile_alpha as u32);
+        let _ = l.fill_round(sq, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
         let name = app_name(a);
         let first: String = name.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().collect();
         match app_icon(a) {
@@ -1130,7 +1122,7 @@ impl Ui {
                 if c.photo {
                     self.magic(l, r, 0);
                 } else {
-                    let _ = l.fill(r, th().accent);
+                    let _ = l.fill(r, Theme::PLAIN);
                 }
                 ui::label_centred(l, r, if r.h >= 120 { FaceId::Large } else { FaceId::Title }, INK, 255, label);
             }
@@ -1195,7 +1187,6 @@ impl Ui {
                     if let Some(b) = self.photo_blur {
                         let mut img = self.photo_base.clone();
                         wallpaper::vivid(&mut img, b.1);
-                        wallpaper::styled(&mut img, b.2, b.3);
                         let photo = self.win.upload_image(c.win, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
                         self.card = Some(Card { photo, ..c });
                     }
@@ -1293,7 +1284,7 @@ impl Ui {
         let t = th();
         let r0 = self.rects[e];
         let r = Rect::new(0, 0, r0.w, r0.h);
-        let tint = tile_tint(self.tiles[e].app);
+        let tint = Theme::PLAIN;
         let mut l = CommandList::new();
         let moved = self.held_at.is_some();
         if moved && self.over_photo {
@@ -1304,12 +1295,12 @@ impl Ui {
             let _ = l.pop_clip();
         }
         // (no photo: nearly solid, so that what it passes over does not show through)
-        let _ = l.fill_round(r, 0, tint, if moved && !self.over_photo { 235 } else { t.tile_alpha as u32 });
+        let _ = l.fill_round(r, 0, tint, if moved && !self.over_photo { 235 } else { Theme::MAGIC_MARK as u32 });
         self.tile_face(&mut l, r, self.tiles[e]);
         let _ = self.win.draw(self.held, &l, false);
     }
 
-    /// Magic over `r` of the window over everything, whose top is row `y0` of the screen: the blurred wallpaper where it lies on the screen, under the accent's
+    /// Magic over `r` of the window over everything, whose top is row `y0` of the screen: the blurred wallpaper where it lies on the screen, under the strong grey
     /// tint, as a tile is. The photo is that window's own copy (a hole would show what is under the window).
     fn magic(&self, l: &mut CommandList, r: Rect, y0: i32) {
         let (sw, sh) = self.size;
@@ -1318,7 +1309,7 @@ impl Ui {
         let _ = l.push_clip(r);
         let _ = l.blit_scaled(ImageId(PHOTO_ID), Rect::new((sw - iw) / 2, (sh - ih) / 2 - y0, iw, ih), 0, 255);
         let _ = l.pop_clip();
-        let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
+        let _ = l.fill_round(r, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
     }
 
     /// The window over everything, for the letters' grid or the menu; neither: it goes. (The editor's card follows from here too.)
@@ -1348,7 +1339,7 @@ impl Ui {
                 if on && self.over_photo {
                     self.magic(&mut l, r, top);
                 } else if on {
-                    let _ = l.fill_round(r, 0, t.accent, 255);
+                    let _ = l.fill_round(r, 0, Theme::PLAIN, 255);
                 } else {
                     let _ = l.fill_round(r, 0, 0x262626, 255);
                 }
@@ -1875,7 +1866,7 @@ impl Ui {
         } else {
             let Some(i) = self.tiles.iter().position(|t| t.app == p.app) else { return };
             let _ = l.blit_scaled(ImageId(PHOTO_ID), photo, 0, 255);
-            let _ = l.fill_round(r, 0, tile_tint(p.app), th().tile_alpha as u32);
+            let _ = l.fill_round(r, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
             self.live_face(&mut l, r, i);
         }
         let _ = self.win.set_rect(self.ghost, 0, self.top(), w as u32, vh as u32);
@@ -2105,18 +2096,17 @@ impl Ui {
         }
         let mut img = self.photo_base.clone();
         wallpaper::vivid(&mut img, blur.1);
-        wallpaper::styled(&mut img, blur.2, blur.3);
         // (the wallpaper itself first: it is what is seen, under home's tiles and every app's Magic; the other windows' copies after it)
         let made = ticks() - t0;
         match self.win.upload_image(self.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &img) {
             Ok(()) => {
                 self.photo_blur = Some(blur);
-                println!("[start] wallpaper blurred {}, vibrancy {}, style {}: made in {made} ticks, shown after {}", blur.0, blur.1, blur.2, ticks() - t0);
+                println!("[start] wallpaper blurred {}, vibrancy {}: made in {made} ticks, shown after {}", blur.0, blur.1, ticks() - t0);
             }
             Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
         }
         // (while a colour is being dragged the next is already there: its round makes the copies)
-        if self.win.theme().is_ok_and(|n| n.shown().picture() != blur) {
+        if self.win.theme().is_ok_and(|n| n.picture() != blur) {
             return;
         }
         self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();

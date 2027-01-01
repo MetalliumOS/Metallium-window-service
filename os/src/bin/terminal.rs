@@ -153,7 +153,7 @@ impl Term {
             }
             "theme" => {
                 let t = self.theme;
-                self.out(&format!("ink #{:06X}  accent #{:06X}", t.ink, t.accent));
+                self.out(&format!("ink #{:06X}", t.ink));
                 self.out(&format!("control #{:06X}  card #{:06X}", t.control, t.card));
                 self.out(&format!("glass: blur {}, tint #{:06X} at {}", t.blur, t.tint, t.tint_alpha));
             }
@@ -209,9 +209,9 @@ impl View for Term {
                 if y > vis.bottom() {
                     break;
                 }
-                // (the commands typed in the accent, their output in the ink)
+                // (the commands typed in Magic, their output in the ink)
                 let typed = l.starts_with("$ ");
-                let (color, ink) = if typed { (t.accent, Ink::Primary) } else { (t.ink, Ink::Secondary) };
+                let (color, ink) = if typed { (f.magic_ink(), Ink::Primary) } else { (t.ink, Ink::Secondary) };
                 let _ = f.list().mono(out_at.x, y, MONO, color, ink.alpha(&t), l);
             }
         });

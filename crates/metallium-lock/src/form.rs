@@ -55,7 +55,7 @@ impl Lock {
         self.adding = Some(AddUser::default());
         self.pad.layer = Default::default();
         self.pad.release();
-        self.theme = self.conn.theme(t).unwrap_or(self.theme).shown();
+        self.theme = self.conn.theme(t).unwrap_or(self.theme);
         // (its controls are open to the wallpaper, as the lock screen's: it lies over the desktop, so the wallpaper is drawn under it)
         let _ = self.conn.magic_under(t, form, true);
         self.draw_form(t);
@@ -194,7 +194,7 @@ impl Lock {
             // (26 characters in groups of four: two lines)
             let (one, two) = key.split_at(key.len().min(19));
             for line in [one, two.trim_start_matches('-')] {
-                let _ = ui_f.list().label(x, y, FaceId::Large, th.accent, 255, line);
+                let _ = ui_f.list().label(x, y, FaceId::Large, th.ink, 255, line);
                 y += kh + 10;
             }
             y += 30;
@@ -207,7 +207,7 @@ impl Lock {
             return (ui_f.into_list(), open);
         }
         for (i, r) in f.iter().enumerate() {
-            // (as every text field of the system: the toolkit's body, accent edge on the one typed in, and the cursor)
+            // (as every text field of the system: the toolkit's body, a grey edge on the one typed in, and the cursor)
             let l = ui_f.list();
             let on = a.field == i;
             let inner = ui::field_body(l, &th, *r, on);

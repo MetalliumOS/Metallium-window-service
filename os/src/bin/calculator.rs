@@ -296,7 +296,7 @@ fn del_shape(l: &mut CommandList, cx: i32, cy: i32, s: i32, ink: u32, under: u32
     op_shape(l, b'*', cx + w / 8, cy, h * 6 / 10, under, 255);
 }
 
-/// The key's colour in the system's look: digits are controls, the editing keys quieter, `=` the accent; the operators are controls with their sign in the accent.
+/// The key's colour in the system's look: digits are controls, the editing keys quieter, `=` Magic; the operators are controls with their sign in the accent.
 fn tone(k: K) -> Tone {
     match k {
         K::Clear | K::Del | K::Percent | K::Sign => Tone::Card,
@@ -307,8 +307,8 @@ fn tone(k: K) -> Tone {
 
 impl View for CalcView {
     fn draw(&mut self, f: &mut Frame) {
-        // (the system's look: the symbols in its accent and ink)
-        let (accent, ink) = (f.theme().accent, f.theme().ink);
+        // (the system's look: the operators as Magic, the rest in its ink)
+        let (magic, ink) = (f.magic_ink(), f.theme().ink);
         let c = f.content();
         // the keys at the bottom of the content, as large as fit in its width and in three fifths of its height
         let gap = (c.w / 28).max(6);
@@ -338,7 +338,7 @@ impl View for CalcView {
             for (i, part) in expr.split(' ').enumerate() {
                 if part.len() == 1 && matches!(part.as_bytes()[0], b'+' | b'-' | b'*' | b'/') && i % 2 == 1 {
                     let (pw, _) = ui::measure(face, " + ");
-                    op_shape(f.list(), part.as_bytes()[0], x + pw / 2, ey + eh / 2, eh * 4 / 10, accent, 255);
+                    op_shape(f.list(), part.as_bytes()[0], x + pw / 2, ey + eh / 2, eh * 4 / 10, magic, 255);
                     x += pw;
                 } else {
                     f.text(x, ey, face, Ink::Primary, part);
@@ -361,7 +361,7 @@ impl View for CalcView {
                 match k {
                     K::Op(o) => {
                         f.tile(rect, tone(k), pressed);
-                        op_shape(f.list(), o, cx, cy, key * 3 / 10, accent, 255);
+                        op_shape(f.list(), o, cx, cy, key * 3 / 10, magic, 255);
                     }
                     K::Equals => {
                         f.tile(rect, tone(k), pressed);

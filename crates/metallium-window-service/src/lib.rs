@@ -316,9 +316,30 @@ pub struct WindowService<P: Pages> {
 
 /// A command that draws an app's content, which fades in a recents card: text (label, text, mono), a symbol (a polygon: the toolkit draws the symbols the typeface
 /// lacks as polygons, `metallium_window::ui::glyph_bar`) or an image.
+/// Text or a symbol drawn as Magic (`Theme::MAGIC_INK`): the wallpaper shows through its shape.
+fn is_magic_ink(c: &metallium_draw::Cmd) -> bool {
+    use metallium_draw::Cmd;
+    matches!(*c, Cmd::Label { color, .. } | Cmd::Text { color, .. } | Cmd::Mono { color, .. } | Cmd::Poly { color, .. } if color == Theme::MAGIC_INK)
+}
+
 fn is_content(c: &metallium_draw::Cmd) -> bool {
     use metallium_draw::Cmd;
-    matches!(c, Cmd::Label { .. } | Cmd::Text { .. } | Cmd::Mono { .. } | Cmd::Poly { .. } | Cmd::Blit { .. } | Cmd::BlitScaled { .. })
+    // (Magic letters are part of the page: they cut it)
+    !is_magic_ink(c) && matches!(c, Cmd::Label { .. } | Cmd::Text { .. } | Cmd::Mono { .. } | Cmd::Poly { .. } | Cmd::Blit { .. } | Cmd::BlitScaled { .. })
+}
+
+/// `list` without its Magic letters, and those alone (in white, with the clips): see `scene`'s drawing of a picture.
+fn but_magic_ink(list: &metallium_draw::CommandList) -> metallium_draw::CommandList {
+    magic_ink_split(list, false)
+}
+
+fn magic_ink_alone(list: &metallium_draw::CommandList) -> metallium_draw::CommandList {
+    magic_ink_split(list, true)
+}
+
+fn magic_ink_split(list: &metallium_draw::CommandList, alone: bool) -> metallium_draw::CommandList {
+    let white = alone.then_some(0xFF_FFFF);
+    copy_of(list, &metallium_draw::NoImages, 255, &|c| is_magic_ink(c) == alone, white)
 }
 
 /// `list` with its content (see [`is_content`]) `keep` (of 255) as strong as it was, everything else as it is. An image copied as it is (`Blit`, which has no
@@ -336,11 +357,16 @@ fn split_part(list: &metallium_draw::CommandList, content: bool) -> metallium_dr
 
 /// `list`'s commands, the content `keep` (of 255) as strong as it was: only those that are content (`content`), the others (`base`), or both.
 fn part_of(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Images, keep: u32, base: bool, content: bool) -> metallium_draw::CommandList {
+    copy_of(list, images, keep, &|c| if is_content(c) { content } else { base }, None)
+}
+
+/// The commands of `list` that `want` says (the clips always), content `keep` (of 255) as strong, its text and shapes in `ink` if there is one.
+fn copy_of(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Images, keep: u32, want: &dyn Fn(&metallium_draw::Cmd) -> bool, ink: Option<u32>) -> metallium_draw::CommandList {
     use metallium_draw::Cmd;
     let mut l = metallium_draw::CommandList::with_limit(usize::MAX, usize::MAX);
     let k = |a: u32| a * keep / 255;
     for &c in list.commands() {
-        if !matches!(c, Cmd::PushClip(_) | Cmd::PopClip) && !(if is_content(&c) { content } else { base }) {
+        if !matches!(c, Cmd::PushClip(_) | Cmd::PopClip) && !want(&c) {
             continue;
         }
         let _ = match c {
@@ -357,10 +383,10 @@ fn part_of(list: &metallium_draw::CommandList, images: &dyn metallium_draw::Imag
                 _ => l.blit(image, x, y),
             },
             Cmd::BlitScaled { image, dst, radius, alpha } => l.blit_scaled(image, dst, radius, k(alpha)),
-            Cmd::Text { x, y, scale, color, alpha, text } => l.text(x, y, scale, color, k(alpha), list.text_of(text)),
-            Cmd::Mono { x, y, percent, color, alpha, text } => l.mono(x, y, percent, color, k(alpha), list.text_of(text)),
-            Cmd::Label { x, y, face, color, alpha, text } => l.label(x, y, face, color, k(alpha), list.text_of(text)),
-            Cmd::Poly { pts, color, alpha } => l.poly(list.points_of(pts), color, k(alpha)),
+            Cmd::Text { x, y, scale, color, alpha, text } => l.text(x, y, scale, ink.unwrap_or(color), k(alpha), list.text_of(text)),
+            Cmd::Mono { x, y, percent, color, alpha, text } => l.mono(x, y, percent, ink.unwrap_or(color), k(alpha), list.text_of(text)),
+            Cmd::Label { x, y, face, color, alpha, text } => l.label(x, y, face, ink.unwrap_or(color), k(alpha), list.text_of(text)),
+            Cmd::Poly { pts, color, alpha } => l.poly(list.points_of(pts), ink.unwrap_or(color), k(alpha)),
             Cmd::Line { a, b, width, color, alpha } => l.line(a, b, width, color, alpha),
             Cmd::Disc { c, r, color, alpha } => l.disc(c, r, color, alpha),
         };
@@ -753,10 +779,10 @@ impl<P: Pages> WindowService<P> {
         self.usb = on.map_or(op::USB_NONE, |v| v as u8);
     }
 
-    /// A new look from the shell or Settings. One that changes the wallpaper (the accent in its style, its blur) is told to the launcher first: its picture
+    /// A new look from the shell or Settings. One that changes the wallpaper (its choice, its vibrancy, its blur) is told to the launcher first: its picture
     /// takes a moment to make, and a tint that changes before it does is seen as two colours one after the other. The rest follow as the picture arrives.
     fn set_look(&mut self, new: Theme) {
-        let picture = |t: &Theme| t.shown().picture();
+        let picture = |t: &Theme| t.picture();
         let photo = self.wins.iter().any(|w| w.kind == Kind::Wallpaper && self.is_launcher(w.client) && w.pics.image(ImageId(MAGIC_IMAGE)).is_some());
         if !photo || picture(&new) == picture(&self.theme) {
             self.theme_next = Some((new, 0));
@@ -1765,7 +1791,7 @@ impl<P: Pages> WindowService<P> {
                 win.scene.old = None
             }
         }
-        win.magic = particles::Magic::of(&new.list, &win.pics, self.theme.shown().tile_alpha);
+        win.magic = particles::Magic::of(&new.list, &win.pics, Theme::MAGIC_MARK);
         win.frame = Some(new);
         if win.kind == Kind::App && self.look_drawn.is_some_and(|h| h.0 == win.client) {
             self.look_drawn = None;

@@ -45,7 +45,7 @@ fn cover(rects: &mut Vec<(Rect, Rect)>, c: Rect) {
     *rects = left;
 }
 
-/// The Magic a window's list paints itself (where it draws [`MAGIC_IMAGE`]), the places it leaves open with the accent's tint over them, and the places drawn over it that a particle may not touch: text, symbols, images.
+/// The Magic a window's list paints itself (where it draws [`MAGIC_IMAGE`]), the places it leaves open with the strong grey tint over them, and the places drawn over it that a particle may not touch: text, symbols, images.
 #[derive(Default)]
 pub(crate) struct Magic {
     /// (what is left of it to see, and the shape it was painted with: what it is, a tile or a slider, is told by that, not by the pieces)
@@ -55,7 +55,7 @@ pub(crate) struct Magic {
 }
 
 impl Magic {
-    /// `tint`: the look's `tile_alpha`, the strength of the accent's tint wherever there is Magic.
+    /// `tint`: the look's `tile_alpha`, the strength of the strong grey tint wherever there is Magic.
     pub(crate) fn of(list: &CommandList, images: &dyn Images, tint: u8) -> Magic {
         let mut m = Magic::default();
         let tinted = |c: &Cmd| matches!(*c, Cmd::FillBlend { alpha, .. } | Cmd::FillRound { alpha, .. } if alpha == tint as u32);

@@ -1,7 +1,7 @@
 //! systemui: the system's own windows on the window service, in the manner of Windows Phone 8.1's: the status bar at the top, the action center pulled down from it
 //! (the date and the battery, four quick actions, the brightness, the notifications the program manager keeps), the navigation bar at the bottom (back, start,
 //! recents), recents (the running apps as a row of cards), the on-screen keyboard, the volume banner and the permission questions. Flat: black, white text, the
-//! accent for what is on or pressed; no glass.
+//! Magic for what is on or pressed; no glass.
 //! It is the desktop (`role = desktop`, a shell client): its windows are overlays, above the apps and start. The app's window is placed between the status bar and
 //! the navigation bar (`SET_INSETS`).
 //! Drawn for the GPU compositor: the action center's picture is made once and kept (only how much of it shows changes while it is pulled); recents' cards are the
@@ -124,7 +124,7 @@ fn centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s
 }
 
 /// The navigation bar, `w` x `h`, black: back (an arrow; with the keyboard up, a chevron down that puts it away), start (a square of four tiles' worth: an outline
-/// round a smaller square) and recents (two cards, one behind the other). The button under a finger is drawn in the accent.
+/// round a smaller square) and recents (two cards, one behind the other). The button under a finger is drawn grey.
 fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> CommandList {
     let mut l = CommandList::new();
     let _ = l.fill(Rect::new(0, 0, w, h), BG);
@@ -133,7 +133,7 @@ fn nav_bar(w: i32, h: i32, t: &Theme, pressed: Option<usize>, kb: bool) -> Comma
     let lw = (h / 26).max(3) * 16;
     for k in 0..3usize {
         let (cx, cy) = (w * (2 * k as i32 + 1) / 6 * 16, h / 2 * 16);
-        let c = if pressed == Some(k) { t.accent } else { INK };
+        let c = if pressed == Some(k) { Theme::PLAIN } else { INK };
         let at = |x: i32, y: i32| (cx + s * x / 100, cy + s * y / 100);
         match k {
             // hide the keyboard: an arrowhead pointing down
@@ -457,7 +457,7 @@ struct Ui {
     dirty: bool,
     /// The wallpaper photo's file (for the shade's panes), and the blur its picture in the shade window was made with.
     photo: Option<Vec<u8>>,
-    photo_blur: Option<(u8, u8, u8, u32, u8)>,
+    photo_blur: Option<(u8, u8, u8)>,
     /// Which wallpaper `photo` is.
     photo_of: u8,
     /// The photo blurred as `photo_base_blur` says, before the vibrancy.
@@ -472,7 +472,7 @@ struct Ui {
     low: bars::LowBattery,
     low_warn: Option<LowWarn>,
     /// The look whose picture the ledge's window has.
-    ledge_photo: Option<(u8, u8, u8, u32, u8)>,
+    ledge_photo: Option<(u8, u8, u8)>,
     /// The screen's brightness (percent), and whether a finger is on the slider (it does not pull the shade then).
     bright: u8,
     sliding: bool,
@@ -494,8 +494,6 @@ struct Ui {
     edge: Option<(usize, i32)>,
     recents: Option<Recents>,
     /// The system's look (the window service's: read at the start and again when it changes).
-    /// The look as it is kept (what was read last), and as it is drawn (`Theme::shown`).
-    look: Theme,
     theme: Theme,
     kb: Keyboard,
     /// The program manager's question to the user (an app asked for a permission), on the screen.
@@ -1542,12 +1540,11 @@ impl Ui {
     /// a change whose notice was missed would otherwise stay missed, and the old look be what is kept and brought back.
     fn check_look(&mut self) {
         let Ok(t) = self.win.theme() else { return };
-        if t == self.look {
+        if t == self.theme {
             return;
         }
         keep_theme(&t);
-        self.look = t;
-        self.theme = t.shown();
+        self.theme = t;
         self.dirty = true;
         self.kb.dirty = true;
         self.layout();
@@ -1633,7 +1630,7 @@ impl Ui {
         panes
     }
 
-    /// The ledge: its own small window at the shade's lower edge (moved with it, so it rides the edge all the way down). An accent strip with the grip, two short lines, in
+    /// The ledge: its own small window at the shade's lower edge (moved with it, so it rides the edge all the way down). A Magic strip with the grip, two short lines, in
     /// its middle; a tap on it closes the action center, a drag on it pulls the shade like any other.
     fn place_ledge(&mut self, below: i32) {
         let (w, _) = self.size;
@@ -1659,7 +1656,7 @@ impl Ui {
         let (w, _) = self.size;
         let lh = ledge_h(w);
         let mut c = CommandList::new();
-        // as the toolkit's accent controls: the blurred wallpaper, where it is on the screen, under the accent's tint; without it, solid
+        // as the toolkit's Magic controls: the blurred wallpaper, where it is on the screen, as Magic is; without it, solid
         self.make_photo();
         let key = self.photo_blur;
         if key.is_some() && self.ledge_photo != key && self.win.upload_image(l, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok() {
@@ -1669,9 +1666,9 @@ impl Ui {
         if key.is_some() && self.ledge_photo == key {
             let at = self.photo_at();
             let _ = c.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - self.ledge_y, at.w, at.h), 0, 255);
-            let _ = c.fill_round(Rect::new(0, 0, w, lh), 0, t.accent, t.tile_alpha as u32);
+            let _ = c.fill_round(Rect::new(0, 0, w, lh), 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
         } else {
-            let _ = c.fill(Rect::new(0, 0, w, lh), t.accent);
+            let _ = c.fill(Rect::new(0, 0, w, lh), Theme::PLAIN);
         }
         let (gw, gt) = (lh * 3 / 2 + 12, 3);
         let gx = (w - gw) / 2;
@@ -1717,15 +1714,15 @@ impl Ui {
         f.hero(gap, hy, &clock, &date.map(date_text).unwrap_or_default());
         let bh = ui::bounds(FaceId::Title, "0").h;
         bars::battery(f.list(), w - gap, hy + (cb.h - bh) / 2, bh, FaceId::Body, self.battery);
-        // the quick actions: squares, Magic (the blurred wallpaper under the accent) when on, grey when off; the toolkit's symbol in each and its name along its bottom edge
+        // the quick actions: squares, Magic (the blurred wallpaper as Magic is) when on, grey when off; the toolkit's symbol in each and its name along its bottom edge
         let ty = self.tiles_y();
         let cap = ui::bounds(FaceId::Caption, "Ag").h;
         for (i, (name, icon)) in TILE_LOOKS.iter().enumerate() {
             let r = Rect::new(gap + i as i32 * (side + tile_gap), ty, side, side);
-            // (on: the accent's tint over the blurred backdrop, which shows in the square's cut-out; off: grey over it)
+            // (on: the blurred backdrop, which shows in the square's cut-out; off: grey over it)
             let on = self.tiles[i];
             let (color, alpha) = match on {
-                true => (t.accent, if self.photo_up { t.tile_alpha as u32 } else { 255 }),
+                true => (Theme::PLAIN, if self.photo_up { Theme::MAGIC_MARK as u32 } else { 255 }),
                 false => (ui::CONTROL, 255),
             };
             let _ = f.list().fill_round(r, 0, color, alpha);
@@ -1746,7 +1743,7 @@ impl Ui {
         f.text(r.x, r.y - th - 28, FaceId::Title, Ink::Primary, "Brightness");
         f.text_right(r.right(), r.y - th - 28 + (th - body) * 2 / 3, FaceId::Body, Ink::Secondary, &format!("{} %", self.bright));
         f.slider(r, self.bright);
-        // the notifications: a group's heading as Settings has them, "Clear all" at its right; each a card: its app (small, in the accent), its title, its text
+        // the notifications: a group's heading as Settings has them, "Clear all" at its right; each a card: its app (small), its title, its text
         let (y0, y1, clear) = self.notes_geom();
         f.heading(gap, y0, "Notifications");
         if self.notes.iter().any(|n| !n.ongoing) {
@@ -1794,9 +1791,9 @@ impl Ui {
     fn make_photo(&mut self) -> bool {
         let blur = self.theme.picture();
         if self.photo_blur != Some(blur) {
-            if self.photo.is_none() || self.photo_of != blur.4 {
-                self.photo = wallpaper::photo_bytes(blur.4);
-                self.photo_of = blur.4;
+            if self.photo.is_none() || self.photo_of != blur.2 {
+                self.photo = wallpaper::photo_bytes(blur.2);
+                self.photo_of = blur.2;
                 self.photo_base_blur = None;
             }
             let Some(px) = self.photo.as_ref() else { return false };
@@ -1806,7 +1803,6 @@ impl Ui {
             }
             self.photo_img = self.photo_base.clone();
             wallpaper::vivid(&mut self.photo_img, blur.1);
-            wallpaper::styled(&mut self.photo_img, blur.2, blur.3);
             self.photo_blur = Some(blur);
             // (whoever had it made, the keyboard or the ledge too: the shade's copy is the old one now)
             self.photo_up = false;
@@ -1947,7 +1943,7 @@ impl Ui {
         }
     }
 
-    /// A regular button that is Magic while a finger is on it: the blurred wallpaper, where it lies on the screen, under the accent's tint (the accent where the
+    /// A regular button that is Magic while a finger is on it: the blurred wallpaper, where it lies on the screen, as Magic is (the accent where the
     /// window has no wallpaper). For the cards under the status bar (`photo`: the window has the picture).
     fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool, photo: bool) {
         f.button(r, ui::Tone::Control, label, down);
@@ -1958,10 +1954,10 @@ impl Ui {
         if photo {
             let _ = l.push_clip(r);
             let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y, at.w, at.h), 0, 255);
-            let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
+            let _ = l.fill_round(r, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
             let _ = l.pop_clip();
         } else {
-            let _ = l.fill(r, t.accent);
+            let _ = l.fill(r, Theme::PLAIN);
         }
         // (the label again, over the Magic: the toolkit's size and place for it)
         ui::label_centred(l, r, if r.h >= 120 { FaceId::Large } else { FaceId::Title }, INK, 255, label);
@@ -2399,7 +2395,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, look: Theme::default(), theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_of: 0, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_of: 0, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -2421,8 +2417,7 @@ fn setup() -> Option<(Windows, Ui)> {
     } else if kept_theme() != Some(current) {
         keep_theme(&current);
     }
-    ui.look = ui.win.theme().unwrap_or_default();
-    ui.theme = ui.look.shown();
+    ui.theme = ui.win.theme().unwrap_or_default();
     ui.layout();
     Some((win, ui))
 }

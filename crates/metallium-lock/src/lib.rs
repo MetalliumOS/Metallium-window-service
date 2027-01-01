@@ -112,7 +112,7 @@ pub struct Lock {
     wall: Option<Window>,
     /// The wallpapers the look may name, small (none until they are given), and the look the blurred copy in the lock window was made with.
     wallpapers: &'static [&'static [u8]],
-    wall_key: Option<(u8, u8, u8, u32, u8)>,
+    wall_key: Option<(u8, u8, u8)>,
     /// The keyboard is put away (the navigation bar's arrowhead); a tap on a field brings it back. A finger is on the arrowhead.
     kb_hidden: bool,
     down_held: bool,
@@ -153,7 +153,7 @@ impl Lock {
         if let Some(wall) = wall {
             let _ = conn.set_title(t, wall, "Login wallpaper");
         }
-        let theme = conn.theme(t).unwrap_or_default().shown();
+        let theme = conn.theme(t).unwrap_or_default();
         Ok(Lock {
             conn,
             w,
@@ -394,7 +394,7 @@ impl Lock {
         }
     }
 
-    /// Where everything goes. The screen is laid out as a page of Settings is: from the left margin, a heading (a square of the accent with a symbol, a title and a
+    /// Where everything goes. The screen is laid out as a page of Settings is: from the left margin, a heading (a square of Magic with a symbol, a title and a
     /// line under it, as the account's row there, larger), the fields and the button under it at the width of that page's buttons. On a screen too short for that
     /// between its top and the keyboard, the heading is a row's size and starts at the top.
     fn plan(&self) -> Plan {
@@ -571,7 +571,7 @@ impl Lock {
         let nav = bars::nav_h(h);
         let _ = l.fill(Rect::new(0, h - nav, w, nav), ui::PAGE);
         if self.keys_shown() {
-            bars::keyboard_down(l, w, h - nav, nav, if self.down_held { self.theme.accent } else { 0xFFFFFF });
+            bars::keyboard_down(l, w, h - nav, nav, if self.down_held { Theme::PLAIN } else { 0xFFFFFF });
         }
     }
 
@@ -600,7 +600,7 @@ impl Lock {
         let last = self.again_field().unwrap_or(self.fields().1);
         let note_y = self.go_rect().unwrap_or(last).bottom() + p.gap;
         let note_below = self.kb_hidden || note_y + body_h + 8 <= k.y;
-        // the heading: a square of the accent with the symbol, the title beside it and the line under that (as the account's row in Settings, larger)
+        // the heading: a square of Magic with the symbol, the title beside it and the line under that (as the account's row in Settings, larger)
         let sq = Rect::new(p.x, p.y0, p.side, p.side);
         f.button(sq, Tone::Accent, "", false);
         let inset = p.side / 5;
@@ -637,7 +637,7 @@ impl Lock {
         for (r, text, on, hint) in [(Some(field), &self.text, !on_again, "Passphrase"), (again, again_text, on_again, "Passphrase again")] {
             let Some(r) = r else { continue };
             let l = f.list();
-            // (drawn as every text field of the system is: the toolkit's body, accent edge and cursor; a dot for each character, as many as fit, the last ones)
+            // (drawn as every text field of the system is: the toolkit's body, edge and cursor; a dot for each character, as many as fit, the last ones)
             let inner = ui::field_body(l, &th, r, on);
             let dot = (r.h / 4).clamp(14, 26);
             let (step, cap) = (dot * 17 / 10, (inner.w / (dot * 17 / 10)).max(1));
@@ -707,7 +707,7 @@ impl Lock {
         self.pad.layer = Default::default();
         let (w, h) = self.size;
         // (the look may have changed since the last time: the user's theme)
-        self.theme = self.conn.theme(t).unwrap_or(self.theme).shown();
+        self.theme = self.conn.theme(t).unwrap_or(self.theme);
         self.draw(t, now);
         let _ = self.conn.set_rect(t, self.w, 0, 0, w as u32, h as u32);
     }
@@ -737,11 +737,11 @@ impl Lock {
         self.draw_wall(t)
     }
 
-    /// The login screen's wallpaper as the look has it (blurred, vivid, styled), as the home screen draws its own: made again when the look changed.
+    /// The login screen's wallpaper as the look has it (blurred, vivid), as the home screen draws its own: made again when the look changed.
     fn draw_wall(&mut self, t: &mut dyn Transport) -> Result<(), i64> {
         use metallium_window::photo;
         let Some(wall) = self.wall else { return Err(-1000) };
-        self.theme = self.conn.theme(t).unwrap_or(self.theme).shown();
+        self.theme = self.conn.theme(t).unwrap_or(self.theme);
         let th = self.theme;
         let key = th.picture();
         if self.wall_key == Some(key) {
@@ -756,7 +756,6 @@ impl Lock {
         }
         let mut img = photo::blurred(&px, th.blur, sw);
         photo::vivid(&mut img, th.vibrancy);
-        photo::styled(&mut img, th.style, th.accent);
         self.conn.upload_image(t, wall, 1, w, h, &img).map_err(|e| e.0)?;
         let (iw, ih) = if sw * h >= sh * w { (sw, sw * h / w) } else { (sh * w / h, sh) };
         let mut l = CommandList::new();
