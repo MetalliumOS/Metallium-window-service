@@ -79,7 +79,7 @@ static APPS: Mutex<Vec<AppInfo>> = Mutex::new(Vec::new());
 static THEME: Mutex<Option<Theme>> = Mutex::new(None);
 
 fn th() -> Theme {
-    THEME.lock().unwrap_or_default()
+    THEME.lock().unwrap_or_default().shown()
 }
 
 fn leak(s: &str) -> &'static str {
@@ -2116,7 +2116,7 @@ impl Ui {
             Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
         }
         // (while a colour is being dragged the next is already there: its round makes the copies)
-        if self.win.theme().is_ok_and(|n| n.picture() != blur) {
+        if self.win.theme().is_ok_and(|n| n.shown().picture() != blur) {
             return;
         }
         self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();

@@ -55,7 +55,7 @@ impl Lock {
         self.adding = Some(AddUser::default());
         self.pad.layer = Default::default();
         self.pad.release();
-        self.theme = self.conn.theme(t).unwrap_or(self.theme);
+        self.theme = self.conn.theme(t).unwrap_or(self.theme).shown();
         // (its controls are open to the wallpaper, as the lock screen's: it lies over the desktop, so the wallpaper is drawn under it)
         let _ = self.conn.magic_under(t, form, true);
         self.draw_form(t);

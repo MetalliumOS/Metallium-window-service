@@ -494,6 +494,8 @@ struct Ui {
     edge: Option<(usize, i32)>,
     recents: Option<Recents>,
     /// The system's look (the window service's: read at the start and again when it changes).
+    /// The look as it is kept (what was read last), and as it is drawn (`Theme::shown`).
+    look: Theme,
     theme: Theme,
     kb: Keyboard,
     /// The program manager's question to the user (an app asked for a permission), on the screen.
@@ -1540,11 +1542,12 @@ impl Ui {
     /// a change whose notice was missed would otherwise stay missed, and the old look be what is kept and brought back.
     fn check_look(&mut self) {
         let Ok(t) = self.win.theme() else { return };
-        if t == self.theme {
+        if t == self.look {
             return;
         }
         keep_theme(&t);
-        self.theme = t;
+        self.look = t;
+        self.theme = t.shown();
         self.dirty = true;
         self.kb.dirty = true;
         self.layout();
@@ -2396,7 +2399,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_of: 0, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, look: Theme::default(), theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_of: 0, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {
@@ -2418,7 +2421,8 @@ fn setup() -> Option<(Windows, Ui)> {
     } else if kept_theme() != Some(current) {
         keep_theme(&current);
     }
-    ui.theme = ui.win.theme().unwrap_or_default();
+    ui.look = ui.win.theme().unwrap_or_default();
+    ui.theme = ui.look.shown();
     ui.layout();
     Some((win, ui))
 }

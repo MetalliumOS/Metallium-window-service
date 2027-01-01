@@ -155,7 +155,7 @@ impl Lock {
         if let Some(wall) = wall {
             let _ = conn.set_title(t, wall, "Login wallpaper");
         }
-        let theme = conn.theme(t).unwrap_or_default();
+        let theme = conn.theme(t).unwrap_or_default().shown();
         Ok(Lock {
             conn,
             w,
@@ -710,7 +710,7 @@ impl Lock {
         self.pad.layer = Default::default();
         let (w, h) = self.size;
         // (the look may have changed since the last time: the user's theme)
-        self.theme = self.conn.theme(t).unwrap_or(self.theme);
+        self.theme = self.conn.theme(t).unwrap_or(self.theme).shown();
         self.draw(t, now);
         let _ = self.conn.set_rect(t, self.w, 0, 0, w as u32, h as u32);
     }
@@ -751,7 +751,7 @@ impl Lock {
     fn draw_wall(&mut self, t: &mut dyn Transport) -> Result<(), i64> {
         use metallium_window::photo;
         let Some(wall) = self.wall else { return Err(-1000) };
-        self.theme = self.conn.theme(t).unwrap_or(self.theme);
+        self.theme = self.conn.theme(t).unwrap_or(self.theme).shown();
         let th = self.theme;
         let key = th.picture();
         if self.wall_key == Some(key) {

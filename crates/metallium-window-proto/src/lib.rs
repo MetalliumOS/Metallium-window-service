@@ -595,6 +595,23 @@ impl Theme {
 
     /// `flags`: apps' own tile tints are not used; every tile takes the accent.
     pub const NO_TILE_TINTS: u8 = 4;
+    /// `flags`: the accent color is off.
+    pub const NO_ACCENT: u8 = 8;
+    /// What stands in for the accent on solid controls while it is off.
+    pub const PLAIN: u32 = 0x5A5A5A;
+    /// Whether the accent color is used.
+    pub fn accent_on(&self) -> bool {
+        self.flags & Self::NO_ACCENT == 0
+    }
+    /// The look as it is drawn. With the accent off, Magic is the wallpaper in its own colours (no tint, and no style made with the accent) and solid
+    /// accent controls are grey. Never the look to keep or set: the accent and the tint stay what they were, for when it is on again.
+    pub fn shown(&self) -> Theme {
+        if self.accent_on() {
+            return *self;
+        }
+        // (a tint of 1 in 255, not none: it still marks where Magic is, and cannot be seen)
+        Theme { accent: Self::PLAIN, tile_alpha: 1, style: if self.style >= 3 { 0 } else { self.style }, ..*self }
+    }
     /// Whether a tile takes its app's own tint, where it has one.
     pub fn tile_tints(&self) -> bool {
         self.flags & Self::NO_TILE_TINTS == 0

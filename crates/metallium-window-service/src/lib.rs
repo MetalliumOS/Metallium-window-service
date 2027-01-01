@@ -756,7 +756,7 @@ impl<P: Pages> WindowService<P> {
     /// A new look from the shell or Settings. One that changes the wallpaper (the accent in its style, its blur) is told to the launcher first: its picture
     /// takes a moment to make, and a tint that changes before it does is seen as two colours one after the other. The rest follow as the picture arrives.
     fn set_look(&mut self, new: Theme) {
-        let picture = |t: &Theme| t.picture();
+        let picture = |t: &Theme| t.shown().picture();
         let photo = self.wins.iter().any(|w| w.kind == Kind::Wallpaper && self.is_launcher(w.client) && w.pics.image(ImageId(MAGIC_IMAGE)).is_some());
         if !photo || picture(&new) == picture(&self.theme) {
             self.theme_next = Some((new, 0));
@@ -1765,7 +1765,7 @@ impl<P: Pages> WindowService<P> {
                 win.scene.old = None
             }
         }
-        win.magic = particles::Magic::of(&new.list, &win.pics, self.theme.tile_alpha);
+        win.magic = particles::Magic::of(&new.list, &win.pics, self.theme.shown().tile_alpha);
         win.frame = Some(new);
         if win.kind == Kind::App && self.look_drawn.is_some_and(|h| h.0 == win.client) {
             self.look_drawn = None;

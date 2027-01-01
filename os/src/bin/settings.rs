@@ -278,6 +278,8 @@ fn color_name(rgb: u32) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Target {
     Open(Page),
+    /// The Look page's switch that turns the accent color off.
+    NoAccent,
     /// A wallpaper of the Look page's picker.
     Wallpaper(u8),
     /// The main page's row of who is logged in (it opens Users).
@@ -696,7 +698,7 @@ impl SettingsView {
     fn reset_look(&mut self) {
         let Some(s) = self.sys else { return };
         let now = s.theme().unwrap_or_default();
-        if s.set_theme(&Theme { flags: now.flags, ..Theme::default() }).is_err() {
+        if s.set_theme(&Theme { flags: now.flags & !Theme::NO_ACCENT, ..Theme::default() }).is_err() {
             self.said = String::from("The look could not be changed");
         } else {
             println!("[settings] the look is back to the system's own");
@@ -820,7 +822,7 @@ impl SettingsView {
             Page::Display => format!("Brightness {} %", self.bright),
             Page::Look => {
                 let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
-                format!("{} accent", color_name(t.accent))
+                if t.accent_on() { format!("{} accent", color_name(t.accent)) } else { String::from("No accent color") }
             }
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth => String::from(NOT_YET),
@@ -1182,11 +1184,17 @@ impl View for SettingsView {
                     f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Accent color");
                     // (under no finger, the accent last set, which the page's own look may not have caught up with: the knob stays where it was let go)
                     let set = if drag.is_some() { shown.accent } else { self.sys.and_then(|s| s.theme().ok()).map_or(shown.accent, |t| t.accent) };
-                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, color_name(set));
+                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, if th.accent_on() { color_name(set) } else { "Off" });
                     y += th_h + m / 2;
-                    let r = Rect::new(x + pad, y, w - 2 * pad, row_h / 2);
-                    f.magic_slider(at(r), ui::magic_value(set));
-                    hits.push((r.inflate(16), Target::Magic));
+                    if th.accent_on() {
+                        let r = Rect::new(x + pad, y, w - 2 * pad, row_h / 2);
+                        f.magic_slider(at(r), ui::magic_value(set));
+                        hits.push((r.inflate(16), Target::Magic));
+                        y += r.h + m;
+                    }
+                    let r = Rect::new(x, y, w, row_h);
+                    f.switch_row(at(r), "Disable accent color", "The wallpaper keeps its own colors", !th.accent_on(), true, pressed == Some(Target::NoAccent));
+                    hits.push((r, Target::NoAccent));
                     y += r.h + m;
                     let now = self.sys.and_then(|s| s.theme().ok()).map_or(th.wallpaper, |t| t.wallpaper);
                     f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Wallpaper");
@@ -1218,7 +1226,9 @@ impl View for SettingsView {
                     // Magic: how strongly the glass blurs what is behind it; how much of the accent lies over the wallpaper in the squares; how vivid the wallpaper shows through them
                     group(f, &mut y, "Magic");
                     slide(f, &mut y, &mut hits, "Blur", &format!("{}", shown.blur), ((shown.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
-                    slide(f, &mut y, &mut hits, "Tint", &format!("{} %", shown.tile_alpha as i32 * 100 / 255), ((shown.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
+                    if th.accent_on() {
+                        slide(f, &mut y, &mut hits, "Tint", &format!("{} %", shown.tile_alpha as i32 * 100 / 255), ((shown.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
+                    }
                     slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", shown.vibrancy), (shown.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
                     let r = Rect::new(x, y, w, row_h);
                     f.switch_row(at(r), "Particles", "Light drifting up through Magic", th.particles(), true, pressed == Some(Target::Particles));
@@ -1620,7 +1630,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::TileTints | Target::Particles | Target::Style | Target::Reset | Target::Wallpaper(_)));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::TileTints | Target::Particles | Target::Style | Target::Reset | Target::Wallpaper(_) | Target::NoAccent));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1662,6 +1672,14 @@ impl View for SettingsView {
                             let now = s.theme().unwrap_or_default();
                             if s.set_theme(&Theme { flags: now.flags ^ Theme::NO_TILE_TINTS, ..now }).is_err() {
                                 self.said = String::from("The tiles could not be changed");
+                            }
+                        }
+                    }
+                    Some(Target::NoAccent) => {
+                        if let Some(s) = self.sys {
+                            let now = s.theme().unwrap_or_default();
+                            if s.set_theme(&Theme { flags: now.flags ^ Theme::NO_ACCENT, ..now }).is_err() {
+                                self.said = String::from("The accent color could not be changed");
                             }
                         }
                     }
