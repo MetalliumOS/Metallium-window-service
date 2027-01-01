@@ -21,7 +21,7 @@
 //! and fading back out when it closes. A tap on an item closes it and tells the view ([`View::menu_chosen`]); a tap anywhere else, back, or Escape closes it and does
 //! nothing else (that tap does not reach the view).
 //!
-//! Gestures: a pull down, from a part that is at its top, refreshes the app ([`View::refresh`]) with the system's bar at the top showing how far it has come. A quick
+//! Gestures: a pull down, from a part that is at its top, refreshes the app ([`View::refresh`]; the page follows the finger a way and springs back, as a part that scrolls does) with the system's bar at the top showing how far it has come. A quick
 //! swipe left or right is the view's if it wants it ([`View::swipe`]).
 //!
 //! Text: a view draws its [`ui::TextField`]s with [`Frame::text_field`] and gives them its taps and keys. While one is being typed in, the system's keyboard is up
@@ -222,7 +222,14 @@ struct Gesture {
     y: i32,
     t0: u64,
     pull: bool,
+    /// The page has moved under it: the touch is the pull's, no longer the view's.
+    taken: bool,
 }
+
+/// How much of a finger's way down the page follows (of 1000), and how long it takes to spring back (ticks of 10 ms): as a part that scrolls does at its ends.
+const GIVE: i32 = 400;
+const SPRING_TICKS: u64 = 22;
+
 
 /// The refresh bar's height, and how long it stays after the finger lets go (ticks).
 const BAR_H: u32 = 8;
@@ -260,6 +267,11 @@ struct State<V: View> {
     bar: Option<(Window, u32, Option<u64>)>,
     /// The parts of the last frame that scroll and are not at their top ([`Frame::scrolled_down`]).
     scrolled_down: Vec<Rect>,
+    /// Whether the page of the last frame may be pulled down as a whole, how far down it is now, and how it springs back (from where, since when).
+    gives: bool,
+    page_top: i32,
+    stretch: i32,
+    spring: Option<(i32, u64)>,
     /// A finger whose touches the view no longer gets (it opened a menu, or closed one).
     swallow: Option<u8>,
     /// A text field of the view is being typed in (as last drawn, and as the window service was told).
@@ -301,11 +313,11 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new() };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new() };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.view.animating(ticks());
-        let wait = if moving || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
+        let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
         if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
             let mut configured = matches!(e, Event::Configure { .. });
             s.handle(e);
@@ -357,6 +369,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         if moving {
             s.h.dirty.set(true);
         }
+        s.step_spring();
         let size = s.win.size(s.w);
         if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 {
             s.h.dirty.set(false);
@@ -370,6 +383,8 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             // (the keyboard is up while a text field drawn is being typed in)
             let input = frame.wants_input();
             s.scrolled_down = frame.scrolled_down().to_vec();
+            s.gives = frame.gives();
+            s.page_top = frame.body();
             let (list, parts) = frame.into_parts();
             s.piece_holes = parts.iter().map(|p| (p.key, p.holes.clone())).collect();
             let way = s.h.way.replace(0);
@@ -556,22 +571,32 @@ impl<V: View> State<V> {
                 // (a first finger only, and not while typing or over a part that would scroll up)
                 let pull = self.view.can_refresh() && !self.h.full.get().0 && !self.input && !self.scrolled_down.iter().any(|r| r.contains(x, y));
                 self.gesture = match self.gesture {
-                    None => Some(Gesture { id, x, y, t0: ticks(), pull }),
+                    None => Some(Gesture { id, x, y, t0: ticks(), pull, taken: false }),
                     // (two fingers: neither is a gesture)
                     Some(_) => None,
                 };
                 phase
             }
             Phase::Move => {
-                if let Some(g) = self.gesture.as_ref().filter(|g| g.id == id && g.pull) {
-                    let k = gesture::pull(x - g.x, y - g.y);
-                    self.show_bar(k, None);
+                let Some(g) = self.gesture.as_mut().filter(|g| g.id == id && g.pull) else { return phase };
+                let (k, dy) = (gesture::pull(x - g.x, y - g.y), y - g.y);
+                let first = k > 0 && self.gives && !g.taken;
+                g.taken |= first;
+                let taken = g.taken;
+                if taken {
+                    // (it follows the finger and gives only so far, as a part that scrolls does)
+                    self.stretch = (dy.max(0) * GIVE / 1000).min(self.win.size(self.w).1 as i32 / 5);
+                    self.spring = None;
+                    self.show_pull();
                 }
-                phase
+                self.show_bar(k, None);
+                // (the view's touch ends where the page begins to move: nothing under the finger is pressed or tapped by it, and it hears no more of it)
+                if first { Phase::Cancel } else if taken { Phase::Hover } else { phase }
             }
             Phase::Up => {
                 let Some(g) = self.gesture.take().filter(|g| g.id == id) else { return phase };
                 let (dx, dy) = (x - g.x, y - g.y);
+                self.let_go();
                 if g.pull && gesture::pull(dx, dy) >= 1000 {
                     // (the view's touch ends first: what it was dragging springs back)
                     self.view.pointer(id, Phase::Cancel, x, y);
@@ -581,6 +606,9 @@ impl<V: View> State<V> {
                     return Phase::Cancel;
                 }
                 self.drop_bar();
+                if g.taken {
+                    return Phase::Cancel;
+                }
                 if let Some(dir) = gesture::swipe(dx, dy, ticks().saturating_sub(g.t0)) {
                     if self.view.swipe(dir, g.x, g.y) {
                         self.h.dirty.set(true);
@@ -591,10 +619,33 @@ impl<V: View> State<V> {
             }
             _ => {
                 self.gesture = None;
+                self.let_go();
                 self.drop_bar();
                 phase
             }
         }
+    }
+
+    /// The pulled page springs back.
+    fn let_go(&mut self) {
+        if self.stretch > 0 && self.spring.is_none() {
+            self.spring = Some((self.stretch, ticks()));
+        }
+    }
+
+    fn step_spring(&mut self) {
+        let Some((from, t0)) = self.spring else { return };
+        let k = (ticks().saturating_sub(t0) * 1000 / SPRING_TICKS).min(1000) as i32;
+        self.stretch = from - from * ui::ease_out(k) / 1000;
+        if k >= 1000 {
+            (self.stretch, self.spring) = (0, None);
+        }
+        self.show_pull();
+    }
+
+    /// The page as far down as the finger (or the spring) has it: the window service moves the picture it has.
+    fn show_pull(&mut self) {
+        let _ = self.win.pull(self.w, self.page_top.max(0) as u32, self.stretch.max(0) as u32);
     }
 
     /// The refresh bar, `done` of 1000 along (0: none), under the status bar and over everything of the app; gone at tick `until`, if given.

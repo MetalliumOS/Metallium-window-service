@@ -220,6 +220,9 @@ pub mod op {
     /// (the Settings app only, on a session that is not locked, and for an administrator's session: the session service checks) What a child's account may do:
     /// `arg` = what | the child's uid << 8, `w1 w2` as below. See [`crate::child`].
     pub const CHILD: u8 = 54;
+    /// An app, for its own app window: its page is pulled down (`arg` = the row it begins at, and in bits 16 up how far; 0 far: back in place). What is below that
+    /// row, and the window's parts that scroll there, show that much lower, black above them; nothing is drawn again. Touches stay where they were.
+    pub const PULL: u8 = 55;
     pub const LEAVE_GO: u64 = 1 << 16;
     /// From the right (a page opened), from the left (back to the one before), from below (a dialog, something brought up).
     pub const TRANSITION_FORWARD: u64 = 1;
@@ -423,7 +426,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 28, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: 0 }
+        Theme { blur: 160, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: 0 }
     }
 }
 
@@ -462,7 +465,7 @@ impl Theme {
     /// The treatments of the wallpaper in the squares, by name (the Look & feel page's menu): the photo as it is, lighter, darker, grey, in the accent's colours, sepia, inverted.
     pub const STYLES: [&'static str; 7] = ["Normal", "Lighten", "Darken", "Grayscale", "Brand", "Sepia", "Invert"];
     /// The squares' opacity and the wallpaper's vibrancy in the system's own look.
-    pub const TILE_ALPHA: u8 = 60;
+    pub const TILE_ALPHA: u8 = 115;
     pub const VIBRANCY: u8 = 100;
     /// In the packed `flags` only: the words carry `tile_alpha` and `vibrancy` (never in `flags` itself).
     const HAS_SQUARES: u8 = 0x80;

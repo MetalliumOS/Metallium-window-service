@@ -1255,6 +1255,10 @@ impl Ui {
                     }
                     let _ = self.win.set_layer_rect(self.held, layer);
                     self.held_layer = Some(layer);
+                    // (while it is moved its Magic is of where it is: drawn again there)
+                    if self.held_at.is_some() {
+                        self.draw_held_at(layer.0, layer.1);
+                    }
                 }
             }
             None => {
@@ -1265,18 +1269,38 @@ impl Ui {
         }
     }
 
-    /// The tile in hand's picture. At rest it is a tile as any other (its place in the strip is open to the wallpaper); while it is moved it is solid, as it passes
-    /// over the page and the other tiles.
+    /// The tile in hand's picture. At rest it is a tile as any other (its place in the strip is open to the wallpaper). While it is moved it passes over the page and
+    /// the other tiles, and brings the wallpaper along: the blurred photo where it lies on the screen, under its tint, as a tile shows it (see `draw_held_at`).
     fn draw_held(&mut self) {
+        if self.edit.is_none_or(|e| e >= self.tiles.len()) {
+            return;
+        }
+        self.held_layer = None;
+        self.place_held();
+        if self.held_at.is_none() {
+            self.draw_held_at(0, 0);
+        }
+    }
+
+    /// The tile in hand's picture, its top left at (`x`, `y`) of the screen.
+    fn draw_held_at(&self, x: i32, y: i32) {
         let Some(e) = self.edit.filter(|&e| e < self.tiles.len()) else { return };
         let t = th();
         let r0 = self.rects[e];
         let r = Rect::new(0, 0, r0.w, r0.h);
+        let tint = tile_tint(self.tiles[e].app);
         let mut l = CommandList::new();
-        let _ = l.fill_round(r, 0, tile_tint(self.tiles[e].app), if self.held_at.is_some() { 235 } else { t.tile_alpha as u32 });
+        let moved = self.held_at.is_some();
+        if moved && self.over_photo {
+            let (sw, sh) = self.size;
+            let (iw, ih) = if sw * PHOTO_H >= sh * PHOTO_W { (sw, sw * PHOTO_H / PHOTO_W) } else { (sh * PHOTO_W / PHOTO_H, sh) };
+            let _ = l.push_clip(r);
+            let _ = l.blit_scaled(ImageId(PHOTO_ID), Rect::new((sw - iw) / 2 - x, (sh - ih) / 2 - y, iw, ih), 0, 255);
+            let _ = l.pop_clip();
+        }
+        // (no photo: nearly solid, so that what it passes over does not show through)
+        let _ = l.fill_round(r, 0, tint, if moved && !self.over_photo { 235 } else { t.tile_alpha as u32 });
         self.tile_face(&mut l, r, self.tiles[e]);
-        self.held_layer = None;
-        self.place_held();
         let _ = self.win.draw(self.held, &l, false);
     }
 
@@ -2074,6 +2098,7 @@ impl Ui {
         wallpaper::styled(&mut img, blur.2, blur.3);
         self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
         let _ = self.win.upload_image(self.ghost, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
+        let _ = self.win.upload_image(self.held, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
         match self.win.upload_image(self.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &img) {
             Ok(()) => {
                 self.photo_blur = Some(blur);

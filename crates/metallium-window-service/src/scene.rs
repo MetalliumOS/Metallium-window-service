@@ -228,6 +228,9 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             let (at, shows, size) = self.scene_place(i);
+            // (a pulled page's parts that scroll go down with it; what of them is above where the page begins, the refresh bar, stays)
+            let under = self.app_under(&self.wins[i]).map_or((0, 0), |a| a.pull);
+            let dy = if self.cards.is_empty() && self.wins[i].layer_rect.is_some() && self.wins[i].rect.y >= under.0 { dy + under.1 } else { dy };
             let (at, shows) = ((at.0 + dx, at.1 + dy), Rect::new(shows.x + dx, shows.y + dy, shows.w, shows.h).intersect(&Rect::new(0, 0, self.screen.0, self.screen.1)));
             if size.0 <= 0 || size.1 <= 0 || self.wins[i].frame.is_none() {
                 continue;
@@ -363,31 +366,41 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             if let Some((id, pw, ph)) = w.scene.pic {
-                let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
+                let whole = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
                 let blend = w.kind != Kind::Wallpaper;
-                if src.is_empty() {
-                } else if blend && w.scene.tiles.len() == (tiles_in(pw) * tiles_in(ph)) as usize {
-                    // only the tiles with something in them: opaque ones then the others (each kind as rectangles, a row's neighbours joined, rows that match joined)
-                    let first = rects.len() as u32;
-                    let o = tile_rects(&w.scene.tiles, pw, ph, src, OPAQUE, &mut rects);
-                    let m = tile_rects(&w.scene.tiles, pw, ph, src, MIXED, &mut rects);
-                    if o + m > 0 {
-                        entries.push(Entry::tiles(id, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), first, o, m));
-                    }
+                // (a pulled page: what is above where it begins where it is, the rest that much lower, black between)
+                let (top, by) = if w.kind == Kind::App { w.pull } else { (0, 0) };
+                let pieces = if by > 0 {
+                    entries.push(Entry::fill(0, Rect::new(at.0, at.1 + top, pw, by).intersect(&shows)));
+                    [(whole.intersect(&Rect::new(0, 0, pw, top)), 0), (whole.intersect(&Rect::new(0, top, pw, (ph - top - by).max(0))), by)]
                 } else {
-                    entries.push(Entry::picture(id, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), blend));
-                }
-                // its content over it: only the tiles with something in them, or (faded) the whole part, which the GPU fades
-                if let (Some((cid, _, _)), false) = (w.scene.content, src.is_empty()) {
-                    if w.text_fade == 0 && w.scene.ctiles.len() == (tiles_in(pw) * tiles_in(ph)) as usize {
+                    [(whole, 0), (Rect::new(0, 0, 0, 0), 0)]
+                };
+                for (src, down) in pieces {
+                    if src.is_empty() {
+                    } else if blend && w.scene.tiles.len() == (tiles_in(pw) * tiles_in(ph)) as usize {
+                        // only the tiles with something in them: opaque ones then the others (each kind as rectangles, a row's neighbours joined, rows that match joined)
                         let first = rects.len() as u32;
-                        let o = tile_rects(&w.scene.ctiles, pw, ph, src, OPAQUE, &mut rects);
-                        let m = tile_rects(&w.scene.ctiles, pw, ph, src, MIXED, &mut rects);
+                        let o = tile_rects(&w.scene.tiles, pw, ph, src, OPAQUE, &mut rects);
+                        let m = tile_rects(&w.scene.tiles, pw, ph, src, MIXED, &mut rects);
                         if o + m > 0 {
-                            entries.push(Entry::tiles(cid, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), first, o, m));
+                            entries.push(Entry::tiles(id, (src.x, src.y), (src.x + at.0, src.y + at.1 + down), (src.w, src.h), first, o, m));
                         }
                     } else {
-                        entries.push(Entry::faded(Entry::picture(cid, (src.x, src.y), (src.x + at.0, src.y + at.1), (src.w, src.h), true), w.text_fade));
+                        entries.push(Entry::picture(id, (src.x, src.y), (src.x + at.0, src.y + at.1 + down), (src.w, src.h), blend));
+                    }
+                    // its content over it: only the tiles with something in them, or (faded) the whole part, which the GPU fades
+                    if let (Some((cid, _, _)), false) = (w.scene.content, src.is_empty()) {
+                        if w.text_fade == 0 && w.scene.ctiles.len() == (tiles_in(pw) * tiles_in(ph)) as usize {
+                            let first = rects.len() as u32;
+                            let o = tile_rects(&w.scene.ctiles, pw, ph, src, OPAQUE, &mut rects);
+                            let m = tile_rects(&w.scene.ctiles, pw, ph, src, MIXED, &mut rects);
+                            if o + m > 0 {
+                                entries.push(Entry::tiles(cid, (src.x, src.y), (src.x + at.0, src.y + at.1 + down), (src.w, src.h), first, o, m));
+                            }
+                        } else {
+                            entries.push(Entry::faded(Entry::picture(cid, (src.x, src.y), (src.x + at.0, src.y + at.1 + down), (src.w, src.h), true), w.text_fade));
+                        }
                     }
                 }
             }

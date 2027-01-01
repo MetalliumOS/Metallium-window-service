@@ -310,6 +310,10 @@ pub struct Frame {
     holes: Vec<Rect>,
     /// The parts that scroll and are not at their top: where they are (a pull down in one scrolls it, and does not refresh).
     scrolled_down: Vec<Rect>,
+    /// A picture of the app's own shows through it (`see_through`: a viewfinder, a video).
+    shows: bool,
+    /// Where what is under the page's title begins, down the window.
+    body: Option<i32>,
     /// The wallpaper is what lies under the page ([`over_wallpaper`](Self::over_wallpaper)).
     wallpaper: bool,
     /// The holes of the pieces of parts that scroll, by their keys, as drawn last ([`remembering`](Self::remembering)): their pages are laid before they are drawn.
@@ -467,15 +471,26 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), wallpaper: false, known: Vec::new() }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
     pub fn see_through(&mut self, r: Rect) {
+        self.shows = true;
         self.holes.push(r);
     }
 
     /// The parts that scroll and were drawn away from their top.
+    /// Whether the page may be pulled down: not where a picture shows through it, which would not move with it.
+    pub(crate) fn gives(&self) -> bool {
+        !self.shows
+    }
+
+    /// Where what is under the title begins (the top of the window where there is no title).
+    pub(crate) fn body(&self) -> i32 {
+        self.body.unwrap_or(0)
+    }
+
     pub fn scrolled_down(&self) -> &[Rect] {
         &self.scrolled_down
     }
@@ -639,7 +654,11 @@ impl Frame {
     /// A page's title, at the top of `content`, as it is written and of a modest size; returns where the content under it starts.
     pub fn title(&mut self, s: &str) -> i32 {
         let c = self.content();
-        self.paint(|p, h, st| (p.title)(h, st, area(c), paint::Str::new(s)))
+        let y = self.paint(|p, h, st| (p.title)(h, st, area(c), paint::Str::new(s)));
+        if self.body.is_none() {
+            self.body = Some(y);
+        }
+        y
     }
 
     /// Text with its top left at (x, y).
@@ -1331,7 +1350,7 @@ mod tests {
     fn the_default_look_is_the_shells_and_a_frame_draws_in_the_look_it_is_given() {
         let t = Theme::default();
         let g = t.glass(0);
-        assert_eq!((g.blur, g.tint, g.tint_alpha, g.edge, g.radius), (28, 0x0B1020, 70, 1, 0));
+        assert_eq!((g.blur, g.tint, g.tint_alpha, g.edge, g.radius), (160, 0x0B1020, 70, 1, 0));
         assert_eq!(t.glass(999).radius, 255);
         assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (CONTROL, 0x52307C, CHROME));
         assert_eq!(mix(0x000000, 0xFFFFFF, 255), 0xFFFFFF);

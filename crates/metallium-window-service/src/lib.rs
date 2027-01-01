@@ -174,6 +174,8 @@ struct Win {
     slide: Option<Slide>,
     /// Its picture on the GPU, for the scene path.
     scene: scene::ScenePic,
+    /// An app window pulled down (`op::PULL`): from which row, and how far.
+    pull: (i32, i32),
 }
 
 /// An app window's surface (`op::SURFACE`): its pixels' size, what was last shown (copied out of the shared memory at `SURFACE_SHOW`), where in the window, whether the
@@ -1401,6 +1403,18 @@ impl<P: Pages> WindowService<P> {
                 self.leave_tile(tile, arg & 0xFFFF, arg & op::LEAVE_GO != 0);
                 [0, 0, 0]
             }
+            op::PULL => {
+                if self.wins[wi].kind != Kind::App {
+                    return [E_PERM, 0, 0];
+                }
+                let (top, by) = ((arg & 0xFFFF) as i32, (arg >> 16 & 0xFFFF) as i32);
+                let to = (top.min(self.screen.1), by.min(self.screen.1 / 4));
+                if self.wins[wi].pull != to {
+                    self.wins[wi].pull = to;
+                    self.dirty = true;
+                }
+                [0, 0, 0]
+            }
             op::SET_FADE => {
                 let f = (arg & 0xFF) as u8;
                 if self.wins[wi].fade != f {
@@ -1574,6 +1588,7 @@ impl<P: Pages> WindowService<P> {
             glass: [None; MAX_GLASS],
             shadow: [None; MAX_GLASS],
             frame_wanted: false,
+            pull: (0, 0),
             scene: scene::ScenePic::default(),
             layer_rect: None,
             layer_round: 0,

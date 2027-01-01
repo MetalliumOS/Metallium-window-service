@@ -4,7 +4,7 @@
 
 The window protocol, the compositor core and the client library of MetalliumOS: what sits between the apps and the screen. It runs on QEMU and on a phone (through that board's overlay repository), where the GPU does the heavy drawing.
 
-The look is flat black. **Magic** is what the system calls anything drawn with the blurred wallpaper under the user's tint: the tiles, the accent controls, the action center's quick actions that are on (the others are grey) and slider.
+The look is flat black. **Magic** is what the system calls anything drawn with the blurred wallpaper under the user's accent color (its blur, tint and vibrancy are the Magic settings): the tiles, the accent controls, the action center's quick actions that are on (the others are grey) and slider.
 
 | Crate | What it is | State |
 |---|---|---|
@@ -37,13 +37,13 @@ The controls are drawn by one shared piece of code, the `uikit` package (`os/src
 
 **Icons.** An app may ship `packages/<id>.res/icon`: a small text file of shapes (`color`, `rect`, `circle`, `ring`, `line`, `poly`) on a 48 by 48 grid, at most 1024 bytes and 32 shapes. The format is described in `crates/metallium-window/src/appicon.rs`.
 
-**Settings.** The main page lists the account and the sections under Network, Device, Personal and System: Wi-Fi, Bluetooth, Display, Sound, Battery, Storage, Look & feel, Apps (permissions, uninstall), Users, Date & time, About. What has nothing behind it yet (Bluetooth, text size, screen timeout, the ringtone and more) is shown dimmed as "Not implemented yet". Look & feel has Magic (its colour, and on an Advanced page its blur, tint, vibrancy, style and "Disable tile default tints"), "More tiles" and a reset. SystemUI keeps the look and the brightness in `/data/programdata/systemui/`.
+**Settings.** The main page lists the account and the sections under Network, Device, Personal and System: Wi-Fi, Bluetooth, Display, Sound, Battery, Storage, Look & feel, Apps (permissions, uninstall), Users, Date & time, About. What has nothing behind it yet (Bluetooth, text size, screen timeout, the ringtone and more) is shown dimmed as "Not implemented yet". Look & feel has "Accent color", an Advanced page (Magic: blur, tint and vibrancy; then style and "Disable tile default tints"), "More tiles" and a reset. SystemUI keeps the look and the brightness in `/data/programdata/systemui/`.
 
 **Screen recording.** The Record quick action has the window service copy the screen into shared memory (`CAPTURE`); SystemUI writes it to the media folder as `.mrec` parts, which the Gallery plays.
 
 **Accounts.** The first account, made at set-up, is the administrator for good: shown as "Administrator" (its account name is `computer`) and never deleted. Settings > Child accounts (`USERS`, `CHILD`; the administrator only) adds a child account (`ADD_USER`, `CREATE_USER`; the recovery key is shown once), sets what each may do, and deletes one (`REMOVE_USER` with its uid, then the administrator's passphrase at the lock screen, `REMOVE_CONFIRM`). A child adds and deletes no accounts, not even its own; Developer options, installing apps, computer access to its files and uninstalling are off until the administrator allows them. Any other account can delete itself. "Switch account" (`SIGN_OUT`) ends the session and shows the sign-in screen, without restarting the machine: the apps close, the files are sealed, and the window service starts again.
 
-**Sliders.** A slider follows the finger at once. Where its value is costly for the rest of the system (Look & feel: every program draws again in a new look, and the wallpaper is blurred again), the page shows the value while the finger is down and the system takes it when the finger lifts. `ui::Frame::magic_slider` is the slider of the Magic colour: the colours fade into one another along its line (`ui::magic_color`, `ui::magic_value`). The compositor draws again only what a window's new list changed, also over a large picture (`Frame::diff_images_kept`), which is what keeps the action center's brightness slider smooth.
+**Sliders.** A slider follows the finger at once. Where its value is costly for the rest of the system (Look & feel: every program draws again in a new look, and the wallpaper is blurred again), the page shows the value while the finger is down and the system takes it when the finger lifts. `ui::Frame::magic_slider` is the slider of the accent color: the colours fade into one another along its line (`ui::magic_color`, `ui::magic_value`). The compositor draws again only what a window's new list changed, also over a large picture (`Frame::diff_images_kept`), which is what keeps the action center's brightness slider smooth.
 
 **Internal storage access.** Developer options has a second switch next to USB control: a computer on the cable then sees the user's media folder (MTP). It is remembered for each account (the session service keeps it), and the window service tells the machine "on" only while the session is unlocked (`op::USB_CONTROL`, arg 3 to 5).
 
@@ -71,7 +71,7 @@ The roles: the program manager tells the compositor which program is which (`MGR
 
 **Live tiles.** An app's widget is its tile: a count and lines of text it hands the program manager (`metallium_programs::tile`, see the kernel's `docs/PROGRAMS.md`), drawn by `start`, which turns a medium or wide tile between the icon and the lines.
 
-**Widget size and tint.** A package's `res/widget` can fix its tile's size (`size small|medium|wide`) and give it a color (`tint RRGGBB`); Look & feel > "Disable tile default tints" puts every tile back in the Magic color. See the kernel's `docs/PROGRAMS.md`.
+**Widget size and tint.** A package's `res/widget` can fix its tile's size (`size small|medium|wide`) and give it a color (`tint RRGGBB`); Look & feel > "Disable tile default tints" puts every tile back in the accent color. See the kernel's `docs/PROGRAMS.md`.
 
 **Starting an app.** The home screen's tiles (or the list's rows) swing out towards you one after another, hinged on the screen's left edge as a turnstile (right-hand ones first), the tapped one last, and the app then rises in as it fades. `start` only names their places (`LEAVE_TILE`); the window service moves them from the pictures it already has.
 

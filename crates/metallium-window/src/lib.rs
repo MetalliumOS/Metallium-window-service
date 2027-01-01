@@ -364,6 +364,11 @@ impl Connection {
         check(t.call([word0(op::GESTURE_HOME, w.0, on as u64), 0, 0])).map(|_| ())
     }
 
+    /// This app window's page, from row `top` down, shows `by` rows lower (see `op::PULL`).
+    pub fn pull(&mut self, t: &mut dyn Transport, w: Window, top: u32, by: u32) -> Result<(), Error> {
+        check(t.call([word0(op::PULL, w.0, (top & 0xFFFF) as u64 | (by as u64 & 0xFFFF) << 16), 0, 0])).map(|_| ())
+    }
+
     /// The system's look (see `op::THEME`).
     pub fn theme(&mut self, t: &mut dyn Transport) -> Result<Theme, Error> {
         let a = check(t.call([word0(op::THEME, 0, 0), 0, 0]))?;

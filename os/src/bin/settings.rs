@@ -751,7 +751,7 @@ impl SettingsView {
             Page::Display => format!("Brightness {} %", self.bright),
             Page::Look => {
                 let t = self.sys.and_then(|s| s.theme().ok()).unwrap_or_default();
-                format!("{} Magic", color_name(t.accent))
+                format!("{} accent", color_name(t.accent))
             }
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth => String::from(NOT_YET),
@@ -1102,7 +1102,7 @@ impl View for SettingsView {
                 }
                 Page::Look => {
                     let shown = dragged(th, drag);
-                    f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Magic");
+                    f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Accent color");
                     f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, color_name(shown.accent));
                     y += th_h + m / 2;
                     let r = Rect::new(x + pad, y, w - 2 * pad, row_h / 2);
@@ -1110,7 +1110,7 @@ impl View for SettingsView {
                     hits.push((r.inflate(16), Target::Magic));
                     y += r.h + m;
                     let r = Rect::new(x, y, w, line);
-                    f.list_row(at(r), None, "Advanced", "", "Style, blur, tint, vibrancy, tile tints", opens, pressed == Some(Target::Open(Page::Advanced)));
+                    f.list_row(at(r), None, "Advanced", "", "Magic, style, tile tints", opens, pressed == Some(Target::Open(Page::Advanced)));
                     hits.push((r, Target::Open(Page::Advanced)));
                     y += r.h;
                     group(f, &mut y, "Home screen");
@@ -1126,7 +1126,8 @@ impl View for SettingsView {
                 }
                 Page::Advanced => {
                     let shown = dragged(th, drag);
-                    // how strongly the glass blurs what is behind it; how much of the accent lies over the wallpaper in the squares; how vivid the wallpaper shows through them
+                    // Magic: how strongly the glass blurs what is behind it; how much of the accent lies over the wallpaper in the squares; how vivid the wallpaper shows through them
+                    group(f, &mut y, "Magic");
                     slide(f, &mut y, &mut hits, "Blur", &format!("{}", shown.blur), ((shown.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
                     slide(f, &mut y, &mut hits, "Tint", &format!("{} %", shown.tile_alpha as i32 * 100 / 255), ((shown.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
                     slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", shown.vibrancy), (shown.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
@@ -1136,7 +1137,7 @@ impl View for SettingsView {
                     hits.push((r, Target::Style));
                     y += r.h;
                     let r = Rect::new(x, y, w, row_h);
-                    f.switch_row(at(r), "Disable tile default tints", "Every tile takes your Magic color", !th.tile_tints(), true, pressed == Some(Target::TileTints));
+                    f.switch_row(at(r), "Disable tile default tints", "Every tile takes your accent color", !th.tile_tints(), true, pressed == Some(Target::TileTints));
                     hits.push((r, Target::TileTints));
                     y += r.h;
                 }

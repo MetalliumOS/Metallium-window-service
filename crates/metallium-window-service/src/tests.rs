@@ -211,7 +211,7 @@ fn bad_requests_are_refused_and_change_nothing() {
     assert_eq!(t.create(1, 0, Kind::App, 0, 0), 0);
     assert_eq!(t.create(1, 0, Kind::App, 0, 0), E_EXIST);
     assert_eq!(t.req(1, op::DESTROY, 3, 0, 0, 0)[0], E_NOENT);
-    assert_eq!(t.req(1, 55, 0, 0, 0, 0)[0], E_NOSYS);
+    assert_eq!(t.req(1, 90, 0, 0, 0, 0)[0], E_NOSYS);
     assert_eq!(t.req(1, op::MGR_SET_SHELL, 0, 1, 1, 0)[0], E_PERM, "the manager's calls are not a client's");
     // lists
     assert_eq!(t.req(1, op::LIST_COMMIT, 0, 0, 0, 0)[0], E_INVAL, "commit without begin");
@@ -1873,4 +1873,20 @@ fn a_child_without_developer_options_cannot_reach_its_switches_by_asking() {
     t.s.set_limits(0);
     assert_eq!(t.req(2, op::USB_CONTROL, 0, 1, 0, 0)[0], 0);
     assert_eq!(t.s.take_usb_control(), Some(true));
+}
+
+#[test]
+fn only_an_apps_own_page_can_be_pulled_down() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.create(3, 0, Kind::Overlay, 10, 10);
+    assert_eq!(t.req(1, op::PULL, 0, 100 | 200 << 16, 0, 0)[0], 0);
+    let app = |t: &T| t.s.wins.iter().find(|w| w.kind == Kind::App).map(|w| w.pull);
+    assert_eq!(app(&t).map(|p| p.0), Some(100));
+    assert!(app(&t).is_some_and(|p| p.1 > 0 && p.1 <= 200), "not further than a part of the screen");
+    assert_eq!(t.req(3, op::PULL, 0, 100 | 200 << 16, 0, 0)[0], E_PERM);
+    assert_eq!(t.req(1, op::PULL, 0, 0, 0, 0)[0], 0);
+    assert_eq!(app(&t), Some((0, 0)));
 }
