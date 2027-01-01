@@ -18,7 +18,7 @@ use metallium_programs::io::Read;
 use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
-use metallium_window::ui::{Frame, Ink, Tone};
+use metallium_window::ui::{self, Frame, Ink, Tone};
 
 /// A sine from the phase (0..65536 a cycle) as -32768..=32767: two parabolas.
 fn sine(phase: u32) -> i32 {
@@ -236,8 +236,8 @@ enum Cmd {
     Toggle,
     Next,
     Prev,
-    /// To this many thousandths of the track.
-    Seek(u32),
+    /// To this many ten thousandths of the track.
+    Seek(u16),
     Vol(i32),
 }
 
@@ -248,6 +248,8 @@ struct Shared {
     /// Where the player is and how long the track is, in seconds.
     at: u32,
     len: u32,
+    /// Where the player is, in ten thousandths of the track.
+    pos: u16,
     vol: u32,
     cmd: Option<Cmd>,
     note: String,
@@ -261,6 +263,7 @@ async fn pump(win: AppWindow, sh: Rc<RefCell<Shared>>) {
     let mut at = 0usize;
     let mut ended = false;
     let mut tick = 0u32;
+    let mut shown_at = 0u64;
     loop {
         let cmd = sh.borrow_mut().cmd.take();
         if let Some(c) = cmd {
@@ -292,7 +295,7 @@ async fn pump(win: AppWindow, sh: Rc<RefCell<Shared>>) {
                 Cmd::Seek(k) => {
                     if let (Some(s), Some(src)) = (stream.as_ref(), source.as_mut()) {
                         s.flush();
-                        src.seek(src.total() * k as u64 / 1000);
+                        src.seek(src.total() * k as u64 / 10_000);
                         buf.clear();
                         at = 0;
                         ended = false;
@@ -323,6 +326,7 @@ async fn pump(win: AppWindow, sh: Rc<RefCell<Shared>>) {
                             g.st = St::Playing;
                             g.len = (src.total() / src.rate() as u64) as u32;
                             g.at = 0;
+                            g.pos = 0;
                             g.note = String::new();
                             drop(g);
                             stream = Some(s);
@@ -365,15 +369,19 @@ async fn pump(win: AppWindow, sh: Rc<RefCell<Shared>>) {
                 // (the clock: what was fed, less what is still queued)
                 let ch = src.channels() as usize;
                 let queued = s.queued() as u64 * src.rate() as u64 / 48_000 + ((buf.len() - at) / ch) as u64;
-                let secs = (src.pos().saturating_sub(queued) / src.rate() as u64) as u32;
+                let heard = src.pos().saturating_sub(queued);
+                let secs = (heard / src.rate() as u64) as u32;
+                let pos = (heard * 10_000 / src.total().max(1)).min(10_000) as u16;
                 tick += 1;
                 let changed = {
                     let mut g = sh.borrow_mut();
-                    let c = g.at != secs;
-                    g.at = secs;
+                    // (the bar moves as the track does, a dozen times a second at most; the clock by the second)
+                    let c = g.at != secs || g.pos != pos && metallium_programs::ticks() >= shown_at + 8;
+                    (g.at, g.pos) = (secs, pos);
                     c
                 };
                 if changed || tick % 20 == 0 {
+                    shown_at = metallium_programs::ticks();
                     win.invalidate();
                 }
                 if ended && at >= buf.len() && s.queued() == 0 {
@@ -387,7 +395,7 @@ async fn pump(win: AppWindow, sh: Rc<RefCell<Shared>>) {
                     ended = false;
                     let mut g = sh.borrow_mut();
                     g.st = St::Stopped;
-                    g.at = 0;
+                    (g.at, g.pos) = (0, 0);
                     if cur + 1 < n {
                         g.cmd = Some(Cmd::Play(cur + 1));
                     }
@@ -418,6 +426,8 @@ struct MusicView {
     keys: Vec<(Rect, K)>,
     bar: Rect,
     pressed: Option<K>,
+    /// Where the finger holds the progress bar, while it is on it.
+    scrub: Option<u16>,
 }
 
 fn clock(s: u32) -> String {
@@ -460,11 +470,11 @@ impl View for MusicView {
             St::Paused => "Paused",
             St::Stopped => "Stopped",
         };
-        f.text(c.x + gap, y, FaceId::Body, Ink::Dim, &if sh.note.is_empty() { format!("{state}   {} / {}", clock(sh.at), clock(sh.len)) } else { sh.note.clone() });
+        f.text(c.x + gap, y, FaceId::Body, Ink::Dim, &if sh.note.is_empty() { format!("{state}   {} / {}", clock(self.scrub.map_or(sh.at, |k| (sh.len as u64 * k as u64 / 10_000) as u32)), clock(sh.len)) } else { sh.note.clone() });
         y += 70;
         // the progress bar (touch it to seek)
         let bar = Rect::new(c.x + gap, y, w, f.slider_height());
-        f.slider(bar, if sh.len == 0 { 0 } else { (sh.at * 100 / sh.len).min(100) as u8 });
+        f.slider_fine(bar, self.scrub.unwrap_or(sh.pos));
         self.bar = bar;
         self.keys.push((bar.inflate(20), K::Bar));
         y += bar.h + gap * 2;
@@ -502,10 +512,26 @@ impl View for MusicView {
         match phase {
             Phase::Down => {
                 self.pressed = self.key_at(x, y);
+                self.scrub = (self.pressed == Some(K::Bar)).then(|| ui::slider_value_fine(self.bar, x));
                 self.pressed.is_some()
+            }
+            Phase::Move if self.scrub.is_some() => {
+                self.scrub = Some(ui::slider_value_fine(self.bar, x));
+                true
             }
             Phase::Up => {
                 let was = self.pressed.take();
+                // (the bar held: the track goes to where the finger left it, on the bar or off it)
+                if self.scrub.take().is_some() {
+                    let k = ui::slider_value_fine(self.bar, x);
+                    let mut sh = self.sh.borrow_mut();
+                    // (the clock and the bar stay there until the player says otherwise; it says nothing while paused)
+                    if sh.st != St::Stopped {
+                        (sh.pos, sh.at) = (k, (sh.len as u64 * k as u64 / 10_000) as u32);
+                    }
+                    sh.cmd = Some(Cmd::Seek(k));
+                    return true;
+                }
                 if let Some(k) = was.filter(|&k| self.key_at(x, y) == Some(k)) {
                     let mut sh = self.sh.borrow_mut();
                     sh.cmd = Some(match k {
@@ -515,12 +541,15 @@ impl View for MusicView {
                         K::Next => Cmd::Next,
                         K::VolDown => Cmd::Vol(-10),
                         K::VolUp => Cmd::Vol(10),
-                        K::Bar => Cmd::Seek(((x - self.bar.x) * 1000 / self.bar.w.max(1)).clamp(0, 1000) as u32),
+                        K::Bar => Cmd::Seek(ui::slider_value_fine(self.bar, x)),
                     });
                 }
                 was.is_some()
             }
-            Phase::Cancel => self.pressed.take().is_some(),
+            Phase::Cancel => {
+                self.scrub = None;
+                self.pressed.take().is_some()
+            }
             _ => false,
         }
     }
@@ -534,8 +563,8 @@ struct Music {
 impl UIAbility for Music {
     fn on_create(&mut self, ctx: &AppContext) {
         println!("[music] started");
-        let sh = Rc::new(RefCell::new(Shared { tracks: list_tracks(), cur: 0, st: St::Stopped, at: 0, len: 0, vol: 100, cmd: None, note: String::new() }));
-        let win = app::open(ctx, "Music", MusicView { sh: sh.clone(), keys: Vec::new(), bar: Rect::new(0, 0, 1, 1), pressed: None });
+        let sh = Rc::new(RefCell::new(Shared { tracks: list_tracks(), cur: 0, st: St::Stopped, at: 0, len: 0, pos: 0, vol: 100, cmd: None, note: String::new() }));
+        let win = app::open(ctx, "Music", MusicView { sh: sh.clone(), keys: Vec::new(), bar: Rect::new(0, 0, 1, 1), pressed: None, scrub: None });
         let s = sh.clone();
         ctx.spawn(async move { pump(win, s).await });
         self.sh = Some(sh);

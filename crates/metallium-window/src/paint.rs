@@ -165,6 +165,8 @@ pub struct Painter {
     pub hero: extern "C" fn(&Host, &Style, x: i32, y: i32, figure: Str, caption: Str) -> i32,
     /// The slider of the Magic colour: see [`magic_slider`].
     pub magic_slider: extern "C" fn(&Host, &Style, Area, value: u32),
+    /// [`slider_fine`]: a slider at a value of 0 to 10 000.
+    pub slider_fine: extern "C" fn(&Host, &Style, Area, value: u32),
 }
 
 /// The painters as built into this program.
@@ -197,6 +199,7 @@ pub const BUILT_IN: Painter = Painter {
     heading,
     hero,
     magic_slider,
+    slider_fine,
 };
 
 static CURRENT: AtomicPtr<Painter> = AtomicPtr::new(core::ptr::null_mut());
@@ -348,11 +351,16 @@ pub(crate) fn slider_accent(h: &Host, r: Area, value: u32) -> [Area; 2] {
 }
 
 pub extern "C" fn slider(h: &Host, s: &Style, r: Area, value: u32) {
+    slider_fine(h, s, r, value.min(100) * 100)
+}
+
+/// [`slider`] at `value` of 10 000, for one that moves by itself or under a finger: it goes by the pixel, not by the hundredth.
+pub extern "C" fn slider_fine(h: &Host, s: &Style, r: Area, value: u32) {
     let r = slider_area(h, r);
     let th = line_height(r.h);
     let y = r.y + (r.h - th) / 2;
     let tw = (r.h / 3).max(8);
-    let fw = r.w * value.min(100) as i32 / 100;
+    let fw = (r.w as i64 * value.min(10_000) as i64 / 10_000) as i32;
     let tx = (r.x + fw - tw / 2).clamp(r.x, r.x + r.w - tw);
     let thumb = area(tx, r.y, tw, r.h);
     if s.wallpaper == 0 {

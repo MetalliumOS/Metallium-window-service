@@ -116,6 +116,11 @@ pub fn slider_value(r: Rect, x: i32) -> u8 {
     ((x - r.x) * 100 / r.w.max(1)).clamp(0, 100) as u8
 }
 
+/// [`slider_value`] to the ten thousandth, for a [`Frame::slider_fine`].
+pub fn slider_value_fine(r: Rect, x: i32) -> u16 {
+    ((x - r.x) as i64 * 10_000 / r.w.max(1) as i64).clamp(0, 10_000) as u16
+}
+
 /// The colour a [`Frame::magic_slider`] at `value` (0 to 100) stands for.
 pub fn magic_color(value: u8) -> u32 {
     paint::magic_color(value as u32)
@@ -716,6 +721,12 @@ impl Frame {
     /// A slider in `r` (a value from 0 to 100). [`slider_value`] turns a finger's x into the value.
     pub fn slider(&mut self, r: Rect, value: u8) {
         self.paint(|p, h, s| (p.slider)(h, s, area(r), value as u32));
+    }
+
+    /// A [`slider`](Self::slider) at a value of 0 to 10 000: for a position that moves by itself (a track playing) or follows a finger, which moves by the
+    /// pixel and not in steps of a hundredth. [`slider_value_fine`] turns a finger's x into the value.
+    pub fn slider_fine(&mut self, r: Rect, value: u16) {
+        self.paint(|p, h, s| (p.slider_fine)(h, s, area(r), value as u32));
     }
 
     /// A [`slider`](Self::slider) on a card, in a window of its own, with the Magic of the sliders on a page: the wallpaper's picture (`image`, lying at `at` in
