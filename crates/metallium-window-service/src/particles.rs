@@ -5,7 +5,7 @@
 use crate::scene::{Entry, SceneGpu, OPAQUE};
 use crate::{Kind, Pages, Rect, SoftMeasure, WindowService};
 use alloc::vec::Vec;
-use metallium_draw::{Cmd, CommandList, ImageId, Images};
+use metallium_draw::{Cmd, CommandList, Images};
 use metallium_window_proto::MAGIC_IMAGE;
 
 /// How many there are, how often they move (milliseconds), the size of the dot's picture, and the most entries a scene has.
@@ -55,6 +55,11 @@ pub(crate) struct Magic {
 }
 
 impl Magic {
+    /// Where the list paints the wallpaper itself, as far as it shows.
+    pub(crate) fn painted(&self) -> impl ExactSizeIterator<Item = Rect> + '_ {
+        self.at.iter().map(|a| a.0)
+    }
+
     /// `tint`: the look's `tile_alpha`, the strength of the strong grey tint wherever there is Magic.
     pub(crate) fn of(list: &CommandList, images: &dyn Images, tint: u8) -> Magic {
         let mut m = Magic::default();
@@ -181,7 +186,7 @@ fn dot(blur: u8) -> alloc::vec::Vec<u32> {
 
 impl<P: Pages> WindowService<P> {
     /// Whether Magic may be on the screen: at home, or an app in front whose page is open somewhere.
-    fn magic_shows(&self) -> bool {
+    pub(crate) fn magic_shows(&self) -> bool {
         // (recents' cards have theirs)
         if !self.cards.is_empty() {
             return true;
@@ -242,7 +247,7 @@ impl<P: Pages> WindowService<P> {
     /// How many of the launcher's home windows show tiles. Home's tiles are places its black page leaves open over its wallpaper: so the wallpaper has to be
     /// there, its picture sent, and a piece of the page seen that is filled here and open there.
     fn home_tiles(&self) -> usize {
-        let wall = |w: &crate::Win| w.kind == Kind::Wallpaper && self.is_launcher(w.client) && w.frame.is_some() && w.pics.image(ImageId(MAGIC_IMAGE)).is_some();
+        let wall = |w: &crate::Win| w.kind == Kind::Wallpaper && self.is_launcher(w.client) && w.frame.is_some();
         if !self.wins.iter().any(wall) {
             return 0;
         }

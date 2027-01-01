@@ -496,10 +496,8 @@ fn back_home_and_recents_close_the_add_form_and_its_keys_stay_above_the_navigati
     assert_eq!(s.request(5, [word0(op::SET_INSETS, 0, 0), metallium_window::proto::size_word(80, 132), 0])[0], 0);
     let mut h = Host { s, id: 9, tries: 0, made: Vec::new(), removed: false };
     let mut l = Lock::start(&mut h).unwrap();
-    static GREY: [u8; 180 * 390 * 3] = [0x40; 180 * 390 * 3];
-    static WALLPAPERS: [&[u8]; 1] = [&GREY];
-    l.set_wallpapers(&mut h, &WALLPAPERS).unwrap();
-    assert!(l.dirty, "the screen is drawn again once it has the photo");
+    l.show_wallpaper(&mut h).unwrap();
+    assert!(l.dirty, "the screen is drawn again once it has the wallpaper");
     for leave in 0..2 {
         l.open_add_user(&mut h);
         l.step(&mut h, 0);

@@ -1910,7 +1910,11 @@ fn an_apps_card_in_recents_keeps_the_wallpaper_where_its_page_is_open() {
     t.client(1, false);
     t.client(3, true);
     assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
-    t.draw(3, 0, &list_fill(SW, SH, 0x3366CC));
+    // (two colours the same: the system's wallpaper is then one flat colour)
+    let colour = Theme::color(210, 50);
+    t.s.load_theme(Theme { color_a: colour, color_b: colour, ..Theme::default() }.pack());
+    let wall = Theme::rgb(colour);
+    t.draw(3, 0, &list_fill(SW, SH, wall));
     t.create(1, 0, Kind::App, 0, 0);
     // (the page over the lower half only: the upper half is open, as under a Magic button)
     let mut l = CommandList::new();
@@ -1918,11 +1922,11 @@ fn an_apps_card_in_recents_keeps_the_wallpaper_where_its_page_is_open() {
     t.draw(1, 0, &l);
     t.s.set_front(Some(1));
     t.compose();
-    assert_eq!(t.px(50, 40), 0x3366CC);
+    assert_eq!(t.px(50, 40), wall);
     let (w1, w2) = (pos_word(10, 40), size_word(80, 120));
     assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 20 << 8 | 1 << 16, w1, w2)[0], 0);
     t.compose();
-    assert_eq!((t.px(50, 60), t.px(50, 140), t.px(5, 5)), (0x3366CC, 0x111111, 0), "the card has the wallpaper behind the page; round it, black");
+    assert_eq!((t.px(50, 60), t.px(50, 140), t.px(5, 5)), (wall, 0x111111, 0), "the card has the wallpaper behind the page; round it, black");
 }
 
 #[test]
@@ -2002,14 +2006,8 @@ fn particles_wait_for_the_home_screens_tiles_and_rest_when_told() {
     t.client(3, true);
     t.s.set_launcher(3, true);
     assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
-    // (the wallpaper: a black picture, the home screen's copy)
-    assert_eq!(t.req(3, op::IMAGE_BEGIN, 0, metallium_window_proto::MAGIC_IMAGE as u64, 20, 20)[0], 0);
-    ring::scratch_write(t.s.pages().get(3).unwrap(), &[0u8; 1600]);
-    assert_eq!(t.req(3, op::IMAGE_CHUNK, 0, 1600, 0, 0)[0], 0);
-    assert_eq!(t.req(3, op::IMAGE_COMMIT, 0, 0, 0, 0)[0], 0);
-    let mut l = CommandList::new();
-    l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), DRect::new(0, 0, SW, SH), 0, 255).unwrap();
-    t.draw(3, 0, &l);
+    // (a plain black one of the window's own, so that only the particles light the screen)
+    t.draw(3, 0, &list_fill(SW, SH, 0x000000));
     let lit = |t: &T| (0..SH).flat_map(|y| (0..SW).map(move |x| (x, y))).filter(|&(x, y)| t.px(x, y) != 0).count();
     // (home's page, still loading: black all over)
     assert_eq!(t.create(3, 1, Kind::Home, SW as u32, SH as u32), 0);
@@ -2046,7 +2044,11 @@ fn a_window_with_magic_under_it_shows_the_wallpaper_not_the_app() {
     t.client(1, false);
     t.client(3, true);
     assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
-    t.draw(3, 0, &list_fill(SW, SH, 0x3366CC));
+    // (two colours the same: the system's wallpaper is then one flat colour)
+    let colour = Theme::color(210, 50);
+    t.s.load_theme(Theme { color_a: colour, color_b: colour, ..Theme::default() }.pack());
+    let wall = Theme::rgb(colour);
+    t.draw(3, 0, &list_fill(SW, SH, wall));
     t.create(1, 0, Kind::App, 0, 0);
     t.draw(1, 0, &list_fill(SW, SH, 0x111111));
     // (a strip over the app, nothing drawn in it)
@@ -2058,7 +2060,7 @@ fn a_window_with_magic_under_it_shows_the_wallpaper_not_the_app() {
     assert_eq!((t.px(50, 10), t.px(50, 60)), (0x111111, 0x111111));
     assert_eq!(t.req(1, op::MAGIC_UNDER, 1, 1, 0, 0)[0], 0);
     t.compose();
-    assert_eq!((t.px(50, 10), t.px(50, 60)), (0x3366CC, 0x111111));
+    assert_eq!((t.px(50, 10), t.px(50, 60)), (wall, 0x111111));
 }
 
 #[test]
@@ -2084,41 +2086,21 @@ fn what_the_lock_screen_leaves_open_shows_the_wallpaper_never_the_session() {
 }
 
 #[test]
-fn a_look_that_changes_the_wallpaper_waits_for_the_launchers_picture() {
+fn where_a_wallpaper_window_blits_the_magic_picture_the_drifting_colours_show() {
     let mut t = T::new();
-    t.client(1, false);
     t.client(3, true);
     t.s.set_launcher(3, true);
-    t.create(1, 0, Kind::App, 0, 0);
     assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
-    let picture = |t: &mut T| {
-        let id = metallium_window_proto::MAGIC_IMAGE as u64;
-        assert_eq!(t.req(3, op::IMAGE_BEGIN, 0, id, 1, 1)[0], 0);
-        assert_eq!(t.req(3, op::IMAGE_CHUNK, 0, 4, 0, 0)[0], 0);
-        assert_eq!(t.req(3, op::IMAGE_COMMIT, 0, 0, 0, 0)[0], 0);
-    };
-    picture(&mut t);
-    let read = |t: &mut T, c: u32| {
-        let (a, b) = (t.req(c, op::THEME, 0, 0, 0, 0), t.req(c, op::THEME, 0, 1, 0, 0));
-        Theme::unpack([a[1], a[2], b[1], b[2]])
-    };
-    let new = Theme { vibrancy: 150, ..Theme::default() };
-    let w = new.pack();
-    t.events(1);
-    t.events(3);
-    assert_eq!(t.req(3, op::SET_THEME, 0, 0, w[0], w[1])[0], 0);
-    assert_eq!(t.req(3, op::SET_THEME, 0, 1, w[2], w[3])[0], 0);
-    assert_eq!(read(&mut t, 1), Theme::default(), "the app keeps the old look");
-    assert_eq!(read(&mut t, 3), new, "the launcher makes the wallpaper of the new one");
-    assert!(!t.events(1).iter().any(|e| matches!(e, Event::Configure { .. })));
-    assert!(t.events(3).iter().any(|e| matches!(e, Event::Configure { .. })));
-    t.draw(1, 0, &list_fill(SW, SH, 0x00FF00));
-    picture(&mut t);
-    assert!(!t.s.needs_frame(), "nothing is shown until the app in front has drawn in the new look");
-    t.draw(1, 0, &list_fill(SW, SH, 0x0000FF));
-    assert!(t.s.needs_frame());
-    assert_eq!(read(&mut t, 1), new, "the picture is there: both change together");
-    assert!(t.events(1).iter().any(|e| matches!(e, Event::Configure { .. })));
+    let mut l = list_fill(SW, SH, 0x00FF00);
+    l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), DRect::new(0, 0, SW, SH / 2), 0, 255).unwrap();
+    assert_eq!(t.draw(3, 0, &l), 0);
+    let colour = Theme::color(200, 40);
+    let look = Theme { color_a: colour, color_b: colour, ..Theme::default() };
+    t.s.load_theme(look.pack());
+    let (mut soft, mut buf) = (SoftScene::default(), std::vec![0u32; (SW * SH) as usize]);
+    assert!(t.s.compose_scene(&mut SoftFrame { soft: &mut soft, buf: &mut buf, stride: SW as usize, size: (SW, SH) }));
+    let at = |y: i32| buf[(y * SW + 30) as usize] & 0xFF_FFFF;
+    assert_eq!((at(20), at(SH - 20)), (Theme::rgb(colour), 0x00FF00), "the system's wallpaper where it is blitted, the window's own elsewhere");
 }
 
 #[test]

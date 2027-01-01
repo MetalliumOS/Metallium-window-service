@@ -60,6 +60,15 @@ impl Entry {
         e
     }
 
+    /// [`scaled`](Self::scaled) with `src` given in [`FINE`](Self::FINE)ths of a pixel: a small picture stretched far lines up with itself wherever a part of it is shown.
+    pub fn scaled_fine(id: u8, src: Rect, dest: Rect, blend: bool) -> [u32; 8] {
+        let mut e = Self::scaled(id, src, dest, blend);
+        e[0] |= 1 << 17;
+        e
+    }
+    /// The steps a pixel has in [`scaled_fine`](Self::scaled_fine).
+    pub const FINE: i32 = 64;
+
     /// The part `src` of picture `id`, lying flat at `(x, y)` of the screen, turned towards the viewer about the screen's left edge: `(sin, cos)` of the angle in
     /// 32767ths, seen from `dist` pixels away, the eye level with row `cy`.
     pub fn turned(id: u8, src: Rect, (x, y): (i32, i32), (sin, cos): (u32, u32), dist: i32, cy: i32) -> [u32; 8] {
@@ -169,13 +178,6 @@ impl<P: Pages> WindowService<P> {
         (at, shows.intersect(&screen), size)
     }
 
-    /// The picture of the wallpaper that lies under apps: the launcher's, with the look it is treated in now. The lock screen's stays behind after a login with the
-    /// look of that time, so it is taken only where there is no other.
-    fn wallpaper_pic(&self) -> Option<(u8, i32, i32)> {
-        let walls = || self.wins.iter().filter(|x| x.kind == Kind::Wallpaper && x.scene.pic.is_some());
-        walls().find(|x| self.is_launcher(x.client)).or_else(|| walls().next()).and_then(|x| x.scene.pic)
-    }
-
     /// Draw a frame (see the module): the windows' pictures brought up to date, then the scene, the whole screen. `false` when `gpu` refused something (the caller then
     /// gives the GPU up, calls [`scene_lost`](Self::scene_lost) and draws with [`SoftScene`](crate::SoftScene) from then on).
     pub fn compose_scene(&mut self, gpu: &mut dyn SceneGpu) -> bool {
@@ -283,11 +285,14 @@ impl<P: Pages> WindowService<P> {
                     }
                     entries.push(Entry::glass(r, &spec));
                 }
+                let on = map(shows);
+                self.magic_entries(gpu, i, &|r| map(Rect::new(r.x + at.0, r.y + at.1, r.w, r.h)), on, &mut entries);
+                let w = &self.wins[i];
                 if let Some((id, pw, ph)) = w.scene.pic {
                     let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
                     if !src.is_empty() {
                         let d = map(Rect::new(src.x + at.0, src.y + at.1, src.w, src.h));
-                        entries.push(Entry::scaled(id, src, d, w.kind != Kind::Wallpaper));
+                        entries.push(Entry::scaled(id, src, d, blended(w)));
                         if let Some((cid, _, _)) = w.scene.content {
                             entries.push(Entry::faded(Entry::scaled(cid, src, d, true), w.text_fade));
                         }
@@ -335,7 +340,7 @@ impl<P: Pages> WindowService<P> {
                 }
                 // (an app's card has the wallpaper in it: the app's page is open where it shows Magic, and in recents the screen's own wallpaper is not drawn)
                 if card.is_some() && w.kind == Kind::App && !d.intersect(&screen).is_empty() {
-                    if let Some((wid, ww, wh)) = self.wallpaper_pic() {
+                    if let Some((wid, ww, wh)) = self.wallpaper_pic(gpu) {
                         entries.push(Entry::scaled(wid, Rect::new(0, 0, ww, wh), d, false));
                         // (and the particles over it, as over the screen's)
                         ok &= self.card_particles(gpu, d, &mut entries);
@@ -349,8 +354,10 @@ impl<P: Pages> WindowService<P> {
                         entries.push(Entry::scaled(sid, Rect::new(0, 0, sr.size.0, sr.size.1), r, false));
                     }
                 }
+                self.magic_entries(gpu, i, &|r| Rect::new(d.x + r.x * d.w / size.0.max(1), d.y + r.y * d.h / size.1.max(1), r.w * d.w / size.0.max(1), r.h * d.h / size.1.max(1)), d, &mut entries);
+                let w = &self.wins[i];
                 if let (Some((id, pw, ph)), false) = (w.scene.pic, d.intersect(&screen).is_empty()) {
-                    entries.push(Entry::scaled(id, Rect::new(0, 0, pw, ph), d, w.kind != Kind::Wallpaper));
+                    entries.push(Entry::scaled(id, Rect::new(0, 0, pw, ph), d, blended(w)));
                     if let Some((cid, _, _)) = w.scene.content {
                         entries.push(Entry::faded(Entry::scaled(cid, Rect::new(0, 0, pw, ph), d, true), w.text_fade));
                     }
@@ -390,14 +397,18 @@ impl<P: Pages> WindowService<P> {
                 }
                 entries.push(Entry::glass(r, &spec));
             }
-            if w.magic_under {
-                if let Some((wid, ww, wh)) = self.wallpaper_pic() {
-                    let on = shows.intersect(&Rect::new(at.0, at.1, size.0, size.1)).intersect(&Rect::new(0, 0, ww, wh));
+            if self.wins[i].magic_under {
+                if let Some(pic) = self.wallpaper_pic(gpu) {
+                    let on = shows.intersect(&Rect::new(at.0, at.1, size.0, size.1)).intersect(&Rect::new(0, 0, bw, bh));
                     if !on.is_empty() {
-                        entries.push(Entry::picture(wid, (on.x, on.y), (on.x, on.y), (on.w, on.h), false));
+                        entries.push(self.wallpaper_entry(pic, on));
                     }
                 }
             }
+            // (and where it paints Magic itself; a pulled page's has moved down with it)
+            let pull = if self.wins[i].kind == Kind::App { self.wins[i].pull } else { (0, 0) };
+            self.magic_entries(gpu, i, &|r| Rect::new(r.x + at.0, r.y + at.1 + if r.y >= pull.0 { pull.1 } else { 0 }, r.w, r.h), shows, &mut entries);
+            let w = &self.wins[i];
             // its surface: over the glass, under what its list draws
             if let Some((sid, sr)) = w.surface.as_ref().and_then(|s| s.pic.map(|p| (p, s))) {
                 let r = Rect::new(sr.dest.x + at.0, sr.dest.y + at.1, sr.dest.w, sr.dest.h);
@@ -407,7 +418,7 @@ impl<P: Pages> WindowService<P> {
             }
             if let Some((id, pw, ph)) = w.scene.pic {
                 let whole = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
-                let blend = w.kind != Kind::Wallpaper;
+                let blend = blended(w);
                 // (a pulled page: what is above where it begins where it is, the rest that much lower, black between)
                 let (top, by) = if w.kind == Kind::App { w.pull } else { (0, 0) };
                 let pieces = if by > 0 {
@@ -720,10 +731,13 @@ impl<P: Pages> WindowService<P> {
         }
         let list = magic.as_ref().map_or(list, |m| &m.0);
         let mut white = alloc::vec![0x00FF_FFFFu32; n];
-        for buf in [&mut black, &mut white] {
+        // (where the window paints Magic itself its picture is left open, for the wallpaper behind: black in the one drawing and white in the other is what
+        // comes out as nothing there, and what is drawn over it later still counts)
+        let cut = list.commands().iter().any(crate::is_magic_blit).then(|| [crate::magic_left_open(list, 0x000000), crate::magic_left_open(list, 0xFF_FFFF)]);
+        for (k, buf) in [&mut black, &mut white].into_iter().enumerate() {
             let mut canvas = Canvas::new(buf, r.w, r.h, r.w);
             canvas.set_clip(b);
-            render_at(list, &self.wins[i].pics, &mut canvas, -r.x, -r.y);
+            render_at(cut.as_ref().map_or(list, |c| &c[k]), &self.wins[i].pics, &mut canvas, -r.x, -r.y);
         }
         // (outside `b` black is 0 already, which is what transparent is premultiplied)
         for y in b.y..b.bottom() {
@@ -935,4 +949,9 @@ fn merge_rects(mut v: Vec<Rect>) -> Vec<Rect> {
         }
     }
     v
+}
+
+/// Whether window `w`'s picture is put over what is under it: not a wallpaper's own, unless it is open to the system's wallpaper.
+fn blended(w: &crate::Win) -> bool {
+    w.kind != Kind::Wallpaper || w.magic.painted().len() != 0
 }

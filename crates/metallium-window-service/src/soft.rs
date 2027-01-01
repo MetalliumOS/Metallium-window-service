@@ -85,17 +85,17 @@ impl SoftFrame<'_> {
 
 impl SoftFrame<'_> {
     /// The part `(sx, sy, w, h)` of picture `p` fitted into `(x, y, dw, dh)` of the screen (nearest pixel), clipped to it.
-    fn scaled(&mut self, p: &[u32], pw: i32, ph: i32, (sx, sy, w, h): (i32, i32, i32, i32), (x, y, dw, dh): (i32, i32, i32, i32), blend: bool) {
+    fn scaled(&mut self, p: &[u32], pw: i32, ph: i32, (sx, sy, w, h): (i32, i32, i32, i32), fine: i32, (x, y, dw, dh): (i32, i32, i32, i32), blend: bool) {
         let (sw, shh) = self.size;
-        let (w, h) = (w.min(pw - sx), h.min(ph - sy));
+        let (w, h) = (w.min(pw * fine - sx), h.min(ph * fine - sy));
         if w <= 0 || h <= 0 || dw <= 0 || dh <= 0 || sx < 0 || sy < 0 {
             return;
         }
         for r in y.max(0)..(y + dh).min(shh) {
-            let row = ((sy + (r - y) * h / dh) * pw) as usize;
+            let row = ((sy + (r - y) * h / dh) / fine * pw) as usize;
             let to = r as usize * self.stride;
             for c in x.max(0)..(x + dw).min(sw) {
-                let s = p[row + (sx + (c - x) * w / dw) as usize];
+                let s = p[row + ((sx + (c - x) * w / dw) / fine) as usize];
                 let d = &mut self.buf[to + c as usize];
                 *d = if blend { over(s, *d) } else { s & 0xFF_FFFF };
             }
@@ -177,7 +177,9 @@ impl SceneGpu for SoftFrame<'_> {
                     }
                     if e[0] & 0xFF == 1 && (e[0] >> 16) & 1 == 1 {
                         let (dw, dh) = size(e[5]);
-                        self.scaled(p, *pw, *ph, (sx, sy, w, h), (x, y, dw, dh), (e[0] >> 8) & 1 == 1);
+                        // (bit 17: the part is given in finer steps than pixels)
+                        let fine = if (e[0] >> 17) & 1 == 1 { crate::scene::Entry::FINE } else { 1 };
+                        self.scaled(p, *pw, *ph, (sx, sy, w, h), fine, (x, y, dw, dh), (e[0] >> 8) & 1 == 1);
                         continue;
                     }
                     if e[0] & 0xFF == 1 {
@@ -220,7 +222,7 @@ impl SceneGpu for SoftFrame<'_> {
                         };
                         let ((l, s), (r, _)) = (col(d), col(d + step));
                         let top = (cy + (y as f32 - cy) * s) as i32;
-                        self.scaled(&faded, *pw, *ph, (sx + d, sy, step, h), (l, top, r - l, (h as f32 * s) as i32), true);
+                        self.scaled(&faded, *pw, *ph, (sx + d, sy, step, h), 1, (l, top, r - l, (h as f32 * s) as i32), true);
                     }
                 }
                 2 => {

@@ -418,8 +418,6 @@ pub struct Theme {
     pub card_radius: u8,
     /// Choices of the home screen's that go with the look ([`Theme::NO_DOCK`]).
     pub flags: u8,
-    /// How vivid the wallpaper shows through those squares, in percent (100 as the photo is, 0 grey, 200 twice as saturated).
-    pub vibrancy: u8,
     /// Where the particles drift, in steps of [`Theme::DIRECTION_STEP`] degrees clockwise from straight up.
     pub particle_direction: u8,
     /// How fast they drift, in percent of the system's own speed.
@@ -430,13 +428,14 @@ pub struct Theme {
     pub particle_blur: u8,
     /// How large they are, in percent of the system's own size (kept in steps of [`Theme::SIZE_STEP`]).
     pub particle_size: u16,
-    /// Which wallpaper: an index into [`Theme::WALLPAPERS`].
-    pub wallpaper: u8,
+    /// The wallpaper's two colours (see [`Theme::rgb`]: a hue in the low 9 bits, how light in the 7 above).
+    pub color_a: u16,
+    pub color_b: u16,
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, vibrancy: Theme::VIBRANCY, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, wallpaper: 0 }
+        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, color_a: Theme::COLOR_A, color_b: Theme::COLOR_B }
     }
 }
 
@@ -447,10 +446,10 @@ impl Theme {
         // (no byte is left for the size: its seven bits go where the style and the direction leave theirs unused; 0 there is a look kept before it)
         let size = (self.particle_size / Self::SIZE_STEP).min(127) as u64;
         [
-            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | ((self.wallpaper as u64 + Self::WALLPAPER_KEPT) & 0xF) << 44 | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | (Self::HAS_COLORS << 48) | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
             // (the blur one more than it is, so that 0 is a look kept before there was one)
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24 | (self.particle_blur.min(200) as u64 + 1) << 56,
-            rgb(self.control) | (self.vibrancy as u64) << 56,
+            rgb(self.control) | (self.color_a as u64) << 24 | (self.color_b as u64) << 40,
             rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | ((self.flags | Self::HAS_SQUARES) as u64) << 40 | (self.particle_direction as u64 & 0x1F) << 48 | (size >> 4) << 53 | (self.particle_speed as u64) << 56,
         ]
     }
@@ -461,10 +460,9 @@ impl Theme {
             tint: rgb(w[0] >> 8),
             tint_alpha: (w[0] >> 32) as u8,
             edge: (w[0] >> 40) as u8 & 0xF,
-            wallpaper: match (w[0] >> 44) & 0xF {
-                2 => 1,
-                v => v.saturating_sub(Self::WALLPAPER_KEPT) as u8,
-            },
+            // (a look kept before the wallpaper was two colours has something else in those bits: the system's own)
+            color_a: if (w[0] >> 48) & 0xF == Self::HAS_COLORS { (w[2] >> 24) as u16 } else { Self::COLOR_A },
+            color_b: if (w[0] >> 48) & 0xF == Self::HAS_COLORS { (w[2] >> 40) as u16 } else { Self::COLOR_B },
             ink: rgb(w[1]),
             ink_alpha: ((w[1] >> 24) as u32).to_le_bytes(),
             control: rgb(w[2]),
@@ -473,8 +471,6 @@ impl Theme {
             card_radius: (w[3] >> 32) as u8,
             // (4 and 8 were switches of the accent color, which is gone)
             flags: (w[3] >> 40) as u8 & !(Self::HAS_SQUARES | 4 | 8),
-            // (a look kept before there was a vibrancy has the system's own)
-            vibrancy: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 56) as u8 } else { Self::VIBRANCY },
             particle_direction: ((w[3] >> 48) as u8 & 0x1F) % (360 / Self::DIRECTION_STEP) as u8,
             particle_size: match ((w[0] >> 52) & 0xF | ((w[3] >> 53) & 7) << 4) as u16 {
                 0 => Self::PARTICLE_SIZE,
@@ -495,17 +491,6 @@ impl Theme {
             },
         }
     }
-    /// The wallpapers that come with the system, by their names (the first is the system's own).
-    pub const WALLPAPERS: [&'static str; 2] = ["Indigo", "PB-X200"];
-    /// In the packed words a wallpaper is this much more than its index: below it are the numbers of a look kept while there were four (Fuji, Indigo,
-    /// PB-X200, Spring), of which Indigo and PB-X200 are left.
-    const WALLPAPER_KEPT: u64 = 4;
-    /// What the treated wallpaper is made from: when this is the same, it need not be made again.
-    pub fn picture(&self) -> (u8, u8, u8) {
-        (self.blur, self.vibrancy, self.wallpaper)
-    }
-    /// The wallpaper's vibrancy in the system's own look.
-    pub const VIBRANCY: u8 = 100;
     /// Where a list paints Magic (the page left open to the wallpaper), it fills the place with [`Theme::PLAIN`] this strong (of 255): it cannot be seen,
     /// and tells the window service where Magic is.
     pub const MAGIC_MARK: u8 = 1;
@@ -514,6 +499,36 @@ impl Theme {
     pub const MAGIC_INK: u32 = 0x01FF_FFFF;
     /// The colour of what is on, or matters most, where there is no wallpaper to show through it.
     pub const PLAIN: u32 = 0x5A5A5A;
+    /// A wallpaper colour of `hue` (0 to 359 degrees) and `light` (0 dark and deep, 50 full, 100 pale).
+    pub const fn color(hue: u16, light: u8) -> u16 {
+        hue % 360 | (if light > 100 { 100 } else { light } as u16) << 9
+    }
+    /// A wallpaper colour's hue and lightness.
+    pub fn hue_light(color: u16) -> (u16, u8) {
+        ((color & 0x1FF) % 360, ((color >> 9) as u8).min(100))
+    }
+    /// A wallpaper colour as `0xRRGGBB`.
+    pub fn rgb(color: u16) -> u32 {
+        let (hue, light) = Self::hue_light(color);
+        let (hue, light) = (hue as u32, light as u32);
+        // (the strongest channel and the weakest: up from near black to the full colour, then on toward white)
+        let (high, low) = if light <= 50 { (36 + light * 4, 4 + light * 2 / 5) } else { (236 + (light - 50) * 18 / 50, 24 + (light - 50) * 172 / 50) };
+        let (part, f) = (hue / 60 % 6, (hue % 60) * (high - low) / 60);
+        let (r, g, b) = match part {
+            0 => (high, low + f, low),
+            1 => (high - f, high, low),
+            2 => (low, high, low + f),
+            3 => (low, high - f, high),
+            4 => (low + f, low, high),
+            _ => (high, low, high - f),
+        };
+        r << 16 | g << 8 | b
+    }
+    /// The system's own two: a deep blue and a rose.
+    pub const COLOR_A: u16 = Self::color(228, 14);
+    pub const COLOR_B: u16 = Self::color(325, 42);
+    /// In the packed words, where the wallpaper's colours are there.
+    const HAS_COLORS: u64 = 0xF;
     /// In the packed `flags` only: the words carry `vibrancy` (never in `flags` itself).
     const HAS_SQUARES: u8 = 0x80;
     /// The glass tint made vibrant: the same hue, more saturated and much lighter (a dark navy tint becomes a clear blue). Buttons and cards are drawn in it, translucent, over the
@@ -914,12 +929,12 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, wallpaper: 1, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, vibrancy: 150 };
+        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, color_a: Theme::color(10, 20), color_b: Theme::color(200, 90) };
         assert_eq!(Theme::unpack(u.pack()), u);
-        // a look kept before the squares had choices of their own gets the system's
+        // a look kept before the wallpaper was two colours gets the system's
         let mut old = u.pack();
-        old[3] &= !((Theme::HAS_SQUARES as u64) << 40);
-        assert_eq!(Theme::unpack(old), Theme { vibrancy: Theme::VIBRANCY, ..u });
+        old[0] &= !(0xF << 48);
+        assert_eq!(Theme::unpack(old), Theme { color_a: Theme::COLOR_A, color_b: Theme::COLOR_B, ..u });
         assert_eq!(t.glass(0).tint_alpha, 70);
     }
 

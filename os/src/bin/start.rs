@@ -37,7 +37,7 @@ mod clock;
 /// The system's own widget: a tile with the time and the date. It is no program: it is listed with the apps so that it can be pinned, sized and unpinned as they
 /// are, and a tap on it opens Settings.
 const CLOCK_ID: &str = "clock";
-use wallpaper::{blurred, PHOTO_H, PHOTO_ID, PHOTO_W};
+use wallpaper::{PHOTO_H, PHOTO_ID, PHOTO_W};
 
 /// The page's colour (8.1's dark theme), and the text on it.
 const BG: u32 = 0x000000;
@@ -219,8 +219,6 @@ struct Card {
     settled: bool,
     /// How far down on the screen the page went as this card began to move (less than zero: up): the page moves that far with it.
     shift: i32,
-    /// It has the photo, for a pressed button's Magic.
-    photo: bool,
 }
 
 /// Start's grid: cells across (small tiles), a medium tile two of them and a wide one four.
@@ -553,14 +551,6 @@ struct Menu {
 struct Ui {
     win: Windows,
     wall: Window,
-    /// The photo as read, and the blur it was last uploaded with (none: not yet).
-    photo: Option<Vec<u8>>,
-    photo_blur: Option<(u8, u8, u8)>,
-    /// Which wallpaper `photo` is.
-    photo_of: u8,
-    /// The photo blurred as `photo_base_blur` says, before the vibrancy: kept so that the vibrancy slider does not blur it again.
-    photo_base: Vec<u32>,
-    photo_base_blur: Option<u8>,
     /// Over the strips, drawn empty: every touch on the pages comes to it, in coordinates that stay put (a strip's start at its layer's corner, which moves with
     /// every step of a scroll, and a strip is used again for another part of the page: a touch given in a strip's could be read a whole strip away).
     touch: Window,
@@ -580,8 +570,6 @@ struct Ui {
     /// How much of the top of start the card takes (0 while not edited), and how far the last packing moved what is on the screen.
     under: i32,
     shift: i32,
-    /// The blurred photo is in the window over everything too (for the editor's Done button, which shows it).
-    over_photo: bool,
     size: (i32, i32),
     tiles: Vec<Tile>,
     rects: Vec<Rect>,
@@ -781,7 +769,6 @@ impl Ui {
 
     /// Start's strip `k`: the page's dark with the tiles left open (the wallpaper under them), each tile's tint, letter and name.
     fn draw_start_piece(&self, k: i32) -> CommandList {
-        let t = th();
         let w = self.size.0;
         let gr = self.grid();
         let y0 = k * PIECE;
@@ -980,7 +967,6 @@ impl Ui {
 
     /// The app list's strip `k`: dark, with the letters' squares and the apps' squares cut out as the tiles are (the blurred wallpaper shows through, as Magic is), and the names.
     fn draw_apps_piece(&self, k: i32) -> CommandList {
-        let t = th();
         let w = self.size.0;
         let m = w / 24;
         let rh = self.row_h();
@@ -1093,7 +1079,7 @@ impl Ui {
             let _ = self.win.set_title(win, "Edit home");
             let _ = self.win.set_rect(win, 0, -(h * CARD_RISE_PCT / 100), w as u32, h as u32);
             let _ = self.win.set_fade(win, 255);
-            self.card = Some(Card { win, h, going: false, t0: None, asked: None, settled: false, shift: self.shift, photo: false });
+            self.card = Some(Card { win, h, going: false, t0: None, asked: None, settled: false, shift: self.shift });
         }
         self.draw_card();
     }
@@ -1119,11 +1105,7 @@ impl Ui {
             f.button(r, ui::Tone::Control, label, down);
             if down {
                 let l = f.list();
-                if c.photo {
-                    self.magic(l, r, 0);
-                } else {
-                    let _ = l.fill(r, Theme::PLAIN);
-                }
+                self.magic(l, r, 0);
                 ui::label_centred(l, r, if r.h >= 120 { FaceId::Large } else { FaceId::Title }, INK, 255, label);
             }
         }
@@ -1178,19 +1160,12 @@ impl Ui {
 
     /// A finger on the card: the button it went down on is done if it lifts on it.
     fn card_pointer(&mut self, phase: Phase, x: i32, y: i32) {
-        let Some(c) = self.card.filter(|c| !c.going) else { return };
+        if !self.card.is_some_and(|c| !c.going) {
+            return;
+        }
         let on = self.card_buttons().into_iter().find(|b| b.0.contains(x, y)).map(|b| b.1);
         match phase {
             Phase::Down => {
-                // (the photo, for the pressed button's Magic: sent at the first press, so that the card does not wait for it to come)
-                if !c.photo && on.is_some() {
-                    if let Some(b) = self.photo_blur {
-                        let mut img = self.photo_base.clone();
-                        wallpaper::vivid(&mut img, b.1);
-                        let photo = self.win.upload_image(c.win, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
-                        self.card = Some(Card { photo, ..c });
-                    }
-                }
                 self.bar_down = on;
                 self.draw_card();
             }
@@ -1281,31 +1256,28 @@ impl Ui {
     /// The tile in hand's picture, its top left at (`x`, `y`) of the screen.
     fn draw_held_at(&self, x: i32, y: i32) {
         let Some(e) = self.edit.filter(|&e| e < self.tiles.len()) else { return };
-        let t = th();
         let r0 = self.rects[e];
         let r = Rect::new(0, 0, r0.w, r0.h);
         let tint = Theme::PLAIN;
         let mut l = CommandList::new();
         let moved = self.held_at.is_some();
-        if moved && self.over_photo {
+        if moved {
             let (sw, sh) = self.size;
             let (iw, ih) = if sw * PHOTO_H >= sh * PHOTO_W { (sw, sw * PHOTO_H / PHOTO_W) } else { (sh * PHOTO_W / PHOTO_H, sh) };
             let _ = l.push_clip(r);
             let _ = l.blit_scaled(ImageId(PHOTO_ID), Rect::new((sw - iw) / 2 - x, (sh - ih) / 2 - y, iw, ih), 0, 255);
             let _ = l.pop_clip();
         }
-        // (no photo: nearly solid, so that what it passes over does not show through)
-        let _ = l.fill_round(r, 0, tint, if moved && !self.over_photo { 235 } else { Theme::MAGIC_MARK as u32 });
+        let _ = l.fill_round(r, 0, tint, Theme::MAGIC_MARK as u32);
         self.tile_face(&mut l, r, self.tiles[e]);
         let _ = self.win.draw(self.held, &l, false);
     }
 
     /// Magic over `r` of the window over everything, whose top is row `y0` of the screen: the blurred wallpaper where it lies on the screen, under the strong grey
-    /// tint, as a tile is. The photo is that window's own copy (a hole would show what is under the window).
+    /// tint, as a tile is. (A hole would show what is under the window.)
     fn magic(&self, l: &mut CommandList, r: Rect, y0: i32) {
         let (sw, sh) = self.size;
         let (iw, ih) = if sw * PHOTO_H >= sh * PHOTO_W { (sw, sw * PHOTO_H / PHOTO_W) } else { (sh * PHOTO_W / PHOTO_H, sh) };
-        let t = th();
         let _ = l.push_clip(r);
         let _ = l.blit_scaled(ImageId(PHOTO_ID), Rect::new((sw - iw) / 2, (sh - ih) / 2 - y0, iw, ih), 0, 255);
         let _ = l.pop_clip();
@@ -1326,7 +1298,6 @@ impl Ui {
         if want.is_none() {
             return;
         }
-        let t = th();
         let m = w / 24;
         let mut l = CommandList::new();
         if self.letters {
@@ -1336,10 +1307,8 @@ impl Ui {
             for (k, c) in LETTERS.chars().enumerate() {
                 let r = Rect::new(m + (k as i32 % 4) * (s + g), m + (k as i32 / 4) * (s + g), s, s);
                 let on = have.contains(&c);
-                if on && self.over_photo {
+                if on {
                     self.magic(&mut l, r, top);
-                } else if on {
-                    let _ = l.fill_round(r, 0, Theme::PLAIN, 255);
                 } else {
                     let _ = l.fill_round(r, 0, 0x262626, 255);
                 }
@@ -2076,49 +2045,10 @@ impl Ui {
         self.sync();
     }
 
-    /// The photo, blurred as the look says, to the wallpaper window: when the blur differs from the one it was sent with.
-    fn upload_photo(&mut self) {
-        let t = th();
-        let blur = t.picture();
-        if self.photo_blur == Some(blur) {
-            return;
-        }
-        if self.photo_of != t.wallpaper || self.photo.is_none() {
-            self.photo = wallpaper::photo_bytes(t.wallpaper);
-            self.photo_of = t.wallpaper;
-            self.photo_base_blur = None;
-        }
-        let Some(px) = self.photo.as_ref() else { return };
-        let t0 = ticks();
-        if self.photo_base_blur != Some(blur.0) {
-            self.photo_base = blurred(px, blur.0, self.size.0);
-            self.photo_base_blur = Some(blur.0);
-        }
-        let mut img = self.photo_base.clone();
-        wallpaper::vivid(&mut img, blur.1);
-        // (the wallpaper itself first: it is what is seen, under home's tiles and every app's Magic; the other windows' copies after it)
-        let made = ticks() - t0;
-        match self.win.upload_image(self.wall, PHOTO_ID, PHOTO_W, PHOTO_H, &img) {
-            Ok(()) => {
-                self.photo_blur = Some(blur);
-                println!("[start] wallpaper blurred {}, vibrancy {}: made in {made} ticks, shown after {}", blur.0, blur.1, ticks() - t0);
-            }
-            Err(e) => println!("[start] wallpaper not uploaded: {e:?}"),
-        }
-        // (while a colour is being dragged the next is already there: its round makes the copies)
-        if self.win.theme().is_ok_and(|n| n.picture() != blur) {
-            return;
-        }
-        self.over_photo = self.win.upload_image(self.over, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
-        let _ = self.win.upload_image(self.ghost, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
-        let _ = self.win.upload_image(self.held, PHOTO_ID, PHOTO_W, PHOTO_H, &img);
-    }
-
     /// Everything again: the size or the look changed.
     fn layout(&mut self) {
         let (w, h) = self.size;
         let _ = self.win.set_rect(self.wall, 0, 0, w as u32, h as u32);
-        self.upload_photo();
         let _ = self.win.draw(self.wall, &wallpaper(w, h), false);
         let (vw, vh) = self.view();
         let _ = self.win.set_rect(self.touch, 0, self.top(), vw as u32, vh as u32);
@@ -2293,11 +2223,6 @@ fn setup() -> Option<(Windows, Ui)> {
     let mut ui = Ui {
         win,
         wall,
-        photo: None,
-        photo_blur: None,
-            photo_of: 0,
-        photo_base: Vec::new(),
-        photo_base_blur: None,
         touch,
         pieces,
         held,
@@ -2309,7 +2234,6 @@ fn setup() -> Option<(Windows, Ui)> {
         card: None,
         under: 0,
         shift: 0,
-        over_photo: false,
         size: (sw as i32, sh as i32),
         tiles: Vec::new(),
         rects: Vec::new(),
@@ -2359,9 +2283,6 @@ impl UIAbility for Start {
                 }
             };
             ui.layout();
-            if ui.photo.is_none() {
-                println!("[start] no wallpaper file");
-            }
             println!("[start] up; {} tiles; apps: {}", ui.tiles.len(), present_apps().iter().map(|&a| app_id(a)).collect::<Vec<_>>().join(", "));
             let mut listed = ticks();
             loop {

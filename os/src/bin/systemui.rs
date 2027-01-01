@@ -455,24 +455,11 @@ struct Ui {
     seen: u32,
     /// What the action center's picture was drawn from has changed since it was drawn.
     dirty: bool,
-    /// The wallpaper photo's file (for the shade's panes), and the blur its picture in the shade window was made with.
-    photo: Option<Vec<u8>>,
-    photo_blur: Option<(u8, u8, u8)>,
-    /// Which wallpaper `photo` is.
-    photo_of: u8,
-    /// The photo blurred as `photo_base_blur` says, before the vibrancy.
-    photo_base: Vec<u32>,
-    photo_base_blur: Option<u8>,
-    /// The blurred picture (made for `photo_blur`), kept to upload to each new shade window, and whether the shade window now has it.
-    photo_img: Vec<u32>,
-    photo_up: bool,
     /// The battery as last asked.
     battery: Option<Battery>,
     /// Which low battery warnings were given, and the one on the screen.
     low: bars::LowBattery,
     low_warn: Option<LowWarn>,
-    /// The look whose picture the ledge's window has.
-    ledge_photo: Option<(u8, u8, u8)>,
     /// The screen's brightness (percent), and whether a finger is on the slider (it does not pull the shade then).
     bright: u8,
     sliding: bool,
@@ -512,8 +499,6 @@ struct Vol {
     /// The slider, where it is once the card is in place.
     track: Rect,
     touching: bool,
-    /// This window has the blurred wallpaper (for the slider's Magic).
-    photo: bool,
 }
 
 const VOL_STEP: i32 = 5;
@@ -590,8 +575,6 @@ struct LowWarn {
     size: (i32, i32),
     ok: Rect,
     down: bool,
-    /// This window has the blurred wallpaper (for the button's Magic).
-    photo: bool,
 }
 
 /// A permission question: "Allow <app> to use the camera?", over everything but the bars, until it is answered (the navigation bar's buttons answer no).
@@ -600,8 +583,6 @@ struct Ask {
     id: String,
     k: usize,
     win: Window,
-    /// This window has the blurred wallpaper (for the buttons' Magic).
-    photo: bool,
     /// The buttons in the window's coordinates: "Don't allow", "Allow"; the one under a finger.
     buttons: [Rect; 2],
     card: Rect,
@@ -1656,20 +1637,10 @@ impl Ui {
         let (w, _) = self.size;
         let lh = ledge_h(w);
         let mut c = CommandList::new();
-        // as the toolkit's Magic controls: the blurred wallpaper, where it is on the screen, as Magic is; without it, solid
-        self.make_photo();
-        let key = self.photo_blur;
-        if key.is_some() && self.ledge_photo != key && self.win.upload_image(l, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok() {
-            self.ledge_photo = key;
-        }
-        let t = self.theme;
-        if key.is_some() && self.ledge_photo == key {
-            let at = self.photo_at();
-            let _ = c.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - self.ledge_y, at.w, at.h), 0, 255);
-            let _ = c.fill_round(Rect::new(0, 0, w, lh), 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
-        } else {
-            let _ = c.fill(Rect::new(0, 0, w, lh), Theme::PLAIN);
-        }
+        // as the toolkit's Magic controls: the wallpaper, where it is on the screen, as Magic is
+        let at = self.photo_at();
+        let _ = c.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - self.ledge_y, at.w, at.h), 0, 255);
+        let _ = c.fill_round(Rect::new(0, 0, w, lh), 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
         let (gw, gt) = (lh * 3 / 2 + 12, 3);
         let gx = (w - gw) / 2;
         let _ = c.fill(Rect::new(gx, lh / 2 - gt - 1, gw, gt), INK);
@@ -1697,13 +1668,10 @@ impl Ui {
         // (the toolkit's frame: the slider and the cards below are the toolkit's, as the apps have them)
         let mut f = ui::Frame::new((w as u32, fh as u32), (0, 0), t);
         let mut l = f.list();
-        // the page is dark except for the quick actions and the brightness track, which show the blurred wallpaper (the photo, blurred as the tiles' is: not what is behind the shade)
-        self.upload_photo(s);
+        // the page is dark except for the quick actions and the brightness track, which show the wallpaper (not what is behind the shade)
         let panes = self.shade_panes();
         // the wallpaper across the whole picture first, the dark page over all of it but the cut-outs
-        if self.photo_up {
-            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), self.photo_at(), 0, 255);
-        }
+        let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), self.photo_at(), 0, 255);
         fill_except(&mut l, Rect::new(0, 0, w, fh), &panes, BG);
         let (side, gap, tile_gap) = tile_geom(w);
         // the header: the time, large, and the date under it (when the system knows it) at the left; the battery at the right
@@ -1722,7 +1690,7 @@ impl Ui {
             // (on: the blurred backdrop, which shows in the square's cut-out; off: grey over it)
             let on = self.tiles[i];
             let (color, alpha) = match on {
-                true => (Theme::PLAIN, if self.photo_up { Theme::MAGIC_MARK as u32 } else { 255 }),
+                true => (Theme::PLAIN, Theme::MAGIC_MARK as u32),
                 false => (ui::CONTROL, 255),
             };
             let _ = f.list().fill_round(r, 0, color, alpha);
@@ -1735,9 +1703,7 @@ impl Ui {
             let _ = l.pop_clip();
         }
         // the brightness, as a slider in Settings: its name at the left, the value at the right, the toolkit's slider under them (a hole to the photo, which is under this picture)
-        if self.photo_up {
-            f = f.over_wallpaper();
-        }
+        f = f.over_wallpaper();
         let r = self.slider();
         let (th, body) = (ui::bounds(FaceId::Title, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
         f.text(r.x, r.y - th - 28, FaceId::Title, Ink::Primary, "Brightness");
@@ -1768,47 +1734,11 @@ impl Ui {
         println!("[systemui] shade picture drawn in {} ticks (shade {} of {}, {} notifications)", ticks() - t0, self.shade_h, self.full(), self.notes.len());
     }
 
-    /// The wallpaper photo, blurred as the look says, in the shade window's pictures (blurred when the blur changes, uploaded to each new shade window).
-    fn upload_photo(&mut self, s: Window) {
-        self.make_photo();
-        if self.photo_up || self.photo_blur.is_none() {
-            return;
-        }
-        self.photo_up = self.win.upload_image(s, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok();
-        if !self.photo_up {
-            println!("[systemui] shade wallpaper not uploaded");
-        }
-    }
-
     /// Where the wallpaper lies on the screen (covering it).
     fn photo_at(&self) -> Rect {
         let (w, sh) = self.size;
         let (iw, ih) = if w * wallpaper::PHOTO_H >= sh * wallpaper::PHOTO_W { (w, w * wallpaper::PHOTO_H / wallpaper::PHOTO_W) } else { (sh * wallpaper::PHOTO_W / wallpaper::PHOTO_H, sh) };
         Rect::new((w - iw) / 2, (sh - ih) / 2, iw, ih)
-    }
-
-    /// The blurred picture for the look as it is now; true if it was made anew (the windows that have the old one need it again).
-    fn make_photo(&mut self) -> bool {
-        let blur = self.theme.picture();
-        if self.photo_blur != Some(blur) {
-            if self.photo.is_none() || self.photo_of != blur.2 {
-                self.photo = wallpaper::photo_bytes(blur.2);
-                self.photo_of = blur.2;
-                self.photo_base_blur = None;
-            }
-            let Some(px) = self.photo.as_ref() else { return false };
-            if self.photo_base_blur != Some(blur.0) {
-                self.photo_base = wallpaper::blurred(px, blur.0, self.size.0);
-                self.photo_base_blur = Some(blur.0);
-            }
-            self.photo_img = self.photo_base.clone();
-            wallpaper::vivid(&mut self.photo_img, blur.1);
-            self.photo_blur = Some(blur);
-            // (whoever had it made, the keyboard or the ledge too: the shade's copy is the old one now)
-            self.photo_up = false;
-            return true;
-        }
-        false
     }
 
     fn refresh_notes(&mut self) {
@@ -1859,11 +1789,10 @@ impl Ui {
         println!("[systemui] asking: may {id} {}?", p.what());
         let Some(mut pop) = self.card_windows("Permission", ch) else { return };
         let win = pop.win;
-        let photo = self.give_photo(win);
         let (card, buttons) = (Rect::new(0, 0, w, pop.ch), buttons.map(|r| Rect::new(r.x, r.y + pop.pad, r.w, r.h)));
-        self.ask = Some(Ask { pop, id, k, win, buttons, card, photo, down: None, lines: [format!("Allow {name}"), format!("to {}?", p.what())] });
+        self.ask = Some(Ask { pop, id, k, win, buttons, card, down: None, lines: [format!("Allow {name}"), format!("to {}?", p.what())] });
         self.draw_ask();
-        // (the time counts from when the card is drawn: the wallpaper's upload is not part of the motion)
+        // (the time counts from when the card is drawn)
         pop.t0 = ticks();
         if let Some(a) = self.ask.as_mut() {
             a.pop = pop;
@@ -1943,30 +1872,19 @@ impl Ui {
         }
     }
 
-    /// A regular button that is Magic while a finger is on it: the blurred wallpaper, where it lies on the screen, as Magic is (the accent where the
-    /// window has no wallpaper). For the cards under the status bar (`photo`: the window has the picture).
-    fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool, photo: bool) {
+    /// A regular button that is Magic while a finger is on it: the wallpaper, where it lies on the screen, as Magic is. For the cards under the status bar.
+    fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool) {
         f.button(r, ui::Tone::Control, label, down);
-        let (t, at, l) = (self.theme, self.photo_at(), f.list());
+        let (at, l) = (self.photo_at(), f.list());
         if !down {
             return;
         }
-        if photo {
-            let _ = l.push_clip(r);
-            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y, at.w, at.h), 0, 255);
-            let _ = l.fill_round(r, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
-            let _ = l.pop_clip();
-        } else {
-            let _ = l.fill(r, Theme::PLAIN);
-        }
+        let _ = l.push_clip(r);
+        let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y, at.w, at.h), 0, 255);
+        let _ = l.fill_round(r, 0, Theme::PLAIN, Theme::MAGIC_MARK as u32);
+        let _ = l.pop_clip();
         // (the label again, over the Magic: the toolkit's size and place for it)
         ui::label_centred(l, r, if r.h >= 120 { FaceId::Large } else { FaceId::Title }, INK, 255, label);
-    }
-
-    /// Put the blurred wallpaper into a window (for its buttons' Magic); false where there is none.
-    fn give_photo(&mut self, win: Window) -> bool {
-        self.make_photo();
-        self.photo_blur.is_some() && self.win.upload_image(win, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok()
     }
 
     fn draw_ask(&mut self) {
@@ -1979,7 +1897,7 @@ impl Ui {
         text(f.list(), m, a.pop.pad + m, FaceId::Large, INK, 255, &a.lines[0]);
         text(f.list(), m, a.pop.pad + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
         for (i, (r, s)) in [(no, "Don't allow"), (yes, "Allow")].into_iter().enumerate() {
-            self.magic_button(&mut f, r, s, a.down == Some(i), a.photo);
+            self.magic_button(&mut f, r, s, a.down == Some(i));
         }
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
@@ -2043,8 +1961,7 @@ impl Ui {
         let bh = card_button_height(h);
         let bw = (w - 3 * m) / 2;
         println!("[systemui] battery low: {percent} %");
-        let photo = self.give_photo(win);
-        self.low_warn = Some(LowWarn { pop, win, percent, size: (w, pop.ch), ok: Rect::new(w - m - bw, pop.ch - bh - m, bw, bh), down: false, photo });
+        self.low_warn = Some(LowWarn { pop, win, percent, size: (w, pop.ch), ok: Rect::new(w - m - bw, pop.ch - bh - m, bw, bh), down: false });
         self.draw_low();
         pop.t0 = ticks();
         if let Some(a) = self.low_warn.as_mut() {
@@ -2060,7 +1977,7 @@ impl Ui {
         f.card(Rect::new(0, 0, w, ch));
         f.text(m, a.pop.pad + m, FaceId::Large, Ink::Primary, "Battery low");
         f.text(m, a.pop.pad + m + 90, FaceId::Body, Ink::Secondary, &format!("{} % left. Connect the charger.", a.percent));
-        self.magic_button(&mut f, a.ok, "OK", a.down, a.photo);
+        self.magic_button(&mut f, a.ok, "OK", a.down);
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
 
@@ -2114,8 +2031,7 @@ impl Ui {
             let win = pop.win;
             let m = w / 20;
             let track = Rect::new(m, pop.pad + bh * 3 / 5, w - 2 * m, ui::slider_height());
-            let photo = self.give_photo(win);
-            self.vol = Some(Vol { pop, win, level, until: 0, track, touching: false, photo });
+            self.vol = Some(Vol { pop, win, level, until: 0, track, touching: false });
             self.draw_vol();
             pop.t0 = ticks();
             if let Some(v) = self.vol.as_mut() {
@@ -2141,12 +2057,8 @@ impl Ui {
         let y = track.y - th - 28;
         f.text(m, y, FaceId::Title, Ink::Primary, "Volume");
         f.text_right(w - m, y + (th - bh2) * 2 / 3, FaceId::Body, Ink::Secondary, &format!("{} %", v.level));
-        if v.photo {
-            let at = self.photo_at();
-            f.slider_magic(track, v.level, ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y, at.w, at.h));
-        } else {
-            f.slider(track, v.level);
-        }
+        let at = self.photo_at();
+        f.slider_magic(track, v.level, ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y, at.w, at.h));
         let _ = self.win.draw(v.win, &f.into_list(), false);
     }
 
@@ -2395,7 +2307,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_of: 0, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {

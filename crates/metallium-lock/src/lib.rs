@@ -110,9 +110,8 @@ pub struct Lock {
     remove_other: Option<String>,
     /// The lock screen's own wallpaper window (for the login screen, where the launcher has none yet), if the service gave it.
     wall: Option<Window>,
-    /// The wallpapers the look may name, small (none until they are given), and the look the blurred copy in the lock window was made with.
-    wallpapers: &'static [&'static [u8]],
-    wall_key: Option<(u8, u8, u8)>,
+    /// The wallpaper is behind the screen.
+    papered: bool,
     /// The keyboard is put away (the navigation bar's arrowhead); a tap on a field brings it back. A finger is on the arrowhead.
     kb_hidden: bool,
     down_held: bool,
@@ -158,8 +157,7 @@ impl Lock {
             conn,
             w,
             wall,
-            wallpapers: &[],
-            wall_key: None,
+            papered: false,
             size: (sw as i32, sh as i32),
             locked: false,
             text: Vec::new(),
@@ -686,7 +684,7 @@ impl Lock {
     /// A frame for the lock screen's windows: over the wallpaper where there is one to be over.
     fn frame(&self, th: Theme) -> ui::Frame {
         let f = ui::Frame::new((self.size.0 as u32, self.size.1 as u32), (0, 0), th);
-        if !self.wallpapers.is_empty() {
+        if self.papered {
             f.over_wallpaper()
         } else {
             f
@@ -727,44 +725,19 @@ impl Lock {
         act.key
     }
 
-    /// The wallpapers behind the login screen, as the look names them (`wallpaper`): each a third of the photo's size each way, raw 24-bit RGB. The chosen
-    /// one is scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
-    pub fn set_wallpapers(&mut self, t: &mut dyn Transport, small: &'static [&'static [u8]]) -> Result<(), i64> {
-        self.wallpapers = small;
-        // (the lock's picture was drawn before there was a wallpaper: without this its Magic waits for something else to change)
-        self.dirty = true;
-        self.wall_key = None;
-        self.draw_wall(t)
-    }
-
-    /// The login screen's wallpaper as the look has it (blurred, vivid), as the home screen draws its own: made again when the look changed.
-    fn draw_wall(&mut self, t: &mut dyn Transport) -> Result<(), i64> {
-        use metallium_window::photo;
+    /// Put the wallpaper behind the login screen: the window service draws it where this window says so.
+    pub fn show_wallpaper(&mut self, t: &mut dyn Transport) -> Result<(), i64> {
         let Some(wall) = self.wall else { return Err(-1000) };
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
-        let th = self.theme;
-        let key = th.picture();
-        if self.wall_key == Some(key) {
-            return Ok(());
-        }
         let (sw, sh) = self.size;
-        let (w, h) = (photo::W, photo::H);
-        let Some(small) = self.wallpapers.get(th.wallpaper as usize).or(self.wallpapers.first()) else { return Err(-1000) };
-        let px = photo::enlarged(small, w as usize / 3, h as usize / 3);
-        if px.is_empty() {
-            return Err(-1000);
-        }
-        let mut img = photo::blurred(&px, th.blur, sw);
-        photo::vivid(&mut img, th.vibrancy);
-        self.conn.upload_image(t, wall, 1, w, h, &img).map_err(|e| e.0)?;
-        let (iw, ih) = if sw * h >= sh * w { (sw, sw * h / w) } else { (sh * w / h, sh) };
         let mut l = CommandList::new();
-        let _ = l.gradient_v(Rect::new(0, 0, sw, sh), 0x0B0F2A, 0x05060F);
-        let _ = l.push_clip(Rect::new(0, 0, sw, sh));
-        let _ = l.blit_scaled(metallium_draw::ImageId(1), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih), 0, 255);
-        let _ = l.pop_clip();
+        // (a blit of `MAGIC_IMAGE` is the wallpaper)
+        let _ = l.fill(Rect::new(0, 0, sw, sh), 0x000000);
+        let _ = l.blit_scaled(metallium_draw::ImageId(metallium_window::proto::MAGIC_IMAGE), Rect::new(0, 0, sw, sh), 0, 255);
         self.conn.draw(t, wall, &l, false).map_err(|e| e.0)?;
-        self.wall_key = Some(key);
+        self.papered = true;
+        // (the lock's picture was drawn before there was a wallpaper: without this its Magic waits for something else to change)
+        self.dirty = true;
         Ok(())
     }
 

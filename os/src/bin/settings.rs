@@ -11,7 +11,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use metallium_draw::{FaceId, ImageId, Rect};
+use metallium_draw::{FaceId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::time::SystemTime;
 use metallium_programs::*;
@@ -27,13 +27,7 @@ use metallium_wifi::page::{self as wp, Failure, State as WState};
 #[path = "../wifilink.rs"]
 mod wifilink;
 use wifilink::WifiLink;
-#[path = "../wallpaper.rs"]
-mod wallpaper;
 
-/// The picture number of the look's preview in the page's window.
-const PREVIEW_ID: u32 = metallium_window::proto::MAGIC_IMAGE;
-/// The picture numbers of the wallpaper picker's small pictures (from this one on): plain pictures, not Magic.
-const THUMB_ID: u32 = 0x100;
 
 /// The note under what has nothing behind it yet.
 const NOT_YET: &str = "Not implemented yet";
@@ -64,7 +58,7 @@ enum Page {
     Child,
     /// A secured network's passphrase (the network is `SettingsView::join`).
     WifiJoin,
-    /// The look's finer settings, opened from its page: particles, blur and vibrancy.
+    /// The look's finer settings, opened from its page: particles.
     Particles,
 }
 
@@ -165,12 +159,7 @@ impl Child {
     }
 }
 
-/// The glass's blur strength range of the slider (the look's `blur`; the system's own is 28).
-const BLUR_MIN: i32 = 4;
-const BLUR_MAX: i32 = 160;
 
-/// The wallpaper's vibrancy range of its slider (percent; the system's own is 100).
-const VIBRANCY_MAX: i32 = 200;
 /// The particles' speed range of its slider (percent), and the direction's: in steps of `Theme::DIRECTION_STEP`, up in the middle, clockwise to the right.
 const SPEED_MIN: i32 = 1;
 const SPEED_MAX: i32 = 250;
@@ -194,8 +183,10 @@ fn charge_state(b: &Battery) -> &'static str {
 /// `th` as the look slider under the finger would make it.
 fn dragged(th: Theme, drag: Option<(Target, u8)>) -> Theme {
     match drag {
-        Some((Target::Blur, v)) => Theme { blur: blur_of(v as i32), ..th },
-        Some((Target::Vibrancy, v)) => Theme { vibrancy: vibrancy_of(v as i32), ..th },
+        Some((Target::HueA, v)) => Theme { color_a: with_hue(th.color_a, v), ..th },
+        Some((Target::HueB, v)) => Theme { color_b: with_hue(th.color_b, v), ..th },
+        Some((Target::LightA, v)) => Theme { color_a: Theme::color(Theme::hue_light(th.color_a).0, v), ..th },
+        Some((Target::LightB, v)) => Theme { color_b: Theme::color(Theme::hue_light(th.color_b).0, v), ..th },
         Some((Target::Direction, v)) => Theme { particle_direction: direction_of(v as i32), ..th },
         Some((Target::Speed, v)) => Theme { particle_speed: speed_of(v as i32), ..th },
         Some((Target::Strength, v)) => Theme { particle_opacity: (STRENGTH_MIN + v.min(100) as i32 * (100 - STRENGTH_MIN) / 100) as u8, ..th },
@@ -229,28 +220,25 @@ fn size_of(pct: i32) -> u16 {
     (s + Theme::SIZE_STEP / 2) / Theme::SIZE_STEP * Theme::SIZE_STEP
 }
 
-fn blur_of(pct: i32) -> u8 {
-    (BLUR_MIN + pct.clamp(0, 100) * (BLUR_MAX - BLUR_MIN) / 100) as u8
-}
-
-fn vibrancy_of(pct: i32) -> u8 {
-    (pct.clamp(0, 100) * VIBRANCY_MAX / 100) as u8
+/// `color` with the hue a hue slider at `pct` stands for.
+fn with_hue(color: u16, pct: u8) -> u16 {
+    Theme::color((pct.min(100) as u32 * 359 / 100) as u16, Theme::hue_light(color).1)
 }
 
 /// What can be touched.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Target {
     Open(Page),
-    /// A wallpaper of the Look page's picker.
-    Wallpaper(u8),
     /// The main page's row of who is logged in (it opens Users).
     Account,
     Brightness,
     /// The system volume's slider (Sound).
     Volume,
-    /// The glass's blur (how many passes: its strength) slider on the Look page.
-    Blur,
-    Vibrancy,
+    /// The Look page's two wallpaper colours: each a hue and a lightness slider.
+    HueA,
+    LightA,
+    HueB,
+    LightB,
     /// Particles page: the particles' direction, speed, opacity, blur and size sliders.
     Direction,
     Speed,
@@ -341,14 +329,6 @@ fn ssid_text(b: &[u8]) -> String {
 
 struct SettingsView {
     win: Rc<RefCell<Option<AppWindow>>>,
-    /// The Look page's preview: the wallpaper shrunk (read once), what the picture in the window was made for (blur, vibrancy, wallpaper, width) and its size.
-    preview_src: Option<(Vec<u8>, i32, i32)>,
-    preview_tried: bool,
-    preview_key: Option<(u8, u8, u8, i32)>,
-    /// Which wallpaper `preview_src` is, and whether the picker's small pictures are in the window.
-    preview_of: u8,
-    thumbs: bool,
-    preview: Option<(i32, i32)>,
     sys: Option<Windows>,
     page: Page,
     /// The page's scrolling part, how far it is scrolled, and how high its content was last drawn.
@@ -363,7 +343,7 @@ struct SettingsView {
     volume: u8,
     /// A finger on a slider: its id, and which slider (the brightness, the volume, ...).
     sliding: Option<(u8, Target)>,
-    /// Where the finger has a slider of the look (0 to 100). The look itself changes when the finger lifts: every new one is blurred into the wallpaper again by
+    /// Where the finger has a slider of the look (0 to 100). The look itself changes when the finger lifts (a wallpaper colour at once), as by
     /// several programs (a quarter of a second each), which a moving thumb would wait for.
     drag: Option<(Target, u8)>,
     users: Vec<User>,
@@ -612,14 +592,16 @@ impl SettingsView {
         }
     }
 
-    /// A slider of the look at `pct` (0 to 100): while the finger is down only the page follows it, and the look changes when it lifts.
+    /// A slider of the look at `pct` (0 to 100): while the finger is down only the page follows it, and the look changes when it lifts. A wallpaper colour
+    /// changes as the finger moves (no app draws with it, and the wallpaper is what one wants to see).
     fn set_look(&mut self, which: Target, pct: u8, done: bool) {
-        if !done {
+        let live = matches!(which, Target::HueA | Target::HueB | Target::LightA | Target::LightB);
+        if !done && !live {
             self.drag = Some((which, pct));
             self.redraw();
             return;
         }
-        self.drag = None;
+        self.drag = (!done).then_some((which, pct));
         let Some(s) = self.sys else { return };
         let now = s.theme().unwrap_or_default();
         let new = dragged(now, Some((which, pct)));
@@ -627,13 +609,15 @@ impl SettingsView {
             if s.set_theme(&new).is_err() {
                 self.said = String::from("The look could not be changed");
             } else {
-                println!("[settings] look: blur {}, vibrancy {}", new.blur, new.vibrancy);
+                if done {
+                    println!("[settings] look: wallpaper colours {:06x} and {:06x}", Theme::rgb(new.color_a), Theme::rgb(new.color_b));
+                }
             }
         }
         self.redraw();
     }
 
-    /// The whole look back to the system's own: wallpaper, glass, blur and vibrancy (the home screen's choices stay).
+    /// The whole look back to the system's own: wallpaper's colours, glass and particles (the home screen's choices stay).
     fn reset_look(&mut self) {
         let Some(s) = self.sys else { return };
         let now = s.theme().unwrap_or_default();
@@ -641,61 +625,6 @@ impl SettingsView {
             self.said = String::from("The look could not be changed");
         } else {
             println!("[settings] the look is back to the system's own");
-        }
-        self.redraw();
-    }
-
-    /// The wallpaper in the look as it is now, in the window's pictures, for the Particles page's preview: made again only when the look's blur, vibrancy or
-    /// wallpaper changed, from its small copy.
-    fn ensure_preview(&mut self, th: &Theme, screen_w: i32) {
-        let key = (th.blur, th.vibrancy, th.wallpaper, screen_w);
-        if self.preview_key == Some(key) {
-            return;
-        }
-        if !self.preview_tried || self.preview_of != th.wallpaper {
-            self.preview_tried = true;
-            self.preview_of = th.wallpaper;
-            self.preview_src = wallpaper::small(th.wallpaper);
-        }
-        let Some((px, w, h)) = self.preview_src.as_ref() else { return };
-        let mut img = wallpaper::blurred_sized(px, *w as usize, *h as usize, th.blur, screen_w);
-        wallpaper::vivid(&mut img, th.vibrancy);
-        let up = match (self.win.borrow().as_ref().and_then(|a| a.window()), connect()) {
-            (Some(window), Some(windows)) => windows.upload_image(window, PREVIEW_ID, *w, *h, &img).is_ok(),
-            _ => false,
-        };
-        if up {
-            self.preview_key = Some(key);
-            self.preview = Some((*w, *h));
-        }
-    }
-
-    /// The picker's pictures: each wallpaper small, as it is, in the window's pictures (sent once).
-    fn ensure_thumbs(&mut self) {
-        if self.thumbs {
-            return;
-        }
-        let (Some(window), Some(windows)) = (self.win.borrow().as_ref().and_then(|a| a.window()), connect()) else { return };
-        let mut all = true;
-        for i in 0..Theme::WALLPAPERS.len() {
-            let Some((rgb, w, h)) = wallpaper::small(i as u8) else { continue };
-            let img: Vec<u32> = rgb.chunks_exact(3).map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
-            all &= windows.upload_image(window, THUMB_ID + i as u32, w, h, &img).is_ok();
-        }
-        self.thumbs = all;
-    }
-
-    /// The wallpaper `i` (an index into `Theme::WALLPAPERS`) from the picker.
-    fn set_wallpaper(&mut self, i: u8) {
-        let Some(s) = self.sys else { return };
-        let now = s.theme().unwrap_or_default();
-        if i as usize >= Theme::WALLPAPERS.len() || now.wallpaper == i {
-            return;
-        }
-        if s.set_theme(&Theme { wallpaper: i, ..now }).is_err() {
-            self.said = String::from("The wallpaper could not be changed");
-        } else {
-            println!("[settings] wallpaper {}", Theme::WALLPAPERS[i as usize]);
         }
         self.redraw();
     }
@@ -758,7 +687,7 @@ impl SettingsView {
                 None => String::from("Not available"),
             },
             Page::Display => format!("Brightness {} %", self.bright),
-            Page::Look => String::from(Theme::WALLPAPERS.get(self.sys.and_then(|s| s.theme().ok()).unwrap_or_default().wallpaper as usize).copied().unwrap_or_default()),
+            Page::Look => String::from("Wallpaper colours"),
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth => String::from(NOT_YET),
             Page::Battery => (*self.battery.borrow()).map_or(String::from("Not available"), |b| format!("{} %, {}", b.percent, charge_state(&b).to_lowercase())),
@@ -881,21 +810,11 @@ impl View for SettingsView {
             }
             top = y + medium + m;
         }
-        if self.page == Page::Look {
-            self.ensure_thumbs();
-        }
-        // Particles has one there too: a wide tile with the whole of Magic on it, which follows a slider under the finger
+        // Particles has one there too: a wide piece with the whole of Magic on it
         if self.page == Page::Particles {
-            let shown = dragged(*f.theme(), self.drag);
-            self.ensure_preview(&shown, c.w);
-            if let Some((ipw, iph)) = self.preview {
-                let r = Rect::new(c.x, top + m / 2, c.w, c.w / 2);
-                let (iw, ih) = if r.w * iph >= r.h * ipw { (r.w, r.w * iph / ipw) } else { (r.h * ipw / iph, r.h) };
-                let _ = f.list().push_clip(r);
-                let _ = f.list().blit_scaled(ImageId(PREVIEW_ID), Rect::new(r.x - (iw - r.w) / 2, r.y - (ih - r.h) / 2, iw, ih), 0, 255);
-                let _ = f.list().pop_clip();
-                top = r.y + r.h + m;
-            }
+            let r = Rect::new(c.x, top + m / 2, c.w, c.w / 2);
+            f.magic_tile(r);
+            top = r.y + r.h + m;
         }
         self.area = Rect::new(c.x, top, c.w, (safe.y + safe.h - top).max(0));
         let area = self.area;
@@ -1111,22 +1030,19 @@ impl View for SettingsView {
                     later(f, &mut y, &["Text size", "Screen timeout"]);
                 }
                 Page::Look => {
-                    let now = self.sys.and_then(|s| s.theme().ok()).map_or(th.wallpaper, |t| t.wallpaper);
-                    f.text(x + pad, top + y, FaceId::Title, Ink::Primary, "Wallpaper");
-                    f.text_right(x + w - pad, top + y + (th_h - body_h) * 2 / 3, FaceId::Body, Ink::Secondary, Theme::WALLPAPERS.get(now as usize).copied().unwrap_or_default());
-                    y += th_h + m / 2;
-                    let count = Theme::WALLPAPERS.len() as i32;
-                    let gap = m / 2;
-                    // (four to a row's width, however few there are)
-                    let pw = (w - 2 * pad - 3 * gap) / 4;
-                    let ph = pw * wallpaper::PHOTO_H / wallpaper::PHOTO_W;
-                    for i in 0..count {
-                        let r = Rect::new(x + pad + i * (pw + gap), y, pw, ph);
-                        let t = Target::Wallpaper(i as u8);
-                        f.picture_choice(at(r), ImageId(THUMB_ID + i as u32), now == i as u8, pressed == Some(t));
-                        hits.push((r, t));
+                    let shown = dragged(self.sys.and_then(|s| s.theme().ok()).unwrap_or(th), drag);
+                    for (name, color, hue, light) in [("First colour", shown.color_a, Target::HueA, Target::LightA), ("Second colour", shown.color_b, Target::HueB, Target::LightB)] {
+                        let (h, l) = Theme::hue_light(color);
+                        f.text(x + pad, top + y, FaceId::Title, Ink::Primary, name);
+                        let side = th_h;
+                        f.swatch(at(Rect::new(x + w - pad - side, y, side, side)), Theme::rgb(color), false);
+                        y += th_h + m / 2;
+                        let r = Rect::new(x + pad, y, w - 2 * pad, row_h / 2);
+                        f.hue_slider(at(r), (h as u32 * 100 / 359) as u8);
+                        hits.push((r.inflate(16), hue));
+                        y += r.h + m / 2;
+                        slide(f, &mut y, &mut hits, "Lightness", &format!("{l} %"), l, light);
                     }
-                    y += ph + m;
                     let r = Rect::new(x, y, w, line);
                     f.list_row(at(r), None, "Particles", "", "Particles and Magic", opens, pressed == Some(Target::Open(Page::Particles)));
                     hits.push((r, Target::Open(Page::Particles)));
@@ -1150,10 +1066,6 @@ impl View for SettingsView {
                         slide(f, &mut y, &mut hits, "Particle blur", &format!("{} %", shown.particle_blur), (shown.particle_blur as i32 * 100 / SOFT_MAX).clamp(0, 100) as u8, Target::Softness);
                         slide(f, &mut y, &mut hits, "Particle size", &format!("{} %", shown.particle_size), ((shown.particle_size as i32 - SIZE_MIN) * 100 / (SIZE_MAX - SIZE_MIN)).clamp(0, 100) as u8, Target::Size);
                     }
-                    // Magic: how strongly the glass blurs what is behind it; how vivid the wallpaper shows through them
-                    group(f, &mut y, "Magic");
-                    slide(f, &mut y, &mut hits, "Blur", &format!("{}", shown.blur), ((shown.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
-                    slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", shown.vibrancy), (shown.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
                 }
                 Page::Sound => {
                     slide(f, &mut y, &mut hits, "Volume", &format!("{volume} %"), volume, Target::Volume);
@@ -1508,7 +1420,7 @@ impl View for SettingsView {
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
-                Target::Blur | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
+                Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -1519,12 +1431,12 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Blur | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
-                        Target::Blur | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
+                        Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
@@ -1534,7 +1446,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset | Target::Wallpaper(_) ));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset ));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1580,7 +1492,6 @@ impl View for SettingsView {
                         }
                     }
                     Some(Target::Reset) => self.reset_look(),
-                    Some(Target::Wallpaper(i)) => self.set_wallpaper(i),
                     Some(Target::InstallStorage) => {
                         self.found = None;
                         self.open(Page::Install);
@@ -1668,12 +1579,6 @@ impl UIAbility for Settings {
         let mut view = SettingsView {
             win: slot.clone(),
             sys: None,
-            preview_src: None,
-            preview_tried: false,
-            preview_key: None,
-            preview_of: 0,
-            thumbs: false,
-            preview: None,
             page: Page::Main,
             area: Rect::default(),
             scroll: Scroll::new(),

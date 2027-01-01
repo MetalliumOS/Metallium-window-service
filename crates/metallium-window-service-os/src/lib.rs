@@ -503,13 +503,10 @@ pub struct Os {
     busy_user: Option<[u64; 2]>,
 }
 
-/// The wallpapers Look & feel offers, small: the login screen shows the chosen one, as the session's launcher does.
-const WALLPAPERS: [&[u8]; 2] = [include_bytes!("../../../os/share/wallpaper-indigo.rgb"), include_bytes!("../../../os/share/wallpaper-pbx200.rgb")];
-
-/// Give the lock screen its wallpapers (once, as it starts).
-fn photo(os: &mut Os) {
+/// Put the wallpaper behind the lock screen.
+fn paper(os: &mut Os) {
     if let Some(mut l) = os.lock.take() {
-        let r = l.set_wallpapers(&mut InProc { os: &mut *os }, &WALLPAPERS);
+        let r = l.show_wallpaper(&mut InProc { os: &mut *os });
         metallium_driver_rt::println!("[window-service] the login screen's wallpaper: {r:?}");
         os.lock = Some(l);
     }
@@ -633,7 +630,7 @@ impl Os {
             match metallium_lock::Lock::start(&mut InProc { os: &mut os }) {
                 Ok(l) => {
                     os.lock = Some(l);
-                    photo(&mut os);
+                    paper(&mut os);
                     metallium_driver_rt::println!("[window-service] the lock screen is up (in the window service)");
                 }
                 Err(e) => metallium_driver_rt::println!("[window-service] the lock screen did not start: {}", e.0),
@@ -1842,7 +1839,7 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4], resumed: bool)
             match metallium_lock::Lock::start_notice(&mut InProc { os: &mut os }, now_ms(), "Storage damaged", "This phone's storage cannot be read.\nNothing on it was changed.") {
                 Ok(l) => {
                     os.lock = Some(l);
-                    photo(&mut os);
+                    paper(&mut os);
                 }
                 Err(e) => metallium_driver_rt::println!("[window-service] the notice did not start: {}", e.0),
             }
@@ -1862,7 +1859,7 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4], resumed: bool)
             match metallium_lock::Lock::start_volume(&mut InProc { os: &mut os }, now_ms()) {
                 Ok(l) => {
                     os.lock = Some(l);
-                    photo(&mut os);
+                    paper(&mut os);
                 }
                 Err(e) => metallium_driver_rt::println!("[window-service] the storage's lock screen did not start: {}", e.0),
             }
@@ -1907,7 +1904,7 @@ pub fn login_then_run(mut cfg: Config, session: fn() -> [u64; 4], resumed: bool)
             match started {
                 Ok(l) => {
                     os.lock = Some(l);
-                    photo(&mut os);
+                    paper(&mut os);
                 }
                 Err(e) => metallium_driver_rt::println!("[window-service] the login screen did not start: {}", e.0),
             }

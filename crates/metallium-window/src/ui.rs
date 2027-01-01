@@ -699,6 +699,21 @@ impl Frame {
         Theme::MAGIC_INK
     }
 
+    /// A slider for a hue: the hues from red round to red along its line, the thumb at `value` (0 to 100; [`slider_value`] turns a finger's x into one).
+    /// As high as every slider ([`slider_height`](Self::slider_height)), in the middle of `r`.
+    pub fn hue_slider(&mut self, r: Rect, value: u8) {
+        const STRIPS: i32 = 36;
+        let h = self.slider_height().min(r.h);
+        let (y, line, thumb) = (r.y + (r.h - h) / 2, (h / 3).max(4), (h / 4).max(6));
+        for i in 0..STRIPS {
+            let (x0, x1) = (r.x + r.w * i / STRIPS, r.x + r.w * (i + 1) / STRIPS);
+            let color = Theme::rgb(Theme::color((i * 359 / (STRIPS - 1)) as u16, 50));
+            let _ = self.list.fill(Rect::new(x0, y + (h - line) / 2, x1 - x0, line), color);
+        }
+        let x = r.x + (r.w - thumb) * value.min(100) as i32 / 100;
+        let _ = self.list.fill(Rect::new(x, y, thumb, h), self.theme.ink);
+    }
+
     /// A picture to choose among others (a wallpaper): `image` filling `r`, lighter under the finger, framed in ink when it is the chosen one.
     pub fn picture_choice(&mut self, r: Rect, image: metallium_draw::ImageId, chosen: bool, pressed: bool) {
         let _ = self.list.blit_scaled(image, r, 0, 255);
