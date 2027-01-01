@@ -223,6 +223,9 @@ pub mod op {
     /// An app, for its own app window: its page is pulled down (`arg` = the row it begins at, and in bits 16 up how far; 0 far: back in place). What is below that
     /// row, and the window's parts that scroll there, show that much lower, black above them; nothing is drawn again. Touches stay where they were.
     pub const PULL: u8 = 55;
+    /// For a program's own window: `arg` = 1: the wallpaper, where it lies on the screen, is drawn under this window, so that what the window leaves open is
+    /// Magic whatever is behind it (the refresh bar, over its app's page); 0: no longer. Reply `[0, 0, 0]`.
+    pub const MAGIC_UNDER: u8 = 56;
     pub const LEAVE_GO: u64 = 1 << 16;
     /// From the right (a page opened), from the left (back to the one before), from below (a dialog, something brought up).
     pub const TRANSITION_FORWARD: u64 = 1;
@@ -426,11 +429,13 @@ pub struct Theme {
     pub particle_direction: u8,
     /// How fast they drift, in percent of the system's own speed.
     pub particle_speed: u8,
+    /// How strong the strongest of them are, in percent of solid.
+    pub particle_opacity: u8,
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 160, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: Theme::STYLE, particle_direction: 0, particle_speed: Theme::PARTICLE_SPEED }
+        Theme { blur: 160, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: Theme::STYLE, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY }
     }
 }
 
@@ -439,7 +444,7 @@ impl Theme {
     pub fn pack(&self) -> [u64; 4] {
         let rgb = |c: u32| (c & 0xFF_FFFF) as u64;
         [
-            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40 | (self.style as u64) << 48,
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40 | (self.style as u64) << 48 | (self.particle_opacity as u64) << 56,
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24,
             rgb(self.control) | rgb(self.accent) << 24 | (self.tile_alpha as u64) << 48 | (self.vibrancy as u64) << 56,
             rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | ((self.flags | Self::HAS_SQUARES) as u64) << 40 | (self.particle_direction as u64) << 48 | (self.particle_speed as u64) << 56,
@@ -465,6 +470,10 @@ impl Theme {
             vibrancy: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 56) as u8 } else { Self::VIBRANCY },
             style: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[0] >> 48) as u8 } else { 0 },
             particle_direction: (w[3] >> 48) as u8 % (360 / Self::DIRECTION_STEP) as u8,
+            particle_opacity: match (w[0] >> 56) as u8 {
+                0 => Self::PARTICLE_OPACITY,
+                v => v,
+            },
             // (a look kept before there was a speed has none: the system's own)
             particle_speed: match (w[3] >> 56) as u8 {
                 0 => Self::PARTICLE_SPEED,
@@ -549,7 +558,10 @@ impl Theme {
         self.flags & Self::NO_PARTICLES == 0
     }
     /// The particles' speed in the system's own look, and the step of their direction in degrees.
-    pub const PARTICLE_SPEED: u8 = 100;
+    pub const PARTICLE_SPEED: u8 = 25;
+    pub const PARTICLE_OPACITY: u8 = 30;
+    /// Down and to the right (in steps of [`Theme::DIRECTION_STEP`] from straight up).
+    pub const PARTICLE_DIRECTION: u8 = 9;
     pub const DIRECTION_STEP: i32 = 15;
 
     /// `flags`: apps' own tile tints are not used; every tile takes the accent.
@@ -885,7 +897,7 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { particle_direction: 7, particle_speed: 180, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: 5 };
+        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: 5 };
         assert_eq!(Theme::unpack(u.pack()), u);
         // a look kept before the squares had choices of their own gets the system's
         let mut old = u.pack();

@@ -14,22 +14,48 @@ const STEP_MS: u64 = 33;
 const DOT: i32 = 24;
 const SCENE_ENTRIES: usize = 256;
 /// Of those, how many at most go over Magic that windows paint themselves, and how many a small piece of it (a button, a slider) has of its own, as few of the others cross it.
-const OVER_WINDOWS: usize = 90;
+const OVER_WINDOWS: usize = 120;
 const FEW: u64 = 7;
 /// How long after a session's tiles or first app have drawn the particles come.
 const SETTLE_MS: u64 = 700;
 
-/// The Magic a window's list paints itself (where it draws [`MAGIC_IMAGE`]) and the places drawn over it that a particle may not touch: text, symbols, images.
+/// Take `c` out of each of `rects`: what is left of one is at most four pieces (above, below, left and right of it).
+fn cover(rects: &mut Vec<Rect>, c: Rect) {
+    if c.is_empty() || rects.iter().all(|r| r.intersect(&c).is_empty()) {
+        return;
+    }
+    let mut left = Vec::with_capacity(rects.len() + 3);
+    for &r in rects.iter() {
+        let i = r.intersect(&c);
+        if i.is_empty() {
+            left.push(r);
+            continue;
+        }
+        let pieces = [
+            Rect::new(r.x, r.y, r.w, i.y - r.y),
+            Rect::new(r.x, i.bottom(), r.w, r.bottom() - i.bottom()),
+            Rect::new(r.x, i.y, i.x - r.x, i.h),
+            Rect::new(i.right(), i.y, r.right() - i.right(), i.h),
+        ];
+        left.extend(pieces.into_iter().filter(|p| !p.is_empty()));
+    }
+    *rects = left;
+}
+
+/// The Magic a window's list paints itself (where it draws [`MAGIC_IMAGE`]), the places it leaves open with the accent's tint over them, and the places drawn over it that a particle may not touch: text, symbols, images.
 #[derive(Default)]
 pub(crate) struct Magic {
     at: Vec<Rect>,
+    open: Vec<Rect>,
     clear: Vec<Rect>,
 }
 
 impl Magic {
-    pub(crate) fn of(list: &CommandList, images: &dyn Images) -> Magic {
+    /// `tint`: the look's `tile_alpha`, the strength of the accent's tint wherever there is Magic.
+    pub(crate) fn of(list: &CommandList, images: &dyn Images, tint: u8) -> Magic {
         let mut m = Magic::default();
-        if !list.commands().iter().any(|c| matches!(c, Cmd::BlitScaled { image, .. } if image.0 == MAGIC_IMAGE)) {
+        let tinted = |c: &Cmd| matches!(*c, Cmd::FillBlend { alpha, .. } | Cmd::FillRound { alpha, .. } if alpha == tint as u32);
+        if !list.commands().iter().any(|c| tinted(c) || matches!(c, Cmd::BlitScaled { image, .. } if image.0 == MAGIC_IMAGE)) {
             return m;
         }
         let bounds = list.damage_per_command(images, &SoftMeasure);
@@ -50,7 +76,22 @@ impl Magic {
                         m.at.push(r);
                     }
                 }
-                Cmd::Label { .. } | Cmd::Text { .. } | Cmd::Mono { .. } | Cmd::Poly { .. } | Cmd::Blit { .. } | Cmd::BlitScaled { .. } if !m.at.is_empty() => {
+                // (solid colour over Magic: none there any more)
+                Cmd::Fill { r, .. } | Cmd::FillBlend { r, alpha: 255.., .. } | Cmd::FillRound { r, alpha: 255.., .. } => {
+                    let r = Rect::new(r.x, r.y, r.w, r.h);
+                    let r = clips.last().map_or(r, |top| r.intersect(top));
+                    cover(&mut m.at, r);
+                    cover(&mut m.open, r);
+                }
+                // (a tint with no picture under it: what shows through there)
+                Cmd::FillBlend { r, .. } | Cmd::FillRound { r, .. } if tinted(c) => {
+                    let r = Rect::new(r.x, r.y, r.w, r.h);
+                    let r = clips.last().map_or(r, |top| r.intersect(top));
+                    if !r.is_empty() && !m.at.iter().any(|a| a.intersect(&r) == r) {
+                        m.open.push(r);
+                    }
+                }
+                Cmd::Label { .. } | Cmd::Text { .. } | Cmd::Mono { .. } | Cmd::Poly { .. } | Cmd::Blit { .. } | Cmd::BlitScaled { .. } => {
                     if !b.is_empty() {
                         m.clear.push(Rect::new(b.x, b.y, b.w, b.h));
                     }
@@ -106,7 +147,7 @@ impl<P: Pages> WindowService<P> {
         if !self.cards.is_empty() && self.home_card().is_none() {
             return false;
         }
-        if self.cards.is_empty() && self.wins.iter().any(|w| w.kind != Kind::Wallpaper && !w.magic.at.is_empty() && self.is_shown(w)) {
+        if self.cards.is_empty() && self.wins.iter().any(|w| w.kind != Kind::Wallpaper && !(w.magic.at.is_empty() && w.magic.open.is_empty()) && self.is_shown(w)) {
             return true;
         }
         let Some(top) = self.top_app() else { return true };
@@ -230,7 +271,9 @@ impl<P: Pages> WindowService<P> {
         let across = self.theme.particle_direction;
         let x = field.x + along(start(i).0, self.particles_way.0, field.w) + (sway * sine(across + 6) / 1000) as i32;
         let y = field.y + along(start(i).1, self.particles_way.1, field.h) + (sway * sine(across) / 1000) as i32;
-        (Rect::new(x, y, size, size), (90 + r(7) % 110) as u8)
+                // (each between 6 and 10 tenths of the look's strength)
+        let strength = self.theme.particle_opacity.min(100) as u64 * 255 * (60 + r(7) % 41) / 10_000;
+        (Rect::new(x, y, size, size), 255 - strength as u8)
     }
 
     /// The particles over the wallpaper, put into `entries` at `at`. `false` when the GPU refused the dot's picture.
@@ -256,7 +299,7 @@ impl<P: Pages> WindowService<P> {
     pub(crate) fn window_particles(&mut self, gpu: &mut dyn SceneGpu, i: usize, at: (i32, i32), shows: Rect, used: &mut usize, entries: &mut Vec<[u32; 8]>) -> bool {
         let mut ok = true;
         let w = &self.wins[i];
-        if !self.theme.particles() || !self.particles_ready || !self.cards.is_empty() || w.kind == Kind::Wallpaper || w.magic.at.is_empty() {
+        if !self.theme.particles() || !self.particles_ready || !self.cards.is_empty() || w.kind == Kind::Wallpaper || (w.magic.at.is_empty() && w.magic.open.is_empty()) {
             return ok;
         }
         let Some(id) = self.dot_picture(gpu, &mut ok) else { return ok };
@@ -274,6 +317,20 @@ impl<P: Pages> WindowService<P> {
             entries.push(Entry::faded(Entry::scaled(id, src, part, true), fade));
             *used += 1;
         };
+        // (a place left open shows the particles behind it already: only a thin strip, a slider or the refresh bar, which few of them cross, has some of its
+        // own; not icons or switches, which they only clutter)
+        let strip = |r: Rect| r.w >= 4 * r.h && r.h < screen.h / 24;
+        for &r in w.magic.open.iter().filter(|&&r| strip(r)) {
+            let on = moved(r).intersect(&shows).intersect(&screen);
+            if on.is_empty() {
+                continue;
+            }
+            let first = COUNT + (r.x.unsigned_abs() as u64 + r.y.unsigned_abs() as u64 * 7) % 1000;
+            for k in 0..FEW {
+                let (d, fade) = self.flake(first + k, moved(r), (r.h / 8).max(5));
+                put(d, fade, on);
+            }
+        }
         for &r in &w.magic.at {
             let on = moved(r).intersect(&shows).intersect(&screen);
             if on.is_empty() {

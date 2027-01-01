@@ -630,8 +630,17 @@ pub extern "C" fn swatch(h: &Host, s: &Style, r: Area, color: u32, chosen: u32) 
 }
 
 pub extern "C" fn progress(h: &Host, s: &Style, r: Area, done: u32) {
-    h.fill(r, 0, CHROME, 255);
-    h.fill(area(r.x, r.y, (r.w as i64 * done.min(1000) as i64 / 1000) as i32, r.h), 0, readable(s.accent), 255);
+    let w = (r.w as i64 * done.min(1000) as i64 / 1000) as i32;
+    if s.wallpaper == 0 {
+        h.fill(r, 0, CHROME, 255);
+        h.fill(area(r.x, r.y, w, r.h), 0, readable(s.accent), 255);
+        return;
+    }
+    // (the part done is Magic: the page is left open there, with the accent's tint over what shows)
+    let part = area(r.x, r.y, w, r.h);
+    h.hole(part);
+    h.fill(part, 0, s.accent, s.tile_alpha);
+    h.fill(area(r.x + w, r.y, r.w - w, r.h), 0, CHROME, 255);
 }
 
 /// The symbols of [`Painter::icon`]. Wi-Fi takes how strong the signal is in the next byte (`ICON_WIFI | level << 8`, 1 to 3; 0: all of it).

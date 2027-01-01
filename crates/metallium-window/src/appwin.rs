@@ -232,7 +232,7 @@ const SPRING_TICKS: u64 = 22;
 
 
 /// The refresh bar's height, and how long it stays after the finger lets go (ticks).
-const BAR_H: u32 = 8;
+const BAR_H: u32 = 20;
 const BAR_TICKS: u64 = 40;
 
 /// An open (or opening, or closing) menu.
@@ -662,11 +662,13 @@ impl<V: View> State<V> {
             Some(b) => b.0,
             None => {
                 let Ok(win) = self.win.create(Kind::Popup, (width, BAR_H), Some(self.w)) else { return };
+                // (it lies over the app's page: the wallpaper under it, so that its Magic is the wallpaper and not the page)
+                let _ = self.win.magic_under(win, true);
                 let _ = self.win.set_rect(win, 0, top as i32, width, BAR_H);
                 win
             }
         };
-        let mut f = Frame::new((width, BAR_H), (0, 0), self.theme);
+        let mut f = Frame::new((width, BAR_H), (0, 0), self.theme).over_wallpaper();
         f.progress(Rect::new(0, 0, width as i32, BAR_H as i32), done);
         let (list, _) = f.into_parts();
         let _ = self.win.draw(win, &list, false);

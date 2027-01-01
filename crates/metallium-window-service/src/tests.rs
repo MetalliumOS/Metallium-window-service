@@ -1960,6 +1960,8 @@ fn particles_drift_over_magic_a_window_paints_itself_but_clear_of_its_marks() {
     l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), DRect::new(0, 0, SW, SH / 2), 0, 255).unwrap();
     let (a, b) = (60 * 16, 120 * 16);
     l.poly(&[(a, 16 * 16), (b, 16 * 16), (b, 70 * 16), (a, 70 * 16)], 0xFFFFFF, 255).unwrap();
+    // (and its left part painted over, as the shade's black covers the picture but for its tiles)
+    l.fill(DRect::new(0, 0, 40, SH / 2), 0x222222).unwrap();
     t.draw(1, 0, &l);
     t.s.set_front(Some(1));
     let mut seen = 0;
@@ -1970,7 +1972,7 @@ fn particles_drift_over_magic_a_window_paints_itself_but_clear_of_its_marks() {
             for x in 0..SW {
                 if x >= 61 && x < 119 && y >= 17 && y < 69 {
                     assert_eq!(t.px(x, y), 0xFFFFFF, "never over what is written there");
-                } else if y >= SH / 2 {
+                } else if y >= SH / 2 || x < 40 {
                     assert_eq!(t.px(x, y), 0x222222, "never over the page");
                 } else {
                     seen += (t.px(x, y) != 0) as usize;
@@ -2023,4 +2025,25 @@ fn particles_wait_for_the_home_screens_tiles_and_rest_when_told() {
     t.s.take_particles_frame();
     t.s.animate(step * 500 + 3000);
     assert!(!t.s.take_particles_frame(), "no frame is asked for while they rest");
+}
+
+#[test]
+fn a_window_with_magic_under_it_shows_the_wallpaper_not_the_app() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x3366CC));
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    // (a strip over the app, nothing drawn in it)
+    assert_eq!(t.req(1, op::CREATE, 1, Kind::Popup as u64, size_word(SW as u32, 20), 1)[0], 0);
+    assert_eq!(t.req(1, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, 20))[0], 0);
+    t.draw(1, 1, &CommandList::new());
+    t.s.set_front(Some(1));
+    t.compose();
+    assert_eq!((t.px(50, 10), t.px(50, 60)), (0x111111, 0x111111));
+    assert_eq!(t.req(1, op::MAGIC_UNDER, 1, 1, 0, 0)[0], 0);
+    t.compose();
+    assert_eq!((t.px(50, 10), t.px(50, 60)), (0x3366CC, 0x111111));
 }

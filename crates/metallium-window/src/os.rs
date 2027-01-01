@@ -188,6 +188,9 @@ impl Windows {
     pub fn pull(&self, w: Window, top: u32, by: u32) -> Result<(), Error> {
         self.with(|c, t| c.pull(t, w, top, by))
     }
+    pub fn magic_under(&self, w: Window, on: bool) -> Result<(), Error> {
+        self.with(|c, t| c.magic_under(t, w, on))
+    }
     pub fn set_page(&self, w: Window, slot: u8, rect: (i32, i32, u32, u32)) -> Result<(), Error> {
         self.with(|c, t| c.set_page(t, w, slot, rect))
     }

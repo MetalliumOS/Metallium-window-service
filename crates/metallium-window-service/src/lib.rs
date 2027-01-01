@@ -179,6 +179,8 @@ struct Win {
     scene: scene::ScenePic,
     /// An app window pulled down (`op::PULL`): from which row, and how far.
     pull: (i32, i32),
+    /// The wallpaper is drawn under it (`op::MAGIC_UNDER`).
+    magic_under: bool,
 }
 
 /// An app window's surface (`op::SURFACE`): its pixels' size, what was last shown (copied out of the shared memory at `SURFACE_SHOW`), where in the window, whether the
@@ -1424,6 +1426,13 @@ impl<P: Pages> WindowService<P> {
                 self.leave_tile(tile, arg & 0xFFFF, arg & op::LEAVE_GO != 0);
                 [0, 0, 0]
             }
+            op::MAGIC_UNDER => {
+                if self.wins[wi].magic_under != (arg & 1 != 0) {
+                    self.wins[wi].magic_under = arg & 1 != 0;
+                    self.dirty = true;
+                }
+                [0, 0, 0]
+            }
             op::PULL => {
                 if self.wins[wi].kind != Kind::App {
                     return [E_PERM, 0, 0];
@@ -1611,6 +1620,7 @@ impl<P: Pages> WindowService<P> {
             shadow: [None; MAX_GLASS],
             frame_wanted: false,
             pull: (0, 0),
+            magic_under: false,
             scene: scene::ScenePic::default(),
             layer_rect: None,
             layer_round: 0,
@@ -1665,7 +1675,7 @@ impl<P: Pages> WindowService<P> {
                 win.scene.old = None
             }
         }
-        win.magic = particles::Magic::of(&new.list, &win.pics);
+        win.magic = particles::Magic::of(&new.list, &win.pics, self.theme.tile_alpha);
         win.frame = Some(new);
         // (the new page has come: it sets off. Drawn again on its way, it goes on from where it is: a page often changes at once, the keyboard gone or a status come in)
         if let Some(s) = win.slide.as_mut().filter(|s| s.waiting) {

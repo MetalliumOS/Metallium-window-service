@@ -372,6 +372,14 @@ impl<P: Pages> WindowService<P> {
                 }
                 entries.push(Entry::glass(r, &spec));
             }
+            if w.magic_under {
+                if let Some((wid, ww, wh)) = self.wins.iter().find(|x| x.kind == Kind::Wallpaper && x.scene.pic.is_some()).and_then(|x| x.scene.pic) {
+                    let on = shows.intersect(&Rect::new(at.0, at.1, size.0, size.1)).intersect(&Rect::new(0, 0, ww, wh));
+                    if !on.is_empty() {
+                        entries.push(Entry::picture(wid, (on.x, on.y), (on.x, on.y), (on.w, on.h), false));
+                    }
+                }
+            }
             // its surface: over the glass, under what its list draws
             if let Some((sid, sr)) = w.surface.as_ref().and_then(|s| s.pic.map(|p| (p, s))) {
                 let r = Rect::new(sr.dest.x + at.0, sr.dest.y + at.1, sr.dest.w, sr.dest.h);

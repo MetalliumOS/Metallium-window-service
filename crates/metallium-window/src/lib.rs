@@ -369,6 +369,11 @@ impl Connection {
         check(t.call([word0(op::PULL, w.0, (top & 0xFFFF) as u64 | (by as u64 & 0xFFFF) << 16), 0, 0])).map(|_| ())
     }
 
+    /// The wallpaper under this window (see `op::MAGIC_UNDER`).
+    pub fn magic_under(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
+        check(t.call([word0(op::MAGIC_UNDER, w.0, on as u64), 0, 0])).map(|_| ())
+    }
+
     /// The system's look (see `op::THEME`).
     pub fn theme(&mut self, t: &mut dyn Transport) -> Result<Theme, Error> {
         let a = check(t.call([word0(op::THEME, 0, 0), 0, 0]))?;

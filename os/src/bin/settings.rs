@@ -174,6 +174,7 @@ const VIBRANCY_MAX: i32 = 200;
 /// The particles' speed range of its slider (percent), and the direction's: in steps of `Theme::DIRECTION_STEP`, up in the middle, clockwise to the right.
 const SPEED_MIN: i32 = 25;
 const SPEED_MAX: i32 = 250;
+const STRENGTH_MIN: i32 = 10;
 const TURN: i32 = 360 / Theme::DIRECTION_STEP;
 
 /// The menu of the wallpaper styles (`menu_chosen`'s tag).
@@ -198,6 +199,7 @@ fn dragged(th: Theme, drag: Option<(Target, u8)>) -> Theme {
         Some((Target::Vibrancy, v)) => Theme { vibrancy: vibrancy_of(v as i32), ..th },
         Some((Target::Direction, v)) => Theme { particle_direction: direction_of(v as i32), ..th },
         Some((Target::Speed, v)) => Theme { particle_speed: speed_of(v as i32), ..th },
+        Some((Target::Strength, v)) => Theme { particle_opacity: (STRENGTH_MIN + v.min(100) as i32 * (100 - STRENGTH_MIN) / 100) as u8, ..th },
         _ => th,
     }
 }
@@ -278,6 +280,7 @@ enum Target {
     /// Advanced: the particles' direction and speed sliders.
     Direction,
     Speed,
+    Strength,
     /// The wallpaper treatment's button (opens its menu), and the button that puts the whole look back.
     Style,
     Reset,
@@ -1163,6 +1166,7 @@ impl View for SettingsView {
                     if th.particles() {
                         slide(f, &mut y, &mut hits, "Particle direction", direction_name(shown.particle_direction), direction_pct(shown.particle_direction), Target::Direction);
                         slide(f, &mut y, &mut hits, "Particle speed", &format!("{} %", shown.particle_speed), ((shown.particle_speed as i32 - SPEED_MIN) * 100 / (SPEED_MAX - SPEED_MIN)).clamp(0, 100) as u8, Target::Speed);
+                        slide(f, &mut y, &mut hits, "Particle opacity", &format!("{} %", shown.particle_opacity), ((shown.particle_opacity as i32 - STRENGTH_MIN) * 100 / (100 - STRENGTH_MIN)).clamp(0, 100) as u8, Target::Strength);
                     }
                     // how the wallpaper is treated in the squares: a row that opens a menu of the styles
                     let r = Rect::new(x, y, w, line);
@@ -1527,7 +1531,7 @@ impl View for SettingsView {
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
-                Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed => self.set_look(which, ui::slider_value(r, x), done),
+                Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -1538,12 +1542,12 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
-                        Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed => self.set_look(which, ui::slider_value(r, x), false),
+                        Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
