@@ -28,9 +28,8 @@ fn cell(k: i32, level: i32) -> (i32, i32) {
     (n % ACROSS * DOT, n / ACROSS * DOT)
 }
 const SCENE_ENTRIES: usize = 256;
-/// Of those, how many at most go over Magic that windows paint themselves (the letters' grid is many squares), and how many a thin strip of it (a slider) has of its own, as few of the others cross it.
+/// Of those, how many at most go over Magic that windows paint themselves (the letters' grid is many squares).
 const OVER_WINDOWS: usize = 180;
-const FEW: u64 = 7;
 /// How many drift in a recents card (as thick as on the screen, the card being smaller), and the scene's entries left for what comes after.
 const IN_CARD: u64 = 40;
 const CARD_SPARE: usize = 60;
@@ -460,7 +459,7 @@ impl<P: Pages> WindowService<P> {
     pub(crate) fn window_particles(&mut self, gpu: &mut dyn SceneGpu, i: usize, at: (i32, i32), shows: Rect, fit: Option<(Rect, Rect)>, used: &mut usize, entries: &mut Vec<[u32; 8]>) -> bool {
         let mut ok = true;
         let w = &self.wins[i];
-        if !self.theme.particles() || !self.particles_ready || w.kind == Kind::Wallpaper || (w.magic.at.is_empty() && w.magic.open.is_empty()) {
+        if !self.theme.particles() || !self.particles_ready || w.kind == Kind::Wallpaper || (w.magic.at.is_empty()) {
             return ok;
         }
         let Some(id) = self.dot_picture(gpu, &mut ok) else { return ok };
@@ -486,32 +485,17 @@ impl<P: Pages> WindowService<P> {
                 *used += 1;
             }
         };
-        // (a place left open shows the particles behind it already: only a thin strip, a slider or the refresh bar, which few of them cross, has some of its
-        // own besides; not icons, switches or tiles. Painted Magic hides the ones behind it: the screen's are drawn over it, however small it is, and over a
-        // thin one its own too. All of them as big as the look says)
-        let strip = |r: Rect| r.w >= 4 * r.h && r.h < screen.h / 24;
-        let open = w.magic.open.iter().filter(|p| strip(p.1)).map(|p| (p, false, true));
-        let pieces = open.chain(w.magic.at.iter().map(|p| (p, true, strip(p.1))));
-        for (&(r, whole), painted, own) in pieces {
-          // (a strip's own particles are its shape's: which they are and where they drift go by where it lies unpulled, and they are moved down with it)
-          let down = if whole.y >= pull.0 { pull.1 } else { 0 };
+        // (a place left open shows the particles behind it already. Painted Magic hides the ones behind it: the screen's are drawn over it, however small it
+        // is. There are no others: particles of a shape's own went where its shape went, along with a slider's thumb)
+        for &(r, _) in &w.magic.at {
           for r in pulled(r, pull, height) {
             let on = moved(r).intersect(&shows).intersect(&screen);
             if on.is_empty() {
                 continue;
             }
-            if own {
-                let first = COUNT + (whole.x.unsigned_abs() as u64 + whole.y.unsigned_abs() as u64 * 7) % 1000;
-                for k in 0..FEW {
-                    let (d, level) = self.flake(first + k, moved(whole), i32::MAX);
-                    put(Rect::new(d.x, d.y + down, d.w, d.h), level, on);
-                }
-            }
-            if painted {
-                for k in 0..COUNT {
-                    let (d, level) = self.flake(k, screen, i32::MAX);
-                    put(d, level, on);
-                }
+            for k in 0..COUNT {
+                let (d, level) = self.flake(k, screen, i32::MAX);
+                put(d, level, on);
             }
           }
         }
