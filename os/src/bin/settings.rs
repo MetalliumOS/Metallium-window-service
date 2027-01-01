@@ -187,6 +187,8 @@ fn dragged(th: Theme, drag: Option<(Target, u8)>) -> Theme {
         Some((Target::HueB, v)) => Theme { color_b: with_hue(th.color_b, v), ..th },
         Some((Target::LightA, v)) => Theme { color_a: Theme::color(Theme::hue_light(th.color_a).0, v), ..th },
         Some((Target::LightB, v)) => Theme { color_b: Theme::color(Theme::hue_light(th.color_b).0, v), ..th },
+        Some((Target::Smooth, v)) => Theme { wall_smooth: v.min(100) / 2 * 2, ..th },
+        Some((Target::Drift, v)) => Theme { wall_speed: drift_of(v), ..th },
         Some((Target::Direction, v)) => Theme { particle_direction: direction_of(v as i32), ..th },
         Some((Target::Speed, v)) => Theme { particle_speed: speed_of(v as i32), ..th },
         Some((Target::Strength, v)) => Theme { particle_opacity: (STRENGTH_MIN + v.min(100) as i32 * (100 - STRENGTH_MIN) / 100) as u8, ..th },
@@ -220,6 +222,11 @@ fn size_of(pct: i32) -> u16 {
     (s + Theme::SIZE_STEP / 2) / Theme::SIZE_STEP * Theme::SIZE_STEP
 }
 
+/// The wallpaper's speed a slider at `pct` stands for (percent, in steps of 10).
+fn drift_of(pct: u8) -> u16 {
+    (pct.min(100) as u16 * (Theme::WALL_SPEED_MAX / 10) + 50) / 100 * 10
+}
+
 /// `color` with the hue a hue slider at `pct` stands for.
 fn with_hue(color: u16, pct: u8) -> u16 {
     Theme::color((pct.min(100) as u32 * 359 / 100) as u16, Theme::hue_light(color).1)
@@ -239,6 +246,9 @@ enum Target {
     LightA,
     HueB,
     LightB,
+    /// The Look page's sliders for how the wallpaper's colours run into each other, and how fast they drift.
+    Smooth,
+    Drift,
     /// Particles page: the particles' direction, speed, opacity, blur and size sliders.
     Direction,
     Speed,
@@ -595,7 +605,7 @@ impl SettingsView {
     /// A slider of the look at `pct` (0 to 100): while the finger is down only the page follows it, and the look changes when it lifts. A wallpaper colour
     /// changes as the finger moves (no app draws with it, and the wallpaper is what one wants to see).
     fn set_look(&mut self, which: Target, pct: u8, done: bool) {
-        let live = matches!(which, Target::HueA | Target::HueB | Target::LightA | Target::LightB);
+        let live = matches!(which, Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift);
         if !done && !live {
             self.drag = Some((which, pct));
             self.redraw();
@@ -610,7 +620,7 @@ impl SettingsView {
                 self.said = String::from("The look could not be changed");
             } else {
                 if done {
-                    println!("[settings] look: wallpaper colours {:06x} and {:06x}", Theme::rgb(new.color_a), Theme::rgb(new.color_b));
+                    println!("[settings] look: wallpaper colours {:06x} and {:06x}, smoothness {}, speed {}", Theme::rgb(new.color_a), Theme::rgb(new.color_b), new.wall_smooth, new.wall_speed);
                 }
             }
         }
@@ -1043,6 +1053,9 @@ impl View for SettingsView {
                         y += r.h + m / 2;
                         slide(f, &mut y, &mut hits, "Lightness", &format!("{l} %"), l, light);
                     }
+                    slide(f, &mut y, &mut hits, "Smoothness", &format!("{} %", shown.wall_smooth), shown.wall_smooth, Target::Smooth);
+                    let speed = if shown.wall_speed == 0 { String::from("Still") } else { format!("{} %", shown.wall_speed) };
+                    slide(f, &mut y, &mut hits, "Speed", &speed, (shown.wall_speed as u32 * 100 / Theme::WALL_SPEED_MAX as u32) as u8, Target::Drift);
                     let r = Rect::new(x, y, w, line);
                     f.list_row(at(r), None, "Particles", "", "Particles and Magic", opens, pressed == Some(Target::Open(Page::Particles)));
                     hits.push((r, Target::Open(Page::Particles)));
@@ -1420,7 +1433,7 @@ impl View for SettingsView {
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
-                Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
+                Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -1431,12 +1444,12 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
-                        Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
+                        Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }

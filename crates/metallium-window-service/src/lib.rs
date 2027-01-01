@@ -243,8 +243,10 @@ pub struct WindowService<P: Pages> {
     particles_ready: bool,
     particles_frame: bool,
     /// The wallpaper's picture (its number, and the colours and moment it was painted for), and when its pools last moved.
-    wall_pic: Option<(u8, Option<(u16, u16, u64)>)>,
+    wall_pic: Option<(u8, Option<(u16, u16, u8, u64)>)>,
     wall_at: u64,
+    /// How far the pools have drifted (milliseconds at the system's own speed).
+    wall_way: u64,
     /// The dot's picture and the blur it was drawn with.
     particles_pic: Option<(u8, u8)>,
     /// The time `animate` was last given (ms).
@@ -463,6 +465,7 @@ impl<P: Pages> WindowService<P> {
             particles_frame: false,
             wall_pic: None,
             wall_at: 0,
+            wall_way: 0,
             particles_pic: None,
             clock: 0,
             held: None,

@@ -431,11 +431,15 @@ pub struct Theme {
     /// The wallpaper's two colours (see [`Theme::rgb`]: a hue in the low 9 bits, how light in the 7 above).
     pub color_a: u16,
     pub color_b: u16,
+    /// How far the two colours run into each other (0: pools of their own, 100: all blended), in steps of 2.
+    pub wall_smooth: u8,
+    /// How fast the pools drift (percent; 0: they stand still), in steps of 10 up to [`Theme::WALL_SPEED_MAX`].
+    pub wall_speed: u16,
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, color_a: Theme::COLOR_A, color_b: Theme::COLOR_B }
+        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, color_a: Theme::COLOR_A, color_b: Theme::COLOR_B, wall_smooth: Theme::WALL_SMOOTH, wall_speed: Theme::WALL_SPEED }
     }
 }
 
@@ -445,16 +449,21 @@ impl Theme {
         let rgb = |c: u32| (c & 0xFF_FFFF) as u64;
         // (no byte is left for the size: its seven bits go where the style and the direction leave theirs unused; 0 there is a look kept before it)
         let size = (self.particle_size / Self::SIZE_STEP).min(127) as u64;
+        // (one more than the step, so that 0 is a look kept before there was one; six bits each)
+        let smooth = (self.wall_smooth.min(Self::WALL_SMOOTH_MAX) / 2) as u64 + 1;
+        let speed = (self.wall_speed.min(Self::WALL_SPEED_MAX) / 10) as u64 + 1;
         [
-            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | (Self::HAS_COLORS << 48) | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | (smooth & 0xF) << 44 | (Self::HAS_COLORS << 48) | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
             // (the blur one more than it is, so that 0 is a look kept before there was one)
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24 | (self.particle_blur.min(200) as u64 + 1) << 56,
-            rgb(self.control) | (self.color_a as u64) << 24 | (self.color_b as u64) << 40,
+            rgb(self.control) | (self.color_a as u64) << 24 | (self.color_b as u64) << 40 | (smooth >> 4) << 56 | speed << 58,
             rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | ((self.flags | Self::HAS_SQUARES) as u64) << 40 | (self.particle_direction as u64 & 0x1F) << 48 | (size >> 4) << 53 | (self.particle_speed as u64) << 56,
         ]
     }
     pub fn unpack(w: [u64; 4]) -> Theme {
         let rgb = |v: u64| (v & 0xFF_FFFF) as u32;
+        let colored = (w[0] >> 48) & 0xF == Self::HAS_COLORS;
+        let (smooth, speed) = (((w[0] >> 44) & 0xF) | ((w[2] >> 56) & 3) << 4, w[2] >> 58);
         Theme {
             blur: w[0] as u8,
             tint: rgb(w[0] >> 8),
@@ -463,6 +472,8 @@ impl Theme {
             // (a look kept before the wallpaper was two colours has something else in those bits: the system's own)
             color_a: if (w[0] >> 48) & 0xF == Self::HAS_COLORS { (w[2] >> 24) as u16 } else { Self::COLOR_A },
             color_b: if (w[0] >> 48) & 0xF == Self::HAS_COLORS { (w[2] >> 40) as u16 } else { Self::COLOR_B },
+            wall_smooth: if colored && smooth != 0 { ((smooth - 1) * 2).min(Self::WALL_SMOOTH_MAX as u64) as u8 } else { Self::WALL_SMOOTH },
+            wall_speed: if colored && speed != 0 { ((speed - 1) * 10).min(Self::WALL_SPEED_MAX as u64) as u16 } else { Self::WALL_SPEED },
             ink: rgb(w[1]),
             ink_alpha: ((w[1] >> 24) as u32).to_le_bytes(),
             control: rgb(w[2]),
@@ -527,6 +538,11 @@ impl Theme {
     /// The system's own two: a deep blue and a rose.
     pub const COLOR_A: u16 = Self::color(228, 14);
     pub const COLOR_B: u16 = Self::color(325, 42);
+    /// The system's own smoothness and speed, and the most of each.
+    pub const WALL_SMOOTH: u8 = 50;
+    pub const WALL_SPEED: u16 = 100;
+    pub const WALL_SMOOTH_MAX: u8 = 100;
+    pub const WALL_SPEED_MAX: u16 = 500;
     /// In the packed words, where the wallpaper's colours are there.
     const HAS_COLORS: u64 = 0xF;
     /// In the packed `flags` only: the words carry `vibrancy` (never in `flags` itself).
@@ -929,12 +945,17 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, color_a: Theme::color(10, 20), color_b: Theme::color(200, 90) };
+        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, color_a: Theme::color(10, 20), color_b: Theme::color(200, 90), wall_smooth: 76, wall_speed: 330 };
         assert_eq!(Theme::unpack(u.pack()), u);
         // a look kept before the wallpaper was two colours gets the system's
         let mut old = u.pack();
         old[0] &= !(0xF << 48);
-        assert_eq!(Theme::unpack(old), Theme { color_a: Theme::COLOR_A, color_b: Theme::COLOR_B, ..u });
+        assert_eq!(Theme::unpack(old), Theme { color_a: Theme::COLOR_A, color_b: Theme::COLOR_B, wall_smooth: Theme::WALL_SMOOTH, wall_speed: Theme::WALL_SPEED, ..u });
+        // (both ends of the sliders)
+        for (wall_smooth, wall_speed) in [(0, 0), (100, 500)] {
+            let v = Theme { wall_smooth, wall_speed, ..u };
+            assert_eq!(Theme::unpack(v.pack()), v);
+        }
         assert_eq!(t.glass(0).tint_alpha, 70);
     }
 

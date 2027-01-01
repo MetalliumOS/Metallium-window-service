@@ -31,8 +31,8 @@ fn swing(clock: u64, period: u64) -> i32 {
     sign * (half * (1000 - half) / 250)
 }
 
-/// The wallpaper at `clock`, `w` x `h` pixels (opaque `0xFFRRGGBB`), in the colours `a` and `b`.
-pub fn gradient(w: i32, h: i32, a: u32, b: u32, clock: u64) -> Vec<u32> {
+/// The wallpaper at `clock`, `w` x `h` pixels (opaque `0xFFRRGGBB`), in the colours `a` and `b`, run into each other as far as `smooth` (0 to 100) says.
+pub fn gradient(w: i32, h: i32, a: u32, b: u32, smooth: u8, clock: u64) -> Vec<u32> {
     let (w, h) = (w.max(1), h.max(1));
     // (everything in thousandths of the width, so that the pools are round)
     let tall = 1000 * h / w;
@@ -45,6 +45,9 @@ pub fn gradient(w: i32, h: i32, a: u32, b: u32, clock: u64) -> Vec<u32> {
             (colour, x, y, (reach as i64 * reach as i64))
         })
         .collect();
+    // (how far the two are drawn apart, in 256ths: 4 times at 0, one and a half in the middle, and at 100 less than they mix by themselves)
+    let s = smooth.min(100) as i32;
+    let apart = if s <= 50 { 1024 - (1024 - 384) * s / 50 } else { 384 - (384 - 128) * (s - 50) / 50 };
     let mut out = Vec::with_capacity((w * h) as usize);
     for py in 0..h {
         let y = (2 * py + 1) * tall / (2 * h);
@@ -62,8 +65,8 @@ pub fn gradient(w: i32, h: i32, a: u32, b: u32, clock: u64) -> Vec<u32> {
                 }
             }
             let t = weight[1] * 1024 / (weight[0] + weight[1]).max(1);
-            // (drawn apart a little: more of each colour by itself, less of the mud between)
-            let t = ((t - 512) * 3 / 2 + 512).clamp(0, 1024);
+            // (drawn apart: more of each colour by itself, less of the mud between)
+            let t = ((t - 512) * apart as i64 / 256 + 512).clamp(0, 1024);
             let mix = |s: u32| (((a >> s & 255) as i64 * (1024 - t) + (b >> s & 255) as i64 * t + 512) >> 10) as u32;
             out.push(0xFF00_0000 | mix(16) << 16 | mix(8) << 8 | mix(0));
         }
@@ -83,9 +86,9 @@ impl<P: Pages> WindowService<P> {
                 id
             }
         };
-        let now = (self.theme.color_a, self.theme.color_b, self.clock / STEP_MS);
+        let now = (self.theme.color_a, self.theme.color_b, self.theme.wall_smooth, self.wall_way / STEP_MS);
         if self.wall_pic.map(|p| p.1) != Some(Some(now)) {
-            let px = gradient(w, h, Theme::rgb(now.0), Theme::rgb(now.1), now.2 * STEP_MS);
+            let px = gradient(w, h, Theme::rgb(now.0), Theme::rgb(now.1), now.2, now.3 * STEP_MS);
             let sent = gpu.upload(id, (0, 0), w, h, &px);
             self.wall_pic = Some((id, sent.then_some(now)));
             if !sent {
@@ -121,9 +124,11 @@ impl<P: Pages> WindowService<P> {
 
     /// The pools move, if it is their time: a frame is wanted (only while the wallpaper shows somewhere).
     pub(crate) fn animate_wallpaper(&mut self, now_ms: u64) {
-        if now_ms < self.particles_rest || now_ms.saturating_sub(self.wall_at) < STEP_MS || !self.magic_shows() {
+        if self.theme.wall_speed == 0 || now_ms < self.particles_rest || now_ms.saturating_sub(self.wall_at) < STEP_MS || !self.magic_shows() {
             return;
         }
+        // (how far they have come is gathered as time goes by, so that a change of speed does not move them anywhere else at once)
+        self.wall_way += now_ms.saturating_sub(self.wall_at).min(100) * self.theme.wall_speed as u64 / 100;
         self.wall_at = now_ms;
         // (a frame for it alone does not make the service busy)
         if !self.dirty {
@@ -143,13 +148,17 @@ mod tests {
     #[test]
     fn the_wallpaper_stays_between_its_two_colours_and_moves_slowly() {
         let (a, b) = (0x102060, 0xC04080);
-        let one = gradient(54, 117, a, b, 0);
+        let one = gradient(54, 117, a, b, 50, 0);
         assert!(one.iter().all(|&p| (0x10..=0xC0).contains(&(p >> 16 & 255)) && (0x20..=0x40).contains(&(p >> 8 & 255))));
         // (both colours show, almost as they are)
         assert!(one.iter().any(|&p| (p >> 16 & 255) < 0x30) && one.iter().any(|&p| (p >> 16 & 255) > 0xA0));
-        let soon = gradient(54, 117, a, b, STEP_MS);
-        let later = gradient(54, 117, a, b, 10_000);
+        let soon = gradient(54, 117, a, b, 50, STEP_MS);
+        let later = gradient(54, 117, a, b, 50, 10_000);
         let far = |x: &[u32], y: &[u32]| x.iter().zip(y).map(|(&p, &q)| ((p >> 16 & 255) as i32 - (q >> 16 & 255) as i32).abs()).max().unwrap_or(0);
         assert!(far(&one, &soon) <= 4 && far(&one, &later) > 20, "{} {}", far(&one, &soon), far(&one, &later));
+        // (smoother: less of each colour by itself)
+        let pure = |x: &[u32]| x.iter().filter(|&&p| !(0x30..=0xA0).contains(&(p >> 16 & 255))).count();
+        let (hard, soft) = (pure(&gradient(54, 117, a, b, 0, 0)), pure(&gradient(54, 117, a, b, 100, 0)));
+        assert!(hard > pure(&one) && pure(&one) > soft, "{hard} {} {soft}", pure(&one));
     }
 }
