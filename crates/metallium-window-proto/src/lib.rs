@@ -544,9 +544,9 @@ impl Theme {
         };
         r << 16 | g << 8 | b
     }
-    /// The system's own two: a blue and a deep plum.
-    pub const COLOR_A: u16 = Self::color(228, 45);
-    pub const COLOR_B: u16 = Self::color(325, 10);
+    /// The system's own two: a teal blue and a deep rose.
+    pub const COLOR_A: u16 = Self::color(197, 40);
+    pub const COLOR_B: u16 = Self::color(330, 19);
     /// The system's own smoothness and speed, and the most of each.
     pub const WALL_SMOOTH: u8 = 50;
     pub const WALL_SPEED: u16 = 100;
