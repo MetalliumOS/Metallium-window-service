@@ -521,18 +521,17 @@ const VOL_HOLD: u64 = 40;
 const VOL_EVERY: u64 = 10;
 
 /// The cards at the top of the screen (the volume, the low battery warning, the permission question) come and go alike, as the keyboard does: the card drops a third of
-/// its height into place as it appears while the app below dims, and the other way about. A card and its dim are windows drawn once; the compositor moves and fades
-/// them, so no frame of it draws anything. How long it takes (ticks), and how dark the dimmed app is.
+/// its height into place as it appears, and the other way about. A card is drawn once; the compositor moves and fades it, so no frame of that draws anything.
+/// Behind it lies a window with nothing in it, which takes the touches beside the card. How long coming and going take (ticks).
 const POP_TICKS: u64 = 20;
-const POP_DIM: u32 = 170;
 
 /// A card's two windows, and where it is in coming or going.
 #[derive(Clone, Copy)]
 struct Pop {
-    /// The card's own window, its height, and the dim under it (everything between the bars).
+    /// The card's own window, its height, and the empty window behind it (see `POP_TICKS`).
     win: Window,
     ch: i32,
-    dim: Window,
+    beside: Window,
     /// The card covers the status bar: it begins at the top of the screen and is this much taller than what it shows (`ch` counts it), so that nothing of that
     /// lies where the bar was (and under a notch).
     pad: i32,
@@ -565,7 +564,7 @@ impl Pop {
         ticks() - self.gone.unwrap_or(self.t0) >= POP_TICKS
     }
 
-    /// How far above its place the card is now (zero or less), and the fade of it and its dim (0 shows, 255 is gone).
+    /// How far above its place the card is now (zero or less), and its fade (0 shows, 255 is gone).
     fn at(&self) -> (i32, u8) {
         let k = ((ticks() - self.gone.unwrap_or(self.t0)).min(POP_TICKS) * 1000 / POP_TICKS) as i32;
         let e = if self.gone.is_some() { 1000 - metallium_window::ui::ease_out(k) } else { metallium_window::ui::ease_out(k) };
@@ -1898,7 +1897,7 @@ impl Ui {
         let Some((id, name, k, _)) = metallium_programs::ctl::prompt() else { return };
         let Some(p) = metallium_programs::permissions::Permission::from_index(k) else { return };
         let (w, h) = self.size;
-        // a message box across the top (8.1's): a dark band the screen's width, the question, two outlined buttons; the app under it dimmed
+        // a message box across the top (8.1's): a dark band the screen's width, the question, two outlined buttons
         let m = w / 20;
         let ch = (h / 4).max(520);
         let bh = card_button_height(h);
@@ -1919,28 +1918,26 @@ impl Ui {
         }
     }
 
-    /// A card's windows, `ch` high and the status bar's height more (see [`Pop::pad`]): the dim, drawn here, then the card above it, both not yet shown.
+    /// A card's windows, `ch` high and the status bar's height more (see [`Pop::pad`]): the beside, drawn here, then the card above it, both not yet shown.
     fn card_windows(&mut self, title: &str, ch: i32) -> Option<Pop> {
         let (w, h) = self.size;
         let pad = self.bar_h;
         // (everything above the navigation bar; the whole screen where a full screen app has that hidden)
         let wh = if self.hidden { h } else { (h - self.gest_h).max(1) };
         let ch = ch + pad;
-        let dim = self.win.create(Kind::Overlay, (w as u32, wh as u32), None).ok()?;
-        let _ = self.win.set_title(dim, "Dim");
-        let _ = self.win.set_rect(dim, 0, 0, w as u32, wh as u32);
-        let _ = self.win.set_fade(dim, 255);
-        let mut l = CommandList::new();
-        let _ = l.fill_blend(Rect::new(0, 0, w, wh), BG, POP_DIM);
-        let _ = self.win.draw(dim, &l, false);
+        let beside = self.win.create(Kind::Overlay, (w as u32, wh as u32), None).ok()?;
+        let _ = self.win.set_title(beside, "Beside");
+        let _ = self.win.set_rect(beside, 0, 0, w as u32, wh as u32);
+                // (nothing is drawn in it: the app shows as it is, and a touch beside the card lands here)
+        let _ = self.win.draw(beside, &CommandList::new(), false);
         let Ok(win) = self.win.create(Kind::Overlay, (w as u32, ch as u32), None) else {
-            self.win.destroy(dim);
+            self.win.destroy(beside);
             return None;
         };
         let _ = self.win.set_title(win, title);
         let _ = self.win.set_rect(win, 0, -(ch * KB_RISE_PCT / 100), w as u32, ch as u32);
         let _ = self.win.set_fade(win, 255);
-        Some(Pop { win, ch, dim, pad, t0: ticks(), gone: None, settled: false })
+        Some(Pop { win, ch, beside, pad, t0: ticks(), gone: None, settled: false })
     }
 
     /// Put a card's windows where they are now.
@@ -1948,12 +1945,11 @@ impl Ui {
         let (y, fade) = pop.at();
         let _ = self.win.set_rect(pop.win, 0, y, self.size.0 as u32, pop.ch as u32);
         let _ = self.win.set_fade(pop.win, fade);
-        let _ = self.win.set_fade(pop.dim, fade);
     }
 
     fn card_destroy(&mut self, pop: Pop) {
         self.win.destroy(pop.win);
-        self.win.destroy(pop.dim);
+        self.win.destroy(pop.beside);
     }
 
     /// Whether a card is coming or going.
@@ -2071,7 +2067,7 @@ impl Ui {
         a.pop.close();
     }
 
-    /// A touch on the dimmed app: the question goes without an answer.
+    /// A touch beside the card: the question goes without an answer.
     fn dismiss_ask(&mut self) {
         let Some(a) = self.ask.as_mut().filter(|a| a.pop.gone.is_none()) else { return };
         println!("[systemui] {}: not answered", a.id);
@@ -2238,14 +2234,14 @@ impl Ui {
         match e {
             Event::Key { code: c @ (114 | 115), down, .. } => self.vol_key(c, down),
             Event::Pointer { window, phase, x, .. } if self.vol.as_ref().is_some_and(|v| v.win.0 == window) => self.vol_touch(phase, x),
-            // (a touch on the dimmed app puts the card away: the volume, the low battery warning, a permission question, which then stays unanswered)
-            Event::Pointer { window, phase: Phase::Down, .. } if self.ask.as_ref().is_some_and(|a| a.pop.dim.0 == window) => self.dismiss_ask(),
-            Event::Pointer { window, phase: Phase::Down, .. } if self.vol.as_ref().is_some_and(|v| v.pop.dim.0 == window) => {
+            // (a touch beside the card puts the card away: the volume, the low battery warning, a permission question, which then stays unanswered)
+            Event::Pointer { window, phase: Phase::Down, .. } if self.ask.as_ref().is_some_and(|a| a.pop.beside.0 == window) => self.dismiss_ask(),
+            Event::Pointer { window, phase: Phase::Down, .. } if self.vol.as_ref().is_some_and(|v| v.pop.beside.0 == window) => {
                 if let Some(v) = self.vol.as_mut() {
                     v.pop.close();
                 }
             }
-            Event::Pointer { window, phase: Phase::Down, .. } if self.low_warn.as_ref().is_some_and(|a| a.pop.dim.0 == window) => self.low_hide(),
+            Event::Pointer { window, phase: Phase::Down, .. } if self.low_warn.as_ref().is_some_and(|a| a.pop.beside.0 == window) => self.low_hide(),
             Event::Pointer { window, phase, x, y, .. } if self.ask.as_ref().is_some_and(|a| a.win.0 == window) => self.ask_touch(phase, x, y),
             Event::Pointer { window, phase, x, y, .. } if self.low_warn.as_ref().is_some_and(|a| a.win.0 == window) => self.low_touch(phase, x, y),
             // (a button of the navigation bar while a question is up: the answer is no)
