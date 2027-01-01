@@ -466,6 +466,9 @@ struct Ui {
     photo_up: bool,
     /// The battery as last asked.
     battery: Option<Battery>,
+    /// Which low battery warnings were given, and the one on the screen.
+    low: bars::LowBattery,
+    low_warn: Option<LowWarn>,
     /// The look whose picture the ledge's window has.
     ledge_photo: Option<(u8, u8, u8, u32)>,
     /// The screen's brightness (percent), and whether a finger is on the slider (it does not pull the shade then).
@@ -513,11 +516,25 @@ const VOL_SHOW: u64 = 200;
 const VOL_HOLD: u64 = 40;
 const VOL_EVERY: u64 = 10;
 
+/// The low battery warning: a card under the status bar, until "OK" or the charger.
+struct LowWarn {
+    win: Window,
+    percent: u8,
+    /// The card's size, its "OK" button, and whether a finger is on it.
+    size: (i32, i32),
+    ok: Rect,
+    down: bool,
+    /// This window has the blurred wallpaper (for the button's Magic).
+    photo: bool,
+}
+
 /// A permission question: "Allow <app> to use the camera?", over everything but the bars, until it is answered (the navigation bar's buttons answer no).
 struct Ask {
     id: String,
     k: usize,
     win: Window,
+    /// This window has the blurred wallpaper (for the buttons' Magic).
+    photo: bool,
     /// The buttons in the window's coordinates: "Don't allow", "Allow"; the one under a finger.
     buttons: [Rect; 2],
     card: Rect,
@@ -710,6 +727,13 @@ impl Ui {
     /// Ask for the battery; a change shows in the bar and the action center.
     fn poll_battery(&mut self) {
         let now = self.win.battery().ok().flatten();
+        if let Some(b) = now {
+            match self.low.step(b.percent, b.charging || b.full) {
+                bars::Warning::Show(p) => self.low_show(p),
+                bars::Warning::Hide => self.low_hide(),
+                bars::Warning::Keep => {}
+            }
+        }
         // (the percentage and the cable are what shows: the current changes all the time)
         let shown = |b: Option<Battery>| b.map(|b| (b.percent, b.charging, b.full));
         if shown(now) != shown(self.battery) {
@@ -1822,8 +1846,35 @@ impl Ui {
         let by = ch - bh - m;
         let buttons = [Rect::new(m + bw + m, by, bw, bh), Rect::new(m, by, bw, bh)];
         println!("[systemui] asking: may {id} {}?", p.what());
-        self.ask = Some(Ask { id, k, win, buttons, card, down: None, lines: [format!("Allow {name}"), format!("to {}?", p.what())] });
+        let photo = self.give_photo(win);
+        self.ask = Some(Ask { id, k, win, buttons, card, photo, down: None, lines: [format!("Allow {name}"), format!("to {}?", p.what())] });
         self.draw_ask();
+    }
+
+    /// A regular button that is Magic while a finger is on it: the blurred wallpaper, where it lies on the screen, under the accent's tint (the accent where the
+    /// window has no wallpaper). For the cards under the status bar (`photo`: the window has the picture).
+    fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool, photo: bool) {
+        f.button(r, ui::Tone::Control, label, down);
+        let (t, at, l) = (self.theme, self.photo_at(), f.list());
+        if !down {
+            return;
+        }
+        if photo {
+            let _ = l.push_clip(r);
+            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - self.bar_h, at.w, at.h), 0, 255);
+            let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
+            let _ = l.pop_clip();
+        } else {
+            let _ = l.fill(r, t.accent);
+        }
+        // (the label again, over the Magic: the toolkit's size and place for it)
+        ui::label_centred(l, r, if r.h >= 120 { FaceId::Large } else { FaceId::Title }, INK, 255, label);
+    }
+
+    /// Put the blurred wallpaper into a window (for its buttons' Magic); false where there is none.
+    fn give_photo(&mut self, win: Window) -> bool {
+        self.make_photo();
+        self.photo_blur.is_some() && self.win.upload_image(win, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok()
     }
 
     fn draw_ask(&mut self) {
@@ -1837,10 +1888,8 @@ impl Ui {
         f.card(card);
         text(f.list(), m, card.y + m, FaceId::Large, INK, 255, &a.lines[0]);
         text(f.list(), m, card.y + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
-        // (the toolkit's buttons: the grey control, the accent's while pressed)
         for (i, (r, s)) in [(no, "Don't allow"), (yes, "Allow")].into_iter().enumerate() {
-            let down = a.down == Some(i);
-            f.button(r, if down { ui::Tone::Accent } else { ui::Tone::Control }, s, down);
+            self.magic_button(&mut f, r, s, a.down == Some(i), a.photo);
         }
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
@@ -1877,6 +1926,55 @@ impl Ui {
             println!("[systemui] the program manager did not take the answer");
         }
         self.win.destroy(a.win);
+    }
+
+    /// Put the low battery warning up (or its new percentage on it).
+    fn low_show(&mut self, percent: u8) {
+        self.low_hide();
+        let (w, h) = self.size;
+        let ch = (h / 6).max(360);
+        let Ok(win) = self.win.create(Kind::Overlay, (w as u32, ch as u32), None) else { return };
+        let _ = self.win.set_title(win, "Battery low");
+        let _ = self.win.set_rect(win, 0, self.bar_h, w as u32, ch as u32);
+        let m = w / 20;
+        let bh = (ch / 4).max(110);
+        let bw = (w - 3 * m) / 2;
+        println!("[systemui] battery low: {percent} %");
+        let photo = self.give_photo(win);
+        self.low_warn = Some(LowWarn { win, percent, size: (w, ch), ok: Rect::new(w - m - bw, ch - bh - m, bw, bh), down: false, photo });
+        self.draw_low();
+    }
+
+    fn draw_low(&mut self) {
+        let Some(a) = self.low_warn.as_ref() else { return };
+        let (w, ch) = a.size;
+        let m = w / 20;
+        let mut f = ui::Frame::new((w as u32, ch as u32), (0, 0), self.theme);
+        f.card(Rect::new(0, 0, w, ch));
+        f.text(m, m, FaceId::Large, Ink::Primary, "Battery low");
+        f.text(m, m + 90, FaceId::Body, Ink::Secondary, &format!("{} % left. Connect the charger.", a.percent));
+        self.magic_button(&mut f, a.ok, "OK", a.down, a.photo);
+        let _ = self.win.draw(a.win, &f.into_list(), false);
+    }
+
+    fn low_touch(&mut self, phase: Phase, x: i32, y: i32) {
+        let Some(a) = self.low_warn.as_mut() else { return };
+        let on = x >= a.ok.x && x < a.ok.x + a.ok.w && y >= a.ok.y && y < a.ok.y + a.ok.h;
+        if phase == Phase::Up && on {
+            self.low_hide();
+            return;
+        }
+        let down = on && matches!(phase, Phase::Down | Phase::Move);
+        if a.down != down {
+            a.down = down;
+            self.draw_low();
+        }
+    }
+
+    fn low_hide(&mut self) {
+        if let Some(a) = self.low_warn.take() {
+            self.win.destroy(a.win);
+        }
     }
 
     /// A volume key: one step, the panel shown; held down it repeats.
@@ -1973,6 +2071,7 @@ impl Ui {
             Event::Key { code: c @ (114 | 115), down, .. } => self.vol_key(c, down),
             Event::Pointer { window, phase, x, .. } if self.vol.as_ref().is_some_and(|v| v.win.0 == window) => self.vol_touch(phase, x),
             Event::Pointer { window, phase, x, y, .. } if self.ask.as_ref().is_some_and(|a| a.win.0 == window) => self.ask_touch(phase, x, y),
+            Event::Pointer { window, phase, x, y, .. } if self.low_warn.as_ref().is_some_and(|a| a.win.0 == window) => self.low_touch(phase, x, y),
             // (a button of the navigation bar while a question is up: the answer is no)
             Event::Pointer { window, phase: Phase::Down, .. } if self.ask.is_some() && window == self.gest[0].0 => self.answer_ask(false),
             // (the bars hidden over a full-screen app: their strips only catch a swipe in from the edge)
@@ -2172,7 +2271,7 @@ fn setup() -> Option<(Windows, Ui)> {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
         metallium_programs::sleep(30);
     });
-    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, bright: 100, bright_sent: true, sliding: false };
+    let mut ui = Ui { kb, gest, gest_h: 0, swipe: None, nav_down: None, in_app: false, fullscreen: false, reveal_until: 0, hidden: false, edge: None, back_from: None, recents: None, ask: None, vol: None, vol_hold: None, theme: Theme::default(), win, bar, shade: None, size: (sw as i32, sh as i32), bar_h: 40, shade_made: false, ledge: None, ledge_y: 0, shade_pic: false, parked: None, pull_v: 0, pull_at: 0, shade_h: 0, target: 0, pull: None, tap_at: None, online: false, tiles: [true, false, false, false, false], rec: None, rec_at: 0, rec_shown: 0, mic_shown: false, notes: Vec::new(), board: Shade::attach().ok(), seen: 1, dirty: true, photo: None, photo_blur: None, photo_base: Vec::new(), photo_base_blur: None, photo_img: Vec::new(), photo_up: false, ledge_photo: None, battery: None, low: Default::default(), low_warn: None, bright: 100, bright_sent: true, sliding: false };
     // the brightness kept from before (set again: the compositor starts at full), or the compositor's
     let kept = fs::read_to_string(BRIGHTNESS_PATH).ok().and_then(|t| t.trim().parse::<u8>().ok()).filter(|p| *p <= 100);
     ui.bright = match kept {

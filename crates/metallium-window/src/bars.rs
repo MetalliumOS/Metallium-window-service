@@ -89,3 +89,70 @@ pub fn keyboard_down(l: &mut CommandList, w: i32, y: i32, h: i32, color: u32) {
     let at = |x: i32, y: i32| (cx + s * x / 100, cy + s * y / 100);
     path(l, &[at(-100, -50), at(0, 50), at(100, -50)], lw, color);
 }
+
+/// The levels (percent) the user is warned at, once each, while the phone is not charging.
+const LOW: u8 = 15;
+const VERY_LOW: u8 = 5;
+
+/// What a battery reading asks of the low battery warning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Warning {
+    /// Show it, with this percentage.
+    Show(u8),
+    /// Take it off the screen: the charger is in, or the battery is no longer low.
+    Hide,
+    /// Nothing new: a warning on the screen stays, none appears.
+    Keep,
+}
+
+/// Which low battery warnings have been given.
+#[derive(Default)]
+pub struct LowBattery {
+    /// 0 none, 1 at `LOW`, 2 at `VERY_LOW`.
+    given: u8,
+}
+
+impl LowBattery {
+    /// One reading. `powered`: the charger is in (charging, or full on the cable).
+    pub fn step(&mut self, percent: u8, powered: bool) -> Warning {
+        // (a little above the level before it counts as recovered: the gauge wavers by a percent)
+        if powered || percent > LOW + 2 {
+            self.given = 0;
+            return Warning::Hide;
+        }
+        let level = if percent <= VERY_LOW { 2 } else if percent <= LOW { 1 } else { 0 };
+        if level > self.given {
+            self.given = level;
+            Warning::Show(percent)
+        } else {
+            Warning::Keep
+        }
+    }
+}
+
+#[cfg(test)]
+mod low_battery_tests {
+    use super::{LowBattery, Warning::*};
+
+    #[test]
+    fn each_level_warns_once_until_charged() {
+        let mut w = LowBattery::default();
+        assert_eq!(w.step(40, false), Hide);
+        assert_eq!(w.step(16, false), Keep);
+        assert_eq!(w.step(15, false), Show(15));
+        assert_eq!(w.step(14, false), Keep);
+        assert_eq!(w.step(16, false), Keep); // (a wavering gauge does not warn again)
+        assert_eq!(w.step(15, false), Keep);
+        assert_eq!(w.step(5, false), Show(5));
+        assert_eq!(w.step(3, false), Keep);
+        assert_eq!(w.step(3, true), Hide);
+        assert_eq!(w.step(4, false), Show(4)); // (unplugged again while very low)
+    }
+
+    #[test]
+    fn a_phone_started_very_low_warns_once() {
+        let mut w = LowBattery::default();
+        assert_eq!(w.step(2, false), Show(2));
+        assert_eq!(w.step(2, false), Keep);
+    }
+}
