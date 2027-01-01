@@ -1602,7 +1602,8 @@ impl Ui {
         self.dirty = true;
         self.kb.dirty = true;
         self.layout();
-        if let Some(sh) = self.shade {
+        // (shut, its picture is brought up to date now, as with a notification: the next pull shows the new colours from its start)
+        if let Some(sh) = self.shade.or(self.parked) {
             let h = self.shade_h;
             self.draw_shade(sh, h);
         }
