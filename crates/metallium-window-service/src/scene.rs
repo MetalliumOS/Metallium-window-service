@@ -322,7 +322,7 @@ impl<P: Pages> WindowService<P> {
                 if let (Some((id, pw, ph)), false) = (w.scene.pic, shows.is_empty()) {
                     let src = Rect::new(shows.x - at.0, shows.y - at.1, shows.w, shows.h).intersect(&Rect::new(0, 0, pw, ph));
                     if !src.is_empty() {
-                        let d = Self::fit_in_card(Rect::new(src.x + at.0, src.y + at.1, src.w, src.h), card, pr);
+                        let d = Self::cover_in_card(Rect::new(src.x + at.0, src.y + at.1, src.w, src.h), card, pr);
                         entries.push(Entry::scaled(id, src, d, true));
                         if let Some((cid, _, _)) = w.scene.content {
                             entries.push(Entry::faded(Entry::scaled(cid, src, d, true), w.text_fade));

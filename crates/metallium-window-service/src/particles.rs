@@ -71,6 +71,8 @@ pub(crate) struct Magic {
     at: Vec<(Rect, Rect)>,
     open: Vec<(Rect, Rect)>,
     clear: Vec<Rect>,
+    /// Where it has Magic letters, which are cut through the window: what is behind them has to be the wallpaper.
+    letters: Vec<Rect>,
 }
 
 impl Magic {
@@ -79,11 +81,16 @@ impl Magic {
         self.at.iter().map(|a| a.0)
     }
 
+    /// The places of its Magic letters.
+    pub(crate) fn letters(&self) -> &[Rect] {
+        &self.letters
+    }
+
     /// `tint`: the look's `tile_alpha`, the strength of the strong grey tint wherever there is Magic.
     pub(crate) fn of(list: &CommandList, images: &dyn Images, tint: u8) -> Magic {
         let mut m = Magic::default();
         let tinted = |c: &Cmd| matches!(*c, Cmd::FillBlend { alpha, .. } | Cmd::FillRound { alpha, .. } if alpha == tint as u32);
-        if !list.commands().iter().any(|c| tinted(c) || matches!(c, Cmd::BlitScaled { image, .. } if image.0 == MAGIC_IMAGE)) {
+        if !list.commands().iter().any(|c| tinted(c) || crate::is_magic_ink(c) || matches!(c, Cmd::BlitScaled { image, .. } if image.0 == MAGIC_IMAGE)) {
             return m;
         }
         let bounds = list.damage_per_command(images, &SoftMeasure);
@@ -120,6 +127,13 @@ impl Magic {
                     }
                 }
                 Cmd::Label { .. } | Cmd::Text { .. } | Cmd::Mono { .. } | Cmd::Poly { .. } | Cmd::Blit { .. } | Cmd::BlitScaled { .. } => {
+                    if crate::is_magic_ink(c) {
+                        let r = Rect::new(b.x, b.y, b.w, b.h);
+                        let r = clips.last().map_or(r, |top| r.intersect(top));
+                        if !r.is_empty() {
+                            m.letters.push(r);
+                        }
+                    }
                     if !b.is_empty() {
                         m.clear.push(Rect::new(b.x, b.y, b.w, b.h));
                     }
@@ -234,7 +248,7 @@ impl<P: Pages> WindowService<P> {
         if !self.cards.is_empty() || self.wave_holds() {
             return true;
         }
-        if self.wins.iter().any(|w| w.kind != Kind::Wallpaper && !(w.magic.at.is_empty() && w.magic.open.is_empty()) && self.is_shown(w)) {
+        if self.wins.iter().any(|w| w.kind != Kind::Wallpaper && !(w.magic.at.is_empty() && w.magic.open.is_empty() && (w.kind != Kind::Overlay || w.magic.letters.is_empty())) && self.is_shown(w)) {
             return true;
         }
         let Some(top) = self.top_app() else { return true };

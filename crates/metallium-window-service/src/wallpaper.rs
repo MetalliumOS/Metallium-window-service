@@ -115,12 +115,17 @@ impl<P: Pages> WindowService<P> {
     /// Where window `i` paints Magic itself, the wallpaper, under what it draws: `map` says where a rectangle of the window lies on the screen, `shows` what
     /// of the window is seen.
     pub(crate) fn magic_entries(&mut self, gpu: &mut dyn SceneGpu, i: usize, map: &dyn Fn(Rect) -> Rect, shows: Rect, entries: &mut Vec<[u32; 8]>) {
-        if self.wins[i].magic.painted().len() == 0 {
+        // (an overlay's Magic letters are cut through it over whatever lies below, an app or home: the wallpaper goes under them here. An app and its parts
+        // have the wallpaper behind them already)
+        let w = &self.wins[i];
+        let letters: &[Rect] = if w.kind == crate::Kind::Overlay { w.magic.letters() } else { &[] };
+        if w.magic.painted().len() == 0 && letters.is_empty() {
             return;
         }
+        let letters = letters.to_vec();
         let Some(pic) = self.wallpaper_pic(gpu) else { return };
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
-        for r in self.wins[i].magic.painted() {
+        for r in self.wins[i].magic.painted().chain(letters) {
             let on = map(r).intersect(&shows).intersect(&screen);
             if !on.is_empty() && entries.len() < MAX_ENTRIES {
                 entries.push(self.wallpaper_entry(pic, on));

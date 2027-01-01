@@ -1961,6 +1961,16 @@ impl<P: Pages> WindowService<P> {
         Rect::new(x0, y0, (x(r.right()) - x0).max(1), (y(r.bottom()) - y0).max(1))
     }
 
+    /// [`fit_in_card`](Self::fit_in_card) for a part that lies over a place its app's page leaves open: the far edges rounded up. Rounded down they end a pixel
+    /// short of the opening, and the wallpaper behind showed as a line down the right of the part and along its bottom.
+    pub(crate) fn cover_in_card(r: Rect, card: Rect, pr: Rect) -> Rect {
+        let (pw, ph) = (pr.w.max(1), pr.h.max(1));
+        let d = Self::fit_in_card(r, card, pr);
+        let right = card.x + ((r.right() - pr.x) * card.w + pw - 1) / pw;
+        let bottom = card.y + ((r.bottom() - pr.y) * card.h + ph - 1) / ph;
+        Rect::new(d.x, d.y, (right - d.x).max(1), (bottom - d.y).max(1))
+    }
+
     /// Where an app's popup shows while its app is in a recents card: its place over the app window fitted into the card as the window is (`at`, `size`: its picture's place).
     pub(crate) fn popup_in_card(&self, w: &Win, at: (i32, i32), size: (i32, i32)) -> Option<Rect> {
         let (card, _, pr) = self.popup_card_of(w)?;

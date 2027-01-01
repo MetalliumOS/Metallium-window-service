@@ -2357,3 +2357,64 @@ fn particles_stay_inside_a_small_window_that_paints_the_whole_wallpaper() {
     }
     assert!(seen > 0);
 }
+
+#[test]
+fn a_card_shows_no_seam_round_the_part_of_its_app_that_scrolls() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    // (the app's page black, left open where its part that scrolls is, which brings its own black page)
+    let area = crate::Rect::new(0, SH / 5, SW - SW / 9, SH / 2);
+    t.create(1, 0, Kind::App, 0, 0);
+    let mut page = CommandList::new();
+    for r in [DRect::new(0, 0, SW, area.y), DRect::new(0, area.bottom(), SW, SH - area.bottom()), DRect::new(area.right(), area.y, SW - area.right(), area.h)] {
+        page.fill(r, 0).unwrap();
+    }
+    t.draw(1, 0, &page);
+    t.s.set_front(Some(1));
+    assert_eq!(t.req(1, op::CREATE, 1, Kind::Popup as u64, size_word(area.w as u32, area.h as u32), 1)[0], 0);
+    t.draw(1, 1, &list_fill(area.w, area.h, 0));
+    assert_eq!(t.req(1, op::SET_LAYER, 1, 1, pos_word(area.x, area.y), size_word(area.w as u32, area.h as u32))[0], 0);
+    assert_eq!(t.req(1, op::SET_RECT, 1, 0, pos_word(area.x, area.y), size_word(area.w as u32, area.h as u32))[0], 0);
+    let mut now = 0;
+    // (cards of every size about the one recents has: the edges fall between pixels in one way or another)
+    for d in 0..12 {
+        let card = crate::Rect::new(SW / 6, SH / 6, SW * 2 / 3 + d, SH * 2 / 3 + d);
+        assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 1 << 16, pos_word(card.x, card.y), size_word(card.w as u32, card.h as u32))[0], 0);
+        for _ in 0..600 {
+            now += 1;
+            t.s.animate(now);
+        }
+        t.s.dirty = true;
+        t.compose();
+        for y in card.y..card.bottom() {
+            for x in card.x..card.right() {
+                assert_eq!(t.px(x, y), 0, "card {d}: a seam at {x} {y} ({} {} from the card's far edges)", card.right() - x, card.bottom() - y);
+            }
+        }
+    }
+}
+
+#[test]
+fn magic_letters_of_an_overlay_show_the_wallpaper_and_not_the_app_behind() {
+    // (the action center's headings: a black overlay over an app, with letters cut through it; here a square of a "letter")
+    let shown = |app: u32| {
+        let mut t = T::new();
+        t.client(1, false);
+        t.client(3, true);
+        t.create(1, 0, Kind::App, 0, 0);
+        t.draw(1, 0, &list_fill(SW, SH, app));
+        t.s.set_front(Some(1));
+        assert_eq!(t.create(3, 0, Kind::Overlay, SW as u32, SH as u32), 0);
+        t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+        let mut l = list_fill(SW, SH, 0);
+        let square = [(16 * 40, 16 * 40), (16 * 80, 16 * 40), (16 * 80, 16 * 80), (16 * 40, 16 * 80)];
+        l.poly(&square, Theme::MAGIC_INK, 255).unwrap();
+        t.draw(3, 0, &l);
+        t.s.animate(1000);
+        t.compose();
+        assert_eq!(t.px(20, 20), 0, "the overlay is black round the letter");
+        t.px(60, 60)
+    };
+    assert_eq!(shown(0xFFFFFF), shown(0x000000), "what the app shows does not come through the letter");
+}
