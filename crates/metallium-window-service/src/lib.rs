@@ -269,6 +269,15 @@ pub struct WindowService<P: Pages> {
     /// The screen's brightness (percent) as a shell client last asked for it, and whether the machine has yet to be told (`take_brightness`).
     brightness: u8,
     brightness_new: bool,
+    /// The display is off: nothing is drawn, and touches and keys (but the power key and the volume keys) go nowhere.
+    screen_off: bool,
+    /// Whether the machine has yet to be told (`take_screen`).
+    screen_new: bool,
+    /// Seconds with nobody at it after which it goes off (0: never), and when somebody last was (0: not yet counted).
+    screen_after: u16,
+    active_at: u64,
+    /// Fingers that came down on a screen that was off, or were on it when it went off: they are nobody's until lifted.
+    dead_fingers: Vec<u8>,
     /// A buzz of the vibration motor a client asked for (ms, percent), for the machine to pass on (`take_vibrate`).
     vibrate: Option<(u16, u8)>,
     /// The "USB control" switch as the machine last told it (`op::USB_CONTROL`'s state), and a change it has yet to be given.
@@ -481,6 +490,11 @@ impl<P: Pages> WindowService<P> {
             shadow_pics: Vec::new(),
             brightness: 100,
             brightness_new: false,
+            screen_off: false,
+            screen_new: false,
+            screen_after: 0,
+            active_at: 0,
+            dead_fingers: Vec::new(),
             vibrate: None,
             usb: op::USB_NONE,
             usb_want: None,
@@ -536,6 +550,16 @@ impl<P: Pages> WindowService<P> {
     /// not be read): the one replaces the other as soon as it has drawn. Whether something is still fading (the next frame is wanted).
     pub fn animate(&mut self, now_ms: u64) -> bool {
         self.clock = now_ms;
+        if self.active_at == 0 {
+            self.active_at = now_ms.max(1);
+        }
+        if !self.screen_off && self.screen_after != 0 && now_ms.saturating_sub(self.active_at) >= self.screen_after as u64 * 1000 {
+            self.sleep_screen(true);
+        }
+        // (nothing moves on a screen nobody sees)
+        if self.screen_off {
+            return false;
+        }
         // (a launcher that makes no new picture keeps nobody waiting)
         self.animate_particles(now_ms);
         self.animate_wallpaper(now_ms);
@@ -812,6 +836,46 @@ impl<P: Pages> WindowService<P> {
         }
         self.dirty = true;
         self.relayout();
+    }
+
+    /// The display to switch since the last call: `true` on, `false` off.
+    pub fn take_screen(&mut self) -> Option<bool> {
+        core::mem::take(&mut self.screen_new).then_some(!self.screen_off)
+    }
+
+    pub fn screen_is_off(&self) -> bool {
+        self.screen_off
+    }
+
+    /// See `op::SCREEN_TIMEOUT`: 0 for never, which is what a new service has.
+    pub fn set_screen_timeout(&mut self, seconds: u16) {
+        self.screen_after = seconds;
+        self.active_at = self.clock.max(1);
+    }
+
+    /// The display comes on (the power key; this screen coming to the front).
+    pub fn wake(&mut self) {
+        self.active_at = self.clock.max(1);
+        if !core::mem::take(&mut self.screen_off) {
+            return;
+        }
+        self.screen_new = true;
+        self.damage_all();
+    }
+
+    /// The display goes off. `lock`: the lock screen is asked to lock, as by the power key (which has asked it itself).
+    fn sleep_screen(&mut self, lock: bool) {
+        if lock && !self.session_locked {
+            if let Some((client, num)) = self.wins.iter().find(|w| w.kind == Kind::Lock).map(|w| (w.client, w.num)) {
+                self.push_event(client, Event::Key { window: num, code: KEY_POWER, down: true, mods: 0 });
+            }
+        }
+        for (finger, win) in core::mem::take(&mut self.capture) {
+            self.deliver_pointer(win, finger, Phase::Cancel, 0, 0);
+            self.dead_fingers.push(finger);
+        }
+        self.screen_off = true;
+        self.screen_new = true;
     }
 
     pub fn take_brightness(&mut self) -> Option<u8> {
@@ -1215,6 +1279,21 @@ impl<P: Pages> WindowService<P> {
             }
             return [0, self.brightness as u64, 0];
         }
+        if op == op::SCREEN_TIMEOUT {
+            if !(shell || self.clients[ci].settings) {
+                return [E_PERM, 0, 0];
+            }
+            if arg >> 15 & 1 != 0 && (arg & 0x7FFF) as u16 != self.screen_after {
+                self.set_screen_timeout((arg & 0x7FFF) as u16);
+                // (the shell is told, so that it keeps it for the next boot)
+                let shells: Vec<u32> = self.clients.iter().filter(|c| c.shell).map(|c| c.id).collect();
+                for x in self.wins.iter_mut().filter(|x| shells.contains(&x.client)) {
+                    x.told = None;
+                }
+                self.relayout();
+            }
+            return [0, self.screen_after as u64, 0];
+        }
         let Some(wi) = self.wins.iter().position(|x| x.client == client && x.num == num) else { return [E_NOENT, 0, 0] };
         match op {
             op::DESTROY => {
@@ -1582,6 +1661,7 @@ impl<P: Pages> WindowService<P> {
                 if !shell {
                     return [E_PERM, 0, 0];
                 }
+                self.active_at = self.clock.max(1);
                 let id = self.wins[wi].id;
                 if arg & 1 == 0 {
                     if self.grab.is_some_and(|g| g.0 == id) {
@@ -1621,6 +1701,8 @@ impl<P: Pages> WindowService<P> {
                     s.dest = Rect::new(x, y, dw, dh);
                     s.fresh = true;
                 }
+                // (a video or a viewfinder being shown keeps the screen on, as a screen recording does)
+                self.active_at = self.clock.max(1);
                 if arg & 1 != 0 {
                     self.wins[wi].frame_wanted = true;
                 }
@@ -2191,6 +2273,17 @@ impl<P: Pages> WindowService<P> {
 
     /// A finger or the mouse (`id` 0) at screen coordinates. A touch down goes to the window under it, raises and focuses it; its moves and its end follow it there.
     pub fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) {
+        if self.screen_off || self.dead_fingers.contains(&id) {
+            match phase {
+                Phase::Down if !self.dead_fingers.contains(&id) => self.dead_fingers.push(id),
+                Phase::Up | Phase::Cancel => self.dead_fingers.retain(|&f| f != id),
+                _ => {}
+            }
+            return;
+        }
+        if phase != Phase::Hover {
+            self.active_at = self.clock.max(1);
+        }
         match phase {
             Phase::Down => {
                 let Some(win) = self.hit(x, y) else { return };
@@ -2237,14 +2330,27 @@ impl<P: Pages> WindowService<P> {
             }
             return;
         }
+        // (the power key turns the display off, and on again; off, no other key does anything)
+        if code == KEY_POWER && down && self.screen_off {
+            self.wake();
+            return;
+        }
+        if self.screen_off {
+            return;
+        }
+        if down {
+            self.active_at = self.clock.max(1);
+        }
         // (the lock screen has every key while it is shown, and the power key when it is not: that is how it is asked to lock)
         let lock = self.locked().or_else(|| if code == KEY_POWER { self.wins.iter().find(|w| w.kind == Kind::Lock).map(|w| w.id) } else { None });
         // (locked: the keys are the lock screen's or nobody's)
         let other = if self.session_locked { None } else { self.focus.or_else(|| self.top_app()) };
-        let Some(f) = lock.or(other) else { return };
-        if let Some(w) = self.wins.iter().find(|w| w.id == f) {
+        if let Some(w) = lock.or(other).and_then(|f| self.wins.iter().find(|w| w.id == f)) {
             let (client, num) = (w.client, w.num);
             self.push_event(client, Event::Key { window: num, code, down, mods });
+        }
+        if code == KEY_POWER && down {
+            self.sleep_screen(false);
         }
     }
 
@@ -2262,7 +2368,7 @@ impl<P: Pages> WindowService<P> {
     // ---- composing ----
 
     pub fn needs_frame(&self) -> bool {
-        !self.holding() && (self.dirty || self.wins.iter().any(|w| w.frame_wanted))
+        !self.screen_off && !self.holding() && (self.dirty || self.wins.iter().any(|w| w.frame_wanted))
     }
 
     /// Whether the app in front has the picture held (`op::HOLD`), by the clock `animate` was last given.

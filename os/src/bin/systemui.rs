@@ -318,6 +318,8 @@ const ROW: usize = TILES.len();
 
 /// Where the screen's brightness is kept between boots: the percentage as text (when the data volume is there).
 const BRIGHTNESS_PATH: &str = "/data/programdata/systemui/systemui-brightness";
+/// Where the screen timeout is kept between boots: seconds as text.
+const TIMEOUT_PATH: &str = "/data/programdata/systemui/systemui-screen-timeout";
 /// Where the system's look is kept between boots (Settings changes it): `Theme::pack`'s four words in hex, one line.
 const THEME_PATH: &str = "/data/programdata/systemui/systemui-theme";
 
@@ -2146,6 +2148,14 @@ impl Ui {
                         println!("[systemui] brightness {b} % (from Settings){}", if saved { ", saved" } else { " (not saved)" });
                     }
                 }
+                // (so does a new screen timeout: kept for the next boot)
+                if let Ok(s) = self.win.screen_timeout(None) {
+                    if fs::read_to_string(TIMEOUT_PATH).ok().and_then(|t| t.trim().parse::<u16>().ok()).unwrap_or(60) != s {
+                        make_data_dir();
+                        let saved = fs::write(TIMEOUT_PATH, format!("{s}\n").as_bytes()).is_ok();
+                        println!("[systemui] screen timeout {s} s{}", if saved { ", saved" } else { " (not saved)" });
+                    }
+                }
                 // (a new look comes with a CONFIGURE)
                 self.check_look();
             }
@@ -2317,6 +2327,9 @@ fn setup() -> Option<(Windows, Ui)> {
         }
         None => ui.win.brightness(None).unwrap_or(100),
     };
+    if let Some(s) = fs::read_to_string(TIMEOUT_PATH).ok().and_then(|t| t.trim().parse::<u16>().ok()) {
+        let _ = ui.win.screen_timeout(Some(s));
+    }
     // the look kept from before (Settings changed it), or the system's: put back only while the window service still has the system's own, since a look it has
     // already (SystemUI restarted, the service did not) is newer than any copy
     let current = ui.win.theme().unwrap_or_default();

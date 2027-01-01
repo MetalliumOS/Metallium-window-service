@@ -416,6 +416,7 @@ fn the_lock_window_is_the_lock_screens_and_takes_all_input_while_it_has_a_size()
     t.events(3);
     // the power key goes to the lock screen even then, and so does the shell's request to lock
     t.s.key(crate::KEY_POWER, true, 0);
+    t.s.wake();
     assert!(t.events(3).iter().any(|e| matches!(e, Event::Key { code, down: true, .. } if *code == crate::KEY_POWER)));
     assert_eq!(t.req(2, op::LOCK, 1, 0, 0, 0)[0], E_NOENT, "(the shell client has no window 1 here)");
     t.create(2, 0, Kind::Overlay, 100, 40);
@@ -1960,6 +1961,43 @@ fn particles_drift_over_the_wallpaper_and_never_over_a_page() {
         t.compose();
         assert_eq!(lit(&t, 0, SH / 2, 0), 0, "none once switched off");
     }
+}
+
+#[test]
+fn the_screen_goes_off_when_left_alone_and_the_power_key_brings_it_back() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x222222));
+    t.s.set_front(Some(1));
+    t.s.animate(1000);
+    t.s.set_screen_timeout(60);
+    t.s.animate(60_000);
+    assert_eq!(t.s.take_screen(), None);
+    // (a touch starts the count again)
+    t.s.pointer(1, Phase::Down, 10, 10);
+    t.s.pointer(1, Phase::Up, 10, 10);
+    t.s.animate(119_000);
+    assert_eq!(t.s.take_screen(), None);
+    t.s.animate(120_000);
+    assert_eq!(t.s.take_screen(), Some(false));
+    assert!(!t.s.needs_frame(), "nothing is drawn while off");
+    // (nor do touches and the volume's neighbours reach anybody)
+    t.events(1);
+    t.s.pointer(2, Phase::Down, 10, 10);
+    assert!(t.events(1).is_empty());
+    t.s.key(crate::KEY_POWER, true, 0);
+    assert_eq!(t.s.take_screen(), Some(true));
+    assert!(t.s.needs_frame());
+    // (the finger that came down while off is still nobody's)
+    t.s.pointer(2, Phase::Move, 20, 20);
+    t.s.pointer(2, Phase::Up, 20, 20);
+    assert!(!t.events(1).iter().any(|e| matches!(e, Event::Pointer { .. })));
+    // (and the power key turns it off at once)
+    t.s.key(crate::KEY_POWER, false, 0);
+    assert_eq!(t.s.take_screen(), None);
+    t.s.key(crate::KEY_POWER, true, 0);
+    assert_eq!(t.s.take_screen(), Some(false));
 }
 
 #[test]

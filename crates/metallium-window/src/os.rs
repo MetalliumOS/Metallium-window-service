@@ -254,6 +254,11 @@ impl Windows {
     pub fn lock(&self, w: Window) -> Result<(), Error> {
         self.with(|c, t| c.lock(t, w))
     }
+    /// How long the screen stays on untouched (seconds; 0: for ever).
+    pub fn screen_timeout(&self, set: Option<u16>) -> Result<u16, Error> {
+        self.with(|c, t| c.screen_timeout(t, set))
+    }
+
     /// The Settings app's brightness (`done` false while its finger is still on the slider).
     pub fn set_brightness(&self, p: u8, done: bool) -> Result<u8, Error> {
         self.with(|c, t| c.set_brightness(t, p, done))

@@ -235,6 +235,10 @@ pub mod op {
     pub const TRANSITION_FADE: u64 = 4;
     pub const MAX_HOLD_MS: u64 = 400;
     /// 96..=99 belong to the program manager.
+    /// From a shell client or the Settings app: how long the screen stays on with nobody touching it. `arg` bit 15 set: make it `arg & 0x7FFF` seconds (0: it never
+    /// goes off by itself). Reply `[0, seconds, 0]`. The display goes off and the session locks; the power key does the same at once, and brings it back.
+    pub const SCREEN_TIMEOUT: u8 = 57;
+
     pub const MGR_FIRST: u8 = 96;
     /// From the manager only: `arg` = 1 shell client, 2 the launcher, 3 the lock screen, 4 the Settings app (an app that may also use the settings requests: `BRIGHTNESS`,
     /// `SET_THEME`, `ADD_USER`, `USERS`), 0 none; `w1` = the client's number.

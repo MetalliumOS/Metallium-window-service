@@ -451,6 +451,12 @@ impl Connection {
         check(t.call([word0(op::BRIGHTNESS, 0, arg), 0, 0])).map(|r| r[1] as u8)
     }
 
+    /// How long the screen stays on untouched, in seconds (0: for ever): set it (`Some`) and/or read it (see `op::SCREEN_TIMEOUT`).
+    pub fn screen_timeout(&mut self, t: &mut dyn Transport, set: Option<u16>) -> Result<u16, Error> {
+        let arg = set.map_or(0, |s| 1 << 15 | (s & 0x7FFF) as u64);
+        check(t.call([word0(op::SCREEN_TIMEOUT, 0, arg), 0, 0])).map(|r| r[1] as u16)
+    }
+
     /// The Settings app's brightness: `done` false while a finger is still on its slider (the shell is told only of the value it ends at; see `op::BRIGHTNESS`).
     pub fn set_brightness(&mut self, t: &mut dyn Transport, p: u8, done: bool) -> Result<u8, Error> {
         let arg = p.min(100) as u64 | 1 << 8 | (!done as u64) << 9;

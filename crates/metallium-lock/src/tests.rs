@@ -113,6 +113,7 @@ fn the_power_key_locks_and_only_the_passphrase_unlocks() {
     l.step(&mut h, 0);
     assert!(!l.is_locked() && !h.s.is_locked(), "it starts unlocked (the user has just logged in)");
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 1000);
     assert!(l.is_locked() && h.s.is_locked());
     // a wrong one: still locked, and said so
@@ -129,6 +130,7 @@ fn the_power_key_locks_and_only_the_passphrase_unlocks() {
 fn the_button_under_the_field_does_what_enter_does() {
     let (mut h, mut l) = host(9);
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 0);
     let b = l.go_rect().expect("the button shows over the keyboard");
     let (_, field) = l.fields();
@@ -187,6 +189,7 @@ fn delete_account_asks_for_the_passphrase_and_can_be_cancelled() {
     // asked again; the power key makes it the plain lock screen, whose passphrase only unlocks
     assert!(l.ask_remove(&mut h, 30, None));
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 40);
     assert!(l.is_locked() && l.cancel_rect().is_none() && l.go_label() == "Unlock");
     type_str(&mut h, &mut l, PASS, 50);
@@ -208,6 +211,7 @@ fn delete_account_asks_for_the_passphrase_and_can_be_cancelled() {
 fn a_lock_screen_started_again_while_locked_locks_at_once() {
     let (mut h, mut l) = host(9);
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 0);
     assert!(h.s.is_locked());
     // it goes (the service lost its client: as after a crash)
@@ -229,6 +233,7 @@ fn a_lock_screen_started_again_while_locked_locks_at_once() {
 fn the_keys_on_the_screen_type_and_shift_makes_one_capital() {
     let (mut h, mut l) = host(9);
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 0);
     let tap = |h: &mut Host, l: &mut Lock, want: Key| {
         let (r, _) = l.keys().into_iter().find(|k| k.1 == want).unwrap();
@@ -275,6 +280,7 @@ fn the_login_screen_takes_the_owners_passphrase_then_becomes_the_lock_screen() {
     assert!(!l.is_locked() && !l.logged_in());
     // from now on it is the lock screen
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 100);
     assert!(l.is_locked() && l.login.is_none());
     type_str(&mut h, &mut l, PASS, 200);
@@ -285,6 +291,7 @@ fn the_login_screen_takes_the_owners_passphrase_then_becomes_the_lock_screen() {
 fn the_lock_screen_has_no_switch_user_button() {
     let (mut h, mut l) = host(9);
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 0);
     assert!(l.switch_rect().is_none());
     // (the caller may still say there is somebody to switch to)
@@ -353,6 +360,7 @@ fn locking_closes_the_add_user_form_and_forgets_what_was_typed() {
     l.open_add_user(&mut h);
     l.adding.as_mut().unwrap().pass = b"secret".to_vec();
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 10);
     assert!(l.is_locked() && !l.adding_user());
 }
@@ -634,6 +642,7 @@ fn preview() {
 fn the_navigation_bars_arrowhead_puts_the_keyboard_away_and_a_field_brings_it_back() {
     let (mut h, mut l) = host(9);
     h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
     l.step(&mut h, 0);
     assert!(l.go_rect().is_some() && l.kb_rect().bottom() <= SH - metallium_window::bars::nav_h(SH));
     let tap = |h: &mut Host, l: &mut Lock, r: Rect| {

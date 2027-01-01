@@ -182,6 +182,14 @@ fn charge_state(b: &Battery) -> &'static str {
     }
 }
 
+/// The screen timeouts to choose from (seconds; 0: never), each with its name.
+const TIMEOUTS: [(u16, &str); 7] = [(15, "15 seconds"), (30, "30 seconds"), (60, "1 minute"), (120, "2 minutes"), (300, "5 minutes"), (600, "10 minutes"), (0, "Never")];
+
+/// Which of [`TIMEOUTS`] `s` is (else the first that is as long).
+fn timeout_step(s: u16) -> usize {
+    TIMEOUTS.iter().position(|t| t.0 == s || (s != 0 && t.0 >= s)).unwrap_or(TIMEOUTS.len() - 1)
+}
+
 /// `th` as the look slider under the finger would make it.
 fn dragged(th: Theme, drag: Option<(Target, u8)>) -> Theme {
     match drag {
@@ -241,6 +249,7 @@ enum Target {
     /// The main page's row of who is logged in (it opens Users).
     Account,
     Brightness,
+    Timeout,
     /// The system volume's slider (Sound).
     Volume,
     /// The Look page's two wallpaper colours: each a hue and a lightness slider.
@@ -351,6 +360,8 @@ struct SettingsView {
     pressed: Option<Target>,
     /// The screen's brightness, and the finger on its slider.
     bright: u8,
+    /// How long the screen stays on untouched (seconds; 0: for ever).
+    timeout: u16,
     /// The system volume (percent), as the audio service has it.
     volume: u8,
     /// A finger on a slider: its id, and which slider (the brightness, the volume, ...).
@@ -548,6 +559,9 @@ impl SettingsView {
             if let Ok(b) = s.brightness(None) {
                 self.bright = b;
             }
+            if let Ok(t) = s.screen_timeout(None) {
+                self.timeout = t;
+            }
             if self.page == Page::Developer {
                 self.usb = s.usb_control(None).unwrap_or(None);
                 self.usb_files = s.usb_files(None).unwrap_or(None);
@@ -589,6 +603,20 @@ impl SettingsView {
         if let Some(s) = self.sys {
             if s.set_brightness(p, done).is_err() {
                 self.said = String::from("The brightness could not be changed");
+            }
+        }
+    }
+
+    /// The screen timeout from its slider: the nearest of [`TIMEOUTS`].
+    fn set_timeout(&mut self, pct: u8) {
+        let s = TIMEOUTS[(pct.min(100) as usize * (TIMEOUTS.len() - 1) + 50) / 100].0;
+        if s == self.timeout {
+            return;
+        }
+        self.timeout = s;
+        if let Some(sys) = self.sys {
+            if sys.screen_timeout(Some(s)).is_err() {
+                self.said = String::from("The screen timeout could not be changed");
             }
         }
     }
@@ -1039,7 +1067,9 @@ impl View for SettingsView {
                 }
                 Page::Display => {
                     slide(f, &mut y, &mut hits, "Brightness", &format!("{bright} %"), bright, Target::Brightness);
-                    later(f, &mut y, &["Text size", "Screen timeout"]);
+                    let at_step = timeout_step(self.timeout);
+                    slide(f, &mut y, &mut hits, "Screen timeout", TIMEOUTS[at_step].1, (at_step * 100 / (TIMEOUTS.len() - 1)) as u8, Target::Timeout);
+                    later(f, &mut y, &["Text size"]);
                 }
                 Page::Look => {
                     let r = Rect::new(x, y, w, line);
@@ -1443,6 +1473,7 @@ impl View for SettingsView {
             match which {
                 Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
+                Target::Timeout => self.set_timeout(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
             if done {
@@ -1452,13 +1483,14 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Timeout | Target::Volume | Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
                         Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
+                        Target::Timeout => self.set_timeout(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
                     return true;
@@ -1607,6 +1639,7 @@ impl UIAbility for Settings {
             hits: Vec::new(),
             pressed: None,
             bright: 100,
+            timeout: 60,
             volume: 60,
             sliding: None,
             drag: None,
