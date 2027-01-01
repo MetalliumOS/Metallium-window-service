@@ -79,53 +79,20 @@ pub fn blurred_sized(rgb: &[u8], w: usize, h: usize, blur: u8, screen_w: i32) ->
     a
 }
 
-/// The photo treated as `style` says (an index into the look's `STYLES`: 0 as it is, lighter, darker, in the colours of `accent` (dark to the accent to light), or
-/// with `accent` blended over it as photo editors do (burn, dodge, multiply, screen, overlay, soft light, hard light, color). For the blends that only darken, the
-/// accent is taken halfway to white, and for the dodge halved: a strong accent would leave black, or white, and no picture.
+/// The photo treated as `style` says (an index into the look's `STYLES`: 0 as it is, 1 with `accent` burnt into it as photo editors do). The accent is
+/// taken halfway to white: a strong accent would leave black, and no picture.
 pub fn styled(px: &mut [u32], style: u8, accent: u32) {
-    let (ar, ag, ab) = ((accent >> 16 & 255) as i32, (accent >> 8 & 255) as i32, (accent & 255) as i32);
-    // (a blend is each channel's own: worked out once for its 256 values, not for every pixel, so that a change of the accent shows at once)
-    if (4..=10).contains(&style) {
-        let table = |c: i32| core::array::from_fn::<u8, 256, _>(|a| blend(style, a as i32, c).clamp(0, 255) as u8);
-        let (tr, tg, tb) = (table(ar), table(ag), table(ab));
-        for p in px.iter_mut() {
-            *p = (tr[(*p >> 16 & 255) as usize] as u32) << 16 | (tg[(*p >> 8 & 255) as usize] as u32) << 8 | tb[(*p & 255) as usize] as u32;
-        }
+    if style != 1 {
         return;
     }
+    // (each channel's own: worked out once for its 256 values, not for every pixel, so that a change of the accent shows at once)
+    let table = |shift: u32| {
+        let light = (((accent >> shift & 255) as i32 + 255) / 2).max(1);
+        core::array::from_fn::<u8, 256, _>(|a| (255 - (255 - a as i32) * 255 / light).clamp(0, 255) as u8)
+    };
+    let (tr, tg, tb) = (table(16), table(8), table(0));
     for p in px.iter_mut() {
-        let (r, g, b) = ((*p >> 16 & 255) as i32, (*p >> 8 & 255) as i32, (*p & 255) as i32);
-        let l = (r * 299 + g * 587 + b * 114) / 1000;
-        let (r, g, b) = match style {
-            1 => (r + (255 - r) * 35 / 100, g + (255 - g) * 35 / 100, b + (255 - b) * 35 / 100),
-            2 => (r * 60 / 100, g * 60 / 100, b * 60 / 100),
-            3 => {
-                let duo = |a: i32| if l < 128 { a * l / 128 } else { a + (255 - a) * (l - 128) / 128 };
-                (duo(ar), duo(ag), duo(ab))
-            }
-            // (the accent's colour with the photo's light and dark)
-            11 => {
-                let al = (ar * 299 + ag * 587 + ab * 114) / 1000;
-                (l + ar - al, l + ag - al, l + ab - al)
-            }
-            _ => return,
-        };
-        *p = (r.clamp(0, 255) as u32) << 16 | (g.clamp(0, 255) as u32) << 8 | b.clamp(0, 255) as u32;
-    }
-}
-
-/// One channel of the photo (`a`) with one of the accent (`c`) in blend `style` (4 to 10, as `styled` counts them).
-fn blend(style: u8, a: i32, c: i32) -> i32 {
-    let (light, dim) = ((c + 255) / 2, c / 2);
-    let overlay = |a: i32, c: i32| if a < 128 { 2 * a * c / 255 } else { 255 - 2 * (255 - a) * (255 - c) / 255 };
-    match style {
-        4 => (255 - (255 - a) * 255 / light.max(1)).max(0),
-        5 => (a * 255 / (255 - dim).max(1)).min(255),
-        6 => a * light / 255,
-        7 => 255 - (255 - a) * (255 - c) / 255,
-        8 => overlay(a, c),
-        9 => ((255 - 2 * c) * a / 255 * a + 2 * a * c) / 255,
-        _ => overlay(c, a),
+        *p = (tr[(*p >> 16 & 255) as usize] as u32) << 16 | (tg[(*p >> 8 & 255) as usize] as u32) << 8 | tb[(*p & 255) as usize] as u32;
     }
 }
 
@@ -148,9 +115,9 @@ mod style_tests {
     use super::*;
 
     #[test]
-    fn every_style_but_the_first_changes_the_photo() {
+    fn burn_changes_the_photo_and_normal_does_not() {
         let photo = [0x000000u32, 0x406080, 0xC0A060, 0xFFFFFF];
-        for style in 0..12u8 {
+        for style in 0..2u8 {
             let mut px = photo;
             styled(&mut px, style, 0x52307C);
             assert_eq!(px == photo, style == 0, "style {style}");

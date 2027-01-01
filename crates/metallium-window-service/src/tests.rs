@@ -2102,7 +2102,7 @@ fn a_look_that_changes_the_wallpaper_waits_for_the_launchers_picture() {
         let (a, b) = (t.req(c, op::THEME, 0, 0, 0, 0), t.req(c, op::THEME, 0, 1, 0, 0));
         Theme::unpack([a[1], a[2], b[1], b[2]])
     };
-    let new = Theme { accent: 0xFF8800, ..Theme::default() };
+    let new = Theme { accent: 0xFF8800, style: Theme::BURN, ..Theme::default() };
     let w = new.pack();
     t.events(1);
     t.events(3);

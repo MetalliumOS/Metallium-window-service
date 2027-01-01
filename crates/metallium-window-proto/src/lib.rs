@@ -441,7 +441,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 160, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: Theme::STYLE, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, wallpaper: 0 }
+        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: Theme::STYLE, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, wallpaper: 0 }
     }
 }
 
@@ -478,7 +478,11 @@ impl Theme {
             // (a look kept before these two existed has neither: the system's own)
             tile_alpha: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 48) as u8 } else { Self::TILE_ALPHA },
             vibrancy: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 56) as u8 } else { Self::VIBRANCY },
-            style: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[0] >> 48) as u8 & 0xF } else { 0 },
+            // (a look kept while there were more styles: Burn was the fifth of them, and the others are gone)
+            style: match (w[0] >> 48) as u8 & 0xF {
+                1 | 4 if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 => Self::BURN,
+                _ => 0,
+            },
             particle_direction: ((w[3] >> 48) as u8 & 0x1F) % (360 / Self::DIRECTION_STEP) as u8,
             particle_size: match ((w[0] >> 52) & 0xF | ((w[3] >> 53) & 7) << 4) as u16 {
                 0 => Self::PARTICLE_SIZE,
@@ -500,16 +504,18 @@ impl Theme {
         }
     }
     /// The treatments of the wallpaper in the squares, by name (the Look & feel page's menu): the photo as it is, lighter, darker, grey, in the accent's colours, sepia, inverted.
-    pub const STYLES: [&'static str; 12] = ["Normal", "Lighten", "Darken", "Brand", "Burn", "Dodge", "Multiply", "Screen", "Overlay", "Soft light", "Hard light", "Color"];
+    pub const STYLES: [&'static str; 2] = ["Normal", "Burn"];
+    /// [`Theme::STYLES`]' "Burn": the accent burnt into the wallpaper.
+    pub const BURN: u8 = 1;
     /// The wallpapers that come with the system, by their names (0 is the system's own).
     pub const WALLPAPERS: [&'static str; 4] = ["Fuji", "Indigo", "PB-X200", "Spring"];
     /// What the treated wallpaper is made from: when this is the same, it need not be made again.
     pub fn picture(&self) -> (u8, u8, u8, u32, u8) {
         (self.blur, self.vibrancy, self.style, self.style_color(), self.wallpaper)
     }
-    /// The accent where the style is made with it ("Brand" and the blends after it), else 0: what of the accent the treated wallpaper depends on.
+    /// The accent where the style is made with it ("Burn"), else 0: what of the accent the treated wallpaper depends on.
     pub fn style_color(&self) -> u32 {
-        if self.style >= 3 {
+        if self.style == Self::BURN {
             self.accent
         } else {
             0
@@ -518,8 +524,8 @@ impl Theme {
     /// The squares' opacity and the wallpaper's vibrancy in the system's own look.
     pub const TILE_ALPHA: u8 = 115;
     pub const VIBRANCY: u8 = 100;
-    /// The wallpaper's treatment in the system's own look: "Burn" (an index into [`Theme::STYLES`]).
-    pub const STYLE: u8 = 4;
+    /// The wallpaper's treatment in the system's own look: "Normal" (an index into [`Theme::STYLES`]).
+    pub const STYLE: u8 = 0;
     /// In the packed `flags` only: the words carry `tile_alpha` and `vibrancy` (never in `flags` itself).
     const HAS_SQUARES: u8 = 0x80;
     /// The glass tint made vibrant: the same hue, more saturated and much lighter (a dark navy tint becomes a clear blue). Buttons and cards are drawn in it, translucent, over the
@@ -585,7 +591,7 @@ impl Theme {
     pub const PARTICLE_SPEED: u8 = 5;
     pub const PARTICLE_OPACITY: u8 = 10;
     /// How soft they are in the system\'s own look.
-    pub const PARTICLE_BLUR: u8 = 160;
+    pub const PARTICLE_BLUR: u8 = 200;
     /// Their size in the system's own look, and the steps a size is kept in (percent).
     pub const PARTICLE_SIZE: u16 = 300;
     pub const SIZE_STEP: u16 = 5;
@@ -610,7 +616,7 @@ impl Theme {
             return *self;
         }
         // (a tint of 1 in 255, not none: it still marks where Magic is, and cannot be seen)
-        Theme { accent: Self::PLAIN, tile_alpha: 1, style: if self.style >= 3 { 0 } else { self.style }, ..*self }
+        Theme { accent: Self::PLAIN, tile_alpha: 1, style: 0, ..*self }
     }
     /// Whether a tile takes its app's own tint, where it has one.
     pub fn tile_tints(&self) -> bool {
@@ -943,7 +949,7 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, wallpaper: 3, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: 5 };
+        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, wallpaper: 3, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: Theme::BURN };
         assert_eq!(Theme::unpack(u.pack()), u);
         // a look kept before the squares had choices of their own gets the system's
         let mut old = u.pack();

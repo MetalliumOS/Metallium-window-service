@@ -1394,7 +1394,7 @@ mod tests {
     fn the_default_look_is_the_shells_and_a_frame_draws_in_the_look_it_is_given() {
         let t = Theme::default();
         let g = t.glass(0);
-        assert_eq!((g.blur, g.tint, g.tint_alpha, g.edge, g.radius), (160, 0x0B1020, 70, 1, 0));
+        assert_eq!((g.blur, g.tint, g.tint_alpha, g.edge, g.radius), (50, 0x0B1020, 70, 1, 0));
         assert_eq!(t.glass(999).radius, 255);
         assert_eq!((Tone::Control.color(&t), Tone::Accent.color(&t), Tone::Card.color(&t)), (CONTROL, 0x52307C, CHROME));
         assert_eq!(mix(0x000000, 0xFFFFFF, 255), 0xFFFFFF);
