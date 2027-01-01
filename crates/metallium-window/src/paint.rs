@@ -429,7 +429,10 @@ pub extern "C" fn button(h: &Host, s: &Style, r: Area, tone: u32, pressed: u32, 
     tile(h, s, r, tone, pressed);
     let face = if r.h >= 120 { LARGE } else { TITLE };
     let b = h.measure(face, label);
-    h.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, s.ink, s.ink_alpha[PRIMARY], label);
+    // (up and down by a capital's height, not by the ink of these letters: a "p" or a "y" would lift its label above its neighbours'. A label of symbols only
+    // is centred as it is drawn, as a calculator's operators are)
+    let v = if label.get().chars().any(char::is_alphanumeric) { h.measure(face, Str::new("H")) } else { b };
+    h.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - v.h) / 2 - v.y, face, s.ink, s.ink_alpha[PRIMARY], label);
 }
 
 /// A card (a group of things, a notification): a square a step lighter than the page.

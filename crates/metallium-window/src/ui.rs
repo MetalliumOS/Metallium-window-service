@@ -180,10 +180,12 @@ pub fn bounds(face: FaceId, s: &str) -> Rect {
     SoftMeasure.label_bounds(face, 0, 0, s)
 }
 
-/// A label of `s` in `face` in the middle of `r`, in `color` at `alpha`.
+/// A label of `s` in `face` in the middle of `r`, in `color` at `alpha`, placed as a button's is: up and down by a capital's height, so that labels side by side
+/// share a line whatever letters they have (one of symbols only is centred as it is drawn).
 pub fn label_centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s: &str) {
     let b = bounds(face, s);
-    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, color, alpha, s);
+    let v = if s.chars().any(char::is_alphanumeric) { bounds(face, "H") } else { b };
+    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - v.h) / 2 - v.y, face, color, alpha, s);
 }
 
 /// A label of `s` in `face` starting at `x`, in the middle of `r` from top to bottom (a field's text).
@@ -1366,5 +1368,28 @@ mod magic_tests {
             let (a, b) = (magic_color(v), magic_color(v + 1));
             assert!((0..3).all(|k| ((a >> (k * 8) & 0xFF) as i32 - (b >> (k * 8) & 0xFF) as i32).abs() <= 9), "{v}");
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn button_labels_share_a_line_whatever_their_letters() {
+        let y = |s: &str, own: bool| {
+            let mut f = Frame::new((400, 400), (0, 0), Theme::default());
+            if own {
+                label_centred(f.list(), Rect::new(0, 0, 400, 110), FaceId::Title, 0xFFFFFF, 255, s);
+            } else {
+                f.button(Rect::new(0, 0, 400, 110), Tone::Control, s, false);
+            }
+            f.into_list().commands().iter().find_map(|c| if let metallium_draw::Cmd::Label { y, .. } = c { Some(*y) } else { None }).unwrap()
+        };
+        for own in [false, true] {
+            assert_eq!(y("Pick a photo", own), y("Share a note", own));
+            assert_eq!(y("yggy", own), y("OK", own));
+        }
+        assert_eq!(y("Pick a photo", false), y("Pick a photo", true));
     }
 }
