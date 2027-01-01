@@ -30,7 +30,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use metallium_draw::{CommandList, FaceId, Rect};
 use metallium_window::bars;
-use metallium_window::keyboard::{self as kbd, Key, Layer};
+use metallium_window::keyboard::{self as kbd, Key, Pad};
 use metallium_window::proto::{Event, Kind, Phase};
 use metallium_window::ui::{self, keymap, Icon, Ink, Theme, Tone};
 use metallium_window::{Connection, Error, Transport, Verdict, Window, User};
@@ -92,8 +92,8 @@ pub struct Lock {
     /// What was typed (cleared to zeros before it is dropped).
     text: Vec<u8>,
     theme: Theme,
-    layer: Layer,
-    pressed: Option<usize>,
+    /// The keyboard: the system's, this screen's own instance.
+    pad: Pad,
     /// A finger is down on the button under the fields.
     go_down: bool,
     /// The Delete account screen (asked for in Settings): it shows; the account was deleted (the machine restarts); Cancel was tapped (not yet taken by the
@@ -112,12 +112,7 @@ pub struct Lock {
     wall: Option<Window>,
     /// The wallpaper photo's bytes (for the keyboard's lit keys), and the look its blurred copy in the lock window was made with.
     photo: Option<Vec<u8>>,
-    photo_up: Option<(u8, u8, u8, u32)>,
-    /// The same for the add form's window: a window draws only from its own pictures.
-    form_photo_up: Option<(u8, u8, u8, u32)>,
     wall_key: Option<(u8, u8, u8, u32)>,
-    /// Backspace held: its repeat is armed (the next step sets the time) and when it repeats next (milliseconds since boot).
-    repeat_arm: bool,
     /// The keyboard is put away (the navigation bar's arrowhead); a tap on a field brings it back. A finger is on the arrowhead.
     kb_hidden: bool,
     down_held: bool,
@@ -125,7 +120,6 @@ pub struct Lock {
     time: Option<(i64, i64)>,
     power: Option<Battery>,
     online: bool,
-    repeat: Option<u64>,
     /// What the screen says under the field, and until when (ms) the next try is held off.
     note: String,
     wait_until: u64,
@@ -165,15 +159,12 @@ impl Lock {
             w,
             wall,
             photo: None,
-            photo_up: None,
-            form_photo_up: None,
             wall_key: None,
             size: (sw as i32, sh as i32),
             locked: false,
             text: Vec::new(),
             theme,
-            layer: Layer::default(),
-            pressed: None,
+            pad: Pad::default(),
             go_down: false,
             remove: false,
             removed: false,
@@ -182,13 +173,11 @@ impl Lock {
             bars: (0, 0),
             accounts: Vec::new(),
             remove_other: None,
-            repeat_arm: false,
             kb_hidden: false,
             down_held: false,
             time: None,
             power: None,
             online: false,
-            repeat: None,
             note: String::new(),
             wait_until: 0,
             dirty: false,
@@ -567,7 +556,7 @@ impl Lock {
     /// The keys of the layer that shows, in screen coordinates.
     fn keys(&self) -> Vec<(Rect, Key)> {
         let k = self.kb_rect();
-        kbd::keys(self.layer, k.w).into_iter().map(|(r, key)| (Rect::new(r.x + k.x, r.y + k.y, r.w, r.h), key)).collect()
+        kbd::keys(self.pad.layer, k.w).into_iter().map(|(r, key)| (Rect::new(r.x + k.x, r.y + k.y, r.w, r.h), key)).collect()
     }
 
     fn draw(&mut self, t: &mut dyn Transport, now: u64) {
@@ -593,7 +582,7 @@ impl Lock {
         self.page(t, now, &holes).0
     }
 
-    fn page(&mut self, t: &mut dyn Transport, now: u64, holes: &[Rect]) -> (CommandList, Vec<Rect>) {
+    fn page(&mut self, _t: &mut dyn Transport, now: u64, holes: &[Rect]) -> (CommandList, Vec<Rect>) {
         let (w, h) = self.size;
         let th = self.theme;
         self.minute = now / 60_000;
@@ -613,8 +602,6 @@ impl Lock {
         let note_below = self.kb_hidden || note_y + body_h + 8 <= k.y;
         // the heading: a square of the accent with the symbol, the title beside it and the line under that (as the account's row in Settings, larger)
         let sq = Rect::new(p.x, p.y0, p.side, p.side);
-        // (what is in the accent here is Magic, as everywhere: the blurred wallpaper under the tint)
-        let backdrop = self.backdrop(t, self.w);
         f.button(sq, Tone::Accent, "", false);
         let inset = p.side / 5;
         f.icon(Rect::new(sq.x + inset, sq.y + inset, p.side - 2 * inset, p.side - 2 * inset), self.symbol(), Ink::Primary);
@@ -684,16 +671,14 @@ impl Lock {
         if let Some(b) = self.switch_rect() {
             f.button(b, Tone::Control, "Switch user", false);
         }
-        let open = f.holes().to_vec();
-        let mut l = f.into_list();
         // the keys: the system's keyboard
         if !self.kb_hidden {
-            let keys = self.keys();
-            let pressed: Vec<usize> = self.pressed.into_iter().collect();
-            // (the system's one keyboard, as SystemUI shows it: its ground across the screen from just above the keys to the bottom edge)
+            // (its ground across the screen from just above the keys to the bottom edge, as SystemUI's)
             let top = k.y - (w / 90).max(4);
-            kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
+            self.pad.draw(&mut f, &self.keys(), Rect::new(0, top, w, h - top));
         }
+        let open = f.holes().to_vec();
+        let mut l = f.into_list();
         self.draw_bars(&mut l);
         (l, open)
     }
@@ -708,25 +693,6 @@ impl Lock {
         }
     }
 
-    /// The blurred wallpaper for the keyboard's lit keys, in the lock window's pictures (made again when the look changes): the image and where it lies on the screen.
-    fn backdrop(&mut self, t: &mut dyn Transport, window: Window) -> Option<(metallium_draw::ImageId, Rect)> {
-        use metallium_window::photo;
-        let px = self.photo.as_ref()?;
-        let th = self.theme;
-        let key = (th.blur, th.vibrancy, th.style, th.style_color());
-        let form = window != self.w;
-        if (if form { self.form_photo_up } else { self.photo_up }) != Some(key) {
-            let mut img = photo::blurred(px, th.blur, self.size.0);
-            photo::vivid(&mut img, th.vibrancy);
-            photo::styled(&mut img, th.style, th.accent);
-            self.conn.upload_image(t, window, metallium_window_proto::MAGIC_IMAGE, photo::W, photo::H, &img).ok()?;
-            *(if form { &mut self.form_photo_up } else { &mut self.photo_up }) = Some(key);
-        }
-        let (sw, sh) = self.size;
-        let (iw, ih) = if sw * photo::H >= sh * photo::W { (sw, sw * photo::H / photo::W) } else { (sh * photo::W / photo::H, sh) };
-        Some((metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih)))
-    }
-
     fn lock(&mut self, t: &mut dyn Transport, now: u64) {
         (self.kb_hidden, self.down_held) = (false, false);
         if self.locked {
@@ -738,82 +704,33 @@ impl Lock {
         self.read_accounts(t);
         self.clear_input();
         self.note.clear();
-        self.layer = Layer::default();
+        self.pad.layer = Default::default();
         let (w, h) = self.size;
         // (the look may have changed since the last time: the user's theme)
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
-        let mut g = self.theme.glass(0);
-        // (the user's look: its glass tint and strength, its accent; the wallpaper shows through, blurred at least this much)
-        g.blur = g.blur.max(3);
-        let _ = g;
-        let lw = self.w;
-        if self.notice.is_none() {
-            self.keyboard_glass(t, lw);
-        }
         self.draw(t, now);
         let _ = self.conn.set_rect(t, self.w, 0, 0, w as u32, h as u32);
     }
 
-    /// The keyboard on its own glass in window `w`, as SystemUI's is.
-    fn keyboard_glass(&mut self, _t: &mut dyn Transport, _w: Window) {
-        // (the keyboard is flat now, on its own ground: nothing under it to blur)
-    }
-
-    /// A finger on the keyboard: the key it lifted from (where it went down), if any.
-    fn key_pointer(&mut self, t: &mut dyn Transport, phase: Phase, x: i32, y: i32) -> Option<Key> {
+    /// A finger on the keyboard: the key to type now, if any.
+    fn key_pointer(&mut self, t: &mut dyn Transport, id: u8, phase: Phase, x: i32, y: i32, now: u64) -> Option<Key> {
         // (no keys are drawn over a notice or the welcome, so none are felt either)
         if !self.keys_shown() {
             return None;
         }
         let k = self.kb_rect();
-        let hit = kbd::key_at(&kbd::keys(self.layer, k.w), x - k.x, y - k.y);
-        match phase {
-            Phase::Down | Phase::Move => {
-                if self.pressed != hit {
-                    self.pressed = hit;
-                    self.dirty = true;
-                    // (haptic feedback as SystemUI's keyboard gives it: a short buzz as a finger goes down on a key)
-                    self.repeat = None;
-                    self.repeat_arm = false;
-                    if hit.is_some() && phase == Phase::Down {
-                        let _ = self.conn.vibrate(t, kbd::KEY_BUZZ.0, kbd::KEY_BUZZ.1);
-                        // (backspace types as the finger goes down, and again while it stays, as SystemUI's keyboard does)
-                        if hit.is_some_and(|i| self.keys().get(i).is_some_and(|k| k.1 == Key::Backspace)) {
-                            self.repeat_arm = true;
-                            return Some(Key::Backspace);
-                        }
-                    }
-                }
-                None
-            }
-            Phase::Up => {
-                let was = self.pressed.take();
-                self.dirty = true;
-                self.repeat = None;
-                self.repeat_arm = false;
-                match (was, hit) {
-                    // (backspace was typed when the finger went down)
-                    (Some(i), Some(j)) if i == j && self.keys()[i].1 != Key::Backspace => Some(self.keys()[i].1),
-                    _ => None,
-                }
-            }
-            Phase::Cancel => {
-                self.pressed = None;
-                self.repeat = None;
-                self.repeat_arm = false;
-                self.dirty = true;
-                None
-            }
-            Phase::Hover => None,
+        let act = self.pad.touch(&kbd::keys(self.pad.layer, k.w), id, phase, x - k.x, y - k.y, now);
+        if act.buzz {
+            let _ = self.conn.vibrate(t, kbd::KEY_BUZZ.0, kbd::KEY_BUZZ.1);
         }
+        self.dirty |= act.changed;
+        act.key
     }
 
     /// The photo wallpaper (`w` x `h`, raw 24-bit RGB) behind the login screen: scaled to cover the screen, centred, as the home screen shows it. The glass of the lock window blurs it.
     pub fn set_photo(&mut self, t: &mut dyn Transport, w: i32, h: i32, rgb: &[u8]) -> Result<(), i64> {
         if (w, h) == (metallium_window::photo::W, metallium_window::photo::H) && rgb.len() == (w * h * 3) as usize {
             self.photo = Some(rgb.to_vec());
-            self.photo_up = None;
-            self.form_photo_up = None;
             // (the lock's picture was drawn before there was a photo: without this its Magic waits for something else to change)
             self.dirty = true;
         }
@@ -849,25 +766,14 @@ impl Lock {
         Ok(())
     }
 
-    /// Backspace held: the first repeat after `REPEAT_AFTER_MS`, then one every `REPEAT_EVERY_MS`, while the finger stays on the key.
+    /// Backspace held: deleted again, when it is its time.
     fn repeat_step(&mut self, t: &mut dyn Transport, now: u64) {
-        if self.repeat_arm {
-            self.repeat_arm = false;
-            self.repeat = Some(now + kbd::REPEAT_AFTER_MS);
-        }
-        let Some(at) = self.repeat else { return };
-        if now < at {
-            return;
-        }
-        if self.pressed.is_some_and(|i| self.keys().get(i).is_some_and(|k| k.1 == Key::Backspace)) {
-            self.repeat = Some(now + kbd::REPEAT_EVERY_MS);
-            if self.adding.is_some() {
-                self.form_key(t, Key::Backspace);
-            } else {
-                self.key(t, Key::Backspace, now);
-            }
+        let k = self.kb_rect();
+        let Some(key) = self.pad.tick(&kbd::keys(self.pad.layer, k.w), now) else { return };
+        if self.adding.is_some() {
+            self.form_key(t, key);
         } else {
-            self.repeat = None;
+            self.key(t, key, now);
         }
     }
 
@@ -876,7 +782,7 @@ impl Lock {
         (self.remove, self.go_down, self.cancel_down) = (false, false, false);
         self.note.clear();
         self.clear_input();
-        self.pressed = None;
+        self.pad.release();
         let _ = self.conn.set_rect(t, self.w, 0, 0, 0, 0);
         let _ = self.conn.clear_glass(t, self.w, 0);
         let _ = self.conn.clear_glass(t, self.w, 1);
@@ -1083,7 +989,7 @@ impl Lock {
         self.note.clear();
         match k {
             Key::Char(c) => {
-                let c = if self.layer.shift && !self.layer.symbols { c.to_ascii_uppercase() } else { c };
+                let c = if self.pad.layer.shift && !self.pad.layer.symbols { c.to_ascii_uppercase() } else { c };
                 if c.is_ascii() {
                     self.push(c as u8);
                 }
@@ -1094,7 +1000,7 @@ impl Lock {
             Key::Shift | Key::Symbols(_) | Key::More(_) => {}
         }
         // (a capital is for one letter, as on a phone; the page keys change the layer)
-        self.layer = kbd::press(self.layer, k).1;
+        self.pad.press(k);
         self.dirty = true;
     }
 
@@ -1113,7 +1019,7 @@ impl Lock {
                 self.bars = bars;
             }
             Event::Close { window } if Some(window) == form => self.leave_form(),
-            Event::Pointer { window, phase, x, y, .. } if self.adding_user() && Some(window) == form => self.form_pointer(t, phase, x, y),
+            Event::Pointer { window, id, phase, x, y } if self.adding_user() && Some(window) == form => self.form_pointer(t, id, phase, x, y, now),
             Event::Key { window, code, down: true, mods } if self.adding_user() && Some(window) == form => match code {
                 keymap::ENTER => self.form_key(t, Key::Enter),
                 keymap::BACKSPACE => self.form_key(t, Key::Backspace),
@@ -1145,7 +1051,7 @@ impl Lock {
                 }
             },
             // the navigation bar's arrowhead: the keyboard goes
-            Event::Pointer { phase, x, y, .. } if self.locked && self.pressed.is_none() && self.keys_shown() && (self.down_held || phase == Phase::Down && self.down_rect().contains(x, y)) => {
+            Event::Pointer { phase, x, y, .. } if self.locked && self.pad.idle() && self.keys_shown() && (self.down_held || phase == Phase::Down && self.down_rect().contains(x, y)) => {
                 match phase {
                     Phase::Down => self.down_held = true,
                     Phase::Up | Phase::Cancel => {
@@ -1157,7 +1063,7 @@ impl Lock {
                 self.dirty = true;
             }
             // Cancel, on the Delete account screen
-            Event::Pointer { phase, x, y, .. } if self.locked && self.pressed.is_none() && (self.cancel_down || phase == Phase::Down) && self.cancel_rect().is_some_and(|r| self.cancel_down || r.contains(x, y)) => {
+            Event::Pointer { phase, x, y, .. } if self.locked && self.pad.idle() && (self.cancel_down || phase == Phase::Down) && self.cancel_rect().is_some_and(|r| self.cancel_down || r.contains(x, y)) => {
                 let on = self.cancel_rect().is_some_and(|r| r.contains(x, y));
                 match phase {
                     Phase::Down => self.cancel_down = true,
@@ -1173,7 +1079,7 @@ impl Lock {
                 self.dirty = true;
             }
             // the button under the fields: what Enter does, when the finger lifts on it
-            Event::Pointer { phase, x, y, .. } if self.locked && self.pressed.is_none() && (self.go_down || phase == Phase::Down) && self.go_rect().is_some_and(|r| self.go_down || r.contains(x, y)) => {
+            Event::Pointer { phase, x, y, .. } if self.locked && self.pad.idle() && (self.go_down || phase == Phase::Down) && self.go_rect().is_some_and(|r| self.go_down || r.contains(x, y)) => {
                 let on = self.go_rect().is_some_and(|r| r.contains(x, y));
                 match phase {
                     Phase::Down => self.go_down = true,
@@ -1187,7 +1093,7 @@ impl Lock {
                 }
                 self.dirty = true;
             }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && (0..self.choices()).any(|i| self.choice_rect(i).contains(x, y)) => {
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pad.idle() && (0..self.choices()).any(|i| self.choice_rect(i).contains(x, y)) => {
                 // another account chosen: what was typed goes
                 if let Some(u) = (0..self.choices()).find(|&i| self.choice_rect(i).contains(x, y)).and_then(|i| self.accounts.get(i)) {
                     let name = u.name.as_bytes().to_vec();
@@ -1199,7 +1105,7 @@ impl Lock {
                     self.dirty = true;
                 }
             }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pad.idle() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
                 // Switch user: what was typed goes, and the caller brings the next user's screen to the front (this one stays locked behind it)
                 self.clear_input();
                 if let Some(lg) = self.login.as_mut() {
@@ -1210,7 +1116,7 @@ impl Lock {
                 self.switch_asked = true;
                 self.dirty = true;
             }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pressed.is_none() && self.login.as_ref().is_none_or(|l| !l.done) => {
+            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pad.idle() && self.login.as_ref().is_none_or(|l| !l.done) => {
                 // (a tap on a field of the login screen, or on the lock screen's passphrase field: type in it)
                 let (name, pass) = self.fields();
                 let again = self.again_field();
@@ -1232,8 +1138,8 @@ impl Lock {
                     self.dirty = true;
                 }
             }
-            Event::Pointer { phase, x, y, .. } if self.locked => {
-                if let Some(key) = self.key_pointer(t, phase, x, y) {
+            Event::Pointer { id, phase, x, y, .. } if self.locked => {
+                if let Some(key) = self.key_pointer(t, id, phase, x, y, now) {
                     self.key(t, key, now);
                 }
             }

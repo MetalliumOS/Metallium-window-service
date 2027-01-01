@@ -21,7 +21,7 @@ use metallium_window::bars;
 use metallium_window::proto::Battery;
 use metallium_window::os::Windows;
 use metallium_window::proto::{Event, Kind, Phase};
-use metallium_window::keyboard::{self as kbd, Key, Layer};
+use metallium_window::keyboard::{self as kbd, Key, Pad};
 use metallium_window::ui::{self, Icon, Ink, Theme};
 use metallium_window::Window;
 
@@ -609,20 +609,14 @@ struct Ask {
 
 /// The on-screen keyboard: a window at the bottom (above the handle's strip, which stays under it for the home swipe), slid up while an app types (`Event::Input`).
 struct Keyboard {
-    /// The look its window's copy of the blurred wallpaper was made with.
-    photo: Option<(u8, u8, u8, u32)>,
     win: Window,
     /// Whether an app types now, how far up the keyboard is (pixels shown, 0 hidden), where it was when it last started moving and when.
     on: bool,
     shown: i32,
     from: i32,
     t0: u64,
-    layer: Layer,
+    pad: Pad,
     keys: Vec<(Rect, Key)>,
-    /// Fingers on keys: (finger, key).
-    down: Vec<(u8, usize)>,
-    /// When backspace, held, deletes again.
-    repeat: Option<u64>,
     /// The picture is to be drawn again.
     dirty: bool,
 }
@@ -635,10 +629,6 @@ const NAV_BUZZ: (u32, u8) = (20, 70);
 const KB_IN_TICKS: u64 = 24;
 const KB_OUT_TICKS: u64 = 18;
 const KB_RISE_PCT: i32 = 33;
-/// How long backspace is held before it repeats, and how often then (ticks).
-const KB_REPEAT_AFTER: u64 = kbd::REPEAT_AFTER_MS / 10;
-const KB_REPEAT_EVERY: u64 = kbd::REPEAT_EVERY_MS / 10;
-
 impl Ui {
     /// How high the keyboard's window is: its keys, and the handle's strip under them.
     fn kb_height(&self) -> i32 {
@@ -657,10 +647,9 @@ impl Ui {
         }
         self.kb.from = self.kb.shown;
         self.kb.t0 = ticks();
-        self.kb.down.clear();
-        self.kb.repeat = None;
+        self.kb.pad.release();
         if on {
-            self.kb.layer = Layer::default();
+            self.kb.pad.layer = Default::default();
             self.kb.dirty = true;
         }
     }
@@ -671,20 +660,13 @@ impl Ui {
         let full = self.kb_height();
         if self.kb.dirty {
             self.kb.dirty = false;
-            self.kb.keys = kbd::keys(self.kb.layer, w);
-            let pressed: Vec<usize> = self.kb.down.iter().map(|d| d.1).collect();
-            // (the system's one keyboard, `keyboard::draw_on`: the lock screen's is the same; its ground the whole window, the handle's strip under the keys too)
-            let mut l = CommandList::new();
-            // (the lit keys show the wallpaper where it lies on the screen, the keyboard fully up)
-            self.make_photo();
-            let key = self.photo_blur;
-            if key.is_some() && self.kb.photo != key && self.win.upload_image(self.kb.win, wallpaper::PHOTO_ID, wallpaper::PHOTO_W, wallpaper::PHOTO_H, &self.photo_img).is_ok() {
-                self.kb.photo = key;
-            }
-            let at = self.photo_at();
-            let backdrop = (key.is_some() && self.kb.photo == key).then(|| (ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - (h - full), at.w, at.h)));
-            kbd::draw_on(&mut l, &self.theme, self.kb.layer, &self.kb.keys, &pressed, Rect::new(0, 0, w, full), backdrop);
-            let _ = self.win.draw(self.kb.win, &l, false);
+            self.kb.keys = kbd::keys(self.kb.pad.layer, w);
+            // (the system's one keyboard, `keyboard::Pad`, as the lock screen's is; its ground the whole window, the handle's strip under the keys too. It lies
+            // over the app: the wallpaper is drawn under it, so that a pressed key's Magic is the wallpaper)
+            let _ = self.win.magic_under(self.kb.win, true);
+            let mut f = ui::Frame::new((w as u32, full as u32), (0, 0), self.theme).over_wallpaper();
+            self.kb.pad.draw(&mut f, &self.kb.keys, Rect::new(0, 0, w, full));
+            let _ = self.win.draw(self.kb.win, &f.into_list(), false);
         }
         let target = if self.kb.on { full } else { 0 };
         if self.kb.shown != target {
@@ -706,29 +688,23 @@ impl Ui {
                 let _ = self.win.set_rect(self.kb.win, 0, h - full + below, w as u32, full as u32);
             }
         }
-        if let Some(at) = self.kb.repeat {
-            if ticks() >= at && self.kb.down.iter().any(|d| self.kb.keys.get(d.1).is_some_and(|k| k.1 == Key::Backspace)) {
-                self.kb_send(Key::Backspace);
-                self.kb.repeat = Some(ticks() + KB_REPEAT_EVERY);
-            }
+        if let Some(key) = self.kb.pad.tick(&self.kb.keys, ticks() * 10) {
+            self.kb_send(key);
         }
     }
 
     fn kb_moving(&self) -> bool {
-        self.kb.shown != if self.kb.on { self.kb_height() } else { 0 } || self.kb.repeat.is_some()
+        self.kb.shown != if self.kb.on { self.kb_height() } else { 0 } || self.kb.pad.repeating()
     }
 
     /// What a key does: its key code to the app typing, and the keyboard's layer after it.
     fn kb_send(&mut self, key: Key) {
-        let (sent, layer) = kbd::press(self.kb.layer, key);
-        if let Some((code, mods)) = sent {
+        let before = self.kb.pad.layer;
+        if let Some((code, mods)) = self.kb.pad.press(key) {
             let _ = self.win.type_key(code, true, mods);
             let _ = self.win.type_key(code, false, mods);
         }
-        if layer != self.kb.layer {
-            self.kb.layer = layer;
-            self.kb.dirty = true;
-        }
+        self.kb.dirty |= self.kb.pad.layer != before;
     }
 
     /// The navigation bar's back: the keyboard goes, and the app is sent Escape, which ends the typing in its field (so a tap on the field brings the keyboard
@@ -739,48 +715,16 @@ impl Ui {
         self.kb_want(false);
     }
 
-    /// A finger on the keyboard. A key types when its finger lifts on it (backspace at once, and again while held).
+    /// A finger on the keyboard.
     fn kb_touch(&mut self, id: u8, phase: Phase, x: i32, y: i32) {
-        let at = kbd::key_at(&self.kb.keys, x, y);
-        match phase {
-            Phase::Down => {
-                self.kb.down.retain(|d| d.0 != id);
-                if let Some(i) = at {
-                    self.kb.down.push((id, i));
-                    let _ = self.win.vibrate(KEY_BUZZ.0, KEY_BUZZ.1);
-                    if self.kb.keys[i].1 == Key::Backspace {
-                        self.kb_send(Key::Backspace);
-                        self.kb.repeat = Some(ticks() + KB_REPEAT_AFTER);
-                    }
-                    self.kb.dirty = true;
-                }
-            }
-            Phase::Move => {
-                if let (Some(d), Some(i)) = (self.kb.down.iter_mut().find(|d| d.0 == id), at) {
-                    if d.1 != i {
-                        d.1 = i;
-                        self.kb.repeat = None;
-                        self.kb.dirty = true;
-                    }
-                }
-            }
-            Phase::Up => {
-                if let Some(k) = self.kb.down.iter().position(|d| d.0 == id) {
-                    let (_, i) = self.kb.down.remove(k);
-                    let key = self.kb.keys[i].1;
-                    if key != Key::Backspace {
-                        self.kb_send(key);
-                    }
-                    self.kb.repeat = None;
-                    self.kb.dirty = true;
-                }
-            }
-            _ => {
-                self.kb.down.retain(|d| d.0 != id);
-                self.kb.repeat = None;
-                self.kb.dirty = true;
-            }
+        let act = self.kb.pad.touch(&self.kb.keys, id, phase, x, y, ticks() * 10);
+        if act.buzz {
+            let _ = self.win.vibrate(KEY_BUZZ.0, KEY_BUZZ.1);
         }
+        if let Some(key) = act.key {
+            self.kb_send(key);
+        }
+        self.kb.dirty |= act.changed;
     }
 
     /// The action center's header (the date and the battery) is under the status bar's band; the quick actions under it, their names under them.
@@ -2442,7 +2386,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let gest = [win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?];
     // (the keyboard's height as it is made is what the apps are told it takes: its keys and the handle's strip, as `layout_gestures` reckons it)
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
-    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, layer: Layer::default(), keys: Vec::new(), down: Vec::new(), repeat: None, dirty: true, photo: None };
+    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, pad: Pad::default(), keys: Vec::new(), dirty: true };
     let _ = win.set_title(kb.win, "Keyboard");
     let _ = metallium_programs::thread::Builder::new().spawn(|| loop {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);

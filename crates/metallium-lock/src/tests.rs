@@ -482,7 +482,7 @@ fn the_welcome_after_a_login_feels_no_keys() {
     type_str(&mut h, &mut l, PASS, 30);
     assert!(l.logged_in(), "the welcome shows");
     tap(&mut h, &mut l);
-    assert!(h.s.take_vibrate().is_none() && l.pressed.is_none());
+    assert!(h.s.take_vibrate().is_none() && l.pad.idle());
 }
 
 /// Pictures of the screens, to look at while designing (not a check): `PREVIEW=/some/dir cargo test -p metallium-lock preview -- --ignored`.
@@ -503,7 +503,6 @@ fn back_home_and_recents_close_the_add_form_and_its_keys_stay_above_the_navigati
         l.open_add_user(&mut h);
         l.step(&mut h, 0);
         assert!(l.adding_user());
-        assert!(l.form_photo_up.is_some(), "the add form's lit keys show the wallpaper, as the other keyboards' do");
         assert!(l.kb_rect().bottom() <= SH - l.bars.1, "keys above the bar: {:?} {:?}", l.kb_rect(), l.bars);
         assert!(l.bars.1 > 0 && l.form_fields()[0].y > l.bars.0);
         match leave {
@@ -610,7 +609,7 @@ fn preview() {
             l.form_key(&mut h, Key::Char(c as char));
         }
         // (the form is another window's picture: what the service was given for it)
-        let list = l.form_picture(None, &[]).0;
+        let list = l.form_picture(&[]).0;
         save_list(&std::format!("child{tag}"), list, size);
         // setting up, the storage's passphrase, a notice
         let mut h = fresh(size);

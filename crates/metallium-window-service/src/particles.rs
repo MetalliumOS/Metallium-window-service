@@ -20,15 +20,15 @@ const FEW: u64 = 7;
 const SETTLE_MS: u64 = 700;
 
 /// Take `c` out of each of `rects`: what is left of one is at most four pieces (above, below, left and right of it).
-fn cover(rects: &mut Vec<Rect>, c: Rect) {
-    if c.is_empty() || rects.iter().all(|r| r.intersect(&c).is_empty()) {
+fn cover(rects: &mut Vec<(Rect, Rect)>, c: Rect) {
+    if c.is_empty() || rects.iter().all(|r| r.0.intersect(&c).is_empty()) {
         return;
     }
     let mut left = Vec::with_capacity(rects.len() + 3);
-    for &r in rects.iter() {
+    for &(r, whole) in rects.iter() {
         let i = r.intersect(&c);
         if i.is_empty() {
-            left.push(r);
+            left.push((r, whole));
             continue;
         }
         let pieces = [
@@ -37,7 +37,7 @@ fn cover(rects: &mut Vec<Rect>, c: Rect) {
             Rect::new(r.x, i.y, i.x - r.x, i.h),
             Rect::new(i.right(), i.y, r.right() - i.right(), i.h),
         ];
-        left.extend(pieces.into_iter().filter(|p| !p.is_empty()));
+        left.extend(pieces.into_iter().filter(|p| !p.is_empty()).map(|p| (p, whole)));
     }
     *rects = left;
 }
@@ -45,8 +45,9 @@ fn cover(rects: &mut Vec<Rect>, c: Rect) {
 /// The Magic a window's list paints itself (where it draws [`MAGIC_IMAGE`]), the places it leaves open with the accent's tint over them, and the places drawn over it that a particle may not touch: text, symbols, images.
 #[derive(Default)]
 pub(crate) struct Magic {
-    at: Vec<Rect>,
-    open: Vec<Rect>,
+    /// (what is left of it to see, and the shape it was painted with: what it is, a tile or a slider, is told by that, not by the pieces)
+    at: Vec<(Rect, Rect)>,
+    open: Vec<(Rect, Rect)>,
     clear: Vec<Rect>,
 }
 
@@ -73,7 +74,7 @@ impl Magic {
                     let dst = Rect::new(dst.x, dst.y, dst.w, dst.h);
                     let r = clips.last().map_or(dst, |top| dst.intersect(top));
                     if !r.is_empty() {
-                        m.at.push(r);
+                        m.at.push((r, r));
                     }
                 }
                 // (solid colour over Magic: none there any more)
@@ -87,8 +88,8 @@ impl Magic {
                 Cmd::FillBlend { r, .. } | Cmd::FillRound { r, .. } if tinted(c) => {
                     let r = Rect::new(r.x, r.y, r.w, r.h);
                     let r = clips.last().map_or(r, |top| r.intersect(top));
-                    if !r.is_empty() && !m.at.iter().any(|a| a.intersect(&r) == r) {
-                        m.open.push(r);
+                    if !r.is_empty() && !m.at.iter().any(|a| a.0.intersect(&r) == r) {
+                        m.open.push((r, r));
                     }
                 }
                 Cmd::Label { .. } | Cmd::Text { .. } | Cmd::Mono { .. } | Cmd::Poly { .. } | Cmd::Blit { .. } | Cmd::BlitScaled { .. } => {
@@ -318,29 +319,19 @@ impl<P: Pages> WindowService<P> {
             *used += 1;
         };
         // (a place left open shows the particles behind it already: only a thin strip, a slider or the refresh bar, which few of them cross, has some of its
-        // own; not icons or switches, which they only clutter)
+        // own; not icons, switches or tiles. Painted Magic hides the ones behind it: the screen's are drawn over it, and a small piece has some of its own)
         let strip = |r: Rect| r.w >= 4 * r.h && r.h < screen.h / 24;
-        for &r in w.magic.open.iter().filter(|&&r| strip(r)) {
+        let small = |r: Rect| (r.w.max(0) as u64 * r.h.max(0) as u64) * COUNT < (screen.w.max(1) as u64 * screen.h.max(1) as u64) * FEW;
+        let pieces = w.magic.open.iter().filter(|p| strip(p.1)).map(|p| (p, true)).chain(w.magic.at.iter().map(|p| (p, small(p.1))));
+        for (&(r, whole), own) in pieces {
             let on = moved(r).intersect(&shows).intersect(&screen);
             if on.is_empty() {
                 continue;
             }
-            let first = COUNT + (r.x.unsigned_abs() as u64 + r.y.unsigned_abs() as u64 * 7) % 1000;
-            for k in 0..FEW {
-                let (d, fade) = self.flake(first + k, moved(r), (r.h / 8).max(5));
-                put(d, fade, on);
-            }
-        }
-        for &r in &w.magic.at {
-            let on = moved(r).intersect(&shows).intersect(&screen);
-            if on.is_empty() {
-                continue;
-            }
-            // (few of the screen's particles would cross a small piece: it has some of its own, the same ones every frame)
-            if (r.w.max(0) as u64 * r.h.max(0) as u64) * COUNT < (screen.w.max(1) as u64 * screen.h.max(1) as u64) * FEW {
-                let first = COUNT + (r.x.unsigned_abs() as u64 + r.y.unsigned_abs() as u64 * 7) % 1000;
+            if own {
+                let first = COUNT + (whole.x.unsigned_abs() as u64 + whole.y.unsigned_abs() as u64 * 7) % 1000;
                 for k in 0..FEW {
-                    let (d, fade) = self.flake(first + k, moved(r), (r.h / 3).max(6));
+                    let (d, fade) = self.flake(first + k, moved(whole), (whole.h / 8).max(5).min(if strip(whole) { whole.h } else { i32::MAX }));
                     put(d, fade, on);
                 }
             } else {
@@ -357,6 +348,15 @@ impl<P: Pages> WindowService<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_shapes_over_magic_leave_pieces_that_still_know_what_they_were() {
+        // (a tile with an icon's bar across it: two pieces, both of a tile, neither a slider)
+        let tile = Rect::new(0, 0, 400, 400);
+        let mut at = alloc::vec![(tile, tile)];
+        cover(&mut at, Rect::new(0, 60, 400, 20));
+        assert_eq!(at, [(Rect::new(0, 0, 400, 60), tile), (Rect::new(0, 80, 400, 320), tile)]);
+    }
 
     #[test]
     fn the_particles_start_spread_over_the_whole_field() {

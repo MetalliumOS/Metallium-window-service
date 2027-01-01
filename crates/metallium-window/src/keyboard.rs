@@ -4,11 +4,13 @@
 //! Three layers: letters (shift for one capital), symbols, and more symbols: between them every printable ASCII character, so any passphrase can be typed. The keys are
 //! flat (Windows Phone 8.1's): dark grey squares on a near-black ground, white letters (lowercase unless shifted), the pressed key and an active shift in the accent.
 //!
-//! It is the system's one keyboard. SystemUI shows it for apps; a program that takes a secret (the lock screen, the login screen) draws these same keys in its own
-//! window instead, so what is typed there never passes through another program.
-use crate::ui::{self, keymap, Theme};
+//! It is the system's one keyboard: [`Pad`] is all of it (what a finger does, backspace repeating, the layers, the look: the toolkit's own buttons), and
+//! [`keys`] where its keys are. SystemUI runs one in its window for apps; a program that takes a secret (the lock screen, the login screen) runs one in its own
+//! window, so what is typed there never passes through another program.
+use crate::ui::{self, keymap, Tone};
+use crate::Phase;
 use alloc::vec::Vec;
-use metallium_draw::{CommandList, FaceId, Rect, ImageId};
+use metallium_draw::{CommandList, FaceId, Rect};
 
 /// A key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,87 +150,161 @@ pub fn press(layer: Layer, key: Key) -> (Option<(u32, u32)>, Layer) {
     }
 }
 
-/// The keys drawn (keyboard coordinates), `pressed` lit (several fingers may be down).
-/// The keyboard's ground, and its keys' greys (letters and space; the keys that do something else).
-pub const GROUND: u32 = 0x141414;
-const KEY: u32 = 0x333333;
-const KEY_OTHER: u32 = 0x262626;
-const INK: u32 = 0xFFFFFF;
-
-/// The keys on their ground, as a list of their own.
-pub fn draw(t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) -> CommandList {
-    let mut l = CommandList::new();
-    draw_into(&mut l, t, layer, keys, pressed);
-    l
+/// What a finger did: the key to type now, whether to buzz, and whether the keyboard looks different.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Act {
+    pub key: Option<Key>,
+    pub buzz: bool,
+    pub changed: bool,
 }
 
-/// The keys drawn into `l`, after what it has, on a ground just round them.
-pub fn draw_into(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize]) {
-    let gap = keys.first().map_or(4, |(r, _)| (r.h / 7).max(4));
-    let around = keys.iter().fold(None::<Rect>, |b, (r, _)| Some(b.map_or(*r, |b| b.union(r)))).unwrap_or_default().inflate(gap);
-    draw_on(l, t, layer, keys, pressed, around, None);
+/// A keyboard: which keys show, the fingers on them, and backspace repeating. The window it is in, when it shows and where a key goes are its owner's.
+#[derive(Default)]
+pub struct Pad {
+    pub layer: Layer,
+    /// Fingers on keys: (finger, key).
+    down: Vec<(u8, usize)>,
+    /// When backspace, held, deletes again (milliseconds).
+    repeat: Option<u64>,
 }
 
-/// The keyboard: `ground` filled with the keyboard's ground, then the keys over it. Every keyboard the system shows draws through here (SystemUI's for the apps, the
-/// lock screen's and the login screen's), so they are one keyboard. `backdrop`: the blurred wallpaper as the window holds it and where it lies in the window; a lit key
-/// then shows it under the accent's tint, as the toolkit's accent controls do, and is the solid accent without it.
-pub fn draw_on(l: &mut CommandList, t: &Theme, layer: Layer, keys: &[(Rect, Key)], pressed: &[usize], ground: Rect, backdrop: Option<(ImageId, Rect)>) {
-    let _ = l.fill(ground, GROUND);
-    for (i, &(r, k)) in keys.iter().enumerate() {
-        let on = pressed.contains(&i) || (k == Key::Shift && layer.shift);
-        match backdrop {
-            Some((id, at)) if on => {
-                let _ = l.push_clip(r);
-                let _ = l.blit_scaled(id, at, 0, 255);
-                let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
-                let _ = l.pop_clip();
+impl Pad {
+    /// No finger is on a key.
+    pub fn idle(&self) -> bool {
+        self.down.is_empty()
+    }
+
+    /// Whether a key waits to repeat ([`tick`](Self::tick) is wanted).
+    pub fn repeating(&self) -> bool {
+        self.repeat.is_some()
+    }
+
+    /// Every finger off (the keyboard went); the layer stays.
+    pub fn release(&mut self) {
+        self.down.clear();
+        self.repeat = None;
+    }
+
+    /// A finger at (x, y) on `keys` (both in the keys' coordinates) at `now` milliseconds. A key types when its finger lifts on it; backspace as the finger goes
+    /// down, and again while it stays.
+    pub fn touch(&mut self, keys: &[(Rect, Key)], id: u8, phase: Phase, x: i32, y: i32, now: u64) -> Act {
+        let at = key_at(keys, x, y);
+        let mut act = Act::default();
+        match phase {
+            Phase::Down => {
+                self.down.retain(|d| d.0 != id);
+                if let Some(i) = at {
+                    self.down.push((id, i));
+                    (act.buzz, act.changed) = (true, true);
+                    if keys[i].1 == Key::Backspace {
+                        act.key = Some(Key::Backspace);
+                        self.repeat = Some(now + REPEAT_AFTER_MS);
+                    }
+                }
             }
-            _ => {
-                let c = if on { t.accent } else if matches!(k, Key::Char(_) | Key::Space) { KEY } else { KEY_OTHER };
-                let _ = l.fill(r, c);
+            Phase::Move => {
+                if let (Some(d), Some(i)) = (self.down.iter_mut().find(|d| d.0 == id), at) {
+                    if d.1 != i {
+                        d.1 = i;
+                        self.repeat = None;
+                        act.changed = true;
+                    }
+                }
             }
+            Phase::Up | Phase::Cancel => {
+                if let Some(k) = self.down.iter().position(|d| d.0 == id) {
+                    let (_, i) = self.down.remove(k);
+                    act.key = keys.get(i).map(|k| k.1).filter(|&k| phase == Phase::Up && k != Key::Backspace);
+                    self.repeat = None;
+                    act.changed = true;
+                }
+            }
+            Phase::Hover => {}
         }
-        let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
-        let s = r.h / 5;
-        let lw = (r.h / 26).max(3);
-        let mut line = |a: (i32, i32), b: (i32, i32)| {
-            let _ = l.line((a.0 * 16, a.1 * 16), (b.0 * 16, b.1 * 16), lw * 16, INK, 255);
-        };
-        match k {
-            Key::Char(ch) => {
-                let ch = if layer.shift && !layer.symbols { ch.to_ascii_uppercase() } else { ch };
-                let mut b = [0u8; 4];
-                label(l, r, FaceId::Large, ch.encode_utf8(&mut b));
-            }
-            Key::Space => {}
-            Key::Symbols(true) => label(l, r, FaceId::Body, "&123"),
-            Key::Symbols(false) => label(l, r, FaceId::Body, "abcd"),
-            Key::More(true) => label(l, r, FaceId::Body, "1/2"),
-            Key::More(false) => label(l, r, FaceId::Body, "2/2"),
-            // (the typeface has no arrows: they are lines)
-            Key::Shift => {
-                line((cx - s, cy), (cx, cy - s));
-                line((cx, cy - s), (cx + s, cy));
-                line((cx, cy - s), (cx, cy + s));
-            }
-            Key::Backspace => {
-                line((cx - s, cy), (cx + s, cy));
-                line((cx - s, cy), (cx - s / 2, cy - s / 2));
-                line((cx - s, cy), (cx - s / 2, cy + s / 2));
-            }
-            Key::Enter => {
-                line((cx + s, cy - s), (cx + s, cy + s / 2));
-                line((cx + s, cy + s / 2), (cx - s, cy + s / 2));
-                line((cx - s, cy + s / 2), (cx - s / 2, cy));
-                line((cx - s, cy + s / 2), (cx - s / 2, cy + s));
+        act
+    }
+
+    /// Backspace held: the key again, when it is its time.
+    pub fn tick(&mut self, keys: &[(Rect, Key)], now: u64) -> Option<Key> {
+        if now < self.repeat? {
+            return None;
+        }
+        if !self.down.iter().any(|d| keys.get(d.1).is_some_and(|k| k.1 == Key::Backspace)) {
+            self.repeat = None;
+            return None;
+        }
+        self.repeat = Some(now + REPEAT_EVERY_MS);
+        Some(Key::Backspace)
+    }
+
+    /// `key` was typed: the key codes (and modifiers) it sends to an app, and the layer after it.
+    pub fn press(&mut self, key: Key) -> Option<(u32, u32)> {
+        let (sent, layer) = press(self.layer, key);
+        self.layer = layer;
+        sent
+    }
+
+    /// The keyboard drawn into `f`: `ground` black, and each key (`keys` in the window's coordinates) one of the toolkit's buttons, so that it looks as the
+    /// system does: a key under a finger is what a pressed button is (over the wallpaper, Magic), an active shift the accent's.
+    pub fn draw(&self, f: &mut ui::Frame, keys: &[(Rect, Key)], ground: Rect) {
+        let pressed = |i: usize| self.down.iter().any(|d| d.1 == i);
+        let shifted = |k: Key| k == Key::Shift && self.layer.shift;
+        // (the ground is left open where a button will be Magic)
+        let open: Vec<Rect> = if f.is_over_wallpaper() { keys.iter().enumerate().filter(|&(i, k)| pressed(i) || shifted(k.1)).map(|(_, k)| k.0).collect() } else { Vec::new() };
+        ui::fill_page(f.list(), ground, &open);
+        let ink = f.theme().ink;
+        for (i, &(r, k)) in keys.iter().enumerate() {
+            let tone = if shifted(k) {
+                Tone::Accent
+            } else if matches!(k, Key::Char(_) | Key::Space) {
+                Tone::Control
+            } else {
+                Tone::Card
+            };
+            f.button(r, tone, "", pressed(i));
+            let l = f.list();
+            let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+            let s = r.h / 5;
+            let lw = (r.h / 26).max(3);
+            let mut line = |a: (i32, i32), b: (i32, i32)| {
+                let _ = l.line((a.0 * 16, a.1 * 16), (b.0 * 16, b.1 * 16), lw * 16, ink, 255);
+            };
+            match k {
+                Key::Char(ch) => {
+                    let ch = if self.layer.shift && !self.layer.symbols { ch.to_ascii_uppercase() } else { ch };
+                    let mut b = [0u8; 4];
+                    label(f.list(), r, FaceId::Large, ink, ch.encode_utf8(&mut b));
+                }
+                Key::Space => {}
+                Key::Symbols(true) => label(f.list(), r, FaceId::Body, ink, "&123"),
+                Key::Symbols(false) => label(f.list(), r, FaceId::Body, ink, "abcd"),
+                Key::More(true) => label(f.list(), r, FaceId::Body, ink, "1/2"),
+                Key::More(false) => label(f.list(), r, FaceId::Body, ink, "2/2"),
+                // (the typeface has no arrows: they are lines)
+                Key::Shift => {
+                    line((cx - s, cy), (cx, cy - s));
+                    line((cx, cy - s), (cx + s, cy));
+                    line((cx, cy - s), (cx, cy + s));
+                }
+                Key::Backspace => {
+                    line((cx - s, cy), (cx + s, cy));
+                    line((cx - s, cy), (cx - s / 2, cy - s / 2));
+                    line((cx - s, cy), (cx - s / 2, cy + s / 2));
+                }
+                Key::Enter => {
+                    line((cx + s, cy - s), (cx + s, cy + s / 2));
+                    line((cx + s, cy + s / 2), (cx - s, cy + s / 2));
+                    line((cx - s, cy + s / 2), (cx - s / 2, cy));
+                    line((cx - s, cy + s / 2), (cx - s / 2, cy + s));
+                }
             }
         }
     }
 }
 
-fn label(l: &mut CommandList, r: Rect, face: FaceId, s: &str) {
+fn label(l: &mut CommandList, r: Rect, face: FaceId, ink: u32, s: &str) {
     let b = ui::bounds(face, s);
-    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, INK, 255, s);
+    let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, ink, 255, s);
 }
 
 #[cfg(test)]
@@ -288,15 +364,30 @@ mod tests {
         assert_eq!(press(l, Key::Enter).0, Some((keymap::ENTER, 0)));
         assert_eq!(press(l, Key::Space).0, Some((keymap::SPACE, 0)));
         assert!(!press(l, Key::Symbols(false)).1.symbols);
-        // and they are drawn, the ground first, then the keys: the pressed one in the accent, the others as they were
-        let t = Theme::default();
-        let k = keys(l, 1080);
-        let a = draw(&t, l, &k, &[]);
-        let b = draw(&t, l, &k, &[0]);
-        assert_eq!(a.commands()[0], b.commands()[0], "the same ground");
-        assert_ne!(a.commands()[1], b.commands()[1], "the first key, pressed");
-        assert_eq!(a.commands().len(), b.commands().len());
-        assert_eq!(a.commands()[2..], b.commands()[2..], "nothing else changes");
+    }
+
+    #[test]
+    fn a_finger_types_as_it_lifts_and_a_pressed_key_is_the_systems_button() {
+        let k = keys(Layer::default(), 1080);
+        let mid = |r: Rect| (r.x + r.w / 2, r.y + r.h / 2);
+        let mut p = Pad::default();
+        let (x, y) = mid(k[0].0);
+        let a = p.touch(&k, 1, Phase::Down, x, y, 0);
+        assert!(a.buzz && a.changed && a.key.is_none() && !p.idle());
+        // over the wallpaper the key under the finger is Magic (left open in the page), and no other
+        let mut f = ui::Frame::new((1080, 800), (0, 0), ui::Theme::default()).over_wallpaper();
+        p.draw(&mut f, &k, Rect::new(0, 0, 1080, 800));
+        assert_eq!(f.holes(), [k[0].0]);
+        assert_eq!(p.touch(&k, 1, Phase::Up, x, y, 10).key, Some(Key::Char('q')));
+        assert!(p.idle());
+        // backspace: at once, then again while held
+        let back = k.iter().position(|k| k.1 == Key::Backspace).unwrap();
+        let (x, y) = mid(k[back].0);
+        assert_eq!(p.touch(&k, 2, Phase::Down, x, y, 100).key, Some(Key::Backspace));
+        assert_eq!(p.tick(&k, 100 + REPEAT_AFTER_MS - 1), None);
+        assert_eq!(p.tick(&k, 100 + REPEAT_AFTER_MS), Some(Key::Backspace));
+        assert_eq!(p.touch(&k, 2, Phase::Up, x, y, 900).key, None);
+        assert!(!p.repeating());
     }
 
     #[test]

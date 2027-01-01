@@ -53,10 +53,11 @@ impl Lock {
             },
         };
         self.adding = Some(AddUser::default());
-        self.layer = Layer::default();
-        self.pressed = None;
+        self.pad.layer = Default::default();
+        self.pad.release();
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
-        self.keyboard_glass(t, form);
+        // (its controls are open to the wallpaper, as the lock screen's: it lies over the desktop, so the wallpaper is drawn under it)
+        let _ = self.conn.magic_under(t, form, true);
         self.draw_form(t);
         // (not yet to be seen: the first step brings it in)
         self.form_move = Some((false, None));
@@ -83,7 +84,7 @@ impl Lock {
         if let Some(a) = self.adding.as_mut() {
             a.forget();
         }
-        self.pressed = None;
+        self.pad.release();
         self.form_move = Some((true, None));
     }
 
@@ -116,7 +117,7 @@ impl Lock {
     pub(crate) fn close_form(&mut self, t: &mut dyn Transport) {
         let Some(mut a) = self.adding.take() else { return };
         a.forget();
-        self.pressed = None;
+        self.pad.release();
         self.form_move = None;
         if let Some(f) = self.form {
             let _ = self.conn.set_rect(t, f, 0, 0, 0, 0);
@@ -157,16 +158,15 @@ impl Lock {
 
     pub(crate) fn draw_form(&mut self, t: &mut dyn Transport) {
         let Some(form) = self.form.filter(|_| self.adding.is_some()) else { return };
-        let backdrop = self.backdrop(t, form);
         // (twice, as the lock screen's page: the black goes round where the controls are open)
-        let (_, holes) = self.form_picture(backdrop, &[]);
-        let (l, _) = self.form_picture(backdrop, &holes);
+        let (_, holes) = self.form_picture(&[]);
+        let (l, _) = self.form_picture(&holes);
         let _ = self.conn.draw(t, form, &l, false);
         self.dirty = false;
     }
 
     /// The form as it looks now.
-    pub(crate) fn form_picture(&self, backdrop: Option<(metallium_draw::ImageId, Rect)>, holes: &[Rect]) -> (CommandList, Vec<Rect>) {
+    pub(crate) fn form_picture(&self, holes: &[Rect]) -> (CommandList, Vec<Rect>) {
         let Some(a) = self.adding.as_ref() else { return (CommandList::new(), Vec::new()) };
         let th = self.theme;
         let (w, h) = self.size;
@@ -236,27 +236,26 @@ impl Lock {
         ui_f.button(cancel, Tone::Control, "Cancel", false);
         ui_f.button(add, Tone::Accent, "Add", false);
         let k = self.kb_rect();
-        let open = ui_f.holes().to_vec();
-        let mut l = ui_f.into_list();
         if !a.note.is_empty() {
             // (under the buttons; where the keyboard is in the way, under the heading)
             let under = add.bottom() + gap;
             let y = if under + bh + 8 <= k.y { under } else { y0 + side + 2 };
-            let _ = l.label(x, y, FaceId::Body, NOTE, 255, &a.note);
+            let _ = ui_f.list().label(x, y, FaceId::Body, NOTE, 255, &a.note);
         }
         let _ = fw;
         let keys = self.keys();
-        let pressed: Vec<usize> = self.pressed.into_iter().collect();
         let top = k.y - (w / 90).max(4);
-        kbd::draw_on(&mut l, &th, self.layer, &keys, &pressed, Rect::new(0, top, w, h - top), backdrop);
+        self.pad.draw(&mut ui_f, &keys, Rect::new(0, top, w, h - top));
+        let open = ui_f.holes().to_vec();
+        let l = ui_f.into_list();
         (l, open)
     }
 
     /// A finger on the form: the keys, the fields and the buttons.
-    pub(crate) fn form_pointer(&mut self, t: &mut dyn Transport, phase: Phase, x: i32, y: i32) {
+    pub(crate) fn form_pointer(&mut self, t: &mut dyn Transport, id: u8, phase: Phase, x: i32, y: i32, now: u64) {
         let made = self.adding.as_ref().is_some_and(|a| a.made.is_some());
         let (cancel, add) = self.form_buttons();
-        if phase == Phase::Up && self.pressed.is_none() {
+        if phase == Phase::Up && self.pad.idle() {
             if made {
                 if add.contains(x, y) {
                     self.leave_form();
@@ -278,14 +277,14 @@ impl Lock {
         if made {
             return;
         }
-        if let Some(k) = self.key_pointer(t, phase, x, y) {
+        if let Some(k) = self.key_pointer(t, id, phase, x, y, now) {
             self.form_key(t, k);
         }
     }
 
     /// A key on the form.
     pub(crate) fn form_key(&mut self, t: &mut dyn Transport, k: Key) {
-        let shift = self.layer.shift && !self.layer.symbols;
+        let shift = self.pad.layer.shift && !self.pad.layer.symbols;
         let Some(a) = self.adding.as_mut() else { return };
         a.note.clear();
         let field = a.field;
@@ -318,7 +317,7 @@ impl Lock {
             }
             _ => {}
         }
-        self.layer = kbd::press(self.layer, k).1;
+        self.pad.layer = kbd::press(self.pad.layer, k).1;
         self.dirty = true;
     }
 

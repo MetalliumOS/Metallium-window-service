@@ -495,6 +495,11 @@ impl Frame {
         &self.scrolled_down
     }
 
+    /// Whether the frame's window lies over the wallpaper ([`over_wallpaper`](Self::over_wallpaper)).
+    pub fn is_over_wallpaper(&self) -> bool {
+        self.wallpaper
+    }
+
     /// The places marked with [`see_through`](Self::see_through) so far.
     pub fn holes(&self) -> &[Rect] {
         &self.holes
