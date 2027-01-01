@@ -676,7 +676,7 @@ impl Frame {
         asked(|p, h| (p.metric)(h, &style, which))
     }
 
-    /// A button: a square body with `label` in its middle, lighter while pressed; the accent's button (the one action that matters most) in the accent.
+    /// A button: a square body with `label` in its middle, Magic while pressed; the accent's button (the one action that matters most) in the accent.
     pub fn button(&mut self, r: Rect, tone: Tone, label: &str, pressed: bool) {
         let tone = tone_of(tone);
         self.paint(|p, h, s| (p.button)(h, s, area(r), tone, pressed as u32, paint::Str::new(label)));

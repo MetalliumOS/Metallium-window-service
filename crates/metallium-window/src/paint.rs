@@ -281,13 +281,14 @@ fn outline(h: &Host, r: Area, w: i32, color: u32) {
     h.fill(area(r.x + r.w - w, r.y + w, w, (r.h - 2 * w).max(0)), 0, color, 255);
 }
 
-/// A control's body: square and solid, lighter while pressed. The accent's, over the wallpaper, is as Start's tiles are.
+/// A control's body: square and solid. The accent's, over the wallpaper, is as Start's tiles are; so is any other while pressed (without a wallpaper, the accent).
 pub extern "C" fn tile(h: &Host, s: &Style, r: Area, tone: u32, pressed: u32) {
     let pressed = pressed != 0;
-    if tone == TONE_ACCENT && s.wallpaper != 0 {
+    // (a plain or a card button under a finger is Magic: the accent's tint over the wallpaper, as the accent's button is at rest)
+    if (tone == TONE_ACCENT || pressed) && s.wallpaper != 0 {
         h.hole(r);
         h.fill(r, 0, s.accent, s.tile_alpha);
-        if pressed {
+        if pressed && tone == TONE_ACCENT {
             outline(h, r, (r.w.min(r.h) / 20).max(6), PAGE);
         }
         return;
@@ -295,7 +296,7 @@ pub extern "C" fn tile(h: &Host, s: &Style, r: Area, tone: u32, pressed: u32) {
     let color = match (tone, pressed) {
         (TONE_ACCENT, false) => s.accent,
         (TONE_ACCENT, true) => mix(s.accent, 0xFFFFFF, 60),
-        (_, true) => PRESSED,
+        (_, true) => s.accent,
         (TONE_CARD, false) => CHROME,
         _ => CONTROL,
     };
