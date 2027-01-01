@@ -1064,9 +1064,9 @@ impl Ui {
     }
 
     /// Whether the bars should be hidden now: a full-screen app is in front, no swipe showed them lately, and nothing of theirs is in use (the shade, a finger on a
-    /// button, recents).
+    /// button, recents). Nor while a card is up under the status bar: without the bar the app would show above the card.
     fn want_hidden(&self) -> bool {
-        self.fullscreen && ticks() >= self.reveal_until && self.shade.is_none() && self.pull.is_none() && self.shade_h == 0 && self.nav_down.is_none() && self.recents.is_none()
+        self.fullscreen && ticks() >= self.reveal_until && self.shade.is_none() && self.pull.is_none() && self.shade_h == 0 && self.nav_down.is_none() && self.recents.is_none() && self.vol.is_none() && self.ask.is_none() && self.low_warn.is_none()
     }
 
     /// The bars follow `want_hidden`: hidden, each is a thin strip at its edge that draws nothing and only catches a swipe in; shown, as usual (over the app, which
@@ -2065,6 +2065,17 @@ impl Ui {
         a.pop.close();
     }
 
+    /// A touch on the dimmed app: the question goes without an answer.
+    fn dismiss_ask(&mut self) {
+        let Some(a) = self.ask.as_mut().filter(|a| a.pop.gone.is_none()) else { return };
+        println!("[systemui] {}: not answered", a.id);
+        if !metallium_programs::ctl::dismiss(&a.id, a.k) {
+            println!("[systemui] the program manager did not take the answer");
+        }
+        a.down = None;
+        a.pop.close();
+    }
+
     /// Put the low battery warning up (or its new percentage on it).
     fn low_show(&mut self, percent: u8) {
         if let Some(a) = self.low_warn.take() {
@@ -2222,7 +2233,8 @@ impl Ui {
         match e {
             Event::Key { code: c @ (114 | 115), down, .. } => self.vol_key(c, down),
             Event::Pointer { window, phase, x, .. } if self.vol.as_ref().is_some_and(|v| v.win.0 == window) => self.vol_touch(phase, x),
-            // (a touch on the dimmed app puts the volume and the low battery cards away; a permission question stays)
+            // (a touch on the dimmed app puts the card away: the volume, the low battery warning, a permission question, which then stays unanswered)
+            Event::Pointer { window, phase: Phase::Down, .. } if self.ask.as_ref().is_some_and(|a| a.pop.dim.0 == window) => self.dismiss_ask(),
             Event::Pointer { window, phase: Phase::Down, .. } if self.vol.as_ref().is_some_and(|v| v.pop.dim.0 == window) => {
                 if let Some(v) = self.vol.as_mut() {
                     v.pop.close();
