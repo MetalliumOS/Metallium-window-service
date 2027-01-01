@@ -520,7 +520,7 @@ const VOL_SHOW: u64 = 200;
 const VOL_HOLD: u64 = 40;
 const VOL_EVERY: u64 = 10;
 
-/// The cards under the status bar (the volume, the low battery warning, the permission question) come and go alike, as the keyboard does: the card drops a third of
+/// The cards at the top of the screen (the volume, the low battery warning, the permission question) come and go alike, as the keyboard does: the card drops a third of
 /// its height into place as it appears while the app below dims, and the other way about. A card and its dim are windows drawn once; the compositor moves and fades
 /// them, so no frame of it draws anything. How long it takes (ticks), and how dark the dimmed app is.
 const POP_TICKS: u64 = 20;
@@ -533,8 +533,8 @@ struct Pop {
     win: Window,
     ch: i32,
     dim: Window,
-    /// What the card is taller by at its top: over a full screen app, whose status bar is hidden, it begins at the top of the screen (`ch` counts this too), with
-    /// what it shows where it always is.
+    /// The card covers the status bar: it begins at the top of the screen and is this much taller than what it shows (`ch` counts it), so that nothing of that
+    /// lies where the bar was (and under a notch).
     pad: i32,
     /// When it began to come.
     t0: u64,
@@ -1919,16 +1919,16 @@ impl Ui {
         }
     }
 
-    /// A card's windows, `ch` high (and the status bar's height more where that is hidden, see [`Pop::pad`]): the dim, drawn here, then the card above it, both
-    /// not yet shown.
+    /// A card's windows, `ch` high and the status bar's height more (see [`Pop::pad`]): the dim, drawn here, then the card above it, both not yet shown.
     fn card_windows(&mut self, title: &str, ch: i32) -> Option<Pop> {
         let (w, h) = self.size;
-        let pad = if self.hidden { self.bar_h } else { 0 };
-        let (top, wh) = if self.hidden { (0, h) } else { (self.bar_h, (h - self.bar_h - self.gest_h).max(1)) };
+        let pad = self.bar_h;
+        // (everything above the navigation bar; the whole screen where a full screen app has that hidden)
+        let wh = if self.hidden { h } else { (h - self.gest_h).max(1) };
         let ch = ch + pad;
         let dim = self.win.create(Kind::Overlay, (w as u32, wh as u32), None).ok()?;
         let _ = self.win.set_title(dim, "Dim");
-        let _ = self.win.set_rect(dim, 0, top, w as u32, wh as u32);
+        let _ = self.win.set_rect(dim, 0, 0, w as u32, wh as u32);
         let _ = self.win.set_fade(dim, 255);
         let mut l = CommandList::new();
         let _ = l.fill_blend(Rect::new(0, 0, w, wh), BG, POP_DIM);
@@ -1938,7 +1938,7 @@ impl Ui {
             return None;
         };
         let _ = self.win.set_title(win, title);
-        let _ = self.win.set_rect(win, 0, self.bar_h - pad - ch * KB_RISE_PCT / 100, w as u32, ch as u32);
+        let _ = self.win.set_rect(win, 0, -(ch * KB_RISE_PCT / 100), w as u32, ch as u32);
         let _ = self.win.set_fade(win, 255);
         Some(Pop { win, ch, dim, pad, t0: ticks(), gone: None, settled: false })
     }
@@ -1946,7 +1946,7 @@ impl Ui {
     /// Put a card's windows where they are now.
     fn card_move(&mut self, pop: Pop) {
         let (y, fade) = pop.at();
-        let _ = self.win.set_rect(pop.win, 0, self.bar_h - pop.pad + y, self.size.0 as u32, pop.ch as u32);
+        let _ = self.win.set_rect(pop.win, 0, y, self.size.0 as u32, pop.ch as u32);
         let _ = self.win.set_fade(pop.win, fade);
         let _ = self.win.set_fade(pop.dim, fade);
     }
@@ -1996,8 +1996,8 @@ impl Ui {
     }
 
     /// A regular button that is Magic while a finger is on it: the blurred wallpaper, where it lies on the screen, under the accent's tint (the accent where the
-    /// window has no wallpaper). For the cards under the status bar (`photo`: the window has the picture; `pad`: its [`Pop::pad`]).
-    fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool, photo: bool, pad: i32) {
+    /// window has no wallpaper). For the cards under the status bar (`photo`: the window has the picture).
+    fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool, photo: bool) {
         f.button(r, ui::Tone::Control, label, down);
         let (t, at, l) = (self.theme, self.photo_at(), f.list());
         if !down {
@@ -2005,7 +2005,7 @@ impl Ui {
         }
         if photo {
             let _ = l.push_clip(r);
-            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - (self.bar_h - pad), at.w, at.h), 0, 255);
+            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y, at.w, at.h), 0, 255);
             let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
             let _ = l.pop_clip();
         } else {
@@ -2031,7 +2031,7 @@ impl Ui {
         text(f.list(), m, a.pop.pad + m, FaceId::Large, INK, 255, &a.lines[0]);
         text(f.list(), m, a.pop.pad + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
         for (i, (r, s)) in [(no, "Don't allow"), (yes, "Allow")].into_iter().enumerate() {
-            self.magic_button(&mut f, r, s, a.down == Some(i), a.photo, a.pop.pad);
+            self.magic_button(&mut f, r, s, a.down == Some(i), a.photo);
         }
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
@@ -2112,7 +2112,7 @@ impl Ui {
         f.card(Rect::new(0, 0, w, ch));
         f.text(m, a.pop.pad + m, FaceId::Large, Ink::Primary, "Battery low");
         f.text(m, a.pop.pad + m + 90, FaceId::Body, Ink::Secondary, &format!("{} % left. Connect the charger.", a.percent));
-        self.magic_button(&mut f, a.ok, "OK", a.down, a.photo, a.pop.pad);
+        self.magic_button(&mut f, a.ok, "OK", a.down, a.photo);
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
 
@@ -2195,7 +2195,7 @@ impl Ui {
         f.text_right(w - m, y + (th - bh2) * 2 / 3, FaceId::Body, Ink::Secondary, &format!("{} %", v.level));
         if v.photo {
             let at = self.photo_at();
-            f.slider_magic(track, v.level, ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - (self.bar_h - v.pop.pad), at.w, at.h));
+            f.slider_magic(track, v.level, ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y, at.w, at.h));
         } else {
             f.slider(track, v.level);
         }
