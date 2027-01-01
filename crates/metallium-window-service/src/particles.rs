@@ -28,7 +28,7 @@ fn cell(k: i32, level: i32) -> (i32, i32) {
     let n = level * TINTS + k;
     (n % ACROSS * DOT, n / ACROSS * DOT)
 }
-const SCENE_ENTRIES: usize = 256;
+pub(crate) const SCENE_ENTRIES: usize = 256;
 /// How many drift in a recents card (as thick as on the screen, the card being smaller), and the scene's entries that particles leave for what comes after.
 const IN_CARD: u64 = 40;
 const CARD_SPARE: usize = 60;
@@ -433,21 +433,23 @@ impl<P: Pages> WindowService<P> {
         ok
     }
 
-    /// The particles on a tile that is leaving (the launch wave), turned with it: those over the wallpaper in `tile`. No more than leaves the scene
-    /// `spare` entries.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn turned_particles(&mut self, gpu: &mut dyn SceneGpu, tile: Rect, turn: (u32, u32), dist: i32, cy: i32, spare: usize, entries: &mut Vec<[u32; 8]>) -> bool {
+    /// The particles into the background picture of the launch wave, `1 / by` of the screen's size: those over the wallpaper, whole, each once, however
+    /// many tiles show them (cut to each tile they were more pieces than a scene holds, and which were left out changed: flicker). At most `most`.
+    pub(crate) fn wave_particles(&mut self, gpu: &mut dyn SceneGpu, by: i32, most: usize, entries: &mut Vec<[u32; 8]>) -> bool {
         let mut ok = true;
         if !self.theme.particles() || !self.particles_ready {
             return ok;
         }
         let Some(id) = self.dot_picture(gpu, &mut ok) else { return ok };
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
-        for i in 0..COUNT {
+        let small = Rect::new(0, 0, screen.w / by, screen.h / by);
+        for i in 0..COUNT.min(most as u64) {
             let (d, level) = self.flake(i, screen, i32::MAX);
-            let part = d.intersect(&tile).intersect(&screen);
-            if !part.is_empty() && entries.len() + spare < SCENE_ENTRIES {
-                entries.push(Entry::turned_scaled(id, dot_src(self.tint_at(d, level), d, part), part, turn, dist, cy));
+            let tint = self.tint_at(d, level);
+            let d = Rect::new(d.x / by, d.y / by, (d.w / by).max(1), (d.h / by).max(1));
+            let part = d.intersect(&small);
+            if !part.is_empty() {
+                entries.push(dot_entry(id, tint, d, part));
             }
         }
         ok

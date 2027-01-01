@@ -140,6 +140,18 @@ impl SceneGpu for SoftFrame<'_> {
             return false;
         }
         self.soft.tile_px = 0;
+        // (what is drawn into a picture (`Entry::target`) is drawn first, into it, and what is drawn on the screen after: each run by this same function)
+        if let Some(from) = entries.iter().position(|e| e[0] & 0xFF == 5) {
+            let to = from + 1 + entries[from + 1..].iter().position(|e| e[0] & 0xFF == 5).unwrap_or(entries.len() - from - 1);
+            let Some((pw, ph, mut px)) = self.soft.pics.get_mut(entries[from][1] as usize).and_then(Option::take) else { return false };
+            let mut inner = SoftFrame { soft: &mut *self.soft, buf: &mut px, stride: pw as usize, size: (pw, ph) };
+            let mut ok = inner.scene(&entries[from + 1..to], rects);
+            px.iter_mut().for_each(|p| *p |= 0xFF00_0000);
+            self.soft.pics[entries[from][1] as usize] = Some((pw, ph, px));
+            let rest: Vec<[u32; 8]> = entries[..from].iter().chain(entries.get(to + 1..).unwrap_or(&[])).copied().collect();
+            ok &= self.scene(&rest, rects);
+            return ok;
+        }
         // (the pictures are taken out while they are drawn from, and put back at the end)
         let mut pics = core::mem::take(&mut self.soft.pics);
         let mut ok = true;

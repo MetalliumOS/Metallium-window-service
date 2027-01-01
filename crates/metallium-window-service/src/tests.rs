@@ -2216,6 +2216,31 @@ fn a_tile_leaving_takes_the_wallpaper_with_it() {
     t.s.animate(1116);
     t.compose();
     assert_eq!(t.px(SW / 8, SH / 2), shown);
+    // (home is fading as the app starts: the background is not, it is the tiles' to show)
+    let home = t.s.wins.iter().position(|w| w.kind == Kind::Home).unwrap();
+    t.s.wins[home].veil = 250;
+    t.s.dirty = true;
+    t.compose();
+    assert_eq!(t.px(SW / 8, SH / 2), shown, "while home fades");
+    t.s.wins[home].veil = 0;
+    // (many tiles: the background is made once, and the entries do not run out)
+    for k in 0..40 {
+        let flags = if k == 39 { op::LEAVE_GO } else { 0 };
+        t.req(3, op::LEAVE_TILE, 1, flags, pos_word(k % 5 * (SW / 5), k / 5 * (SH / 8)), size_word((SW / 5) as u32, (SH / 8) as u32));
+    }
+    t.s.animate(1200);
+    t.s.animate(1300);
+    // (with particles, as large as they get)
+    t.s.load_theme(Theme { color_a: colour, color_b: colour, particle_size: 600, ..Theme::default() }.pack());
+    t.s.particles_ready = true;
+    let mut entries = Vec::new();
+    let mut f = SoftFrame { soft: &mut t.soft, buf: &mut t.buf, stride: SW as usize, size: (SW, SH) };
+    assert!(t.s.wave_entries(&mut f, &mut entries));
+    let made = t.s.wave_made.len();
+    assert!(made > 20, "the particles are in the background's picture: {made}");
+    assert!(made + entries.len() < 256, "{}", made + entries.len());
+    // (no particle or wallpaper cut to a tile: only fills, and the tiles' parts of the pictures, turned)
+    assert!(entries.iter().all(|e| matches!(e[0] & 0xFF, 0 | 4)), "nothing flat over the tiles");
 }
 
 #[test]

@@ -79,6 +79,13 @@ impl Entry {
         e
     }
 
+    /// From this entry on the scene is drawn into picture `id`, or (`None`) on the screen again. Only clears and pictures may be drawn into a picture.
+    pub fn target(id: Option<u8>) -> [u32; 8] {
+        let mut e = [0; 8];
+        (e[0], e[1]) = (5, id.map_or(u32::MAX, u32::from));
+        e
+    }
+
     /// [`turned`](Self::turned) with the part of the picture stretched to lie flat over `flat`: `src` is in [`FINE`](Self::FINE)ths of a pixel.
     pub fn turned_scaled(id: u8, src: Rect, flat: Rect, turn: (u32, u32), dist: i32, cy: i32) -> [u32; 8] {
         let mut e = Self::turned(id, src, (flat.x, flat.y), turn, dist, cy);
@@ -516,9 +523,11 @@ impl<P: Pages> WindowService<P> {
             }
             entries.splice(at..at, pieces);
         }
-        if walled {
+        // (while tiles leave, each has the particles in its own picture of the background, and nothing else of the screen shows them)
+        if walled && !core::mem::take(&mut self.wave_drawn) {
             ok &= self.particle_entries(gpu, over_wall.unwrap_or(entries.len()), &mut entries);
         }
+        entries.splice(0..0, core::mem::take(&mut self.wave_made));
         ok &= gpu.scene(&entries, &rects);
         self.stats.frames += 1;
         let mut told: Vec<(u32, u8)> = Vec::new();

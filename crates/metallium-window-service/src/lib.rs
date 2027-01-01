@@ -266,6 +266,11 @@ pub struct WindowService<P: Pages> {
     /// The scene path's picture ids in use, and pictures to free before the next scene.
     scene_ids: [bool; SCENE_PICS],
     scene_frees: Vec<u8>,
+    /// The launch wave's picture of the background, while there is a wave; and whether the scene being made has drawn from it.
+    wave_pic: Option<u8>,
+    wave_drawn: bool,
+    /// The entries that make that picture: put at the scene's start once the windows' fades are done, which are not for it.
+    wave_made: Vec<[u32; 8]>,
     /// The shadows' pictures on the GPU (see `scene`).
     shadow_pics: Vec<scene::ShadowPic>,
     /// The screen's brightness (percent) as a shell client last asked for it, and whether the machine has yet to be told (`take_brightness`).
@@ -490,6 +495,9 @@ impl<P: Pages> WindowService<P> {
             hover: None,
             scene_ids: [false; SCENE_PICS],
             scene_frees: Vec::new(),
+            wave_pic: None,
+            wave_drawn: false,
+            wave_made: Vec::new(),
             shadow_pics: Vec::new(),
             brightness: 100,
             brightness_new: false,
@@ -760,6 +768,7 @@ impl<P: Pages> WindowService<P> {
         }
         self.scene_ids = [false; SCENE_PICS];
         self.scene_frees.clear();
+        self.wave_pic = None;
         self.shadow_pics.clear();
         self.particles_pic = None;
         self.wall_pic = None;

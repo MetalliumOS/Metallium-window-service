@@ -1,6 +1,7 @@
 //! The launch wave (`op::LEAVE_TILE`): as the launcher starts an app its tiles swing out towards the viewer one after another, all hinged on the screen's left
 //! edge (a turnstile), and the app comes in once they are gone. The service draws it from the pictures it already has: the home screen is not drawn again.
 
+use crate::particles::SCENE_ENTRIES;
 use crate::scene::Entry;
 use crate::{Kind, Pages, Rect, SceneGpu, WindowService};
 use alloc::vec::Vec;
@@ -14,6 +15,10 @@ const DISTANCE: i32 = 4;
 /// The most tiles that leave, and the latest one may start.
 const MAX_TILES: usize = 48;
 const MAX_DELAY_MS: u64 = 400;
+/// The picture of the background that the tiles are cut from is this much smaller than the screen each way (it is all soft).
+const BY: i32 = 4;
+/// (A place in it, in 64ths of a pixel, has to fit 16 bits of an entry.)
+const _: () = assert!(4096 / BY * Entry::FINE <= 0x1_0000);
 
 #[derive(Default)]
 pub(crate) struct Wave {
@@ -77,6 +82,10 @@ impl<P: Pages> WindowService<P> {
         // over once the home screen is out of sight, or if nothing came
         let home_gone = wave.released && !self.wins.iter().any(|w| w.kind == Kind::Home && (self.is_shown(w) || w.veil < 255));
         if home_gone || wave.ms >= GIVE_UP_MS {
+            if let Some(id) = self.wave_pic.take() {
+                self.scene_ids[id as usize] = false;
+                self.scene_frees.push(id);
+            }
             self.dirty = true;
             return false;
         }
@@ -84,30 +93,62 @@ impl<P: Pages> WindowService<P> {
         true
     }
 
-    /// The entries that draw the wave, to go over the home screen's: each leaving tile's place covered, then what was there (the wallpaper and home's strips of it)
-    /// turned about the screen's left edge, towards the viewer, until it is seen edge on.
-    /// `false` when the GPU refused a picture.
+    /// The background as it is now, wallpaper and particles, drawn into a picture for the leaving tiles to be cut from: its number.
+    fn wave_background(&mut self, gpu: &mut dyn SceneGpu, tiles: usize, ok: &mut bool, used: usize) -> Option<u8> {
+        // (only where a window paints the system's wallpaper)
+        if !self.wins.iter().any(|w| w.kind == Kind::Wallpaper && w.magic.painted().len() > 0) {
+            return None;
+        }
+        let wall = self.wallpaper_pic(gpu)?;
+        let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
+        let (w, h) = (screen.w / BY, screen.h / BY);
+        let id = match self.wave_pic {
+            Some(id) => id,
+            None => {
+                let id = self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, w, h))? as u8;
+                self.scene_ids[id as usize] = true;
+                self.wave_pic = Some(id);
+                id
+            }
+        };
+        let mut entries = alloc::vec![Entry::target(Some(id))];
+        entries.push(Entry::scaled_fine(wall.0, self.wallpaper_src(wall, screen), Rect::new(0, 0, w, h), false));
+        // (room is left for four entries a tile and what lies over the wave)
+        let most = SCENE_ENTRIES.saturating_sub(used + entries.len() + 4 * tiles + 24);
+        *ok &= self.wave_particles(gpu, BY, most, &mut entries);
+        entries.push(Entry::target(None));
+        self.wave_made = entries;
+        Some(id)
+    }
+
+    /// The entries that draw the wave, to go over the home screen's: each tile's place covered, then what was there (the background and home's strips of it)
+    /// turned about the screen's left edge, towards the viewer, until it is seen edge on. One not yet on its way is drawn the same, flat. `false` when the
+    /// GPU refused a picture.
     pub(crate) fn wave_entries(&mut self, gpu: &mut dyn SceneGpu, entries: &mut Vec<[u32; 8]>) -> bool {
         let mut ok = true;
+        self.wave_drawn = false;
+        self.wave_made.clear();
         let Some(wave) = self.wave.as_ref().filter(|w| w.going && self.cards.is_empty()) else { return ok };
-        let mut turning: Vec<(Rect, u64)> = wave.tiles.iter().filter_map(|&(tile, delay)| Some((tile, wave.ms.saturating_sub(delay).min(LEAVE_MS))).filter(|t| t.1 > 0)).collect();
+        let mut turning: Vec<(Rect, u64)> = wave.tiles.iter().map(|&(tile, delay)| (tile, wave.ms.saturating_sub(delay).min(LEAVE_MS))).collect();
+        if turning.iter().all(|t| t.1 >= LEAVE_MS) {
+            // (all gone: only their places stay black)
+            entries.extend(turning.iter().map(|&(tile, _)| Entry::fill(0, tile)));
+            return ok;
+        }
+        let background = self.wave_background(gpu, turning.len(), &mut ok, entries.len());
+        self.wave_drawn = background.is_some();
         // (the places first, so that none covers a tile already on its way; then the tiles, the ones nearest the viewer, on the right, last)
         for &(tile, _) in &turning {
             entries.push(Entry::fill(0, tile));
         }
         turning.sort_by_key(|t| t.0.x);
-        // (the wallpaper behind the tiles' open places, where a window paints it)
-        let painted = self.wins.iter().any(|w| w.kind == Kind::Wallpaper && w.magic.painted().len() > 0);
-        let wall = if painted { self.wallpaper_pic(gpu) } else { None };
-        let mut left = turning.len();
         let (sw, sh) = self.screen;
         for (tile, t) in turning {
             // (holds, then snaps away: the angle grows as the time cubed, to a quarter turn)
-            left -= 1;
-            let part_of = t as f32 / LEAVE_MS as f32;
             if t >= LEAVE_MS {
                 continue;
             }
+            let part_of = t as f32 / LEAVE_MS as f32;
             let gone = part_of * part_of * part_of;
             let angle = gone * core::f32::consts::FRAC_PI_2;
             let q = angle * angle;
@@ -118,15 +159,12 @@ impl<P: Pages> WindowService<P> {
             let fade = (((gone - 0.8).max(0.0) / 0.2) * 255.0) as u8;
             // (the wallpaper first, then home's windows over it, as they are stacked)
             let seen = tile.intersect(&Rect::new(0, 0, sw, sh));
-            if let Some(pic) = wall.filter(|_| !seen.is_empty()) {
-                entries.push(Entry::faded(Entry::turned_scaled(pic.0, self.wallpaper_src(pic, seen), seen, turn, DISTANCE * sw, sh / 2), fade));
+            if let Some(id) = background.filter(|_| !seen.is_empty()) {
+                let of = |v: i32| v * Entry::FINE / BY;
+                let src = Rect::new(of(seen.x), of(seen.y), of(seen.w), of(seen.h));
+                entries.push(Entry::faded(Entry::turned_scaled(id, src, seen, turn, DISTANCE * sw, sh / 2), fade));
             }
             for kind in [Kind::Wallpaper, Kind::Home] {
-                // (the particles lie over the wallpaper, under the home screen; none on a tile already fading, where they would stay solid. Room is left
-                // for the tiles still to come and what lies over the wave)
-                if kind == Kind::Home && fade < 128 {
-                    ok &= self.turned_particles(gpu, tile, turn, DISTANCE * sw, sh / 2, 6 * left + 48, entries);
-                }
                 for (i, w) in self.wins.iter().enumerate().filter(|(_, w)| w.kind == kind) {
                     let (at, shows, _) = self.scene_place(i);
                     // (what this window has of the tile: a strip of home holds only part of the view it shows in)
