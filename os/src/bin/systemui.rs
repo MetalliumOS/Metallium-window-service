@@ -503,9 +503,11 @@ struct Ui {
 
 /// The volume banner across the top of the screen, with a level bar; it goes `until` (a tick) unless a finger is on it.
 struct Vol {
+    pop: Pop,
     win: Window,
     level: u8,
     until: u64,
+    /// The slider, where it is once the card is in place.
     track: Rect,
     touching: bool,
     /// This window has the blurred wallpaper (for the slider's Magic).
@@ -518,6 +520,58 @@ const VOL_SHOW: u64 = 200;
 const VOL_HOLD: u64 = 40;
 const VOL_EVERY: u64 = 10;
 
+/// The cards under the status bar (the volume, the low battery warning, the permission question) come and go alike, as the keyboard does: the card drops a third of
+/// its height into place as it appears while the app below dims, and the other way about. A card and its dim are windows drawn once; the compositor moves and fades
+/// them, so no frame of it draws anything. How long it takes (ticks), and how dark the dimmed app is.
+const POP_TICKS: u64 = 20;
+const POP_DIM: u32 = 170;
+
+/// A card's two windows, and where it is in coming or going.
+#[derive(Clone, Copy)]
+struct Pop {
+    /// The card's own window, its height, and the dim under it (everything between the bars).
+    win: Window,
+    ch: i32,
+    dim: Window,
+    /// When it began to come.
+    t0: u64,
+    /// When it began to go.
+    gone: Option<u64>,
+    /// It is where it stays: nothing moves.
+    settled: bool,
+}
+
+impl Pop {
+    fn close(&mut self) {
+        if self.gone.is_none() {
+            self.gone = Some(ticks());
+            self.settled = false;
+        }
+    }
+
+    /// A card that was going comes again, from about where it is.
+    fn reopen(&mut self) {
+        if let Some(at) = self.gone.take() {
+            let now = ticks();
+            self.t0 = now.saturating_sub(POP_TICKS.saturating_sub(now - at));
+            self.settled = false;
+        }
+    }
+
+    fn over(&self) -> bool {
+        ticks() - self.gone.unwrap_or(self.t0) >= POP_TICKS
+    }
+
+    /// How far above its place the card is now (zero or less), and the fade of it and its dim (0 shows, 255 is gone).
+    fn at(&self) -> (i32, u8) {
+        let k = ((ticks() - self.gone.unwrap_or(self.t0)).min(POP_TICKS) * 1000 / POP_TICKS) as i32;
+        let e = if self.gone.is_some() { 1000 - metallium_window::ui::ease_out(k) } else { metallium_window::ui::ease_out(k) };
+        // (the fade: smooth at both ends)
+        let a = e * e * (3000 - 2 * e) / 1_000_000;
+        (-(self.ch * KB_RISE_PCT / 100) * (1000 - e) / 1000, (255 - 255 * a / 1000) as u8)
+    }
+}
+
 /// The height of the buttons of the cards under the status bar (the low battery warning, the permission question), on a screen `h` high.
 fn card_button_height(h: i32) -> i32 {
     ((h / 6).max(360) / 4).max(110)
@@ -525,6 +579,7 @@ fn card_button_height(h: i32) -> i32 {
 
 /// The low battery warning: a card under the status bar, until "OK" or the charger.
 struct LowWarn {
+    pop: Pop,
     win: Window,
     percent: u8,
     /// The card's size, its "OK" button, and whether a finger is on it.
@@ -537,6 +592,7 @@ struct LowWarn {
 
 /// A permission question: "Allow <app> to use the camera?", over everything but the bars, until it is answered (the navigation bar's buttons answer no).
 struct Ask {
+    pop: Pop,
     id: String,
     k: usize,
     win: Window,
@@ -1839,11 +1895,6 @@ impl Ui {
         let Some((id, name, k, _)) = metallium_programs::ctl::prompt() else { return };
         let Some(p) = metallium_programs::permissions::Permission::from_index(k) else { return };
         let (w, h) = self.size;
-        let top = self.bar_h;
-        let wh = (h - top - self.gest_h).max(1);
-        let Ok(win) = self.win.create(Kind::Overlay, (w as u32, wh as u32), None) else { return };
-        let _ = self.win.set_title(win, "Permission");
-        let _ = self.win.set_rect(win, 0, top, w as u32, wh as u32);
         // a message box across the top (8.1's): a dark band the screen's width, the question, two outlined buttons; the app under it dimmed
         let m = w / 20;
         let ch = (h / 4).max(520);
@@ -1853,9 +1904,89 @@ impl Ui {
         let by = ch - bh - m;
         let buttons = [Rect::new(m + bw + m, by, bw, bh), Rect::new(m, by, bw, bh)];
         println!("[systemui] asking: may {id} {}?", p.what());
+        let Some(mut pop) = self.card_windows("Permission", ch) else { return };
+        let win = pop.win;
         let photo = self.give_photo(win);
-        self.ask = Some(Ask { id, k, win, buttons, card, photo, down: None, lines: [format!("Allow {name}"), format!("to {}?", p.what())] });
+        self.ask = Some(Ask { pop, id, k, win, buttons, card, photo, down: None, lines: [format!("Allow {name}"), format!("to {}?", p.what())] });
         self.draw_ask();
+        // (the time counts from when the card is drawn: the wallpaper's upload is not part of the motion)
+        pop.t0 = ticks();
+        if let Some(a) = self.ask.as_mut() {
+            a.pop = pop;
+        }
+    }
+
+    /// A card's windows, `ch` high: the dim, drawn here, then the card above it, both not yet shown.
+    fn card_windows(&mut self, title: &str, ch: i32) -> Option<Pop> {
+        let (w, h) = self.size;
+        let wh = (h - self.bar_h - self.gest_h).max(1);
+        let dim = self.win.create(Kind::Overlay, (w as u32, wh as u32), None).ok()?;
+        let _ = self.win.set_title(dim, "Dim");
+        let _ = self.win.set_rect(dim, 0, self.bar_h, w as u32, wh as u32);
+        let _ = self.win.set_fade(dim, 255);
+        let mut l = CommandList::new();
+        let _ = l.fill_blend(Rect::new(0, 0, w, wh), BG, POP_DIM);
+        let _ = self.win.draw(dim, &l, false);
+        let Ok(win) = self.win.create(Kind::Overlay, (w as u32, ch as u32), None) else {
+            self.win.destroy(dim);
+            return None;
+        };
+        let _ = self.win.set_title(win, title);
+        let _ = self.win.set_rect(win, 0, self.bar_h - ch * KB_RISE_PCT / 100, w as u32, ch as u32);
+        let _ = self.win.set_fade(win, 255);
+        Some(Pop { win, ch, dim, t0: ticks(), gone: None, settled: false })
+    }
+
+    /// Put a card's windows where they are now.
+    fn card_move(&mut self, pop: Pop) {
+        let (y, fade) = pop.at();
+        let _ = self.win.set_rect(pop.win, 0, self.bar_h + y, self.size.0 as u32, pop.ch as u32);
+        let _ = self.win.set_fade(pop.win, fade);
+        let _ = self.win.set_fade(pop.dim, fade);
+    }
+
+    fn card_destroy(&mut self, pop: Pop) {
+        self.win.destroy(pop.win);
+        self.win.destroy(pop.dim);
+    }
+
+    /// Whether a card is coming or going.
+    fn cards_moving(&self) -> bool {
+        self.vol.as_ref().is_some_and(|c| !c.pop.settled) || self.ask.as_ref().is_some_and(|c| !c.pop.settled) || self.low_warn.as_ref().is_some_and(|c| !c.pop.settled)
+    }
+
+    /// Each turn of the loop: a card that comes or goes is moved on; one that has gone is taken down.
+    fn step_cards(&mut self) {
+        if let Some(mut pop) = self.vol.as_ref().map(|c| c.pop).filter(|p| !p.settled) {
+            pop.settled = pop.over();
+            if pop.settled && pop.gone.is_some() {
+                self.vol = None;
+                self.card_destroy(pop);
+            } else if let Some(c) = self.vol.as_mut() {
+                c.pop = pop;
+                self.card_move(pop);
+            }
+        }
+        if let Some(mut pop) = self.ask.as_ref().map(|c| c.pop).filter(|p| !p.settled) {
+            pop.settled = pop.over();
+            if pop.settled && pop.gone.is_some() {
+                self.ask = None;
+                self.card_destroy(pop);
+            } else if let Some(c) = self.ask.as_mut() {
+                c.pop = pop;
+                self.card_move(pop);
+            }
+        }
+        if let Some(mut pop) = self.low_warn.as_ref().map(|c| c.pop).filter(|p| !p.settled) {
+            pop.settled = pop.over();
+            if pop.settled && pop.gone.is_some() {
+                self.low_warn = None;
+                self.card_destroy(pop);
+            } else if let Some(c) = self.low_warn.as_mut() {
+                c.pop = pop;
+                self.card_move(pop);
+            }
+        }
     }
 
     /// A regular button that is Magic while a finger is on it: the blurred wallpaper, where it lies on the screen, under the accent's tint (the accent where the
@@ -1886,15 +2017,13 @@ impl Ui {
 
     fn draw_ask(&mut self) {
         let Some(a) = self.ask.as_ref() else { return };
-        let t = self.theme;
-        let (w, h) = self.size;
-        let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), t);
-        let _ = f.list().fill_blend(Rect::new(0, 0, w, h), BG, 170);
-        let [no, yes] = a.buttons;
+        let (w, _) = self.size;
         let (m, card) = (w / 20, a.card);
+        let mut f = ui::Frame::new((w as u32, card.h as u32), (0, 0), self.theme);
+        let [no, yes] = a.buttons;
         f.card(card);
-        text(f.list(), m, card.y + m, FaceId::Large, INK, 255, &a.lines[0]);
-        text(f.list(), m, card.y + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
+        text(f.list(), m, m, FaceId::Large, INK, 255, &a.lines[0]);
+        text(f.list(), m, m + 90, FaceId::Large, INK, 255, &a.lines[1]);
         for (i, (r, s)) in [(no, "Don't allow"), (yes, "Allow")].into_iter().enumerate() {
             self.magic_button(&mut f, r, s, a.down == Some(i), a.photo);
         }
@@ -1902,7 +2031,7 @@ impl Ui {
     }
 
     fn ask_touch(&mut self, phase: Phase, x: i32, y: i32) {
-        let Some(a) = self.ask.as_mut() else { return };
+        let Some(a) = self.ask.as_mut().filter(|a| a.pop.gone.is_none()) else { return };
         let on = a.buttons.iter().position(|b| x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h);
         match phase {
             Phase::Down | Phase::Move => {
@@ -1927,29 +2056,35 @@ impl Ui {
 
     /// The question is answered (`allow`), and goes.
     fn answer_ask(&mut self, allow: bool) {
-        let Some(a) = self.ask.take() else { return };
+        let Some(a) = self.ask.as_mut().filter(|a| a.pop.gone.is_none()) else { return };
         println!("[systemui] {}: {}", a.id, if allow { "allowed" } else { "not allowed" });
         if !metallium_programs::ctl::answer(&a.id, a.k, allow) {
             println!("[systemui] the program manager did not take the answer");
         }
-        self.win.destroy(a.win);
+        a.down = None;
+        a.pop.close();
     }
 
     /// Put the low battery warning up (or its new percentage on it).
     fn low_show(&mut self, percent: u8) {
-        self.low_hide();
+        if let Some(a) = self.low_warn.take() {
+            self.card_destroy(a.pop);
+        }
         let (w, h) = self.size;
         let ch = (h / 6).max(360);
-        let Ok(win) = self.win.create(Kind::Overlay, (w as u32, ch as u32), None) else { return };
-        let _ = self.win.set_title(win, "Battery low");
-        let _ = self.win.set_rect(win, 0, self.bar_h, w as u32, ch as u32);
+        let Some(mut pop) = self.card_windows("Battery low", ch) else { return };
+        let win = pop.win;
         let m = w / 20;
         let bh = card_button_height(h);
         let bw = (w - 3 * m) / 2;
         println!("[systemui] battery low: {percent} %");
         let photo = self.give_photo(win);
-        self.low_warn = Some(LowWarn { win, percent, size: (w, ch), ok: Rect::new(w - m - bw, ch - bh - m, bw, bh), down: false, photo });
+        self.low_warn = Some(LowWarn { pop, win, percent, size: (w, ch), ok: Rect::new(w - m - bw, ch - bh - m, bw, bh), down: false, photo });
         self.draw_low();
+        pop.t0 = ticks();
+        if let Some(a) = self.low_warn.as_mut() {
+            a.pop = pop;
+        }
     }
 
     fn draw_low(&mut self) {
@@ -1965,7 +2100,7 @@ impl Ui {
     }
 
     fn low_touch(&mut self, phase: Phase, x: i32, y: i32) {
-        let Some(a) = self.low_warn.as_mut() else { return };
+        let Some(a) = self.low_warn.as_mut().filter(|a| a.pop.gone.is_none()) else { return };
         let on = x >= a.ok.x && x < a.ok.x + a.ok.w && y >= a.ok.y && y < a.ok.y + a.ok.h;
         if phase == Phase::Up && on {
             self.low_hide();
@@ -1979,8 +2114,9 @@ impl Ui {
     }
 
     fn low_hide(&mut self) {
-        if let Some(a) = self.low_warn.take() {
-            self.win.destroy(a.win);
+        if let Some(a) = self.low_warn.as_mut() {
+            a.down = false;
+            a.pop.close();
         }
     }
 
@@ -2004,20 +2140,25 @@ impl Ui {
         self.vol_show(now);
     }
 
-    /// The banner with the level `level` (made first if it is not there): across the top of the screen, black, "volume" and the level, a bar under them.
+    /// The card with the level `level` (made first if it is not there): "volume" and the level, a slider under them.
     fn vol_show(&mut self, level: u8) {
         let (w, h) = self.size;
         let bh = (h / 9).max(200);
         if self.vol.is_none() {
-            let Ok(win) = self.win.create(Kind::Overlay, (w as u32, bh as u32), None) else { return };
-            let _ = self.win.set_title(win, "Volume");
-            let _ = self.win.set_rect(win, 0, 0, w as u32, bh as u32);
+            let Some(mut pop) = self.card_windows("Volume", bh) else { return };
+            let win = pop.win;
             let m = w / 20;
             let track = Rect::new(m, bh * 3 / 5, w - 2 * m, ui::slider_height());
             let photo = self.give_photo(win);
-            self.vol = Some(Vol { win, level, until: 0, track, touching: false, photo });
+            self.vol = Some(Vol { pop, win, level, until: 0, track, touching: false, photo });
+            self.draw_vol();
+            pop.t0 = ticks();
+            if let Some(v) = self.vol.as_mut() {
+                v.pop = pop;
+            }
         }
         let Some(v) = self.vol.as_mut() else { return };
+        v.pop.reopen();
         v.level = level;
         v.until = ticks() + VOL_SHOW;
         self.draw_vol();
@@ -2025,27 +2166,28 @@ impl Ui {
 
     fn draw_vol(&mut self) {
         let Some(v) = self.vol.as_ref() else { return };
-        let t = self.theme;
         let (w, h) = self.size;
         let bh = (h / 9).max(200);
         let m = w / 20;
-        let mut f = ui::Frame::new((w as u32, bh as u32), (0, 0), t);
+        let mut f = ui::Frame::new((w as u32, bh as u32), (0, 0), self.theme);
         f.card(Rect::new(0, 0, w, bh));
+        let track = v.track;
         // (as a slider in Settings: what it sets at the left, its value at the right, the slider under them)
         let (th, bh2) = (ui::bounds(FaceId::Title, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
-        let y = v.track.y - th - 28;
+        let y = track.y - th - 28;
         f.text(m, y, FaceId::Title, Ink::Primary, "Volume");
         f.text_right(w - m, y + (th - bh2) * 2 / 3, FaceId::Body, Ink::Secondary, &format!("{} %", v.level));
         if v.photo {
-            f.slider_magic(v.track, v.level, ImageId(wallpaper::PHOTO_ID), self.photo_at());
+            let at = self.photo_at();
+            f.slider_magic(track, v.level, ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - self.bar_h, at.w, at.h));
         } else {
-            f.slider(v.track, v.level);
+            f.slider(track, v.level);
         }
         let _ = self.win.draw(v.win, &f.into_list(), false);
     }
 
     fn vol_touch(&mut self, phase: Phase, x: i32) {
-        let Some(v) = self.vol.as_mut() else { return };
+        let Some(v) = self.vol.as_mut().filter(|v| v.pop.gone.is_none()) else { return };
         let tr = v.track;
         match phase {
             Phase::Down | Phase::Move => {
@@ -2071,10 +2213,8 @@ impl Ui {
                 self.vol_hold = Some((dir, ticks() + VOL_EVERY));
             }
         }
-        if self.vol.as_ref().is_some_and(|v| !v.touching && ticks() >= v.until) {
-            if let Some(v) = self.vol.take() {
-                self.win.destroy(v.win);
-            }
+        if let Some(v) = self.vol.as_mut().filter(|v| !v.touching && ticks() >= v.until) {
+            v.pop.close();
         }
     }
 
@@ -2082,10 +2222,17 @@ impl Ui {
         match e {
             Event::Key { code: c @ (114 | 115), down, .. } => self.vol_key(c, down),
             Event::Pointer { window, phase, x, .. } if self.vol.as_ref().is_some_and(|v| v.win.0 == window) => self.vol_touch(phase, x),
+            // (a touch on the dimmed app puts the volume and the low battery cards away; a permission question stays)
+            Event::Pointer { window, phase: Phase::Down, .. } if self.vol.as_ref().is_some_and(|v| v.pop.dim.0 == window) => {
+                if let Some(v) = self.vol.as_mut() {
+                    v.pop.close();
+                }
+            }
+            Event::Pointer { window, phase: Phase::Down, .. } if self.low_warn.as_ref().is_some_and(|a| a.pop.dim.0 == window) => self.low_hide(),
             Event::Pointer { window, phase, x, y, .. } if self.ask.as_ref().is_some_and(|a| a.win.0 == window) => self.ask_touch(phase, x, y),
             Event::Pointer { window, phase, x, y, .. } if self.low_warn.as_ref().is_some_and(|a| a.win.0 == window) => self.low_touch(phase, x, y),
             // (a button of the navigation bar while a question is up: the answer is no)
-            Event::Pointer { window, phase: Phase::Down, .. } if self.ask.is_some() && window == self.gest[0].0 => self.answer_ask(false),
+            Event::Pointer { window, phase: Phase::Down, .. } if self.ask.as_ref().is_some_and(|a| a.pop.gone.is_none()) && window == self.gest[0].0 => self.answer_ask(false),
             // (the bars hidden over a full-screen app: their strips only catch a swipe in from the edge)
             Event::Pointer { window, phase, y, .. } if self.hidden && (window == self.bar.0 || window == self.gest[0].0) => {
                 self.edge_touch(if window == self.bar.0 { 0 } else { 1 }, phase, y);
@@ -2327,11 +2474,11 @@ impl UIAbility for SystemUi {
             let mut look_at = 0u64;
             loop {
                 // (short waits while the shade moves, longer ones at rest; an event ends any wait at once)
-                let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some();
+                let moving = ui.pull.is_some() || ui.shade_h != ui.target || ui.recents.is_some() || ui.kb_moving() || ui.vol.is_some() || ui.cards_moving();
                 // (the parked shade is made after the last one went: at once, so a pull does not wait for it; the bars hide again when the reveal runs out)
                 let due = (ui.shade.is_none() && ui.parked.is_none()) || (ui.fullscreen && ticks() < ui.reveal_until);
                 // (a recording's frames come at most every CAPTURE_MIN_MS = 100 ms: a look every 50 ms misses none; the short wait is for the delay before it starts)
-                let wait = if moving || ui.rec_at != 0 || due { 2 } else if ui.rec.is_some() { 5 } else { 25 };
+                let wait = if ui.cards_moving() { 1 } else if moving || ui.rec_at != 0 || due { 2 } else if ui.rec.is_some() { 5 } else { 25 };
                 if let Ok(e) = timeout(wait, win.next_event()).await {
                     ui.event(e);
                     while let Some(e) = win.poll_event() {
@@ -2358,6 +2505,7 @@ impl UIAbility for SystemUi {
                 ui.place_bars();
                 ui.kb_step();
                 ui.vol_tick();
+                ui.step_cards();
                 let now = ticks();
                 if now >= notes_at {
                     notes_at = now + 50;
