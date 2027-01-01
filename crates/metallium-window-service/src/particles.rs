@@ -10,7 +10,8 @@ use metallium_window_proto::{Theme, MAGIC_IMAGE};
 
 /// How many there are, how often they move (milliseconds), the size of the dot's picture, and the most entries a scene has.
 const COUNT: u64 = 100;
-const STEP_MS: u64 = 33;
+/// The particles move on the wallpaper's steps, both in one frame: 15 a second (they were 30, which kept the GPU and a core busy and the phone hot).
+const STEP_MS: u64 = crate::wallpaper::STEP_MS;
 const DOT: i32 = 24;
 /// The dots lie in rows of [`ACROSS`] in one picture (one long row would be wider than the display driver makes a picture), one for each of this many colours between the wallpaper's two: so many that a particle going from one colour's
 /// place to the other's fades, and does not step.
@@ -301,7 +302,7 @@ impl<P: Pages> WindowService<P> {
     pub(crate) fn animate_particles(&mut self, now_ms: u64) {
         let ready = self.theme.particles() && self.settle(now_ms);
         self.particles_ready = ready;
-        if !ready || now_ms < self.particles_rest || now_ms.saturating_sub(self.particles_at) < STEP_MS || !self.magic_shows() {
+        if !ready || now_ms < self.particles_rest || now_ms / STEP_MS == self.particles_at / STEP_MS || !self.magic_shows() {
             return;
         }
         // (how far they have come, across and down: gathered as time goes by, so that a change of speed or direction turns them where they are)

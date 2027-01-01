@@ -327,6 +327,8 @@ struct GpuScene<'a> {
     sent_px: u64,
     /// Time spent handing pictures to the display driver (ns).
     upload_ns: u64,
+    /// The frame is the background moving and nothing else: it has time, and the driver draws it at a lower speed.
+    ambient: bool,
 }
 
 impl GpuScene<'_> {
@@ -412,7 +414,7 @@ impl SceneGpu for GpuScene<'_> {
         }
         publish();
         let w0 = GPU_SCENE | self.buffer << BUFFER_SHIFT | self.buffer << 16;
-        let ok = matches!(call(self.gpu, [w0, (at * 4) as u64, n as u64 | (m as u64) << 16]), (0, r) if r[0] == 0);
+        let ok = matches!(call(self.gpu, [w0, (at * 4) as u64, n as u64 | (m as u64) << 16 | (self.ambient as u64) << 32]), (0, r) if r[0] == 0);
         if !ok {
             metallium_driver_rt::println!("[window-service] the display driver did not draw a scene of {n}");
         }
@@ -837,7 +839,7 @@ impl Os {
     fn reset_gpu_pictures(&mut self) {
         let (w, h) = self.service.screen();
         let mut dummy = [0u32; 0];
-        let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut dummy, buffer: 0, screen: (w, h), sent_px: 0, upload_ns: 0 };
+        let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut dummy, buffer: 0, screen: (w, h), sent_px: 0, upload_ns: 0, ambient: false };
         for id in 0..metallium_window_service::SCENE_PICS {
             g.free(id as u8);
         }
@@ -1397,7 +1399,7 @@ impl Os {
         }
         if self.service.needs_frame() && !self.hidden {
             let idle = self.service.take_particles_frame();
-            self.render_frame();
+            self.render_frame(idle);
             busy |= !idle;
         }
         if switch == Some(true) {
@@ -1631,7 +1633,7 @@ impl Os {
         }
     }
 
-    fn render_frame(&mut self) {
+    fn render_frame(&mut self, ambient: bool) {
         let (w, h) = self.service.screen();
         // Pacing: the panel takes a frame every 16.7 ms, and one presented sooner than that after the last waits for the next refresh and makes the one after it late
         // (frames 11 ms and then 21 ms apart: judder). While the screen moves, a frame starts only when its presenting would be about 16 ms after the last one's, judging
@@ -1660,7 +1662,7 @@ impl Os {
                 None => {
                     // (the GPU draws the scene straight into the buffer being drawn)
                     let buffer = if f.draw == 1 { GPU_BACK_ID } else { 0 };
-                    let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer, screen: (w, h), sent_px: 0, upload_ns: 0 };
+                    let mut g = GpuScene { gpu: self.cfg.gpu, draw: &mut *to_draw, buffer, screen: (w, h), sent_px: 0, upload_ns: 0, ambient };
                     let ok = self.service.compose_scene(&mut g);
                     self.scene_px += g.sent_px;
                     self.upload_ns += g.upload_ns;

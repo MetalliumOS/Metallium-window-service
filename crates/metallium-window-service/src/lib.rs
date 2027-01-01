@@ -630,7 +630,12 @@ impl<P: Pages> WindowService<P> {
             // (one that waits asks for no frames: the app it waits for draws, and that brings the next step)
             moving |= nv != v || (step == 0 && v != if cur == 0 { 255 } else { 0 } && !(cur == 0 && wait) && !(cur == 1 && w.frame.is_none()));
         }
-        self.animate_slides(now_ms) || moving || waving
+        let moving = self.animate_slides(now_ms) || moving || waving;
+        // (a frame with something else on the move is not the background's alone)
+        if moving {
+            self.particles_frame = false;
+        }
+        moving
     }
 
     /// Move the pages that are on their way in: whether any still is.

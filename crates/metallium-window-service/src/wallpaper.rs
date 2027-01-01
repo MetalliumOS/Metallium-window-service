@@ -130,7 +130,7 @@ impl<P: Pages> WindowService<P> {
 
     /// The pools move, if it is their time: a frame is wanted (only while the wallpaper shows somewhere).
     pub(crate) fn animate_wallpaper(&mut self, now_ms: u64) {
-        if self.theme.wall_speed == 0 || now_ms < self.particles_rest || now_ms.saturating_sub(self.wall_at) < STEP_MS || !self.magic_shows() {
+        if self.theme.wall_speed == 0 || now_ms < self.particles_rest || now_ms / STEP_MS == self.wall_at / STEP_MS || !self.magic_shows() {
             return;
         }
         // (how far they have come is gathered as time goes by, so that a change of speed does not move them anywhere else at once)
