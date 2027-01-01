@@ -35,6 +35,12 @@ const CARD_SPARE: usize = 60;
 /// How long after a session's tiles or first app have drawn the particles come.
 const SETTLE_MS: u64 = 700;
 
+/// The smallest rectangle with both in it.
+fn around(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}
+
 /// Take `c` out of each of `rects`: what is left of one is at most four pieces (above, below, left and right of it).
 fn cover(rects: &mut Vec<(Rect, Rect)>, c: Rect) {
     if c.is_empty() || rects.iter().all(|r| r.0.intersect(&c).is_empty()) {
@@ -477,7 +483,7 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// The particles of the Magic window `i` paints itself. **Called after the window's wallpaper quads and before its picture**, which is open where it
-    /// paints Magic and covers them everywhere else, with its writing over them: the same particles as over the wallpaper, each whole and once. (They were
+    /// paints Magic, with its writing over them: the same particles as over the wallpaper, each whole and once. (They were
     /// drawn over the picture, cut to each piece of Magic and round the writing: a grid of squares made more pieces than a scene holds, and which were left
     /// out changed from frame to frame: flicker.) `at` is where the list's origin is on the screen, `shows` what of the window is seen. `fit`: the window is
     /// in a recents card, and what is here on the screen shows there (the card, and the place on the screen it stands for).
@@ -493,16 +499,19 @@ impl<P: Pages> WindowService<P> {
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
         // (a pulled page's Magic has moved down with it)
         let (pull, height) = if w.kind == Kind::App { (w.pull, w.scene.pic.map_or(0, |p| p.2)) } else { ((0, 0), 0) };
-        let seen = shows.intersect(&screen);
+        // (never beyond the window's picture: one the size of a tile may paint the whole screen's wallpaper, and be given the view round it as what shows)
+        let (_, _, size) = self.scene_place(i);
+        let seen = shows.intersect(&screen).intersect(&Rect::new(at.0, at.1, size.0, size.1));
+        let w = &self.wins[i];
         let painted: Vec<Rect> = w.magic.at.iter().flat_map(|a| pulled(a.0, pull, height)).map(|r| Rect::new(r.x + at.0, r.y + at.1, r.w, r.h).intersect(&seen)).filter(|r| !r.is_empty()).collect();
         let fitted = |r: Rect| fit.map_or(r, |(card, from)| Self::fit_in_card(r, card, from));
         for k in 0..COUNT {
             let (d, level) = self.flake(k, screen, i32::MAX);
-            if !painted.iter().any(|p| !p.intersect(&d).is_empty()) {
-                continue;
-            }
+            // (cut to what holds all the Magic it touches, and no further: a window may be see-through round it, as a tile coming or going is. One piece
+            // still: between two pieces of one window there is something solid, or the screen's own particle at the same place)
+            let Some(on) = painted.iter().filter(|p| !p.intersect(&d).is_empty()).copied().reduce(around) else { continue };
             let tint = self.tint_at(d, level);
-            let (d, part) = (fitted(d), fitted(d.intersect(&seen)).intersect(&screen));
+            let (d, part) = (fitted(d), fitted(d.intersect(&on)).intersect(&screen));
             if !part.is_empty() && entries.len() + CARD_SPARE < SCENE_ENTRIES {
                 entries.push(dot_entry(id, tint, d, part));
             }

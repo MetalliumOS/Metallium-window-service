@@ -2286,3 +2286,74 @@ fn slow_particles_sway_slowly_too_and_still_ones_not_at_all() {
         assert!((t.s.particles_sway - before) / 100 <= most / 10, "speed {speed}: {}", t.s.particles_sway - before);
     }
 }
+
+#[test]
+fn particles_stay_inside_the_magic_of_a_window_that_is_see_through_round_it() {
+    let mut t = T::new();
+    t.client(3, true);
+    t.s.set_launcher(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x000000));
+    assert_eq!(t.create(3, 1, Kind::Home, SW as u32, SH as u32), 0);
+    t.req(3, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    // (one tile of Magic and nothing else, as the tile that is unpinned)
+    let tile = DRect::new(SW / 4, SH / 4, SW / 4, SH / 8);
+    let mut l = CommandList::new();
+    l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), tile, 0, 255).unwrap();
+    t.draw(3, 1, &l);
+    t.s.load_theme(Theme { particle_size: 600, ..Theme::default() }.pack());
+    t.s.animate(1000);
+    t.compose();
+    t.s.particles_ready = true;
+    let home = t.s.wins.iter().position(|w| w.kind == Kind::Home).unwrap();
+    let mut seen = 0;
+    for step in 0..40 {
+        t.s.particles_way = (step * 40_000_000, step * 60_000_000);
+        let mut entries = Vec::new();
+        let mut f = SoftFrame { soft: &mut t.soft, buf: &mut t.buf, stride: SW as usize, size: (SW, SH) };
+        assert!(t.s.window_particles(&mut f, home, (0, 0), crate::Rect::new(0, 0, SW, SH), None, &mut entries));
+        for e in &entries {
+            let (x, y, w, h) = ((e[3] & 0xFFFF) as i32, (e[3] >> 16) as i32, (e[5] & 0xFFFF) as i32, (e[5] >> 16) as i32);
+            assert!(x >= tile.x && y >= tile.y && x + w <= tile.x + tile.w && y + h <= tile.y + tile.h, "outside the tile: {x} {y} {w} {h}");
+            seen += 1;
+        }
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn particles_stay_inside_a_small_window_that_paints_the_whole_wallpaper() {
+    let mut t = T::new();
+    t.client(3, true);
+    t.s.set_launcher(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x000000));
+    // (a window the size of a tile, which paints the screen's whole wallpaper, moved to where it lies: the tile that is pinned or unpinned)
+    let tile = crate::Rect::new(SW / 4, SH / 4, SW / 4, SH / 8);
+    assert_eq!(t.create(3, 1, Kind::Home, SW as u32, SH as u32), 0);
+    // (as the home app has it: the window is the view, its picture a layer the size of the tile at the tile's place)
+    assert_eq!(t.req(3, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32))[0], 0);
+    assert_eq!(t.req(3, op::SET_LAYER, 1, 1, pos_word(tile.x, tile.y), size_word(tile.w as u32, tile.h as u32))[0], 0);
+    let mut l = CommandList::new();
+    l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), DRect::new(-tile.x, -tile.y, SW, SH), 0, 255).unwrap();
+    t.draw(3, 1, &l);
+    t.s.load_theme(Theme { particle_size: 600, ..Theme::default() }.pack());
+    t.s.animate(1000);
+    t.compose();
+    t.s.particles_ready = true;
+    let home = t.s.wins.iter().position(|w| w.kind == Kind::Home).unwrap();
+    let mut seen = 0;
+    for step in 0..40 {
+        t.s.particles_way = (step * 40_000_000, step * 60_000_000);
+        let mut entries = Vec::new();
+        let mut f = SoftFrame { soft: &mut t.soft, buf: &mut t.buf, stride: SW as usize, size: (SW, SH) };
+        let (at, shows, _) = t.s.scene_place(home);
+        assert!(t.s.window_particles(&mut f, home, at, shows, None, &mut entries));
+        for e in &entries {
+            let (x, y, w, h) = ((e[3] & 0xFFFF) as i32, (e[3] >> 16) as i32, (e[5] & 0xFFFF) as i32, (e[5] >> 16) as i32);
+            assert!(x >= tile.x && y >= tile.y && x + w <= tile.right() && y + h <= tile.bottom(), "outside the tile: {x} {y} {w} {h}");
+            seen += 1;
+        }
+    }
+    assert!(seen > 0);
+}
