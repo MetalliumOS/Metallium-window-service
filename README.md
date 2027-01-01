@@ -37,7 +37,7 @@ The controls are drawn by one shared piece of code, the `uikit` package (`os/src
 
 **Icons.** An app may ship `packages/<id>.res/icon`: a small text file of shapes (`color`, `rect`, `circle`, `ring`, `line`, `poly`) on a 48 by 48 grid, at most 1024 bytes and 32 shapes. The format is described in `crates/metallium-window/src/appicon.rs`.
 
-**Settings.** The main page lists the account and the sections under Network, Device, Personal and System: Wi-Fi, Bluetooth, Display, Sound, Battery, Storage, Look & feel, Apps (permissions, uninstall), Users, Date & time, About. What has nothing behind it yet (Bluetooth, text size, screen timeout, the ringtone and more) is shown dimmed as "Not implemented yet". Look & feel has Magic (its colour, blur, tint, vibrancy and style), "More tiles", "Disable tile default tints" and a reset. SystemUI keeps the look and the brightness in `/data/programdata/systemui/`.
+**Settings.** The main page lists the account and the sections under Network, Device, Personal and System: Wi-Fi, Bluetooth, Display, Sound, Battery, Storage, Look & feel, Apps (permissions, uninstall), Users, Date & time, About. What has nothing behind it yet (Bluetooth, text size, screen timeout, the ringtone and more) is shown dimmed as "Not implemented yet". Look & feel has Magic (its colour, and on an Advanced page its blur, tint, vibrancy, style and "Disable tile default tints"), "More tiles" and a reset. SystemUI keeps the look and the brightness in `/data/programdata/systemui/`.
 
 **Screen recording.** The Record quick action has the window service copy the screen into shared memory (`CAPTURE`); SystemUI writes it to the media folder as `.mrec` parts, which the Gallery plays.
 

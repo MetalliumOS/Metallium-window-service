@@ -62,6 +62,8 @@ enum Page {
     Child,
     /// A secured network's passphrase (the network is `SettingsView::join`).
     WifiJoin,
+    /// The look's finer settings, opened from its page: blur, tint, vibrancy, the wallpaper's style and the tiles' own tints.
+    Advanced,
 }
 
 impl Page {
@@ -85,6 +87,7 @@ impl Page {
             Page::App => "App",
             Page::Install | Page::Package => "Install from storage",
             Page::WifiJoin => "Join",
+            Page::Advanced => "Advanced",
         }
     }
 }
@@ -95,7 +98,7 @@ impl Page {
         match self {
             Page::Wifi | Page::WifiJoin => Icon::Wifi(0),
             Page::Display => Icon::Display,
-            Page::Look => Icon::Look,
+            Page::Look | Page::Advanced => Icon::Look,
             Page::Sound => Icon::Sound,
             Page::Bluetooth => Icon::Bluetooth,
             Page::Battery => Icon::Battery,
@@ -769,7 +772,7 @@ impl SettingsView {
             Page::About => String::from("MetalliumOS"),
             Page::Developer => String::from("Running programs"),
             Page::Apps => String::from("Permissions"),
-            Page::Main | Page::WifiJoin | Page::App | Page::Install | Page::Package => String::new(),
+            Page::Main | Page::WifiJoin | Page::Advanced | Page::App | Page::Install | Page::Package => String::new(),
         }
     }
 }
@@ -1106,6 +1109,23 @@ impl View for SettingsView {
                     f.magic_slider(at(r), ui::magic_value(shown.accent));
                     hits.push((r.inflate(16), Target::Magic));
                     y += r.h + m;
+                    let r = Rect::new(x, y, w, line);
+                    f.list_row(at(r), None, "Advanced", "", "Style, blur, tint, vibrancy, tile tints", opens, pressed == Some(Target::Open(Page::Advanced)));
+                    hits.push((r, Target::Open(Page::Advanced)));
+                    y += r.h;
+                    group(f, &mut y, "Home screen");
+                    let r = Rect::new(x, y, w, row_h);
+                    f.switch_row(at(r), "More tiles", "Six small tiles across instead of four", th.more_tiles(), true, pressed == Some(Target::Dock));
+                    hits.push((r, Target::Dock));
+                    y += r.h;
+                    y += m;
+                    let r = Rect::new(bx, y, bw, bh);
+                    f.button(at(r), Tone::Control, "Reset look to defaults", pressed == Some(Target::Reset));
+                    hits.push((r, Target::Reset));
+                    y += r.h;
+                }
+                Page::Advanced => {
+                    let shown = dragged(th, drag);
                     // how strongly the glass blurs what is behind it; how much of the accent lies over the wallpaper in the squares; how vivid the wallpaper shows through them
                     slide(f, &mut y, &mut hits, "Blur", &format!("{}", shown.blur), ((shown.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
                     slide(f, &mut y, &mut hits, "Tint", &format!("{} %", shown.tile_alpha as i32 * 100 / 255), ((shown.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
@@ -1115,18 +1135,9 @@ impl View for SettingsView {
                     f.list_row(at(r), None, "Style", "", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal"), opens, pressed == Some(Target::Style));
                     hits.push((r, Target::Style));
                     y += r.h;
-                    group(f, &mut y, "Home screen");
-                    let r = Rect::new(x, y, w, row_h);
-                    f.switch_row(at(r), "More tiles", "Six small tiles across instead of four", th.more_tiles(), true, pressed == Some(Target::Dock));
-                    hits.push((r, Target::Dock));
-                    y += r.h;
                     let r = Rect::new(x, y, w, row_h);
                     f.switch_row(at(r), "Disable tile default tints", "Every tile takes your Magic color", !th.tile_tints(), true, pressed == Some(Target::TileTints));
                     hits.push((r, Target::TileTints));
-                    y += r.h + m;
-                    let r = Rect::new(bx, y, bw, bh);
-                    f.button(at(r), Tone::Control, "Reset look to defaults", pressed == Some(Target::Reset));
-                    hits.push((r, Target::Reset));
                     y += r.h;
                 }
                 Page::Sound => {
@@ -1734,6 +1745,10 @@ impl View for SettingsView {
             }
             Page::Package => {
                 self.return_to(Page::Install);
+                true
+            }
+            Page::Advanced => {
+                self.return_to(Page::Look);
                 true
             }
             Page::WifiJoin => {
