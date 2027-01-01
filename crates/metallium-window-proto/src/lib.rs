@@ -426,7 +426,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 160, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: 0 }
+        Theme { blur: 160, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: Theme::STYLE }
     }
 }
 
@@ -463,10 +463,20 @@ impl Theme {
         }
     }
     /// The treatments of the wallpaper in the squares, by name (the Look & feel page's menu): the photo as it is, lighter, darker, grey, in the accent's colours, sepia, inverted.
-    pub const STYLES: [&'static str; 7] = ["Normal", "Lighten", "Darken", "Grayscale", "Brand", "Sepia", "Invert"];
+    pub const STYLES: [&'static str; 12] = ["Normal", "Lighten", "Darken", "Brand", "Burn", "Dodge", "Multiply", "Screen", "Overlay", "Soft light", "Hard light", "Color"];
+    /// The accent where the style is made with it ("Brand" and the blends after it), else 0: what of the accent the treated wallpaper depends on.
+    pub fn style_color(&self) -> u32 {
+        if self.style >= 3 {
+            self.accent
+        } else {
+            0
+        }
+    }
     /// The squares' opacity and the wallpaper's vibrancy in the system's own look.
     pub const TILE_ALPHA: u8 = 115;
     pub const VIBRANCY: u8 = 100;
+    /// The wallpaper's treatment in the system's own look: "Burn" (an index into [`Theme::STYLES`]).
+    pub const STYLE: u8 = 4;
     /// In the packed `flags` only: the words carry `tile_alpha` and `vibrancy` (never in `flags` itself).
     const HAS_SQUARES: u8 = 0x80;
     /// The glass tint made vibrant: the same hue, more saturated and much lighter (a dark navy tint becomes a clear blue). Buttons and cards are drawn in it, translucent, over the
@@ -521,12 +531,6 @@ impl Theme {
     /// Whether the home screen shows its dock.
     pub fn dock(&self) -> bool {
         self.flags & Self::NO_DOCK == 0
-    }
-    /// `flags`: the start screen has six small tiles across instead of four.
-    pub const MORE_TILES: u8 = 2;
-    /// Whether the start screen shows more tiles (six small ones across).
-    pub fn more_tiles(&self) -> bool {
-        self.flags & Self::MORE_TILES != 0
     }
     /// `flags`: apps' own tile tints are not used; every tile takes the accent.
     pub const NO_TILE_TINTS: u8 = 4;

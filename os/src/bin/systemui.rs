@@ -1843,7 +1843,7 @@ impl Ui {
 
     /// The blurred picture for the look as it is now; true if it was made anew (the windows that have the old one need it again).
     fn make_photo(&mut self) -> bool {
-        let blur = (self.theme.blur, self.theme.vibrancy, self.theme.style, if self.theme.style == 4 { self.theme.accent } else { 0 });
+        let blur = (self.theme.blur, self.theme.vibrancy, self.theme.style, self.theme.style_color());
         if self.photo_blur != Some(blur) {
             if self.photo.is_none() {
                 self.photo = wallpaper::photo_bytes();

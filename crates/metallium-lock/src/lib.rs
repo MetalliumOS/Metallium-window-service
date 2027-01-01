@@ -707,7 +707,7 @@ impl Lock {
         use metallium_window::photo;
         let px = self.photo.as_ref()?;
         let th = self.theme;
-        let key = (th.blur, th.vibrancy, th.style, if th.style == 4 { th.accent } else { 0 });
+        let key = (th.blur, th.vibrancy, th.style, th.style_color());
         let form = window != self.w;
         if (if form { self.form_photo_up } else { self.photo_up }) != Some(key) {
             let mut img = photo::blurred(px, th.blur, self.size.0);

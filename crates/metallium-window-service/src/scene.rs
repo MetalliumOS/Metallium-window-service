@@ -314,6 +314,12 @@ impl<P: Pages> WindowService<P> {
                     spec.radius = kx(spec.radius as i32).clamp(0, 255) as _;
                     entries.push(Entry::glass(r, &spec));
                 }
+                // (an app's card has the wallpaper in it: the app's page is open where it shows Magic, and in recents the screen's own wallpaper is not drawn)
+                if card.is_some() && w.kind == Kind::App && !d.intersect(&screen).is_empty() {
+                    if let Some((wid, ww, wh)) = self.wins.iter().find(|x| x.kind == Kind::Wallpaper && x.scene.pic.is_some()).and_then(|x| x.scene.pic) {
+                        entries.push(Entry::scaled(wid, Rect::new(0, 0, ww, wh), d, false));
+                    }
+                }
                 // (its surface, fitted in with it)
                 if let Some((sid, sr)) = w.surface.as_ref().and_then(|s| s.pic.map(|p| (p, s))) {
                     let r = Rect::new(d.x + kx(sr.dest.x), d.y + ky(sr.dest.y), kx(sr.dest.w), ky(sr.dest.h));

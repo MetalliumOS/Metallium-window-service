@@ -1890,3 +1890,24 @@ fn only_an_apps_own_page_can_be_pulled_down() {
     assert_eq!(t.req(1, op::PULL, 0, 0, 0, 0)[0], 0);
     assert_eq!(app(&t), Some((0, 0)));
 }
+
+#[test]
+fn an_apps_card_in_recents_keeps_the_wallpaper_where_its_page_is_open() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x3366CC));
+    t.create(1, 0, Kind::App, 0, 0);
+    // (the page over the lower half only: the upper half is open, as under a Magic button)
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, SH / 2, SW, SH / 2), 0x111111).unwrap();
+    t.draw(1, 0, &l);
+    t.s.set_front(Some(1));
+    t.compose();
+    assert_eq!(t.px(50, 40), 0x3366CC);
+    let (w1, w2) = (pos_word(10, 40), size_word(80, 120));
+    assert_eq!(t.req(3, op::SHOW_APP, 0, 1 | 20 << 8 | 1 << 16, w1, w2)[0], 0);
+    t.compose();
+    assert_eq!((t.px(50, 60), t.px(50, 140), t.px(5, 5)), (0x3366CC, 0x111111, 0), "the card has the wallpaper behind the page; round it, black");
+}

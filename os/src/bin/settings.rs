@@ -256,8 +256,6 @@ enum Target {
     Reset,
     /// Look & feel: apps' own tile tints off or on.
     TileTints,
-    /// Look & feel: the home screen's dock on or off.
-    Dock,
     /// Apps: the page of packages in internal storage; one of them; and installing it.
     InstallStorage,
     Package(u8),
@@ -606,18 +604,6 @@ impl SettingsView {
         }
     }
 
-    /// More tiles on the start screen, on or off (a flag of the look: the home screen follows when the look changes, and SystemUI keeps it for the next boot).
-    fn toggle_dock(&mut self) {
-        let Some(s) = self.sys else { return };
-        let now = s.theme().unwrap_or_default();
-        let t = Theme { flags: now.flags ^ Theme::MORE_TILES, ..now };
-        if s.set_theme(&t).is_err() {
-            self.said = String::from("The start screen could not be changed");
-        } else {
-            println!("[settings] more tiles {}", if t.more_tiles() { "on" } else { "off" });
-        }
-    }
-
     /// A slider of the look at `pct` (0 to 100): while the finger is down only the page follows it, and the look changes when it lifts.
     fn set_look(&mut self, which: Target, pct: u8, done: bool) {
         if !done {
@@ -669,7 +655,7 @@ impl SettingsView {
     /// The wallpaper in the look as it is now, in the window's pictures, for the preview tiles: made again only when the look's blur, vibrancy or style (or the accent, for the
     /// brand style) changed, from a small copy of the photo.
     fn ensure_preview(&mut self, th: &Theme, screen_w: i32) {
-        let key = (th.blur, th.vibrancy, th.style, if th.style == 4 { th.accent } else { 0 }, screen_w);
+        let key = (th.blur, th.vibrancy, th.style, th.style_color(), screen_w);
         if self.preview_key == Some(key) {
             return;
         }
@@ -886,6 +872,21 @@ impl View for SettingsView {
                 }
             }
             top = y + medium + m;
+        }
+        // Advanced has one there too: a wide tile with the whole of Magic on it, which follows a slider under the finger
+        if self.page == Page::Advanced {
+            let shown = dragged(*f.theme(), self.drag);
+            self.ensure_preview(&shown, c.w);
+            if let Some((ipw, iph)) = self.preview {
+                let r = Rect::new(c.x, top + m / 2, c.w, c.w / 2);
+                let (iw, ih) = if r.w * iph >= r.h * ipw { (r.w, r.w * iph / ipw) } else { (r.h * ipw / iph, r.h) };
+                let _ = f.list().push_clip(r);
+                let _ = f.list().blit_scaled(ImageId(PREVIEW_ID), Rect::new(r.x - (iw - r.w) / 2, r.y - (ih - r.h) / 2, iw, ih), 0, 255);
+                let _ = f.list().pop_clip();
+                // own drawing: the tint over the miniature of the wallpaper, as a tile has it
+                let _ = f.list().fill_round(r, 0, shown.accent, shown.tile_alpha as u32);
+                top = r.y + r.h + m;
+            }
         }
         self.area = Rect::new(c.x, top, c.w, (safe.y + safe.h - top).max(0));
         let area = self.area;
@@ -1112,11 +1113,6 @@ impl View for SettingsView {
                     let r = Rect::new(x, y, w, line);
                     f.list_row(at(r), None, "Advanced", "", "Magic, style, tile tints", opens, pressed == Some(Target::Open(Page::Advanced)));
                     hits.push((r, Target::Open(Page::Advanced)));
-                    y += r.h;
-                    group(f, &mut y, "Home screen");
-                    let r = Rect::new(x, y, w, row_h);
-                    f.switch_row(at(r), "More tiles", "Six small tiles across instead of four", th.more_tiles(), true, pressed == Some(Target::Dock));
-                    hits.push((r, Target::Dock));
                     y += r.h;
                     y += m;
                     let r = Rect::new(bx, y, bw, bh);
@@ -1520,7 +1516,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Dock | Target::TileTints | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::TileTints | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1557,7 +1553,6 @@ impl View for SettingsView {
                         }
                     }
                     Some(Target::Connect) => self.connect(),
-                    Some(Target::Dock) => self.toggle_dock(),
                     Some(Target::TileTints) => {
                         if let Some(s) = self.sys {
                             let now = s.theme().unwrap_or_default();

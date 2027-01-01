@@ -231,6 +231,9 @@ struct Card {
     photo: bool,
 }
 
+/// Start's grid: cells across (small tiles), a medium tile two of them and a wide one four.
+const COLUMNS: i32 = 6;
+
 /// A long press (ticks of 10 ms), and how far a finger moves before it is not a tap.
 const HOLD_TICKS: u64 = 45;
 const SLOP: i32 = 24;
@@ -631,7 +634,7 @@ impl Ui {
         (w, (h - top_h(h) - nav_h(h)).max(1))
     }
     fn grid(&self) -> Grid {
-        grid(self.size.0, if th().more_tiles() { 6 } else { 4 })
+        grid(self.size.0, COLUMNS)
     }
     fn row_h(&self) -> i32 {
         (self.size.0 / 8).max(48)
@@ -2083,7 +2086,7 @@ impl Ui {
     /// The photo, blurred as the look says, to the wallpaper window: when the blur differs from the one it was sent with.
     fn upload_photo(&mut self) {
         let t = th();
-        let blur = (t.blur, t.vibrancy, t.style, if t.style == 4 { t.accent } else { 0 });
+        let blur = (t.blur, t.vibrancy, t.style, t.style_color());
         if self.photo_blur == Some(blur) {
             return;
         }
