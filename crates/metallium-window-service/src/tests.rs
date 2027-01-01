@@ -2164,3 +2164,26 @@ fn magic_letters_cut_the_page_and_the_wallpaper_shows_through_them() {
     // the wallpaper's green, lifted toward white
     assert!((inside >> 8 & 255) > 240 && (90..=140).contains(&(inside >> 16 & 255)) && (inside >> 16 & 255) == (inside & 255), "{inside:06x}");
 }
+
+#[test]
+fn a_locked_screen_never_draws_the_app_that_was_open() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &stripes(SW, SH));
+    t.s.set_front(Some(1));
+    t.s.set_lockscreen(3, true);
+    assert_eq!(t.create(3, 0, Kind::Lock, 0, 0), 0);
+    for ms in (1000..2000).step_by(16) {
+        t.s.animate(ms);
+    }
+    let app = t.s.wins.iter().position(|w| w.kind == Kind::App).unwrap();
+    assert!(t.s.draw_order().contains(&app));
+    t.req(3, op::SET_RECT, 0, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    assert!(!t.s.draw_order().contains(&app), "not for one frame");
+    for ms in (2000..3000).step_by(16) {
+        t.s.animate(ms);
+    }
+    assert!(!t.s.draw_order().contains(&app));
+}

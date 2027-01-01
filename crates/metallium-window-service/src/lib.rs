@@ -553,6 +553,10 @@ impl<P: Pages> WindowService<P> {
         if self.active_at == 0 {
             self.active_at = now_ms.max(1);
         }
+        // (a screen recording is somebody at it)
+        if self.grabbing() {
+            self.active_at = now_ms.max(1);
+        }
         if !self.screen_off && self.screen_after != 0 && now_ms.saturating_sub(self.active_at) >= self.screen_after as u64 * 1000 {
             self.sleep_screen(true);
         }
@@ -604,6 +608,8 @@ impl<P: Pages> WindowService<P> {
                 _ if first => if cur == 0 { 255 } else { 0 },
                 (2, _) | (1, 2) => 0,
                 (0, 2) => 255,
+                // (a locked session is gone at once: nothing of it fades out under the lock screen, whose Magic is open to what lies under)
+                (0, _) if self.session_locked => 255,
                 (1, _) if w.frame.is_none() => v,
                 // (an app the launcher started is not there until home's tiles are gone)
                 (1, _) if w.kind == Kind::App && self.wave_holds() => 255,
@@ -1661,7 +1667,6 @@ impl<P: Pages> WindowService<P> {
                 if !shell {
                     return [E_PERM, 0, 0];
                 }
-                self.active_at = self.clock.max(1);
                 let id = self.wins[wi].id;
                 if arg & 1 == 0 {
                     if self.grab.is_some_and(|g| g.0 == id) {
@@ -2198,7 +2203,8 @@ impl<P: Pages> WindowService<P> {
             let w = &self.wins[i];
             // (an app's popups go out with it)
             let going = if animated(w.kind) { Some(w) } else { self.app_under(w).filter(|_| self.cards.is_empty()) };
-            self.is_shown(w) || (fading && self.anim_at != 0 && going.is_some_and(|g| g.veil < 255))
+            // (locked: only what is shown, never what is still on its way out)
+            self.is_shown(w) || (fading && !self.session_locked && self.anim_at != 0 && going.is_some_and(|g| g.veil < 255))
         }).collect();
         let rank = |k: Kind| match k {
             Kind::Wallpaper => 0,
