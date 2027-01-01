@@ -15,13 +15,17 @@ const DOT: i32 = 24;
 /// The dots lie in rows of [`ACROSS`] in one picture (one long row would be wider than the display driver makes a picture), one for each of this many colours between the wallpaper's two: so many that a particle going from one colour's
 /// place to the other's fades, and does not step.
 const TINTS: i32 = 64;
-const ACROSS: i32 = 8;
+const ACROSS: i32 = 16;
+/// And at each of these strengths (from 60 % of the look's to all of it): the strength is in the picture, so that a particle is one plain draw (a faded
+/// entry costs the display driver two, through a picture of its own).
+const LEVELS: i32 = 4;
 /// That picture's size each way.
-const ATLAS: (i32, i32) = (DOT * ACROSS, DOT * (TINTS / ACROSS));
+const ATLAS: (i32, i32) = (DOT * ACROSS, DOT * (TINTS * LEVELS / ACROSS));
 
-/// Where the dot of colour `k` lies in the dots' picture.
-fn cell(k: i32) -> (i32, i32) {
-    (k % ACROSS * DOT, k / ACROSS * DOT)
+/// Where the dot of colour `k` at strength `level` lies in the dots' picture.
+fn cell(k: i32, level: i32) -> (i32, i32) {
+    let n = level * TINTS + k;
+    (n % ACROSS * DOT, n / ACROSS * DOT)
 }
 const SCENE_ENTRIES: usize = 256;
 /// Of those, how many at most go over Magic that windows paint themselves, and how many a small piece of it (a button, a slider) has of its own, as few of the others cross it.
@@ -314,7 +318,7 @@ impl<P: Pages> WindowService<P> {
     /// The dots' picture ([`TINTS`] of them, each a screen of one of the colours from the wallpaper's first to its second); `None` when there is no
     /// picture to spare, or the GPU refused it (then `ok` is false).
     fn dot_picture(&mut self, gpu: &mut dyn SceneGpu, ok: &mut bool) -> Option<u8> {
-        let now = (self.theme.particle_blur, self.theme.color_a, self.theme.color_b);
+        let now = (self.theme.particle_blur, self.theme.particle_opacity, self.theme.color_a, self.theme.color_b);
         if self.particles_pic.map(|p| p.1) != Some(Some(now)) {
             let id = match self.particles_pic {
                 Some((id, _)) => id,
@@ -324,10 +328,18 @@ impl<P: Pages> WindowService<P> {
             // (all of them at once: one upload)
             let mut atlas = alloc::vec![0u32; (ATLAS.0 * ATLAS.1) as usize];
             for k in 0..TINTS {
-                let tint = screened(between(Theme::rgb(now.1), Theme::rgb(now.2), k));
-                for (y, row) in dot(now.0, tint).chunks_exact(DOT as usize).enumerate() {
-                    let at = (cell(k).1 as usize + y) * ATLAS.0 as usize + cell(k).0 as usize;
-                    atlas[at..at + DOT as usize].copy_from_slice(row);
+                let tint = screened(between(Theme::rgb(now.2), Theme::rgb(now.3), k));
+                let full = dot(now.0, tint);
+                for level in 0..LEVELS {
+                    let strength = now.1.min(100) as u32 * 255 * (60 + level as u32 * 40 / (LEVELS - 1) as u32) / 10_000;
+                    let (x, y) = cell(k, level);
+                    for (row, from) in full.chunks_exact(DOT as usize).enumerate() {
+                        let at = (y as usize + row) * ATLAS.0 as usize + x as usize;
+                        for (to, &p) in atlas[at..at + DOT as usize].iter_mut().zip(from) {
+                            // (premultiplied: every part of the pixel weaker alike)
+                            *to = [24, 16, 8, 0].iter().fold(0, |q, &s| q | (((p >> s & 255) * strength + 127) / 255) << s);
+                        }
+                    }
                 }
             }
             if !gpu.upload(id, (0, 0), ATLAS.0, ATLAS.1, &atlas) {
@@ -342,10 +354,10 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// Where in the dots' picture the dot for a particle at `d` of the screen begins: the one of the wallpaper's colour there.
-    fn tint_at(&self, d: Rect) -> (i32, i32) {
+    fn tint_at(&self, d: Rect, level: i32) -> (i32, i32) {
         let (w, h) = ((self.screen.0 / crate::wallpaper::SCALE).max(8), (self.screen.1 / crate::wallpaper::SCALE).max(8));
         if self.wall_px.len() != (w * h) as usize {
-            return (0, 0);
+            return cell(0, level);
         }
         // (where the particle's middle is, in 256ths of a wallpaper pixel from the first pixel's middle: the four pixels round it, each by how near)
         let at = |v: i32, screen: i32, n: i32| ((v as i64 * n as i64 * 256 / screen.max(1) as i64) - 128).clamp(0, (n - 1) as i64 * 256);
@@ -362,11 +374,11 @@ impl<P: Pages> WindowService<P> {
             whole += (of(b, s) - of(a, s)) * (of(b, s) - of(a, s)) * 256;
         }
         let k = ((along * (TINTS - 1) as i64 + whole / 2) / whole.max(1)).clamp(0, TINTS as i64 - 1);
-        cell(k as i32)
+        cell(k as i32, level)
     }
 
-    /// Particle `i` within `field` as it is now: its square and what is left of its strength (a fade, out of 255).
-    fn flake(&self, i: u64, field: Rect, largest: i32) -> (Rect, u8) {
+    /// Particle `i` within `field` as it is now: its square, and which of the [`LEVELS`] of strength it has.
+    fn flake(&self, i: u64, field: Rect, largest: i32) -> (Rect, i32) {
         // (numbers of its own for each, the same every frame)
         let r = |k: u64| own(i, k);
         let own_size = (6 + r(0) % 13) as i32 * self.screen.0.max(360) / 1080;
@@ -384,9 +396,8 @@ impl<P: Pages> WindowService<P> {
         let across = self.theme.particle_direction;
         let x = field.x + along(start(i).0, self.particles_way.0, field.w) + (sway * sine(across + 6) / 1000) as i32;
         let y = field.y + along(start(i).1, self.particles_way.1, field.h) + (sway * sine(across) / 1000) as i32;
-                // (each between 6 and 10 tenths of the look's strength)
-        let strength = self.theme.particle_opacity.min(100) as u64 * 255 * (60 + r(7) % 41) / 10_000;
-        (Rect::new(x, y, size, size), 255 - strength as u8)
+        // (each between 6 and 10 tenths of the look's strength)
+        (Rect::new(x, y, size, size), (r(7) % LEVELS as u64) as i32)
     }
 
     /// The particles over the wallpaper, put into `entries` at `at`. `false` when the GPU refused the dot's picture.
@@ -399,8 +410,9 @@ impl<P: Pages> WindowService<P> {
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
         let mut flakes = Vec::new();
         for i in 0..COUNT.min(SCENE_ENTRIES.saturating_sub(entries.len()) as u64) {
-            let (d, fade) = self.flake(i, screen, i32::MAX);
-            flakes.push(Entry::faded(Entry::scaled(id, Rect::new(self.tint_at(d).0, self.tint_at(d).1, DOT, DOT), d, true), fade));
+            let (d, level) = self.flake(i, screen, i32::MAX);
+            let (x, y) = self.tint_at(d, level);
+            flakes.push(Entry::scaled(id, Rect::new(x, y, DOT, DOT), d, true));
         }
         entries.splice(at..at, flakes);
         ok
@@ -415,15 +427,15 @@ impl<P: Pages> WindowService<P> {
         let Some(id) = self.dot_picture(gpu, &mut ok) else { return ok };
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
         for i in 0..IN_CARD {
-            let (f, fade) = self.flake(i, screen, i32::MAX);
-            let tint = self.tint_at(f);
+            let (f, level) = self.flake(i, screen, i32::MAX);
+            let tint = self.tint_at(f, level);
             let f = Self::fit_in_card(f, d, screen);
             let part = f.intersect(&d).intersect(&screen);
             if part.is_empty() || entries.len() + CARD_SPARE >= SCENE_ENTRIES {
                 continue;
             }
             let src = dot_part(part, f);
-            entries.push(Entry::faded(Entry::scaled(id, Rect::new(src.x + tint.0, src.y + tint.1, src.w, src.h), part, true), fade));
+            entries.push(Entry::scaled(id, Rect::new(src.x + tint.0, src.y + tint.1, src.w, src.h), part, true));
         }
         ok
     }
@@ -446,15 +458,15 @@ impl<P: Pages> WindowService<P> {
         let fitted = |r: Rect| fit.map_or(r, |(card, from)| Self::fit_in_card(r, card, from));
         let clear: Vec<Rect> = w.magic.clear.iter().flat_map(|&r| pulled(r, pull, height)).map(|r| fitted(moved(r))).collect();
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
-        let mut put = |d: Rect, fade: u8, on: Rect| {
-            let tint = self.tint_at(d);
+        let mut put = |d: Rect, level: i32, on: Rect| {
+            let tint = self.tint_at(d, level);
             let (d, on) = (fitted(d), fitted(on).intersect(&screen));
             let part = d.intersect(&on);
             if part.is_empty() || *used >= OVER_WINDOWS || entries.len() >= SCENE_ENTRIES || clear.iter().any(|c| !c.intersect(&d).is_empty()) {
                 return;
             }
             let src = dot_part(part, d);
-            entries.push(Entry::faded(Entry::scaled(id, Rect::new(src.x + tint.0, src.y + tint.1, src.w, src.h), part, true), fade));
+            entries.push(Entry::scaled(id, Rect::new(src.x + tint.0, src.y + tint.1, src.w, src.h), part, true));
             *used += 1;
         };
         // (a place left open shows the particles behind it already: only a thin strip, a slider or the refresh bar, which few of them cross, has some of its
@@ -473,13 +485,13 @@ impl<P: Pages> WindowService<P> {
             if own {
                 let first = COUNT + (whole.x.unsigned_abs() as u64 + whole.y.unsigned_abs() as u64 * 7) % 1000;
                 for k in 0..FEW {
-                    let (d, fade) = self.flake(first + k, moved(whole), (whole.h / 8).max(5).min(if strip(whole) { whole.h } else { i32::MAX }));
-                    put(Rect::new(d.x, d.y + down, d.w, d.h), fade, on);
+                    let (d, level) = self.flake(first + k, moved(whole), (whole.h / 8).max(5).min(if strip(whole) { whole.h } else { i32::MAX }));
+                    put(Rect::new(d.x, d.y + down, d.w, d.h), level, on);
                 }
             } else {
                 for k in 0..COUNT {
-                    let (d, fade) = self.flake(k, screen, i32::MAX);
-                    put(d, fade, on);
+                    let (d, level) = self.flake(k, screen, i32::MAX);
+                    put(d, level, on);
                 }
             }
           }

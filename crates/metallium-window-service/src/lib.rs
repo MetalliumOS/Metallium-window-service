@@ -250,7 +250,7 @@ pub struct WindowService<P: Pages> {
     /// The wallpaper's pixels as last painted (for the colour a particle is over).
     wall_px: Vec<u32>,
     /// The dot's picture and the blur it was drawn with.
-    particles_pic: Option<(u8, Option<(u8, u16, u16)>)>,
+    particles_pic: Option<(u8, Option<(u8, u8, u16, u16)>)>,
     /// The time `animate` was last given (ms).
     clock: u64,
     /// The client that has the picture held (`op::HOLD`), and until when at most.
