@@ -281,7 +281,7 @@ struct State<V: View> {
     /// The places the view left see-through in its last frame (the page is cut out there; a change is drawn again at once).
     holes: Vec<Rect>,
     /// And those of the pieces of its parts that scroll, by their keys ([`ui::Frame::remembering`]).
-    piece_holes: Vec<(u32, Vec<Rect>)>,
+    piece_holes: Vec<(u32, bool, Vec<Rect>)>,
 }
 
 /// A part that scrolls, as its window was last given it: what it shows (encoded, to send it again only when it changes), its layer's rectangle and where it shows.
@@ -386,7 +386,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.gives = frame.gives();
             s.page_top = frame.body();
             let (list, parts) = frame.into_parts();
-            s.piece_holes = parts.iter().map(|p| (p.key, p.holes.clone())).collect();
+            s.piece_holes = parts.iter().map(|p| (p.key, p.paged, p.holes.clone())).collect();
             let way = s.h.way.replace(0);
             if way != 0 {
                 let _ = s.win.transition(s.w, way);

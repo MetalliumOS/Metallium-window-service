@@ -306,7 +306,7 @@ pub struct Frame {
     /// The wallpaper is what lies under the page ([`over_wallpaper`](Self::over_wallpaper)).
     wallpaper: bool,
     /// The holes of the pieces of parts that scroll, by their keys, as drawn last ([`remembering`](Self::remembering)): their pages are laid before they are drawn.
-    known: Vec<(u32, Vec<Rect>)>,
+    known: Vec<(u32, bool, Vec<Rect>)>,
 }
 
 /// What the painters' calls draw into (the `ctx` of their [`paint::Host`]).
@@ -456,6 +456,8 @@ pub struct Scrolled {
     pub list: CommandList,
     /// Where its page is cut out (the piece's coordinates).
     pub holes: Vec<Rect>,
+    /// The piece brings its own page: the window has a hole under the whole part. Once a part is like that it stays so (see [`Frame::remembering`]).
+    pub paged: bool,
 }
 
 /// How many rows of a part's content one piece holds (a picture the window service keeps: a piece coming into view is the only drawing scrolling costs).
@@ -512,8 +514,11 @@ impl Frame {
         self
     }
 
-    /// The same frame, told where the last one's pieces had holes (each piece's key and holes), so that each is drawn once.
-    pub fn remembering(mut self, known: Vec<(u32, Vec<Rect>)>) -> Frame {
+    /// The same frame, told where the last one's pieces had holes (each piece's key, whether it brought its own page, and its holes), so that each is drawn once.
+    ///
+    /// A part that has once brought its own page goes on doing so, also while none of its drawn pieces has a hole: taking the page back and giving it again as
+    /// holes come and go would draw every piece and the window anew each time, which stuttered a long page scrolled past its last switch.
+    pub fn remembering(mut self, known: Vec<(u32, bool, Vec<Rect>)>) -> Frame {
         self.known = known;
         self
     }
@@ -559,9 +564,9 @@ impl Frame {
             let page = Rect::new(0, 0, self.size.0, PIECE);
             // (a piece with holes: the page under the whole part is cut out, and every piece brings its own page, holes and all, which moves with it over the
             // wallpaper. The page goes first, so it is laid where the holes were last time; a piece whose holes are elsewhere is drawn again)
-            let known: Vec<(u32, Vec<Rect>)> = self.known.iter().filter(|p| p.0 >> 16 == part).cloned().collect();
-            let paged = known.iter().any(|p| !p.1.is_empty());
-            let holes_of = |k: i32| known.iter().find(|p| p.0 == part << 16 | k as u32).map_or(&[][..], |p| &p.1[..]);
+            let known: Vec<(u32, bool, Vec<Rect>)> = self.known.iter().filter(|p| p.0 >> 16 == part).cloned().collect();
+            let paged = known.iter().any(|p| p.1);
+            let holes_of = |k: i32| known.iter().find(|p| p.0 == part << 16 | k as u32).map_or(&[][..], |p| &p.2[..]);
             let mut with_page = |f: &Frame, k: i32, holes: Option<&[Rect]>| {
                 let mut sub = blank(f);
                 if let Some(h) = holes {
@@ -571,7 +576,7 @@ impl Frame {
                 sub
             };
             let mut pieces: Vec<(i32, Frame)> = (first..=end).map(|k| (k, with_page(self, k, paged.then(|| holes_of(k))))).collect();
-            let now_paged = pieces.iter().any(|p| !p.1.holes.is_empty());
+            let now_paged = paged || pieces.iter().any(|p| !p.1.holes.is_empty());
             for (k, sub) in &mut pieces {
                 if now_paged != paged || (now_paged && sub.holes != holes_of(*k)) {
                     let holes = sub.holes.clone();
@@ -589,7 +594,7 @@ impl Frame {
             }
             for (k, sub) in pieces {
                 self.input |= sub.input;
-                self.subs.push(Scrolled { at: r, top: r.y + k * PIECE - off, key: part << 16 | (k as u32 & 0xFFFF), list: sub.list, holes: sub.holes });
+                self.subs.push(Scrolled { at: r, top: r.y + k * PIECE - off, key: part << 16 | (k as u32 & 0xFFFF), list: sub.list, holes: sub.holes, paged: now_paged });
             }
             let _ = self.list.push_clip(r);
         } else {
@@ -680,7 +685,11 @@ impl Frame {
     /// [over the wallpaper](Self::over_wallpaper); elsewhere it is grey.
     pub fn magic_tile(&mut self, r: Rect) {
         let alpha = if self.wallpaper {
-            self.holes.push(r);
+            // (only what of it is in the piece being drawn, as a control's)
+            let hole = r.intersect(&self.visible.unwrap_or(r));
+            if !hole.is_empty() {
+                self.holes.push(hole);
+            }
             Theme::MAGIC_MARK as u32
         } else {
             255
@@ -1239,7 +1248,7 @@ mod tests {
         assert!(matches!(parts[0].list.commands()[0], metallium_draw::Cmd::FillRound { .. } | metallium_draw::Cmd::Fill { .. }));
         assert!(parts[0].list.commands().len() > 3);
         // told the holes, the next frame draws each piece once, the same; pulled past the top, a bare page is there above the first
-        let known: Vec<_> = parts.iter().map(|p| (p.key, p.holes.clone())).collect();
+        let known: Vec<_> = parts.iter().map(|p| (p.key, p.paged, p.holes.clone())).collect();
         let mut drawn = 0;
         let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper().layered().remembering(known);
         f.scrolled(area, &mut s, 800, |f, top| {
@@ -1250,6 +1259,28 @@ mod tests {
         assert_eq!(drawn, 2, "two pieces cover the part, each drawn once");
         assert_eq!((again[0].holes.clone(), again.len()), (parts[0].holes.clone(), parts.len()));
         assert_eq!(again.iter().filter(|p| p.top < area.y).count(), 1);
+    }
+
+    #[test]
+    fn a_part_keeps_its_page_once_no_hole_is_near() {
+        let t = Theme::default();
+        let (r, long) = (Rect::new(0, 200, 1080, 1000), 10 * PIECE);
+        let mut s = Scroll::new();
+        let mut frame = |s: &mut Scroll, known| {
+            let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper().layered().remembering(known);
+            // (one Magic tile at the top of a long page)
+            f.scrolled(r, s, long, |f, top| f.magic_tile(Rect::new(100, top + 50, 400, 120)));
+            assert_eq!(f.holes(), &[r], "the window stays open under the part");
+            let (_, parts) = f.into_parts();
+            parts.into_iter().map(|p| (p.key, p.paged, p.holes)).collect::<Vec<_>>()
+        };
+        let top = frame(&mut s, Vec::new());
+        // (to the bottom: nothing Magic is anywhere near)
+        s.set_bounds(r.h, long);
+        s.reveal(long - 10, 10);
+        let bottom = frame(&mut s, top);
+        assert!(bottom.iter().all(|p| p.1 && p.2.is_empty()), "every piece still brings its page");
+        frame(&mut s, bottom);
     }
 
     #[test]
