@@ -360,7 +360,7 @@ impl Kind {
             Kind::Wallpaper => shell || launcher || lockscreen,
             Kind::Popup | Kind::Gesture | Kind::Keyboard => shell,
             // (the launcher's own drawer is an overlay)
-            // (and the window service's own lock screen client: its Add user form)
+            // (and the window service's own lock screen client: its Add user form, and its cover, which lies over the lock window while that is up)
             Kind::Overlay => shell || launcher || lockscreen,
         }
     }

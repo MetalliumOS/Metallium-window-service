@@ -96,6 +96,28 @@ fn host(id: u32) -> (Host, Lock) {
     (h, l)
 }
 
+/// The cover lifted off by a finger, all the way.
+fn uncover(h: &mut Host, l: &mut Lock) {
+    assert!(l.cover.up, "the cover is up");
+    let (w, hh) = l.size;
+    h.s.pointer(1, Phase::Down, w / 2, hh * 3 / 4);
+    h.s.pointer(1, Phase::Move, w / 2, hh / 4);
+    h.s.pointer(1, Phase::Up, w / 2, hh / 4);
+    l.step(h, 0);
+    l.step(h, 10_000);
+    assert!(!l.cover.up, "the cover is gone");
+}
+
+/// The screen as the window service draws it now.
+fn screen(h: &mut Host, (w, hh): (i32, i32)) -> Vec<u32> {
+    let mut buf = vec![0u32; (w * hh) as usize];
+    // (drawn from nothing each time: the pictures the service had were another scene's)
+    let mut soft = metallium_window_service::SoftScene::default();
+    h.s.scene_lost();
+    assert!(h.s.compose_scene(&mut metallium_window_service::SoftFrame { soft: &mut soft, buf: &mut buf, stride: w as usize, size: (w, hh) }), "the scene was refused");
+    buf.iter().map(|p| p & 0xFF_FFFF).collect()
+}
+
 fn type_str(h: &mut Host, l: &mut Lock, s: &[u8], now: u64) {
     for &c in s {
         let (code, mods) = keymap::key_of(c as char).unwrap();
@@ -132,6 +154,7 @@ fn the_button_under_the_field_does_what_enter_does() {
     h.s.key(KEY_POWER, true, 0);
     h.s.wake();
     l.step(&mut h, 0);
+    uncover(&mut h, &mut l);
     let b = l.go_rect().expect("the button shows over the keyboard");
     let (_, field) = l.fields();
     assert!(b.y >= field.bottom() && b.bottom() <= l.kb_rect().y && (b.x, b.w) == (field.x, field.w));
@@ -235,6 +258,7 @@ fn the_keys_on_the_screen_type_and_shift_makes_one_capital() {
     h.s.key(KEY_POWER, true, 0);
     h.s.wake();
     l.step(&mut h, 0);
+    uncover(&mut h, &mut l);
     let tap = |h: &mut Host, l: &mut Lock, want: Key| {
         let (r, _) = l.keys().into_iter().find(|k| k.1 == want).unwrap();
         let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
@@ -477,6 +501,7 @@ fn the_welcome_after_a_login_feels_no_keys() {
     h.s.set_lockscreen(11, true);
     h.id = 11;
     let mut l = Lock::start_login(&mut h, 0).unwrap();
+    uncover(&mut h, &mut l);
     h.made.push((OWNER.as_bytes().to_vec(), PASS.to_vec()));
     let (r, _) = l.keys().into_iter().find(|k| k.1 == Key::Char('g')).unwrap();
     let tap = |h: &mut Host, l: &mut Lock| {
@@ -541,21 +566,180 @@ fn the_login_screen_offers_the_accounts_when_there_is_more_than_one() {
     s.set_lockscreen(9, true);
     let mut h = Host { s, id: 9, tries: 0, made: Vec::new(), removed: false };
     let mut l = Lock::start_login(&mut h, 0).unwrap();
-    let alone = l.fields().1;
-    assert_eq!(l.choices(), 0);
+    uncover(&mut h, &mut l);
+    let tap = |h: &mut Host, l: &mut Lock, r: Rect| {
+        h.s.pointer(1, Phase::Down, r.x + r.w / 2, r.y + r.h / 2);
+        l.step(h, 10);
+        h.s.pointer(1, Phase::Up, r.x + r.w / 2, r.y + r.h / 2);
+        l.step(h, 20);
+    };
+    // one account: nothing to choose, the button is as wide as the field
+    let (alone, whole) = (l.fields().1, l.go_rect().unwrap());
+    assert!(l.other_rect().is_none() && whole.w == alone.w);
     l.accounts = two_accounts();
     l.login.as_mut().unwrap().name = b"computer".to_vec();
-    assert_eq!((l.choices(), l.title().as_str()), (2, "Administrator"));
-    assert!(l.fields().1.y > l.choice_rect(1).bottom() && l.fields().1.y > alone.y);
-    assert!(l.go_rect().is_some(), "the button still fits over the keyboard");
-    let r = l.choice_rect(1);
-    h.s.pointer(1, Phase::Down, r.x + r.w / 2, r.y + r.h / 2);
-    h.s.pointer(1, Phase::Up, r.x + r.w / 2, r.y + r.h / 2);
-    l.step(&mut h, 10);
+    // two: Switch account beside the button, which still fits over the keyboard; the passphrase is where it was
+    let (other, go) = (l.other_rect().expect("Switch account shows"), l.go_rect().expect("the button still fits over the keyboard"));
+    assert!(other.right() < go.x && other.y == go.y && go.right() == whole.right() && l.fields().1 == alone);
+    assert_eq!((l.choices(), l.title().as_str()), (0, "Administrator"));
+    // typed, then Switch account: the list of accounts, what was typed gone, no keys
+    h.s.key(keymap::key_of('x').unwrap().0, true, 0);
+    l.step(&mut h, 5);
+    assert_eq!(l.text.len(), 1);
+    tap(&mut h, &mut l, other);
+    assert!(l.choosing() && l.text.is_empty() && !l.keys_shown() && l.go_rect().is_none());
+    assert_eq!((l.choices(), l.title().as_str(), l.subtitle().as_deref()), (2, "Sign in", Some("Choose an account")));
+    assert!(l.choice_rect(0).bottom() <= l.choice_rect(1).y && l.choice_rect(0).y >= l.plan().top);
+    // (nothing is typed there)
+    h.s.key(keymap::key_of('x').unwrap().0, true, 0);
+    l.step(&mut h, 25);
+    assert!(l.text.is_empty());
+    // a finger that slides off a row chooses nothing
+    let (r0, r1) = (l.choice_rect(0), l.choice_rect(1));
+    h.s.pointer(1, Phase::Down, r1.x + 40, r1.y + 10);
+    l.step(&mut h, 30);
+    assert_eq!(l.choice_down, Some(1));
+    h.s.pointer(1, Phase::Up, r0.x + 40, r0.y + 10);
+    l.step(&mut h, 31);
+    assert!(l.choosing() && l.choice_down.is_none());
+    // the second row: that account's passphrase is asked for
+    tap(&mut h, &mut l, r1);
+    assert!(!l.choosing() && l.keys_shown());
     assert_eq!((l.login.as_ref().unwrap().name.as_slice(), l.title().as_str()), (&b"sam"[..], "Sam"));
     h.made.push((b"sam".to_vec(), PASS.to_vec()));
-    type_str(&mut h, &mut l, PASS, 20);
+    type_str(&mut h, &mut l, PASS, 40);
     assert!(l.logged_in());
+}
+
+#[test]
+fn the_cover_lies_over_the_page_and_follows_the_finger_off_the_top() {
+    let (mut h, mut l) = host(9);
+    l.set_status(Some((14, 32)), None, false);
+    l.set_date(Some(1_798_900_330));
+    h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
+    l.step(&mut h, 0);
+    assert!(l.is_locked() && l.cover.up && l.cover.lift == 0);
+    // the time in large figures and the date are on it
+    let list = l.cover_picture();
+    assert!(list.commands().iter().filter(|c| matches!(c, metallium_draw::Cmd::Poly { .. })).count() >= 5, "the time's figures");
+    assert!(list.commands().iter().any(|c| matches!(c, metallium_draw::Cmd::Label { .. })), "the date");
+    // the page's black is under it: the wallpaper shows all over, at a place where the page has nothing
+    let at = |px: &[u32], y: i32| px[(y * SW + 4) as usize];
+    let px = screen(&mut h, (SW, SH));
+    assert!(at(&px, SH / 2) != 0 && at(&px, SH - 300) != 0 && at(&px, 200) != 0, "the cover hides the page");
+    // a finger lifts it: what it leaves at the bottom is the page, the rest still the cover
+    h.s.pointer(1, Phase::Down, 500, 2000);
+    h.s.pointer(1, Phase::Move, 500, 1600);
+    l.step(&mut h, 100);
+    assert_eq!(l.cover.lift, 400);
+    let px = screen(&mut h, (SW, SH));
+    assert!(at(&px, SH - 200) == 0 && at(&px, SH - 600) != 0, "the page shows under the lifted cover");
+    // (nothing reaches the page meanwhile: its keys are not felt)
+    assert!(l.pad.idle() && l.text.is_empty());
+    // let go that low, it falls back
+    h.s.pointer(1, Phase::Up, 500, 1600);
+    l.step(&mut h, 1000);
+    assert!(l.cover.up && l.cover.glide.is_some());
+    l.step(&mut h, 1100);
+    assert!(l.cover.lift > 0 && l.cover.lift < 400, "on its way down: {}", l.cover.lift);
+    l.step(&mut h, 2000);
+    assert!(l.cover.up && l.cover.lift == 0 && l.cover.glide.is_none());
+    // a tap lifts it a little and it comes down again
+    h.s.pointer(1, Phase::Down, 500, 1000);
+    h.s.pointer(1, Phase::Up, 500, 1000);
+    l.step(&mut h, 3000);
+    l.step(&mut h, 3000 + COVER_MS);
+    assert_eq!(l.cover.lift, SH / COVER_HOP);
+    l.step(&mut h, 3001 + COVER_MS);
+    l.step(&mut h, 3001 + 2 * COVER_MS);
+    assert!(l.cover.up && l.cover.lift == 0 && l.cover.glide.is_none());
+    // a short quick flick up sends it off
+    h.s.pointer(1, Phase::Down, 500, 2000);
+    l.step(&mut h, 4000);
+    h.s.pointer(1, Phase::Move, 500, 1900);
+    l.step(&mut h, 4050);
+    h.s.pointer(1, Phase::Up, 500, 1800);
+    l.step(&mut h, 4100);
+    assert!(l.cover.glide.as_ref().is_some_and(|g| g.to == SH));
+    l.step(&mut h, 5000);
+    assert!(!l.cover.up && l.is_locked(), "gone: the page asks for the passphrase");
+    let px = screen(&mut h, (SW, SH));
+    assert!(at(&px, 300) == 0 && at(&px, SH / 2) == 0, "the page alone");
+    // and the page takes the touches now
+    let b = l.go_rect().unwrap();
+    h.s.pointer(1, Phase::Down, b.x + 10, b.y + 10);
+    l.step(&mut h, 5010);
+    assert!(l.go_down);
+    h.s.pointer(1, Phase::Cancel, 0, 0);
+    l.step(&mut h, 5020);
+}
+
+#[test]
+fn the_cover_is_back_when_the_display_goes_off_behind_the_lock() {
+    let (mut h, mut l) = host(9);
+    h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
+    l.step(&mut h, 0);
+    // a key of a keyboard sends the cover off, and is typed
+    h.s.key(keymap::key_of('a').unwrap().0, true, 0);
+    l.step(&mut h, 10);
+    assert!(l.cover.glide.is_some() && l.text == b"a");
+    l.step(&mut h, 1000);
+    assert!(!l.cover.up);
+    // the power key: the display goes off; what was typed is gone and the cover is up again
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 2000);
+    assert!(l.is_locked() && l.cover.up && l.cover.lift == 0 && l.text.is_empty());
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 3000);
+    assert!(l.cover.up, "still there when the display comes on");
+    // only the passphrase unlocks, and the cover goes with the lock
+    type_str(&mut h, &mut l, PASS, 4000);
+    assert!(!l.is_locked() && !h.s.is_locked() && !l.cover.up);
+}
+
+#[test]
+fn the_cover_is_back_when_the_display_goes_off_by_itself() {
+    let (mut h, mut l) = host(9);
+    h.s.animate(1000);
+    h.s.set_screen_timeout(60);
+    h.s.key(KEY_POWER, true, 0);
+    h.s.wake();
+    l.step(&mut h, 0);
+    uncover(&mut h, &mut l);
+    h.s.animate(30_000);
+    l.step(&mut h, 30_000);
+    assert!(l.is_locked() && !l.cover.up, "left alone for half the time: still the page");
+    h.s.animate(62_000);
+    l.step(&mut h, 62_000);
+    assert!(h.s.screen_is_off(), "the display went off");
+    assert!(l.is_locked() && l.cover.up && l.cover.lift == 0);
+}
+
+#[test]
+fn the_screens_that_ask_for_something_else_have_no_cover() {
+    let fresh = || {
+        let mut s = WindowService::new(SW, SH, HeapPages::default());
+        assert!(s.connect(9, false));
+        s.set_lockscreen(9, true);
+        Host { s, id: 9, tries: 0, made: Vec::new(), removed: false }
+    };
+    let mut h = fresh();
+    assert!(!Lock::start_setup(&mut h, 0).unwrap().cover.up);
+    let mut h = fresh();
+    assert!(!Lock::start_volume(&mut h, 0).unwrap().cover.up);
+    let mut h = fresh();
+    assert!(!Lock::start_notice(&mut h, 0, "A", "b").unwrap().cover.up);
+    let mut h = fresh();
+    assert!(Lock::start_login(&mut h, 0).unwrap().cover.up);
+    let mut h = fresh();
+    let mut l = Lock::start(&mut h).unwrap();
+    assert!(l.ask_remove(&mut h, 0, None) && !l.cover.up);
+    // (the power key there: it is the lock screen from then on, under its cover)
+    h.s.key(KEY_POWER, true, 0);
+    l.step(&mut h, 10);
+    assert!(l.is_locked() && !l.remove && l.cover.up);
 }
 
 #[test]
@@ -583,6 +767,27 @@ fn preview() {
             s.set_lockscreen(9, true);
             Host { s, id: 9, tries: 0, made: Vec::new(), removed: false }
         };
+        // the lock screen: its cover as the window service shows it, at rest and half lifted
+        let save_screen = |name: &str, h: &mut Host| {
+            let px = screen(h, size);
+            let mut out = std::format!("P6 {} {} 255\n", size.0, size.1).into_bytes();
+            for p in &px {
+                out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+            }
+            std::fs::write(std::format!("{dir}/{name}.ppm"), out).unwrap();
+        };
+        let mut h = fresh(size);
+        let mut l = Lock::start(&mut h).unwrap();
+        l.set_status(Some((14, 32)), None, true);
+        l.set_date(Some(1_798_900_330));
+        l.lock_now(&mut h, 0);
+        save_screen(&std::format!("cover{tag}"), &mut h);
+        h.s.pointer(1, Phase::Down, size.0 / 2, size.1 * 9 / 10);
+        h.s.pointer(1, Phase::Move, size.0 / 2, size.1 / 2);
+        l.step(&mut h, 5);
+        save_screen(&std::format!("cover-lifted{tag}"), &mut h);
+        h.s.pointer(1, Phase::Cancel, 0, 0);
+        l.step(&mut h, 6);
         // the lock screen: empty, typed in, a wrong passphrase
         let mut h = fresh(size);
         let mut l = Lock::start(&mut h).unwrap();
@@ -608,6 +813,8 @@ fn preview() {
         let mut l = Lock::start_login(&mut h, 0).unwrap();
         l.accounts = two_accounts();
         l.login.as_mut().unwrap().name = l.accounts[0].name.as_bytes().to_vec();
+        save(&std::format!("several{tag}"), &mut h, &mut l, size);
+        l.login.as_mut().unwrap().choosing = true;
         save(&std::format!("choose{tag}"), &mut h, &mut l, size);
         let mut h = fresh(size);
         let mut l = Lock::start(&mut h).unwrap();
@@ -644,6 +851,7 @@ fn the_navigation_bars_arrowhead_puts_the_keyboard_away_and_a_field_brings_it_ba
     h.s.key(KEY_POWER, true, 0);
     h.s.wake();
     l.step(&mut h, 0);
+    uncover(&mut h, &mut l);
     assert!(l.go_rect().is_some() && l.kb_rect().bottom() <= SH - metallium_window::bars::nav_h(SH));
     let tap = |h: &mut Host, l: &mut Lock, r: Rect| {
         h.s.pointer(1, Phase::Down, r.x + r.w / 2, r.y + r.h / 2);

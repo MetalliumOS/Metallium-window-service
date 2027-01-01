@@ -4,11 +4,18 @@
 //! [`Transport`] that calls the service directly). It is the only holder of the lock-screen role, so no program can show the lock window or pretend to be the lock.
 //! The lock itself is the window service's (it stays until the session service accepted a passphrase, `LOCK_VERIFY`); this draws it and takes the passphrase.
 //!
-//! What it shows while locked: the time, a passphrase field and the system keyboard (`metallium_window::keyboard`, drawn in the lock window: what is typed never passes
-//! through another program), on glass over a blur of whatever is behind. Unlocked, the lock window has no size. The power key (or the shell's `LOCK`) locks.
+//! What it shows while locked: first its **cover**, the wallpaper over the whole screen (with what drifts over it) and on it the time in large figures and the
+//! date. A finger lifts the cover off the top of the screen (it follows the finger; let go far enough up, or flicked, it goes, else it falls back; a tap
+//! lifts it a little, to show how it opens; a key of a keyboard sends it off too). Under it is the page that asks for the passphrase: the account, a
+//! passphrase field and the system keyboard (`metallium_window::keyboard`, drawn in the lock window: what is typed never passes through another program), drawn
+//! with the toolkit's controls as an app's page is. Unlocked, the lock window has no size. The power key (or the shell's `LOCK`) locks; while locked it puts the
+//! cover back, as does the display going off by itself.
 //!
-//! It is the login screen too ([`Lock::start_login`]): before anybody is logged in it asks for the user's name and passphrase (`op::LOGIN`), and once the session has
-//! started it says welcome and goes when the desktop is there ([`Lock::desktop_ready`]).
+//! The cover is a window of its own (an overlay, which the window service keeps over the lock window): its picture is made once and only moved.
+//!
+//! It is the login screen too ([`Lock::start_login`]): before anybody is logged in, under the same cover, it asks for an account's passphrase (`op::LOGIN`),
+//! and once the session has started it says welcome and goes when the desktop is there ([`Lock::desktop_ready`]). Where the phone has more than one account,
+//! Switch account beside the button leads to the list of them; the one tapped is the one asked for.
 //!
 //! While the data volume is locked (before anything else: the phone's storage did not open with its own secret) it asks for the volume's passphrase
 //! ([`Lock::start_volume`]; the window service sends it to the store, not the session service).
@@ -28,11 +35,12 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use metallium_draw::{CommandList, FaceId, Rect};
+use metallium_draw::{CommandList, FaceId, ImageId, Rect};
 use metallium_window::bars;
+use metallium_window::clock;
 use metallium_window::keyboard::{self as kbd, Key, Pad};
-use metallium_window::proto::{Event, Kind, Phase};
-use metallium_window::ui::{self, keymap, Icon, Ink, Theme, Tone};
+use metallium_window::proto::{Event, Kind, Phase, MAGIC_IMAGE};
+use metallium_window::ui::{self, keymap, Icon, Ink, RowLook, Theme, Tone};
 use metallium_window::{Connection, Error, Transport, Verdict, Window, User};
 use metallium_window::proto::Battery;
 
@@ -50,6 +58,46 @@ const MAX_NAME: usize = 16;
 
 /// What the screen says under its fields (a wrong passphrase, a wait) is written in.
 const NOTE: u32 = 0xFF9A90;
+
+/// The cover goes when the finger lets go of it this part of the screen's height up (one in `COVER_GO`), or going up at least this fast (pixels a second),
+/// having come at least `COVER_FLICK_FAR`; it takes this long to go or to fall back (ms); and a tap lifts it one part in `COVER_HOP` of the screen's height.
+const COVER_GO: i32 = 4;
+const COVER_FLICK: i64 = 900;
+const COVER_FLICK_FAR: i32 = 48;
+const COVER_MS: u64 = 220;
+const COVER_HOP: i32 = 12;
+/// A finger that moved no further than this tapped.
+const TAP_SLOP: i32 = 24;
+
+/// The cover: its window, if the service gave one; whether it is up, and how far it is lifted (pixels; the screen's height is gone).
+#[derive(Default)]
+struct Cover {
+    win: Option<Window>,
+    up: bool,
+    lift: i32,
+    /// The finger on it: which, where it went down and how far the cover was lifted then; where it was a moment ago and before that (and when), for how fast
+    /// it goes; and whether it has moved further than a tap does.
+    finger: Option<Finger>,
+    /// On its way by itself.
+    glide: Option<Glide>,
+}
+
+struct Finger {
+    id: u8,
+    y0: i32,
+    lift0: i32,
+    recent: (i32, u64),
+    before: (i32, u64),
+    moved: bool,
+}
+
+/// From where to where (lifts), since when (set at the first step), and whether it then falls back to rest (a tap's hop).
+struct Glide {
+    from: i32,
+    to: i32,
+    start: Option<u64>,
+    back: bool,
+}
 
 /// Where a screen's parts go ([`Lock::plan`]): whether the large heading fits; the left edge and the width of everything; the heading's square's side, its title's
 /// face, its top and its height; the first field's top, the fields' (and the button's) height and the room between them.
@@ -82,6 +130,8 @@ struct Login {
     setup: bool,
     again: Vec<u8>,
     on_again: bool,
+    /// The list of accounts shows, in place of the passphrase (Switch account).
+    choosing: bool,
 }
 
 pub struct Lock {
@@ -139,6 +189,13 @@ pub struct Lock {
     volume: bool,
     /// Only saying something (a title and a line): no fields, no keys.
     notice: Option<(&'static str, &'static str)>,
+    /// The cover over the lock and login screens.
+    cover: Cover,
+    /// The date, as the machine told it (year, month, day, weekday): the cover shows it.
+    date: Option<(i64, u32, u32, u32)>,
+    /// A finger is down on Switch account; on a row of the list of accounts.
+    other_down: bool,
+    choice_down: Option<usize>,
 }
 
 impl Lock {
@@ -152,8 +209,18 @@ impl Lock {
         if let Some(wall) = wall {
             let _ = conn.set_title(t, wall, "Login wallpaper");
         }
+        // (the cover: an overlay has a place of its own until it is told otherwise, so it is given no size at once)
+        let cover = conn.create(t, Kind::Overlay, (sw, sh), None).ok();
+        if let Some(c) = cover {
+            let _ = conn.set_title(t, c, "Lock cover");
+            let _ = conn.set_rect(t, c, 0, 0, 0, 0);
+        }
         let theme = conn.theme(t).unwrap_or_default();
         Ok(Lock {
+            cover: Cover { win: cover, ..Cover::default() },
+            date: None,
+            other_down: false,
+            choice_down: None,
             conn,
             w,
             wall,
@@ -194,7 +261,7 @@ impl Lock {
     /// The login screen: the lock, asking for a name as well, shown at once (the window service starts before anybody is logged in).
     pub fn start_login(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
         let mut l = Lock::start(t)?;
-        l.login = Some(Login { name: OWNER.as_bytes().to_vec(), on_name: false, done: false, setup: false, again: Vec::new(), on_again: false });
+        l.login = Some(Login { name: OWNER.as_bytes().to_vec(), on_name: false, done: false, setup: false, again: Vec::new(), on_again: false, choosing: false });
         l.read_accounts(t);
         if let (Some(first), Some(lg)) = (l.accounts.first(), l.login.as_mut()) {
             lg.name = first.name.as_bytes().to_vec();
@@ -222,7 +289,7 @@ impl Lock {
     /// The setup screen: the login screen of a phone with no account yet, which makes the first one (the administrator) and logs it in.
     pub fn start_setup(t: &mut dyn Transport, now: u64) -> Result<Lock, Error> {
         let mut l = Lock::start(t)?;
-        l.login = Some(Login { name: OWNER.as_bytes().to_vec(), on_name: false, done: false, setup: true, again: Vec::new(), on_again: false });
+        l.login = Some(Login { name: OWNER.as_bytes().to_vec(), on_name: false, done: false, setup: true, again: Vec::new(), on_again: false, choosing: false });
         l.lock(t, now);
         Ok(l)
     }
@@ -252,18 +319,178 @@ impl Lock {
         self.account().map_or_else(|| String::from(OWNER_SHOWN), User::shown_name)
     }
 
-    /// Where the accounts to choose from are: a button for each, three to a row, over the passphrase (the login screen, where there is more than one).
+    /// The login screen of a phone with more than one account: another can be chosen.
+    fn several(&self) -> bool {
+        matches!(&self.login, Some(lg) if !lg.setup && !lg.done) && !self.volume && self.notice.is_none() && self.accounts.len() > 1
+    }
+
+    /// The list of accounts shows, in place of the passphrase.
+    fn choosing(&self) -> bool {
+        self.several() && self.login.as_ref().is_some_and(|l| l.choosing)
+    }
+
+    /// How many accounts the list offers now (none while it does not show).
     fn choices(&self) -> usize {
-        match &self.login {
-            Some(lg) if !lg.setup && !lg.done && !self.volume && self.notice.is_none() && self.accounts.len() > 1 => self.accounts.len(),
-            _ => 0,
+        if self.choosing() {
+            self.accounts.len()
+        } else {
+            0
         }
     }
 
+    /// An account's row in the list: the rows of a page of Settings, under the heading.
     fn choice_rect(&self, i: usize) -> Rect {
-        let p = self.plan();
-        let w = (p.w - 2 * p.gap) / 3;
-        Rect::new(p.x + (i % 3) as i32 * (w + p.gap), p.top + (i / 3) as i32 * (p.fh + p.gap), w, p.fh)
+        let (w, h) = self.size;
+        let f = ui::Frame::new((w as u32, h as u32), (0, 0), self.theme);
+        let (m, row_h) = (f.margin(), f.row_height());
+        Rect::new(m, self.plan().top + i as i32 * row_h, w - 2 * m, row_h)
+    }
+
+    /// Whether this screen has a cover: the lock screen and the login screen; not the ones that ask for something else (setting up, the storage's
+    /// passphrase, Delete account) or only say something.
+    fn covered(&self) -> bool {
+        self.cover.win.is_some() && !self.volume && self.notice.is_none() && !self.remove && self.login.as_ref().is_none_or(|l| !l.setup && !l.done)
+    }
+
+    /// The date the cover shows, from the wall clock (seconds since 1970; `None`: the machine does not know it).
+    pub fn set_date(&mut self, secs: Option<i64>) {
+        let date = secs.map(|s| clock::civil(s).1);
+        if date != self.date {
+            self.date = date;
+            self.dirty = true;
+        }
+    }
+
+    /// What the cover's window shows: the wallpaper all over, the status bar's symbols, and at the left above the bottom edge the time in large figures
+    /// with the date under it.
+    fn cover_picture(&self) -> CommandList {
+        let (w, h) = self.size;
+        let mut f = ui::Frame::new((w as u32, h as u32), (0, 0), self.theme).over_wallpaper();
+        // (a blit of `MAGIC_IMAGE` is the wallpaper: the window service paints it there, with what drifts over it, whatever lies under the cover)
+        let _ = f.list().blit_scaled(ImageId(MAGIC_IMAGE), Rect::new(0, 0, w, h), 0, 255);
+        // (the time is below, large: the bar has the rest)
+        bars::status_items(&mut f, w, bars::status_h(h), self.online, None, self.power);
+        let x = f.margin() + (f.row_height() / 5).max(12);
+        let date_h = ui::measure(FaceId::Large, "Ag").1;
+        let mut y = h - h / 9;
+        if let Some(d) = self.date {
+            y -= date_h;
+            f.text(x, y, FaceId::Large, Ink::Primary, &clock::date_text(d));
+            y -= date_h / 2;
+        }
+        if let Some((hh, mm)) = self.time {
+            let s = alloc::format!("{hh:02}:{mm:02}");
+            let fig = (h / 11).min((w - 2 * x) * 1024 / clock::figures_width(&s, 1024).max(1)).max(8);
+            clock::figures(f.list(), x, y - fig, fig, &s, self.theme.ink);
+        }
+        f.into_list()
+    }
+
+    /// The cover's window where its lift says: its picture that far up, what is still on the screen showing.
+    fn cover_place(&mut self, t: &mut dyn Transport) {
+        let Some(c) = self.cover.win else { return };
+        let (w, h) = self.size;
+        let lift = self.cover.lift.clamp(0, h);
+        let _ = self.conn.set_layer_rect(t, c, (0, -lift, w as u32, h as u32));
+        let _ = self.conn.set_rect(t, c, 0, 0, w as u32, (h - lift) as u32);
+    }
+
+    /// The cover up, at rest over the whole screen.
+    fn cover_raise(&mut self, t: &mut dyn Transport) {
+        let Some(c) = self.cover.win else { return };
+        self.cover.up = true;
+        (self.cover.lift, self.cover.finger, self.cover.glide) = (0, None, None);
+        let l = self.cover_picture();
+        let _ = self.conn.draw(t, c, &l, false);
+        self.cover_place(t);
+    }
+
+    /// The cover gone.
+    fn cover_drop(&mut self, t: &mut dyn Transport) {
+        (self.cover.up, self.cover.finger, self.cover.glide) = (false, None, None);
+        if let Some(c) = self.cover.win {
+            let _ = self.conn.set_rect(t, c, 0, 0, 0, 0);
+        }
+    }
+
+    /// The display went off behind the lock (or this screen took over from another): what was typed goes, and the cover is back for when it comes on.
+    fn cover_back(&mut self, t: &mut dyn Transport, now: u64) {
+        if !self.locked || !self.covered() {
+            return;
+        }
+        self.clear_input();
+        self.note.clear();
+        self.pad.release();
+        (self.kb_hidden, self.down_held, self.go_down, self.other_down, self.choice_down) = (false, false, false, false, None);
+        if let Some(lg) = self.login.as_mut() {
+            lg.choosing = false;
+        }
+        self.draw(t, now);
+        self.cover_raise(t);
+    }
+
+    /// The cover sets off by itself from where it is: off the screen (`gone`), or back to rest.
+    fn cover_go(&mut self, gone: bool) {
+        let to = if gone { self.size.1 } else { 0 };
+        self.cover.glide = Some(Glide { from: self.cover.lift, to, start: None, back: false });
+    }
+
+    /// A finger on the cover.
+    fn cover_pointer(&mut self, t: &mut dyn Transport, id: u8, phase: Phase, y: i32, now: u64) {
+        let h = self.size.1;
+        match phase {
+            Phase::Down if self.cover.finger.is_none() => {
+                // (caught on its way: it stays where it is, under the finger)
+                self.cover.glide = None;
+                self.cover.finger = Some(Finger { id, y0: y, lift0: self.cover.lift, recent: (y, now), before: (y, now), moved: false });
+            }
+            Phase::Move => {
+                let Some(f) = self.cover.finger.as_mut().filter(|f| f.id == id) else { return };
+                f.moved |= (y - f.y0).abs() > TAP_SLOP;
+                if now >= f.recent.1 + 40 {
+                    (f.before, f.recent) = (f.recent, (y, now));
+                }
+                // (it goes up with the finger, and no lower than rest)
+                let lift = (f.lift0 + f.y0 - y).clamp(0, h);
+                if lift != self.cover.lift {
+                    self.cover.lift = lift;
+                    self.cover_place(t);
+                }
+            }
+            Phase::Up | Phase::Cancel => {
+                let Some(f) = self.cover.finger.take_if(|f| f.id == id) else { return };
+                let far = f.y0 - y;
+                let speed = (f.before.0 - y) as i64 * 1000 / now.saturating_sub(f.before.1).max(1) as i64;
+                if phase == Phase::Up && !f.moved && f.lift0 == 0 {
+                    // (a tap: up a little and down again, which shows how it opens)
+                    self.cover.glide = Some(Glide { from: self.cover.lift, to: h / COVER_HOP, start: None, back: true });
+                } else {
+                    let gone = phase == Phase::Up && (self.cover.lift >= h / COVER_GO || (speed >= COVER_FLICK && far >= COVER_FLICK_FAR));
+                    self.cover_go(gone);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The cover's next step on its way by itself.
+    fn cover_step(&mut self, t: &mut dyn Transport, now: u64) {
+        let h = self.size.1;
+        let Some(g) = self.cover.glide.as_mut() else { return };
+        let start = *g.start.get_or_insert(now);
+        let p = (now.saturating_sub(start) * 256 / COVER_MS).min(256) as i32;
+        // (fast at first, slower as it arrives)
+        let q = 256 - p;
+        let eased = 256 - q * q / 256;
+        let (from, to, back) = (g.from, g.to, g.back);
+        self.cover.lift = from + (to - from) * eased / 256;
+        if p == 256 {
+            self.cover.glide = back.then_some(Glide { from: to, to: 0, start: None, back: false });
+            if !back && to >= h {
+                return self.cover_drop(t);
+            }
+        }
+        self.cover_place(t);
     }
 
     /// The setup screen's second field, the passphrase again (under the passphrase), while setting up.
@@ -293,7 +520,7 @@ impl Lock {
 
     /// Whether the keyboard shows (fields to type in, and not put away).
     fn keys_shown(&self) -> bool {
-        !(self.kb_hidden || self.notice.is_some() || self.logged_in() || self.removed)
+        !(self.kb_hidden || self.notice.is_some() || self.logged_in() || self.removed || self.choosing())
     }
 
     /// Where the navigation bar's arrowhead is touched: the bar's first third.
@@ -353,6 +580,8 @@ impl Lock {
             Some(self.account_shown())
         } else if self.login.as_ref().is_some_and(|lg| lg.setup) {
             fixed("Make the first user of this phone")
+        } else if self.choosing() {
+            fixed("Choose an account")
         } else {
             fixed("Enter your passphrase")
         }
@@ -367,6 +596,7 @@ impl Lock {
             _ if self.volume => "Storage",
             Some(lg) if lg.done => "Welcome",
             Some(lg) if lg.setup => "Set up",
+            Some(_) if self.choosing() => "Sign in",
             Some(_) | None => return self.account_shown(),
         })
     }
@@ -402,8 +632,7 @@ impl Lock {
         let pad = (row_h / 5).max(12);
         let k = self.kb_rect();
         // (no fields while a notice or "Welcome" shows: the layout is still worked out for one)
-        let rows = self.choices().div_ceil(3) as i32;
-        let n = self.field_count().max(1) + rows;
+        let n = self.field_count().max(1);
         let lines = self.subtitle().map_or(0, |t| t.lines().count() as i32);
         let body_h = ui::measure(FaceId::Body, "Ag").1;
         let head = |roomy: bool| {
@@ -433,7 +662,7 @@ impl Lock {
 
     /// How many fields show: the passphrase; and the passphrase again while setting up.
     fn field_count(&self) -> i32 {
-        if self.notice.is_some() || self.logged_in() || self.removed {
+        if self.notice.is_some() || self.logged_in() || self.removed || self.choosing() {
             return 0;
         }
         match &self.login {
@@ -446,11 +675,11 @@ impl Lock {
     /// The fields: the name (none: the phone has one user) and the passphrase.
     fn fields(&self) -> (Option<Rect>, Rect) {
         let p = self.plan();
-        let rows = self.choices().div_ceil(3) as i32;
-        (None, Rect::new(p.x, p.top + rows * (p.fh + p.gap), p.w, p.fh))
+        (None, Rect::new(p.x, p.top, p.w, p.fh))
     }
 
-    /// The button under the fields (Unlock, Sign in, Create account: what Enter does), where there is room for it over the keyboard.
+    /// The button under the fields (Unlock, Sign in, Create account: what Enter does), where there is room for it over the keyboard (on a short screen,
+    /// once the keyboard is put away).
     fn go_rect(&self) -> Option<Rect> {
         if self.field_count() == 0 {
             return None;
@@ -458,17 +687,26 @@ impl Lock {
         let p = self.plan();
         let last = self.again_field().unwrap_or(self.fields().1);
         let mut r = Rect::new(p.x, last.bottom() + p.gap, p.w, p.fh);
-        if self.remove {
-            // (Cancel at its left: the two share the row)
+        if self.remove || self.several() {
+            // (Cancel, or Switch account, at its left: the two share the row)
             let half = (p.w - p.gap) / 2;
             r = Rect::new(p.x + p.w - half, r.y, half, r.h);
         }
-        (r.bottom() + 8 <= self.kb_rect().y).then_some(r)
+        (self.kb_hidden || r.bottom() + 8 <= self.kb_rect().y).then_some(r)
     }
 
     /// Cancel, on the Delete account screen: left of the button, in the same row.
     fn cancel_rect(&self) -> Option<Rect> {
         if !self.remove || self.removed {
+            return None;
+        }
+        let p = self.plan();
+        self.go_rect().map(|g| Rect::new(p.x, g.y, (p.w - p.gap) / 2, g.h))
+    }
+
+    /// Switch account, on the login screen of a phone with several: left of the button, in the same row. It leads to the list of accounts.
+    fn other_rect(&self) -> Option<Rect> {
+        if !self.several() || self.choosing() {
             return None;
         }
         let p = self.plan();
@@ -487,6 +725,7 @@ impl Lock {
             lg.name = OWNER.as_bytes().to_vec();
             lg.on_name = false;
             lg.on_again = false;
+            lg.choosing = false;
             lg.again.iter_mut().for_each(|b| *b = 0);
             lg.again.clear();
         }
@@ -531,12 +770,18 @@ impl Lock {
         if !self.locked {
             return;
         }
+        self.cover_step(t, now);
         // (a wait that has run out is not shown any more)
         if self.note.starts_with("Wrong passphrase. Wait") && now >= self.wait_until {
             self.note.clear();
             self.dirty = true;
         }
         if self.dirty {
+            // (the cover's time and date, and the bar's symbols on it)
+            if let Some(c) = self.cover.win.filter(|_| self.cover.up) {
+                let l = self.cover_picture();
+                let _ = self.conn.draw(t, c, &l, false);
+            }
             self.draw(t, now);
         }
     }
@@ -591,7 +836,7 @@ impl Lock {
         ui::fill_page(f.list(), Rect::new(0, 0, w, h), holes);
         // (the system's bars: the status bar, with nothing to pull down, and below, `draw_bars`)
         bars::status(&mut f, w, bars::status_h(h), self.online, self.time, self.power);
-        let typing = !(self.notice.is_some() || self.logged_in() || self.removed);
+        let typing = !(self.notice.is_some() || self.logged_in() || self.removed || self.choosing());
         // what the screen says under its fields (a wrong passphrase, a wait): under the button; where there is no room for it there (a short screen), in the
         // heading, in place of the line under the title
         let body_h = ui::measure(FaceId::Body, "Ag").1;
@@ -621,6 +866,14 @@ impl Lock {
         let _ = f.list().pop_clip();
         if !typing {
             // (nothing to type: no fields, no keys. After a login it is "Welcome" alone until the desktop is there: an empty field with a cursor would invite another passphrase)
+            // the accounts to choose from: a row each, as a list in Settings
+            let n = self.choices();
+            for i in 0..n {
+                let u = &self.accounts[i];
+                let what = if u.child { "Child" } else if u.admin && !u.first() { "Administrator" } else { "" };
+                let look = RowLook { chevron: true, dim: false, divider: i + 1 < n, plain: false };
+                f.list_row(self.choice_rect(i), Some(Icon::User), &u.shown_name(), what, "", look, self.choice_down == Some(i));
+            }
             let open = f.holes().to_vec();
             let mut l = f.into_list();
             self.draw_bars(&mut l);
@@ -652,10 +905,8 @@ impl Lock {
                 ui::field_cursor(l, &th, r, inner.x + shown * step - (step - dot) / 2);
             }
         }
-        for i in 0..self.choices() {
-            let u = &self.accounts[i];
-            let chosen = self.account().is_some_and(|c| c.uid == u.uid);
-            f.button(self.choice_rect(i), if chosen { Tone::Accent } else { Tone::Control }, &u.shown_name(), false);
+        if let Some(b) = self.other_rect() {
+            f.button(b, Tone::Control, "Switch account", self.other_down);
         }
         if let Some(b) = self.go_rect() {
             f.button(b, Tone::Accent, self.go_label(), self.go_down);
@@ -708,6 +959,9 @@ impl Lock {
         self.theme = self.conn.theme(t).unwrap_or(self.theme);
         self.draw(t, now);
         let _ = self.conn.set_rect(t, self.w, 0, 0, w as u32, h as u32);
+        if self.covered() {
+            self.cover_raise(t);
+        }
     }
 
     /// A finger on the keyboard: the key to type now, if any.
@@ -754,7 +1008,8 @@ impl Lock {
 
     fn unlock(&mut self, t: &mut dyn Transport) {
         self.locked = false;
-        (self.remove, self.go_down, self.cancel_down) = (false, false, false);
+        self.cover_drop(t);
+        (self.remove, self.go_down, self.cancel_down, self.other_down, self.choice_down) = (false, false, false, false, None);
         self.note.clear();
         self.clear_input();
         self.pad.release();
@@ -984,7 +1239,13 @@ impl Lock {
             return;
         }
         let form = self.form.map(|f| f.0);
+        // (a key of a keyboard sends the cover off, and is typed as under it)
+        if matches!(e, Event::Key { code, down: true, .. } if code != KEY_POWER) && self.locked && self.cover.up && self.cover.finger.is_none() && !self.cover.glide.as_ref().is_some_and(|g| g.to >= self.size.1) {
+            self.cover_go(true);
+        }
         match e {
+            // the cover: every touch is its while it is up
+            Event::Pointer { id, phase, y, .. } if self.locked && self.cover.up => self.cover_pointer(t, id, phase, y, now),
             // the Add user form's window
             // (the bars' sizes; and back, home or recents, which close it)
             Event::Configure { window, state, .. } if Some(window) == form => {
@@ -1010,8 +1271,58 @@ impl Lock {
                 self.clear_input();
                 self.note.clear();
                 self.dirty = true;
+                self.cover_back(t, now);
             }
             Event::Key { code, down: true, .. } if code == KEY_POWER && !self.locked => self.lock(t, now),
+            // (the power key behind the lock: the display goes off, and the cover is there when it comes back)
+            Event::Key { code, down: true, .. } if code == KEY_POWER => self.cover_back(t, now),
+            // (nothing is typed at the list of accounts)
+            Event::Key { .. } if self.locked && self.choosing() => {}
+            // the list of accounts: the row the finger lifts on is the account asked for
+            Event::Pointer { phase, x, y, .. } if self.locked && self.choosing() => {
+                let on = (0..self.choices()).find(|&i| self.choice_rect(i).contains(x, y));
+                let was = self.choice_down;
+                match phase {
+                    Phase::Down => self.choice_down = on,
+                    Phase::Up => {
+                        if let Some(u) = self.choice_down.take().filter(|&d| Some(d) == on).and_then(|i| self.accounts.get(i)) {
+                            let name = u.name.as_bytes().to_vec();
+                            self.clear_input();
+                            self.note.clear();
+                            self.kb_hidden = false;
+                            if let Some(lg) = self.login.as_mut() {
+                                (lg.name, lg.choosing) = (name, false);
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                    Phase::Cancel => self.choice_down = None,
+                    // (off its row: not pressed any more)
+                    _ if on != self.choice_down => self.choice_down = None,
+                    _ => {}
+                }
+                self.dirty |= was != self.choice_down;
+            }
+            // Switch account, on the login screen: to the list of accounts
+            Event::Pointer { phase, x, y, .. } if self.locked && self.pad.idle() && (self.other_down || phase == Phase::Down) && self.other_rect().is_some_and(|r| self.other_down || r.contains(x, y)) => {
+                let on = self.other_rect().is_some_and(|r| r.contains(x, y));
+                match phase {
+                    Phase::Down => self.other_down = true,
+                    Phase::Up | Phase::Cancel => {
+                        self.other_down = false;
+                        if phase == Phase::Up && on {
+                            self.clear_input();
+                            self.note.clear();
+                            self.pad.release();
+                            if let Some(lg) = self.login.as_mut() {
+                                lg.choosing = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
+            }
             // (the session is locked but this lock is not: the window service kept the lock while the lock screen was gone, and tells it so)
             Event::Configure { state, .. } if state & 8 != 0 && !self.locked => self.lock(t, now),
             Event::Key { code, down: true, mods, .. } if self.locked => match code {
@@ -1067,18 +1378,6 @@ impl Lock {
                     _ => {}
                 }
                 self.dirty = true;
-            }
-            Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pad.idle() && (0..self.choices()).any(|i| self.choice_rect(i).contains(x, y)) => {
-                // another account chosen: what was typed goes
-                if let Some(u) = (0..self.choices()).find(|&i| self.choice_rect(i).contains(x, y)).and_then(|i| self.accounts.get(i)) {
-                    let name = u.name.as_bytes().to_vec();
-                    self.clear_input();
-                    self.note.clear();
-                    if let Some(lg) = self.login.as_mut() {
-                        lg.name = name;
-                    }
-                    self.dirty = true;
-                }
             }
             Event::Pointer { phase: Phase::Up, x, y, .. } if self.locked && self.pad.idle() && self.switch_rect().is_some_and(|r| r.contains(x, y)) => {
                 // Switch user: what was typed goes, and the caller brings the next user's screen to the front (this one stays locked behind it)

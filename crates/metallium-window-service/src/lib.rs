@@ -888,9 +888,10 @@ impl<P: Pages> WindowService<P> {
         self.damage_all();
     }
 
-    /// The display goes off. `lock`: the lock screen is asked to lock, as by the power key (which has asked it itself).
+    /// The display goes off. `lock`: the lock screen is told, as by the power key (which has told it itself): it locks, and one that is up already puts its
+    /// cover back.
     fn sleep_screen(&mut self, lock: bool) {
-        if lock && !self.session_locked {
+        if lock {
             if let Some((client, num)) = self.wins.iter().find(|w| w.kind == Kind::Lock).map(|w| (w.client, w.num)) {
                 self.push_event(client, Event::Key { window: num, code: KEY_POWER, down: true, mods: 0 });
             }
@@ -2262,11 +2263,14 @@ impl<P: Pages> WindowService<P> {
         // (of the app windows the front program's is on top, however long ago it was raised: in recents the card being opened grows over the others, not under
         // the card of the app come from)
         // the card of the app come from. An app's popups (its parts that scroll, its menus) lie with their app, not over every app)
+        // (the lock screen's cover: an overlay of the lock screen client's lies over the lock window while that is up)
+        let locked = self.locked().is_some();
         v.sort_by_key(|&i| {
             let w = &self.wins[i];
             let (base, over) = self.app_under(w).map_or((w, false), |a| (a, true));
             let front = base.kind == Kind::App && self.front == Some(Some(base.client));
-            (rank(base.kind), front, base.stamp, over, w.stamp)
+            let cover = locked && w.kind == Kind::Overlay && self.is_lockscreen(w.client);
+            (if cover { 8 } else { rank(base.kind) }, front, base.stamp, over, w.stamp)
         });
         v
     }

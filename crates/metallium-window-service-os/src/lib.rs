@@ -712,6 +712,7 @@ impl Os {
             (secs / 3600, secs / 60 % 60)
         });
         l.set_status(time, self.power, self.service.online());
+        l.set_date((wall > 0).then_some(wall / 1_000_000_000));
         l.step(&mut InProc { os: self }, now);
         if l.take_remove_cancel() {
             self.remove_armed = false;

@@ -1,7 +1,7 @@
-//! Writes `os/src/clockfont.rs`: the outlines of the clock's figures from Creato Display (SIL Open Font License 1.1), for the home screen's clock tile, which
+//! Writes `crates/metallium-window/src/clockfont.rs`: the outlines of the clock's figures from Creato Display (SIL Open Font License 1.1), for the home screen's clock tile and the lock screen's cover, which
 //! draws them at whatever size the tile takes (the system's text faces stop at one size).
 //!
-//! `cargo run --release -- ../../../../Metallium-kernel/libs/metallium-gfx/fonts/CreatoDisplay-Regular.otf > ../../src/clockfont.rs` (from this folder).
+//! `cargo run --release -- ../../../../Metallium-kernel/libs/metallium-gfx/fonts/CreatoDisplay-Regular.otf > ../../../crates/metallium-window/src/clockfont.rs` (from this folder).
 use ttf_parser::{Face, OutlineBuilder};
 
 /// Segments a curve is cut into.

@@ -62,6 +62,11 @@ pub fn battery(l: &mut CommandList, right: i32, y: i32, h: i32, face: FaceId, b:
 /// minutes; none: no clock) at the right. What is off or not connected is not shown (no mobile signal: the phone has no SIM).
 pub fn status(f: &mut ui::Frame, w: i32, h: i32, wifi: bool, time: Option<(i64, i64)>, power: Option<Battery>) {
     let _ = f.list().fill(Rect::new(0, 0, w, h), BG);
+    status_items(f, w, h, wifi, time, power);
+}
+
+/// What the status bar shows, without its black ground: over a picture (the lock screen's cover).
+pub fn status_items(f: &mut ui::Frame, w: i32, h: i32, wifi: bool, time: Option<(i64, i64)>, power: Option<Battery>) {
     let m = w / 24;
     let gh = ui::bounds(FaceId::Body, "00:00").h;
     if wifi {

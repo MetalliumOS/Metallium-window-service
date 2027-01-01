@@ -407,28 +407,11 @@ fn centred(l: &mut CommandList, r: Rect, face: FaceId, color: u32, alpha: u32, s
     let _ = l.label(r.x + (r.w - b.w) / 2 - b.x, r.y + (r.h - b.h) / 2 - b.y, face, color, alpha, s);
 }
 
-#[path = "../clockfont.rs"]
-mod clockfont;
-
-/// `time` (digits and a colon) in the middle of `r` in Creato Display, its figures `h` high, or less where they would not fit across. Larger than the largest
-/// text face, so drawn from the font's outlines.
+/// `time` (digits and a colon) in the middle of `r` in the system's large figures, `h` high, or less where they would not fit across.
 fn big_time(l: &mut CommandList, r: Rect, time: &str, h: i32) {
-    let glyph = |c: char| &clockfont::GLYPHS[c.to_digit(10).map_or(10, |d| d as usize)];
-    let units: i32 = time.chars().map(|c| glyph(c).0).sum();
-    let cap = clockfont::CAP;
-    let h = h.min(r.w * 92 / 100 * cap / units.max(1)).max(8);
-    // (in 16ths of a pixel)
-    let at = |u: i32| (u as i64 * h as i64 * 16 / cap as i64) as i32;
-    let mut x = r.x * 16 + (r.w * 16 - at(units)) / 2;
-    let base = r.y * 16 + (r.h + h) * 8;
-    let mut pts = Vec::new();
-    for c in time.chars() {
-        let (advance, outline) = glyph(c);
-        pts.clear();
-        pts.extend(outline.iter().map(|&(gx, gy)| (x + at(gx as i32), base - at(gy as i32))));
-        let _ = l.poly(&pts, INK, 255);
-        x += at(*advance);
-    }
+    use metallium_window::clock::{figures, figures_width};
+    let h = h.min(r.w * 92 / 100 * 1024 / figures_width(time, 1024).max(1)).max(8);
+    figures(l, r.x + (r.w - figures_width(time, h)) / 2, r.y + (r.h - h) / 2, h, time, INK);
 }
 
 fn stroke(l: &mut CommandList, x0: i32, y0: i32, x1: i32, y1: i32, w: i32, color: u32) {

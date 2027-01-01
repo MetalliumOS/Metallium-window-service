@@ -24,6 +24,8 @@ use metallium_window_proto::*;
 pub mod os;
 pub mod appicon;
 pub mod bars;
+pub mod clock;
+mod clockfont;
 pub mod gesture;
 pub mod keyboard;
 pub mod paint;
