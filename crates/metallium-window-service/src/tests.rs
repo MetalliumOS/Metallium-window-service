@@ -1933,15 +1933,77 @@ fn particles_drift_over_the_wallpaper_and_never_over_a_page() {
         assert_eq!(lit(&t, SH / 2, SH, 0x111111), 0, "none over the page");
         seen += lit(&t, 0, SH / 2, 0);
     }
-    assert_eq!(seen, 0, "off unless the look says so");
-    let w = Theme { flags: Theme::PARTICLES, ..Theme::default() }.pack();
+    assert!(seen > 0, "on in the system's own look");
+    let w = Theme { flags: Theme::NO_PARTICLES, particle_direction: 6, particle_speed: 200, ..Theme::default() }.pack();
     assert_eq!(t.req(3, op::SET_THEME, 0, 0, w[0], w[1])[0], 0);
     assert_eq!(t.req(3, op::SET_THEME, 0, 1, w[2], w[3])[0], 0);
-    for step in 200..600u64 {
+    t.compose();
+    for step in 200..260u64 {
         t.s.animate(step * 500);
         t.compose();
-        assert_eq!(lit(&t, SH / 2, SH, 0x111111), 0, "none over the page");
-        seen += lit(&t, 0, SH / 2, 0);
+        assert_eq!(lit(&t, 0, SH / 2, 0), 0, "none once switched off");
     }
-    assert!(seen > 0, "they show where the wallpaper does");
+}
+
+#[test]
+fn particles_drift_over_magic_a_window_paints_itself_but_clear_of_its_marks() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    // (a black picture as the window's copy of the wallpaper)
+    assert_eq!(t.req(1, op::IMAGE_BEGIN, 0, metallium_window_proto::MAGIC_IMAGE as u64, 20, 20)[0], 0);
+    ring::scratch_write(t.s.pages().get(1).unwrap(), &[0u8; 1600]);
+    assert_eq!(t.req(1, op::IMAGE_CHUNK, 0, 1600, 0, 0)[0], 0);
+    assert_eq!(t.req(1, op::IMAGE_COMMIT, 0, 0, 0, 0)[0], 0);
+    // a page that is grey, its upper half Magic, with a white square of text's kind (a polygon) in the middle of that
+    let mut l = list_fill(SW, SH, 0x222222);
+    l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), DRect::new(0, 0, SW, SH / 2), 0, 255).unwrap();
+    let (a, b) = (60 * 16, 120 * 16);
+    l.poly(&[(a, 16 * 16), (b, 16 * 16), (b, 70 * 16), (a, 70 * 16)], 0xFFFFFF, 255).unwrap();
+    t.draw(1, 0, &l);
+    t.s.set_front(Some(1));
+    let mut seen = 0;
+    for step in 1..400u64 {
+        t.s.animate(step * 500);
+        t.compose();
+        for y in 0..SH {
+            for x in 0..SW {
+                if x >= 61 && x < 119 && y >= 17 && y < 69 {
+                    assert_eq!(t.px(x, y), 0xFFFFFF, "never over what is written there");
+                } else if y >= SH / 2 {
+                    assert_eq!(t.px(x, y), 0x222222, "never over the page");
+                } else {
+                    seen += (t.px(x, y) != 0) as usize;
+                }
+            }
+        }
+    }
+    assert!(seen > 0, "they show on the Magic");
+}
+
+#[test]
+fn particles_wait_for_the_home_screen_and_rest_when_told() {
+    let mut t = T::new();
+    t.client(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x000000));
+    let lit = |t: &T| (0..SH).flat_map(|y| (0..SW).map(move |x| (x, y))).filter(|&(x, y)| t.px(x, y) != 0).count();
+    for step in 1..50u64 {
+        t.s.animate(step * 500);
+        t.compose();
+        assert_eq!(lit(&t), 0, "nothing on a session that has drawn only its wallpaper");
+    }
+    assert_eq!(t.create(3, 1, Kind::Home, SW as u32, SH as u32), 0);
+    t.req(3, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
+    t.draw(3, 1, &CommandList::new());
+    t.s.animate(30_000);
+    t.compose();
+    t.s.animate(30_500);
+    t.compose();
+    assert_eq!(lit(&t), 0, "nor at once when home draws");
+    t.s.rest_particles(10_000);
+    t.s.animate(33_000);
+    assert!(!t.s.take_particles_frame(), "no frame is asked for while they rest");
+    t.s.animate(41_000);
+    assert!(t.s.take_particles_frame() || t.s.needs_frame());
 }

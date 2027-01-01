@@ -192,6 +192,7 @@ impl<P: Pages> WindowService<P> {
         let over = move |left: u8| Entry::faded(Entry::fill(0, Rect::new(0, 0, bw, bh)), 255 - left);
         // (where the particles go: over the wallpaper, under what comes after it)
         let (mut walled, mut over_wall) = (false, None::<usize>);
+        let mut over_magic = 0;
         for &i in &order {
             if self.wins[i].kind == Kind::Wallpaper {
                 walled = true;
@@ -417,6 +418,8 @@ impl<P: Pages> WindowService<P> {
                     }
                 }
             }
+            // (particles over what Magic it paints itself, under the windows after it)
+            ok &= self.window_particles(gpu, i, at, shows, &mut over_magic, &mut entries);
         }
         if let Some((_, left)) = black {
             entries.push(over(left));

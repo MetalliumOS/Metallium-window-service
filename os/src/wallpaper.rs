@@ -8,7 +8,7 @@ use metallium_programs::fs;
 pub const PHOTO_PATH: &str = "/system/usr/share/desktop/wallpaper.rgb";
 pub const PHOTO_W: i32 = 540;
 pub const PHOTO_H: i32 = 1170;
-pub const PHOTO_ID: u32 = 1;
+pub const PHOTO_ID: u32 = metallium_window::proto::MAGIC_IMAGE;
 
 /// The photo's file as it is (three bytes a pixel: kept that way, a quarter smaller than as words, while start lives).
 pub fn photo_bytes() -> Option<Vec<u8>> {

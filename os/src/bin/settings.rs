@@ -31,7 +31,7 @@ use wifilink::WifiLink;
 mod wallpaper;
 
 /// The picture number of the look's preview in the page's window.
-const PREVIEW_ID: u32 = 7;
+const PREVIEW_ID: u32 = metallium_window::proto::MAGIC_IMAGE;
 
 /// The note under what has nothing behind it yet.
 const NOT_YET: &str = "Not implemented yet";
@@ -171,6 +171,10 @@ const BLUR_MAX: i32 = 160;
 const OPACITY_MIN: i32 = 10;
 const OPACITY_MAX: i32 = 255;
 const VIBRANCY_MAX: i32 = 200;
+/// The particles' speed range of its slider (percent), and the direction's: in steps of `Theme::DIRECTION_STEP`, up in the middle, clockwise to the right.
+const SPEED_MIN: i32 = 25;
+const SPEED_MAX: i32 = 250;
+const TURN: i32 = 360 / Theme::DIRECTION_STEP;
 
 /// The menu of the wallpaper styles (`menu_chosen`'s tag).
 const MENU_STYLE: u32 = 1;
@@ -192,8 +196,28 @@ fn dragged(th: Theme, drag: Option<(Target, u8)>) -> Theme {
         Some((Target::Blur, v)) => Theme { blur: blur_of(v as i32), ..th },
         Some((Target::Opacity, v)) => Theme { tile_alpha: opacity_of(v as i32), ..th },
         Some((Target::Vibrancy, v)) => Theme { vibrancy: vibrancy_of(v as i32), ..th },
+        Some((Target::Direction, v)) => Theme { particle_direction: direction_of(v as i32), ..th },
+        Some((Target::Speed, v)) => Theme { particle_speed: speed_of(v as i32), ..th },
         _ => th,
     }
+}
+
+/// The slider's middle is straight up; its ends are straight down, by way of the left and of the right.
+fn direction_of(pct: i32) -> u8 {
+    (((pct.clamp(0, 100) * TURN + 50) / 100 - TURN / 2).rem_euclid(TURN)) as u8
+}
+
+fn direction_pct(step: u8) -> u8 {
+    ((step as i32 + TURN / 2) % TURN * 100 / TURN) as u8
+}
+
+fn direction_name(step: u8) -> &'static str {
+    const NAMES: [&str; 8] = ["Up", "Up right", "Right", "Down right", "Down", "Down left", "Left", "Up left"];
+    NAMES[((step as i32 * Theme::DIRECTION_STEP + 22) / 45 % 8) as usize]
+}
+
+fn speed_of(pct: i32) -> u8 {
+    (SPEED_MIN + pct.clamp(0, 100) * (SPEED_MAX - SPEED_MIN) / 100) as u8
 }
 
 fn blur_of(pct: i32) -> u8 {
@@ -251,6 +275,9 @@ enum Target {
     /// The squares' opacity and the wallpaper's vibrancy sliders on the Look page.
     Opacity,
     Vibrancy,
+    /// Advanced: the particles' direction and speed sliders.
+    Direction,
+    Speed,
     /// The wallpaper treatment's button (opens its menu), and the button that puts the whole look back.
     Style,
     Reset,
@@ -1133,6 +1160,10 @@ impl View for SettingsView {
                     f.switch_row(at(r), "Particles", "Light drifting up through Magic", th.particles(), true, pressed == Some(Target::Particles));
                     hits.push((r, Target::Particles));
                     y += r.h;
+                    if th.particles() {
+                        slide(f, &mut y, &mut hits, "Particle direction", direction_name(shown.particle_direction), direction_pct(shown.particle_direction), Target::Direction);
+                        slide(f, &mut y, &mut hits, "Particle speed", &format!("{} %", shown.particle_speed), ((shown.particle_speed as i32 - SPEED_MIN) * 100 / (SPEED_MAX - SPEED_MIN)).clamp(0, 100) as u8, Target::Speed);
+                    }
                     // how the wallpaper is treated in the squares: a row that opens a menu of the styles
                     let r = Rect::new(x, y, w, line);
                     f.list_row(at(r), None, "Style", "", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal"), opens, pressed == Some(Target::Style));
@@ -1496,7 +1527,7 @@ impl View for SettingsView {
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
-                Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy => self.set_look(which, ui::slider_value(r, x), done),
+                Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -1507,12 +1538,12 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
-                        Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy => self.set_look(which, ui::slider_value(r, x), false),
+                        Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
@@ -1570,7 +1601,7 @@ impl View for SettingsView {
                     Some(Target::Particles) => {
                         if let Some(s) = self.sys {
                             let now = s.theme().unwrap_or_default();
-                            if s.set_theme(&Theme { flags: now.flags ^ Theme::PARTICLES, ..now }).is_err() {
+                            if s.set_theme(&Theme { flags: now.flags ^ Theme::NO_PARTICLES, ..now }).is_err() {
                                 self.said = String::from("The particles could not be changed");
                             }
                         }

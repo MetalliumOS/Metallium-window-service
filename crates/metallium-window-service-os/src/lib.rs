@@ -977,6 +977,8 @@ impl Os {
             self.verify_after = 0;
             self.logged_in = true;
             self.service.unlock();
+            // (the session's programs are starting: nothing is to redraw the screen but them)
+            self.service.rest_particles(4000);
             metallium_driver_rt::println!("[window-service] logged in at the login screen");
             return [0, 0, 0];
         }

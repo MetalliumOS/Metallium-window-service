@@ -713,12 +713,12 @@ impl Lock {
             let mut img = photo::blurred(px, th.blur, self.size.0);
             photo::vivid(&mut img, th.vibrancy);
             photo::styled(&mut img, th.style, th.accent);
-            self.conn.upload_image(t, window, 2, photo::W, photo::H, &img).ok()?;
+            self.conn.upload_image(t, window, metallium_window_proto::MAGIC_IMAGE, photo::W, photo::H, &img).ok()?;
             *(if form { &mut self.form_photo_up } else { &mut self.photo_up }) = Some(key);
         }
         let (sw, sh) = self.size;
         let (iw, ih) = if sw * photo::H >= sh * photo::W { (sw, sw * photo::H / photo::W) } else { (sh * photo::W / photo::H, sh) };
-        Some((metallium_draw::ImageId(2), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih)))
+        Some((metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), Rect::new((sw - iw) / 2, (sh - ih) / 2, iw, ih)))
     }
 
     fn lock(&mut self, t: &mut dyn Transport, now: u64) {

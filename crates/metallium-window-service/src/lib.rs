@@ -138,6 +138,8 @@ struct Win {
     rect: Rect,
     title: String,
     frame: Option<Frame>,
+    /// Where its list paints Magic itself, and what lies over that which particles keep clear of (`particles`).
+    magic: particles::Magic,
     upload: Option<(usize, Vec<u8>)>,
     glass: [Option<(Rect, GlassSpec)>; MAX_GLASS],
     /// A soft shadow under each glass pane (`op::SET_SHADOW`), by the pane's index.
@@ -226,8 +228,13 @@ pub struct WindowService<P: Pages> {
     anim_at: u64,
     /// The tiles leaving home as an app is started.
     wave: Option<wave::Wave>,
-    /// The particles: when they last moved, whether the frame wanted is theirs alone, and their dot's picture.
+    /// The particles: how far they have come (across and down), when they last moved, whether the frame wanted is theirs alone, and their dot's picture.
+    particles_way: (i64, i64),
     particles_at: u64,
+    /// Until when they hold still, and since when a session's screen has had something to put them on.
+    particles_rest: u64,
+    particles_since: Option<u64>,
+    particles_ready: bool,
     particles_frame: bool,
     particles_pic: Option<u8>,
     /// The time `animate` was last given (ms).
@@ -399,7 +406,11 @@ impl<P: Pages> WindowService<P> {
             stamp: 0,
             anim_at: 0,
             wave: None,
+            particles_way: (0, 0),
             particles_at: 0,
+            particles_rest: 0,
+            particles_since: None,
+            particles_ready: false,
             particles_frame: false,
             particles_pic: None,
             clock: 0,
@@ -1593,6 +1604,7 @@ impl<P: Pages> WindowService<P> {
             rect: Rect::default(),
             title: String::new(),
             frame: None,
+            magic: Default::default(),
             upload: None,
             pics: Pics::default(),
             glass: [None; MAX_GLASS],
@@ -1653,6 +1665,7 @@ impl<P: Pages> WindowService<P> {
                 win.scene.old = None
             }
         }
+        win.magic = particles::Magic::of(&new.list, &win.pics);
         win.frame = Some(new);
         // (the new page has come: it sets off. Drawn again on its way, it goes on from where it is: a page often changes at once, the keyboard gone or a status come in)
         if let Some(s) = win.slide.as_mut().filter(|s| s.waiting) {
