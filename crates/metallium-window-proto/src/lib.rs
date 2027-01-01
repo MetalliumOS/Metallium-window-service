@@ -535,9 +535,9 @@ impl Theme {
         };
         r << 16 | g << 8 | b
     }
-    /// The system's own two: a deep blue and a rose.
-    pub const COLOR_A: u16 = Self::color(228, 14);
-    pub const COLOR_B: u16 = Self::color(325, 42);
+    /// The system's own two: a blue and a deep plum.
+    pub const COLOR_A: u16 = Self::color(228, 45);
+    pub const COLOR_B: u16 = Self::color(325, 10);
     /// The system's own smoothness and speed, and the most of each.
     pub const WALL_SMOOTH: u8 = 50;
     pub const WALL_SPEED: u16 = 100;
@@ -607,12 +607,12 @@ impl Theme {
         self.flags & Self::NO_PARTICLES == 0
     }
     /// The particles' speed in the system's own look, and the step of their direction in degrees.
-    pub const PARTICLE_SPEED: u8 = 5;
-    pub const PARTICLE_OPACITY: u8 = 50;
+    pub const PARTICLE_SPEED: u8 = 1;
+    pub const PARTICLE_OPACITY: u8 = 70;
     /// How soft they are in the system\'s own look.
     pub const PARTICLE_BLUR: u8 = 200;
     /// Their size in the system's own look, and the steps a size is kept in (percent).
-    pub const PARTICLE_SIZE: u16 = 300;
+    pub const PARTICLE_SIZE: u16 = 600;
     pub const SIZE_STEP: u16 = 5;
     /// Down and to the right (in steps of [`Theme::DIRECTION_STEP`] from straight up).
     pub const PARTICLE_DIRECTION: u8 = 9;

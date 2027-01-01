@@ -58,7 +58,8 @@ enum Page {
     Child,
     /// A secured network's passphrase (the network is `SettingsView::join`).
     WifiJoin,
-    /// The look's finer settings, opened from its page: particles.
+    /// The wallpaper's and the particles' pages, opened from Look & feel.
+    Wallpaper,
     Particles,
 }
 
@@ -83,6 +84,7 @@ impl Page {
             Page::App => "App",
             Page::Install | Page::Package => "Install from storage",
             Page::WifiJoin => "Join",
+            Page::Wallpaper => "Wallpaper",
             Page::Particles => "Particles",
         }
     }
@@ -94,7 +96,7 @@ impl Page {
         match self {
             Page::Wifi | Page::WifiJoin => Icon::Wifi(0),
             Page::Display => Icon::Display,
-            Page::Look | Page::Particles => Icon::Look,
+            Page::Look | Page::Wallpaper | Page::Particles => Icon::Look,
             Page::Sound => Icon::Sound,
             Page::Bluetooth => Icon::Bluetooth,
             Page::Battery => Icon::Battery,
@@ -697,7 +699,7 @@ impl SettingsView {
                 None => String::from("Not available"),
             },
             Page::Display => format!("Brightness {} %", self.bright),
-            Page::Look => String::from("Wallpaper colours"),
+            Page::Look => String::from("Wallpaper, particles"),
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth => String::from(NOT_YET),
             Page::Battery => (*self.battery.borrow()).map_or(String::from("Not available"), |b| format!("{} %, {}", b.percent, charge_state(&b).to_lowercase())),
@@ -717,7 +719,7 @@ impl SettingsView {
             Page::About => String::from("MetalliumOS"),
             Page::Developer => String::from("Running programs"),
             Page::Apps => String::from("Permissions"),
-            Page::Main | Page::WifiJoin | Page::Particles | Page::App | Page::Install | Page::Package => String::new(),
+            Page::Main | Page::WifiJoin | Page::Wallpaper | Page::Particles | Page::App | Page::Install | Page::Package => String::new(),
         }
     }
 }
@@ -820,8 +822,8 @@ impl View for SettingsView {
             }
             top = y + medium + m;
         }
-        // Particles has one there too: a wide piece with the whole of Magic on it
-        if self.page == Page::Particles {
+        // Wallpaper and Particles have one there too: a wide piece with the whole of Magic on it
+        if matches!(self.page, Page::Wallpaper | Page::Particles) {
             let r = Rect::new(c.x, top + m / 2, c.w, c.w / 2);
             f.magic_tile(r);
             top = r.y + r.h + m;
@@ -1040,6 +1042,21 @@ impl View for SettingsView {
                     later(f, &mut y, &["Text size", "Screen timeout"]);
                 }
                 Page::Look => {
+                    let r = Rect::new(x, y, w, line);
+                    f.list_row(at(r), None, "Wallpaper", "", "Colours and movement", opens, pressed == Some(Target::Open(Page::Wallpaper)));
+                    hits.push((r, Target::Open(Page::Wallpaper)));
+                    y += r.h;
+                    let r = Rect::new(x, y, w, line);
+                    f.list_row(at(r), None, "Particles", "", "Particles and Magic", opens, pressed == Some(Target::Open(Page::Particles)));
+                    hits.push((r, Target::Open(Page::Particles)));
+                    y += r.h;
+                    y += m;
+                    let r = Rect::new(bx, y, bw, bh);
+                    f.button(at(r), Tone::Control, "Reset look to defaults", pressed == Some(Target::Reset));
+                    hits.push((r, Target::Reset));
+                    y += r.h;
+                }
+                Page::Wallpaper => {
                     let shown = dragged(self.sys.and_then(|s| s.theme().ok()).unwrap_or(th), drag);
                     for (name, color, hue, light) in [("First colour", shown.color_a, Target::HueA, Target::LightA), ("Second colour", shown.color_b, Target::HueB, Target::LightB)] {
                         let (h, l) = Theme::hue_light(color);
@@ -1056,15 +1073,6 @@ impl View for SettingsView {
                     slide(f, &mut y, &mut hits, "Smoothness", &format!("{} %", shown.wall_smooth), shown.wall_smooth, Target::Smooth);
                     let speed = if shown.wall_speed == 0 { String::from("Still") } else { format!("{} %", shown.wall_speed) };
                     slide(f, &mut y, &mut hits, "Speed", &speed, (shown.wall_speed as u32 * 100 / Theme::WALL_SPEED_MAX as u32) as u8, Target::Drift);
-                    let r = Rect::new(x, y, w, line);
-                    f.list_row(at(r), None, "Particles", "", "Particles and Magic", opens, pressed == Some(Target::Open(Page::Particles)));
-                    hits.push((r, Target::Open(Page::Particles)));
-                    y += r.h;
-                    y += m;
-                    let r = Rect::new(bx, y, bw, bh);
-                    f.button(at(r), Tone::Control, "Reset look to defaults", pressed == Some(Target::Reset));
-                    hits.push((r, Target::Reset));
-                    y += r.h;
                 }
                 Page::Particles => {
                     let shown = dragged(th, drag);
@@ -1559,7 +1567,7 @@ impl View for SettingsView {
                 self.return_to(Page::Install);
                 true
             }
-            Page::Particles => {
+            Page::Wallpaper | Page::Particles => {
                 self.return_to(Page::Look);
                 true
             }
