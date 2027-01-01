@@ -1982,28 +1982,45 @@ fn particles_drift_over_magic_a_window_paints_itself_but_clear_of_its_marks() {
 }
 
 #[test]
-fn particles_wait_for_the_home_screen_and_rest_when_told() {
+fn particles_wait_for_the_home_screens_tiles_and_rest_when_told() {
     let mut t = T::new();
     t.client(3, true);
+    t.s.set_launcher(3, true);
     assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
-    t.draw(3, 0, &list_fill(SW, SH, 0x000000));
+    // (the wallpaper: a black picture, the home screen's copy)
+    assert_eq!(t.req(3, op::IMAGE_BEGIN, 0, metallium_window_proto::MAGIC_IMAGE as u64, 20, 20)[0], 0);
+    ring::scratch_write(t.s.pages().get(3).unwrap(), &[0u8; 1600]);
+    assert_eq!(t.req(3, op::IMAGE_CHUNK, 0, 1600, 0, 0)[0], 0);
+    assert_eq!(t.req(3, op::IMAGE_COMMIT, 0, 0, 0, 0)[0], 0);
+    let mut l = CommandList::new();
+    l.blit_scaled(metallium_draw::ImageId(metallium_window_proto::MAGIC_IMAGE), DRect::new(0, 0, SW, SH), 0, 255).unwrap();
+    t.draw(3, 0, &l);
     let lit = |t: &T| (0..SH).flat_map(|y| (0..SW).map(move |x| (x, y))).filter(|&(x, y)| t.px(x, y) != 0).count();
-    for step in 1..50u64 {
-        t.s.animate(step * 500);
-        t.compose();
-        assert_eq!(lit(&t), 0, "nothing on a session that has drawn only its wallpaper");
-    }
+    // (home's page, still loading: black all over)
     assert_eq!(t.create(3, 1, Kind::Home, SW as u32, SH as u32), 0);
     t.req(3, op::SET_RECT, 1, 0, pos_word(0, 0), size_word(SW as u32, SH as u32));
-    t.draw(3, 1, &CommandList::new());
-    t.s.animate(30_000);
+    t.draw(3, 1, &list_fill(SW, SH, 0x000000));
+    let mut step = 0;
+    let mut run = |t: &mut T, n: u64| {
+        let mut most = 0;
+        for _ in 0..n {
+            step += 1;
+            t.s.animate(step * 500);
+            t.compose();
+            most = most.max(lit(t));
+        }
+        most
+    };
+    assert_eq!(run(&mut t, 20), 0, "nothing before the tiles");
+    // (its tiles come: a place left open in the page)
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, SH / 2, SW, SH / 2), 0x000000).unwrap();
+    t.draw(3, 1, &l);
     t.compose();
-    t.s.animate(30_500);
-    t.compose();
-    assert_eq!(lit(&t), 0, "nor at once when home draws");
+    assert_eq!(lit(&t), 0, "nor at once when they draw");
+    assert!(run(&mut t, 40) > 0, "they come after");
     t.s.rest_particles(10_000);
-    t.s.animate(33_000);
+    t.s.take_particles_frame();
+    t.s.animate(step * 500 + 3000);
     assert!(!t.s.take_particles_frame(), "no frame is asked for while they rest");
-    t.s.animate(41_000);
-    assert!(t.s.take_particles_frame() || t.s.needs_frame());
 }

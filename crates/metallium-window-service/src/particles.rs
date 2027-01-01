@@ -5,7 +5,7 @@
 use crate::scene::{Entry, SceneGpu, OPAQUE};
 use crate::{Kind, Pages, Rect, SoftMeasure, WindowService};
 use alloc::vec::Vec;
-use metallium_draw::{Cmd, CommandList, Images};
+use metallium_draw::{Cmd, CommandList, ImageId, Images};
 use metallium_window_proto::MAGIC_IMAGE;
 
 /// How many there are, how often they move (milliseconds), the size of the dot's picture, and the most entries a scene has.
@@ -16,8 +16,8 @@ const SCENE_ENTRIES: usize = 256;
 /// Of those, how many at most go over Magic that windows paint themselves, and how many a small piece of it (a button, a slider) has of its own, as few of the others cross it.
 const OVER_WINDOWS: usize = 90;
 const FEW: u64 = 7;
-/// How long after a session's screen has something on it the particles come.
-const SETTLE_MS: u64 = 1500;
+/// How long after a session's tiles or first app have drawn the particles come.
+const SETTLE_MS: u64 = 700;
 
 /// The Magic a window's list paints itself (where it draws [`MAGIC_IMAGE`]) and the places drawn over it that a particle may not touch: text, symbols, images.
 #[derive(Default)]
@@ -74,6 +74,19 @@ fn sine(step: u8) -> i64 {
     }
 }
 
+/// Number `k` of particle `i`'s own, 0 to 9999: well mixed, so that no two of a particle's numbers, nor two particles', go together.
+fn own(i: u64, k: u64) -> u64 {
+    let mut z = (i * 31 + k + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) % 10_000
+}
+
+/// Where particle `i` starts, across and down, in ten thousandths: spread evenly over the field, each far from the others (the R2 sequence).
+fn start(i: u64) -> (u64, u64) {
+    (i * 7549 % 10_000, i * 5698 % 10_000)
+}
+
 /// A soft white dot, premultiplied: solid in the middle, gone at the rim.
 fn dot() -> alloc::vec::Vec<u32> {
     let c = DOT - 1;
@@ -106,22 +119,61 @@ impl<P: Pages> WindowService<P> {
         self.particles_rest = self.clock + ms;
     }
 
-    /// Whether there is anything to put particles on yet: the lock screen at once; a session's screen a moment after its home screen or an app has drawn (not
-    /// over the black of a session that is still starting).
+    /// Whether there is anything to put particles on yet: the lock screen at once; a session's screen a moment after an app has drawn, or the home screen's
+    /// tiles (what paints Magic there), and from then on. Not over a session that is still loading.
     fn settle(&mut self, now_ms: u64) -> bool {
-        if self.wins.iter().any(|w| w.kind == Kind::Lock && self.is_shown(w)) {
+        // (the lock screen's window stays after the login, out of sight: only a locked session is behind it)
+        if self.session_locked && self.locked().is_some() {
             self.particles_since = None;
             return true;
         }
-        let drawn = self.top_app().is_some_and(|t| self.wins.iter().any(|w| w.id == t && w.frame.is_some())) || self.wins.iter().any(|w| w.kind == Kind::Home && w.frame.is_some() && self.is_shown(w));
-        if self.session_locked || !drawn {
-            // (recents and the like hide both for a moment: that is no new start)
-            if self.session_locked {
-                self.particles_since = None;
-            }
+        if self.session_locked {
+            self.particles_since = None;
             return false;
         }
-        now_ms.saturating_sub(*self.particles_since.get_or_insert(now_ms)) >= SETTLE_MS
+        // (the pieces of home with tiles on them, seen, their copy of the wallpaper there: other programs' Magic off the screen, and a picture not sent yet,
+        // are nothing to see)
+        let tiles = self.home_tiles();
+        let app = self.top_app().is_some_and(|t| self.wins.iter().any(|w| w.id == t && w.frame.is_some()));
+        match self.particles_since {
+            // (there: they stay)
+            Some((_, usize::MAX)) => true,
+            // (still coming: the wait starts again with each piece)
+            Some((_, seen)) if tiles > seen => {
+                self.particles_since = Some((now_ms, tiles));
+                false
+            }
+            Some((since, _)) => {
+                let there = now_ms.saturating_sub(since) >= SETTLE_MS;
+                if there {
+                    self.particles_since = Some((since, usize::MAX));
+                }
+                there
+            }
+            None => {
+                if app || tiles > 0 {
+                    self.particles_since = Some((now_ms, tiles));
+                }
+                false
+            }
+        }
+    }
+
+    /// How many of the launcher's home windows show tiles. Home's tiles are places its black page leaves open over its wallpaper: so the wallpaper has to be
+    /// there, its picture sent, and a piece of the page seen that is filled here and open there.
+    fn home_tiles(&self) -> usize {
+        let wall = |w: &crate::Win| w.kind == Kind::Wallpaper && self.is_launcher(w.client) && w.frame.is_some() && w.pics.image(ImageId(MAGIC_IMAGE)).is_some();
+        if !self.wins.iter().any(wall) {
+            return 0;
+        }
+        let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
+        (0..self.wins.len())
+            .filter(|&i| {
+                let w = &self.wins[i];
+                let filled = w.frame.as_ref().is_some_and(|f| f.list.commands().iter().any(|c| matches!(c, Cmd::Fill { .. } | Cmd::FillBlend { .. })));
+                w.kind == Kind::Home && self.is_launcher(w.client) && self.is_shown(w) && filled && w.scene.tiles.iter().any(|&t| t != OPAQUE) && !self.scene_place(i).1.intersect(&screen).is_empty()
+            })
+            .count()
     }
 
     /// The particles move, if it is their time: a frame is wanted.
@@ -164,7 +216,7 @@ impl<P: Pages> WindowService<P> {
     /// Particle `i` within `field` as it is now: its square and what is left of its strength (a fade, out of 255).
     fn flake(&self, i: u64, field: Rect, largest: i32) -> (Rect, u8) {
         // (numbers of its own for each, the same every frame)
-        let r = |k: u64| ((i * 31 + k + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) % 10_000;
+        let r = |k: u64| own(i, k);
         let size = ((6 + r(0) % 13) as i32 * self.screen.0.max(360) / 1080).min(largest).max(3);
         // (the smaller ones are further off: slower and fainter)
         let speed = 12 + (size as u64) * 3 + r(1) % 20;
@@ -176,8 +228,8 @@ impl<P: Pages> WindowService<P> {
         // (on its way, round the field's edges and back; it sways across the way)
         let along = |start: u64, way: i64, span: i32| ((start as i64 * span as i64 / 10_000 + way / 100_000 * speed as i64 / 1000).rem_euclid(span.max(1) as i64)) as i32 - size / 2;
         let across = self.theme.particle_direction;
-        let x = field.x + along(r(6), self.particles_way.0, field.w) + (sway * sine(across + 6) / 1000) as i32;
-        let y = field.y + along(r(2), self.particles_way.1, field.h) + (sway * sine(across) / 1000) as i32;
+        let x = field.x + along(start(i).0, self.particles_way.0, field.w) + (sway * sine(across + 6) / 1000) as i32;
+        let y = field.y + along(start(i).1, self.particles_way.1, field.h) + (sway * sine(across) / 1000) as i32;
         (Rect::new(x, y, size, size), (90 + r(7) % 110) as u8)
     }
 
@@ -242,5 +294,21 @@ impl<P: Pages> WindowService<P> {
             }
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_particles_start_spread_over_the_whole_field() {
+        // (a field cut in 4 across and 5 down: every part has its share of the 100)
+        let mut parts = [0u32; 20];
+        for i in 0..COUNT {
+            let (x, y) = start(i);
+            parts[(y * 5 / 10_000 * 4 + x * 4 / 10_000) as usize] += 1;
+        }
+        assert!(parts.iter().all(|&n| (3..=7).contains(&n)), "{parts:?}");
     }
 }

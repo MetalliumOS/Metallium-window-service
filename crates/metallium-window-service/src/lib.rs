@@ -233,7 +233,7 @@ pub struct WindowService<P: Pages> {
     particles_at: u64,
     /// Until when they hold still, and since when a session's screen has had something to put them on.
     particles_rest: u64,
-    particles_since: Option<u64>,
+    particles_since: Option<(u64, usize)>,
     particles_ready: bool,
     particles_frame: bool,
     particles_pic: Option<u8>,
