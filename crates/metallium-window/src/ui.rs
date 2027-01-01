@@ -808,6 +808,12 @@ impl Frame {
         self.paint(|p, h, s| (p.switch)(h, s, area(r), on as u32, enabled as u32));
     }
 
+    /// A check box at the left of `r` with `label` after it, ticked when `checked`; dimmed when it cannot be used, lit while `pressed`. The whole of `r` is
+    /// what a finger taps: the app turns `checked` over.
+    pub fn checkbox(&mut self, r: Rect, label: &str, checked: bool, enabled: bool, pressed: bool) {
+        self.paint(|p, h, s| (p.checkbox)(h, s, area(r), paint::Str::new(label), checked as u32, enabled as u32, pressed as u32));
+    }
+
     /// A row of a settings list in `r`: `title`, and under it `summary` (dim) if there is one; at its right `value` (secondary). Lit while `pressed`. (`chevron`: a row
     /// that opens a page, which looks as any other.)
     pub fn row(&mut self, r: Rect, title: &str, summary: &str, value: &str, _chevron: bool, pressed: bool) {
@@ -1244,6 +1250,20 @@ mod tests {
         assert_eq!(drawn, 2, "two pieces cover the part, each drawn once");
         assert_eq!((again[0].holes.clone(), again.len()), (parts[0].holes.clone(), parts.len()));
         assert_eq!(again.iter().filter(|p| p.top < area.y).count(), 1);
+    }
+
+    #[test]
+    fn a_checked_box_is_magic_and_a_disabled_unchecked_one_is_not() {
+        let t = Theme::default();
+        let r = Rect::new(0, 0, 600, 120);
+        let holes = |checked, enabled| {
+            let mut f = Frame::new((1080, 2340), (0, 0), t).over_wallpaper();
+            f.checkbox(r, "Box", checked, enabled, false);
+            (f.holes().len(), f.list().commands().iter().filter(|c| matches!(c, metallium_draw::Cmd::Line { .. })).count())
+        };
+        assert_eq!(holes(true, true), (1, 2), "the box open to the wallpaper, and the tick's two lines");
+        assert_eq!(holes(false, true), (1, 0), "an outline of Magic, no tick");
+        assert_eq!(holes(false, false), (0, 0), "disabled: a plain outline");
     }
 
     #[test]

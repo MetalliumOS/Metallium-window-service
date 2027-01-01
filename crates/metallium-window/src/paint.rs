@@ -166,6 +166,8 @@ pub struct Painter {
     pub hero: extern "C" fn(&Host, &Style, x: i32, y: i32, figure: Str, caption: Str) -> i32,
     /// [`slider_fine`]: a slider at a value of 0 to 10 000.
     pub slider_fine: extern "C" fn(&Host, &Style, Area, value: u32),
+    /// [`checkbox`]: a box that is ticked or not, with its label.
+    pub checkbox: extern "C" fn(&Host, &Style, Area, label: Str, checked: u32, enabled: u32, pressed: u32),
 }
 
 /// The painters as built into this program.
@@ -198,6 +200,7 @@ pub const BUILT_IN: Painter = Painter {
     heading,
     hero,
     slider_fine,
+    checkbox,
 };
 
 static CURRENT: AtomicPtr<Painter> = AtomicPtr::new(core::ptr::null_mut());
@@ -325,6 +328,53 @@ pub extern "C" fn switch(h: &Host, s: &Style, r: Area, on: u32, enabled: u32) {
     let kx = if on { r.x + r.w - pad - k } else { r.x + pad };
     let knob = if on && enabled != 0 { PAGE } else { ink };
     h.fill(area(kx, r.y + pad, k, k), 0, knob, 255);
+}
+
+/// A check box at the left of `r` with `label` after it: a square as high as a switch. Checked, it is Magic with a black tick (grey without a wallpaper), as a switch
+/// that is on; not, an outline, as a switch that is off. Lit while `pressed`; dimmed when it cannot be used.
+pub extern "C" fn checkbox(h: &Host, s: &Style, r: Area, label: Str, checked: u32, enabled: u32, pressed: u32) {
+    let (checked, enabled) = (checked != 0, enabled != 0);
+    let a = if enabled { 255 } else { s.ink_alpha[DISABLED] };
+    let ink = mix(PAGE, s.ink, a);
+    let side = switch_height(h);
+    let pad = (r.h / 5).max(12);
+    let b = area(r.x + pad, r.y + (r.h - side) / 2, side, side);
+    let wall = s.wallpaper != 0 && (checked || enabled);
+    if pressed != 0 && enabled {
+        // (the highlight goes round a box that is a hole)
+        if wall {
+            h.fill(area(r.x, r.y, r.w, b.y - r.y), 0, CONTROL, 255);
+            h.fill(area(r.x, b.y + side, r.w, r.y + r.h - b.y - side), 0, CONTROL, 255);
+            h.fill(area(r.x, b.y, b.x - r.x, side), 0, CONTROL, 255);
+            h.fill(area(b.x + side, b.y, r.x + r.w - b.x - side, side), 0, CONTROL, 255);
+        } else {
+            h.fill(r, 0, CONTROL, 255);
+        }
+    }
+    if wall {
+        h.hole(b);
+        h.fill(b, 0, s.plain, if checked { s.magic * a / 255 } else { s.magic });
+        if !checked {
+            let w = (side / 8).max(3);
+            h.fill(area(b.x + w, b.y + w, side - 2 * w, side - 2 * w), 0, PAGE, 255);
+        }
+    } else if checked {
+        h.fill(b, 0, mix(PAGE, s.plain, a), 255);
+    } else {
+        outline(h, b, (s.width / 190).max(2), ink);
+    }
+    if checked {
+        // (the tick: down to a point a third of the way across, then up; the line callback takes sixteenths of a pixel)
+        let at = |px: i32, py: i32| ((b.x * 16 + side * 16 * px / 100), (b.y * 16 + side * 16 * py / 100));
+        let (from, low, to) = (at(22, 52), at(42, 72), at(78, 30));
+        let w = (side / 9).max(3) * 16;
+        (h.line)(h.ctx, from.0, from.1, low.0, low.1, w, PAGE);
+        (h.line)(h.ctx, low.0, low.1, to.0, to.1, w, PAGE);
+    }
+    let x = b.x + side + pad;
+    h.push_clip(area(x, r.y, (r.x + r.w - x).max(0), r.h));
+    h.label(x, r.y + (r.h - h.height(TITLE)) / 2, TITLE, s.ink, s.ink_alpha[if enabled { PRIMARY } else { DISABLED }], label);
+    h.pop_clip();
 }
 
 /// A slider (0 to 100): a line, filled up to the value, and a square thumb standing across it. Over the wallpaper the hole is all of `r`, whatever the value (so

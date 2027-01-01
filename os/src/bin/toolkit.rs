@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
 // Toolkit: every part of the system's UI toolkit (`metallium_window::ui`) on one page that scrolls, each drawn by the toolkit itself and working as it does in an app: the
-// text field (the keyboard comes up), buttons (pressed while the finger is on them), the menu (from a button, and a long press on the card), a card, the tones, the ink
-// strengths, the typefaces, the glyph shapes and the look's own values. What a developer sees here is what their app gets.
+// text field (the keyboard comes up), buttons (pressed while the finger is on them), checkboxes, the menu (from a button, and a long press on the card), a card, the tones, the ink
+// strengths, the typefaces, the glyph shapes and the look as the user has set it. What a developer sees here is what their app gets.
 extern crate alloc;
 use alloc::format;
 use alloc::rc::Rc;
@@ -13,7 +13,7 @@ use metallium_draw::{FaceId, Rect};
 use metallium_programs::app::*;
 use metallium_programs::*;
 use metallium_window::os::app::{self, AppWindow, View};
-use metallium_window::proto::Phase;
+use metallium_window::proto::{Phase, Theme};
 use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Tone, Touch};
 
 /// What can be touched on the page.
@@ -30,9 +30,17 @@ enum Target {
     Fullscreen,
     /// A switch of the Rows section (0 the first, 1 the second): a tap on its row turns it.
     Switch(u8),
+    /// A check box of the Checkboxes section: a tap ticks it or not.
+    Check(u8),
     /// Files: pick a photo (`picker::pick_photo`), share a note (`picker::share`).
     Pick,
     Share,
+}
+
+/// Where the particles drift, in words (the look keeps it in steps of `Theme::DIRECTION_STEP` degrees).
+fn direction(step: u8) -> &'static str {
+    const NAMES: [&str; 8] = ["Up", "Up right", "Right", "Down right", "Down", "Down left", "Left", "Up left"];
+    NAMES[((step as i32 * Theme::DIRECTION_STEP + 22) / 45 % 8) as usize]
 }
 
 const BUTTONS: [(&str, Tone); 4] = [("Control", Tone::Control), ("Strong", Tone::Accent), ("Card", Tone::Card), ("Large button", Tone::Accent)];
@@ -51,6 +59,8 @@ struct ToolkitView {
     pressed: Option<Target>,
     /// The two switches that work (the third row stays off and disabled, to show that look).
     switches: [bool; 2],
+    /// The two check boxes that work.
+    checks: [bool; 2],
     /// The photo picker was asked and has not answered yet; what came of the last pick or share.
     picking: bool,
     files_said: String,
@@ -141,6 +151,7 @@ impl View for ToolkitView {
         let (w, gap) = (page.w, m / 2);
         let pressed = self.pressed;
         let switches = self.switches;
+        let checks = self.checks;
         let field = self.field.clone();
         let said_now = self.said.clone();
         let mut hits = Vec::new();
@@ -253,6 +264,17 @@ impl View for ToolkitView {
             f.slider(at(Rect::new(x, y, w, rh / 2)), 60);
             y += rh / 2 + m * 2;
 
+            // Check boxes
+            y = heading(f, x, top, y, "Checkboxes", m);
+            for (i, name) in ["A checkbox", "Another"].iter().enumerate() {
+                let r = Rect::new(x, y, w, 110);
+                f.checkbox(at(r), name, checks[i], true, pressed == Some(Target::Check(i as u8)));
+                hits.push((r, Target::Check(i as u8)));
+                y += r.h;
+            }
+            f.checkbox(at(Rect::new(x, y, w, 110)), "Disabled, and cannot be ticked now", false, false, false);
+            y += 110 + m * 2;
+
             // Tones
             y = heading(f, x, top, y, "Tones", m);
             for (row, press) in [false, true].iter().enumerate() {
@@ -313,16 +335,39 @@ impl View for ToolkitView {
 
             // The look
             y = heading(f, x, top, y, "The look", m);
-            for (name, color) in [("Ink", th.ink), ("Control", th.control), ("Card", th.card), ("Glass tint", th.tint)] {
+            for line in ["A flat black page. Magic, the moving wallpaper, shows", "through headings, tiles, sliders and what is on.", "The user changes it in Settings, Look & feel."] {
+                f.text(x, top + y, FaceId::Caption, Ink::Secondary, line);
+                y += line_h(FaceId::Caption) + 6;
+            }
+            y += m;
+            let colors = [("Ink", th.ink), ("Button", ui::CONTROL), ("Card", ui::CHROME), ("Pressed", Theme::PLAIN), ("Wallpaper, first colour", Theme::rgb(th.color_a)), ("Wallpaper, second colour", Theme::rgb(th.color_b))];
+            for (name, color) in colors {
                 let s = line_h(FaceId::Title) + 16;
                 f.swatch(Rect::new(x, top + y, s, s), color, false);
                 f.text(x + s + 24, top + y + 8, FaceId::Title, Ink::Primary, name);
                 f.text_right(x + w, top + y + 8, FaceId::Title, Ink::Secondary, &format!("#{:06X}", color & 0xFF_FFFF));
                 y += s + 16;
             }
-            for (name, v) in [("Glass blur", th.blur as u32), ("Glass tint strength", th.tint_alpha as u32), ("Pressed highlight", th.pressed as u32), ("Card corners", th.card_radius as u32)] {
+            y += m / 2;
+            let percent = |v: u32| if v == 0 { String::from("Still") } else { format!("{v} %") };
+            let mut values = alloc::vec![
+                ("Wallpaper smoothness", format!("{} %", th.wall_smooth)),
+                ("Wallpaper speed", percent(th.wall_speed as u32)),
+                ("Particles", String::from(if th.particles() { "On" } else { "Off" })),
+            ];
+            if th.particles() {
+                let speed = if th.particle_speed == Theme::PARTICLES_STILL { 0 } else { th.particle_speed };
+                values.extend([
+                    ("Particle direction", String::from(direction(th.particle_direction))),
+                    ("Particle speed", percent(speed as u32)),
+                    ("Particle opacity", format!("{} %", th.particle_opacity)),
+                    ("Particle blur", format!("{} %", th.particle_blur)),
+                    ("Particle size", format!("{} %", th.particle_size)),
+                ]);
+            }
+            for (name, v) in values {
                 f.text(x, top + y, FaceId::Body, Ink::Secondary, name);
-                f.text_right(x + w, top + y, FaceId::Body, Ink::Secondary, &format!("{v}"));
+                f.text_right(x + w, top + y, FaceId::Body, Ink::Secondary, &v);
                 y += line_h(FaceId::Body) + 14;
             }
             y += m;
@@ -348,7 +393,7 @@ impl View for ToolkitView {
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
         match self.scroll.pointer(self.page, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share | Target::Switch(_)));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share | Target::Switch(_) | Target::Check(_)));
                 self.pressed.is_some()
             }
             Touch::Scrolling => {
@@ -364,6 +409,7 @@ impl View for ToolkitView {
                 match what {
                     Some(Target::Button(i)) => self.said[1] = format!("Tapped: {}", BUTTONS[i as usize].0),
                     Some(Target::Switch(i)) => self.switches[i as usize] = !self.switches[i as usize],
+                    Some(Target::Check(i)) => self.checks[i as usize] = !self.checks[i as usize],
                     Some(Target::Fullscreen) => {
                         if let Some(w) = self.win.borrow().as_ref() {
                             w.set_fullscreen(!w.is_fullscreen());
@@ -446,6 +492,7 @@ impl UIAbility for Toolkit {
             said: [String::new(), String::new(), String::new()],
             pressed: None,
             switches: [true, false],
+            checks: [true, false],
             picking: false,
             files_said: String::new(),
             hits: Vec::new(),
