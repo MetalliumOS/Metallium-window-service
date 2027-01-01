@@ -172,9 +172,12 @@ const OPACITY_MIN: i32 = 10;
 const OPACITY_MAX: i32 = 255;
 const VIBRANCY_MAX: i32 = 200;
 /// The particles' speed range of its slider (percent), and the direction's: in steps of `Theme::DIRECTION_STEP`, up in the middle, clockwise to the right.
-const SPEED_MIN: i32 = 25;
+const SPEED_MIN: i32 = 5;
 const SPEED_MAX: i32 = 250;
 const STRENGTH_MIN: i32 = 10;
+const SOFT_MAX: i32 = 200;
+const SIZE_MIN: i32 = 25;
+const SIZE_MAX: i32 = 300;
 const TURN: i32 = 360 / Theme::DIRECTION_STEP;
 
 /// The menu of the wallpaper styles (`menu_chosen`'s tag).
@@ -200,6 +203,8 @@ fn dragged(th: Theme, drag: Option<(Target, u8)>) -> Theme {
         Some((Target::Direction, v)) => Theme { particle_direction: direction_of(v as i32), ..th },
         Some((Target::Speed, v)) => Theme { particle_speed: speed_of(v as i32), ..th },
         Some((Target::Strength, v)) => Theme { particle_opacity: (STRENGTH_MIN + v.min(100) as i32 * (100 - STRENGTH_MIN) / 100) as u8, ..th },
+        Some((Target::Softness, v)) => Theme { particle_blur: (v.min(100) as i32 * SOFT_MAX / 100) as u8, ..th },
+        Some((Target::Size, v)) => Theme { particle_size: size_of(v as i32), ..th },
         _ => th,
     }
 }
@@ -220,6 +225,12 @@ fn direction_name(step: u8) -> &'static str {
 
 fn speed_of(pct: i32) -> u8 {
     (SPEED_MIN + pct.clamp(0, 100) * (SPEED_MAX - SPEED_MIN) / 100) as u8
+}
+
+/// In the look's own steps.
+fn size_of(pct: i32) -> u16 {
+    let s = (SIZE_MIN + pct.clamp(0, 100) * (SIZE_MAX - SIZE_MIN) / 100) as u16;
+    (s + Theme::SIZE_STEP / 2) / Theme::SIZE_STEP * Theme::SIZE_STEP
 }
 
 fn blur_of(pct: i32) -> u8 {
@@ -277,10 +288,12 @@ enum Target {
     /// The squares' opacity and the wallpaper's vibrancy sliders on the Look page.
     Opacity,
     Vibrancy,
-    /// Advanced: the particles' direction and speed sliders.
+    /// Advanced: the particles' direction, speed, opacity, blur and size sliders.
     Direction,
     Speed,
     Strength,
+    Softness,
+    Size,
     /// The wallpaper treatment's button (opens its menu), and the button that puts the whole look back.
     Style,
     Reset,
@@ -1167,6 +1180,8 @@ impl View for SettingsView {
                         slide(f, &mut y, &mut hits, "Particle direction", direction_name(shown.particle_direction), direction_pct(shown.particle_direction), Target::Direction);
                         slide(f, &mut y, &mut hits, "Particle speed", &format!("{} %", shown.particle_speed), ((shown.particle_speed as i32 - SPEED_MIN) * 100 / (SPEED_MAX - SPEED_MIN)).clamp(0, 100) as u8, Target::Speed);
                         slide(f, &mut y, &mut hits, "Particle opacity", &format!("{} %", shown.particle_opacity), ((shown.particle_opacity as i32 - STRENGTH_MIN) * 100 / (100 - STRENGTH_MIN)).clamp(0, 100) as u8, Target::Strength);
+                        slide(f, &mut y, &mut hits, "Particle blur", &format!("{} %", shown.particle_blur), (shown.particle_blur as i32 * 100 / SOFT_MAX).clamp(0, 100) as u8, Target::Softness);
+                        slide(f, &mut y, &mut hits, "Particle size", &format!("{} %", shown.particle_size), ((shown.particle_size as i32 - SIZE_MIN) * 100 / (SIZE_MAX - SIZE_MIN)).clamp(0, 100) as u8, Target::Size);
                     }
                     // how the wallpaper is treated in the squares: a row that opens a menu of the styles
                     let r = Rect::new(x, y, w, line);
@@ -1531,7 +1546,7 @@ impl View for SettingsView {
             let r = track(&self.hits, which);
             let done = matches!(phase, Phase::Up | Phase::Cancel);
             match which {
-                Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength => self.set_look(which, ui::slider_value(r, x), done),
+                Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
@@ -1542,12 +1557,12 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Volume | Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
                     match which {
-                        Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength => self.set_look(which, ui::slider_value(r, x), false),
+                        Target::Magic | Target::Blur | Target::Opacity | Target::Vibrancy | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         _ => self.set_brightness(ui::slider_value(r, x), false),
                     }

@@ -129,14 +129,29 @@ fn start(i: u64) -> (u64, u64) {
     (i * 7549 % 10_000, i * 5698 % 10_000)
 }
 
-/// A soft white dot, premultiplied: solid in the middle, gone at the rim.
-fn dot() -> alloc::vec::Vec<u32> {
+/// How large a dot of blur `blur` is drawn, in percent of a sharp one's size: past 50 it spreads, to twice as wide at 100 and four times at 200.
+fn spread(blur: u8) -> i32 {
+    100 + (blur.min(200) as i32 - 50).max(0) * 2
+}
+
+/// A white dot, premultiplied, as soft as `blur` (0 to 200) says: from a sharp disc, by way of solid in the middle and gone at the rim (50) and all glow (100), to a faint haze.
+fn dot(blur: u8) -> alloc::vec::Vec<u32> {
+    let b = blur.min(200) as i64;
     let c = DOT - 1;
     (0..DOT * DOT)
         .map(|i| {
             let (x, y) = (2 * (i % DOT) - c, 2 * (i / DOT) - c);
-            let a = (255 * (c * c - x * x - y * y).max(0) / (c * c)) as u32;
-            let a = (a * 3 / 2).min(255);
+            let a = (255 * (c * c - x * x - y * y).max(0) / (c * c)) as i64;
+            // (up to the middle the solid heart shrinks; past it what is left of the heart melts into a glow)
+            let a = if b <= 50 {
+                (a * (1200 - 21 * b) / 100).min(255)
+            } else if b <= 100 {
+                let (heart, glow) = ((a * 3 / 2).min(255), a * a / 255);
+                heart + (glow - heart) * (b - 50) / 50
+            } else {
+                let glow = a * a / 255;
+                glow + (glow * a / 255 - glow) * (b - 100) / 100
+            } as u32;
             a << 24 | a << 16 | a << 8 | a
         })
         .collect()
@@ -243,25 +258,33 @@ impl<P: Pages> WindowService<P> {
 
     /// The dot's picture; `None` when there is no picture to spare, or the GPU refused it (then `ok` is false).
     fn dot_picture(&mut self, gpu: &mut dyn SceneGpu, ok: &mut bool) -> Option<u8> {
-        if self.particles_pic.is_none() {
-            let id = self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, DOT, DOT))?;
-            if !gpu.upload(id as u8, (0, 0), DOT, DOT, &dot()) {
+        let blur = self.theme.particle_blur;
+        if self.particles_pic.map(|p| p.1) != Some(blur) {
+            let id = match self.particles_pic {
+                Some((id, _)) => id,
+                None => self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, DOT, DOT))? as u8,
+            };
+            self.scene_ids[id as usize] = true;
+            if !gpu.upload(id, (0, 0), DOT, DOT, &dot(blur)) {
+                // (drawn again next time)
+                self.particles_pic = Some((id, u8::MAX));
                 *ok = false;
                 return None;
             }
-            self.scene_ids[id] = true;
-            self.particles_pic = Some(id as u8);
+            self.particles_pic = Some((id, blur));
         }
-        self.particles_pic
+        self.particles_pic.map(|p| p.0)
     }
 
     /// Particle `i` within `field` as it is now: its square and what is left of its strength (a fade, out of 255).
     fn flake(&self, i: u64, field: Rect, largest: i32) -> (Rect, u8) {
         // (numbers of its own for each, the same every frame)
         let r = |k: u64| own(i, k);
-        let size = ((6 + r(0) % 13) as i32 * self.screen.0.max(360) / 1080).min(largest).max(3);
+        let own_size = (6 + r(0) % 13) as i32 * self.screen.0.max(360) / 1080;
+        let sharp = own_size * self.theme.particle_size as i32 / 100;
+        let size = (sharp * spread(self.theme.particle_blur) / 100).min(largest).max(3);
         // (the smaller ones are further off: slower and fainter)
-        let speed = 12 + (size as u64) * 3 + r(1) % 20;
+        let speed = 12 + (own_size.min(largest).max(3) as u64) * 3 + r(1) % 20;
         // (it sways as it goes: a smooth wave of its own length, made of two half parabolas)
         let period = 3000 + r(3) % 4000;
         let p = ((self.clock + r(4) * period / 10_000) % period * 2000 / period) as i64;

@@ -238,7 +238,8 @@ pub struct WindowService<P: Pages> {
     particles_since: Option<(u64, usize)>,
     particles_ready: bool,
     particles_frame: bool,
-    particles_pic: Option<u8>,
+    /// The dot's picture and the blur it was drawn with.
+    particles_pic: Option<(u8, u8)>,
     /// The time `animate` was last given (ms).
     clock: u64,
     /// The client that has the picture held (`op::HOLD`), and until when at most.

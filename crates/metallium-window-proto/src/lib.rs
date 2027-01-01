@@ -431,11 +431,15 @@ pub struct Theme {
     pub particle_speed: u8,
     /// How strong the strongest of them are, in percent of solid.
     pub particle_opacity: u8,
+    /// How soft they are, 0 (sharp discs) to 200 (very wide, faint glows).
+    pub particle_blur: u8,
+    /// How large they are, in percent of the system's own size (kept in steps of [`Theme::SIZE_STEP`]).
+    pub particle_size: u16,
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 160, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: Theme::STYLE, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY }
+        Theme { blur: 160, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, accent: 0x52307C, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, tile_alpha: Theme::TILE_ALPHA, vibrancy: Theme::VIBRANCY, style: Theme::STYLE, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE }
     }
 }
 
@@ -443,11 +447,14 @@ impl Theme {
     /// Four words (two `THEME` replies).
     pub fn pack(&self) -> [u64; 4] {
         let rgb = |c: u32| (c & 0xFF_FFFF) as u64;
+        // (no byte is left for the size: its seven bits go where the style and the direction leave theirs unused; 0 there is a look kept before it)
+        let size = (self.particle_size / Self::SIZE_STEP).min(127) as u64;
         [
-            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40 | (self.style as u64) << 48 | (self.particle_opacity as u64) << 56,
-            rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24,
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64) << 40 | (self.style as u64 & 0xF) << 48 | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
+            // (the blur one more than it is, so that 0 is a look kept before there was one)
+            rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24 | (self.particle_blur.min(200) as u64 + 1) << 56,
             rgb(self.control) | rgb(self.accent) << 24 | (self.tile_alpha as u64) << 48 | (self.vibrancy as u64) << 56,
-            rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | ((self.flags | Self::HAS_SQUARES) as u64) << 40 | (self.particle_direction as u64) << 48 | (self.particle_speed as u64) << 56,
+            rgb(self.card) | (self.pressed as u64) << 24 | (self.card_radius as u64) << 32 | ((self.flags | Self::HAS_SQUARES) as u64) << 40 | (self.particle_direction as u64 & 0x1F) << 48 | (size >> 4) << 53 | (self.particle_speed as u64) << 56,
         ]
     }
     pub fn unpack(w: [u64; 4]) -> Theme {
@@ -468,11 +475,19 @@ impl Theme {
             // (a look kept before these two existed has neither: the system's own)
             tile_alpha: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 48) as u8 } else { Self::TILE_ALPHA },
             vibrancy: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[2] >> 56) as u8 } else { Self::VIBRANCY },
-            style: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[0] >> 48) as u8 } else { 0 },
-            particle_direction: (w[3] >> 48) as u8 % (360 / Self::DIRECTION_STEP) as u8,
+            style: if w[3] >> 40 & Self::HAS_SQUARES as u64 != 0 { (w[0] >> 48) as u8 & 0xF } else { 0 },
+            particle_direction: ((w[3] >> 48) as u8 & 0x1F) % (360 / Self::DIRECTION_STEP) as u8,
+            particle_size: match ((w[0] >> 52) & 0xF | ((w[3] >> 53) & 7) << 4) as u16 {
+                0 => Self::PARTICLE_SIZE,
+                v => v * Self::SIZE_STEP,
+            },
             particle_opacity: match (w[0] >> 56) as u8 {
                 0 => Self::PARTICLE_OPACITY,
                 v => v,
+            },
+            particle_blur: match (w[1] >> 56) as u8 {
+                0 => Self::PARTICLE_BLUR,
+                v => v - 1,
             },
             // (a look kept before there was a speed has none: the system's own)
             particle_speed: match (w[3] >> 56) as u8 {
@@ -559,7 +574,12 @@ impl Theme {
     }
     /// The particles' speed in the system's own look, and the step of their direction in degrees.
     pub const PARTICLE_SPEED: u8 = 25;
-    pub const PARTICLE_OPACITY: u8 = 30;
+    pub const PARTICLE_OPACITY: u8 = 15;
+    /// How soft they are in the system\'s own look.
+    pub const PARTICLE_BLUR: u8 = 50;
+    /// Their size in the system's own look, and the steps a size is kept in (percent).
+    pub const PARTICLE_SIZE: u16 = 100;
+    pub const SIZE_STEP: u16 = 5;
     /// Down and to the right (in steps of [`Theme::DIRECTION_STEP`] from straight up).
     pub const PARTICLE_DIRECTION: u8 = 9;
     pub const DIRECTION_STEP: i32 = 15;
@@ -897,7 +917,7 @@ mod tests {
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: 5 };
+        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, accent: 0x010203, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, tile_alpha: 111, vibrancy: 150, style: 5 };
         assert_eq!(Theme::unpack(u.pack()), u);
         // a look kept before the squares had choices of their own gets the system's
         let mut old = u.pack();
