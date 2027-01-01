@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 // Downloads: fetches a file from a web address (http or https, redirects followed) into the app's own folder, and hands it to another app with the system's share chooser
-// (a WAV to Music, a text to Notes). The only way, so far, to put a file on the phone. A file is kept whole in the data store, which takes 16 MiB at most.
+// (a WAV to Music, a text to Notes). The only way, so far, to put a file on the phone. A file is kept whole in the data store, which takes 256 MiB at most.
 extern crate alloc;
 use alloc::format;
 use alloc::rc::Rc;
@@ -22,8 +22,8 @@ use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
 use metallium_window::ui::{self, Frame, Ink, Menu, Scroll, TextField, Tone, Touch};
 
-/// The most a file may be (the data store's file limit is 16 MiB).
-const MAX_BYTES: u64 = 15 * 1024 * 1024;
+/// The most a file may be (the data store's file limit is 256 MiB).
+const MAX_BYTES: u64 = 255 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Perm {

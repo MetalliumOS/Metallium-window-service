@@ -1,8 +1,8 @@
 #![no_std]
 #![no_main]
-// Recorder: records the microphone (`metallium_programs::audio::Recorder`, 48 kHz mono) into WAV clips of up to five minutes, written as they are recorded, and plays them back.
+// Recorder: records the microphone (`metallium_programs::audio::Recorder`, 48 kHz mono) into WAV clips of up to thirty minutes, written as they are recorded, and plays them back.
 // The clips are kept in `Recordings` in internal storage, which needs the photos and media permission (the program's `/data` is then the shared media folder); without it they stay
-// in the app's own folder. A clip is 24 kHz mono 16-bit: five minutes are 14 MiB, under the data store's 16 MiB a file. The microphone needs the user's permission too; SystemUI
+// in the app's own folder. A clip is 48 kHz mono 16-bit: thirty minutes are 165 MiB, under the data store's 256 MiB a file. The microphone needs the user's permission too; SystemUI
 // shows an indicator while it is on.
 extern crate alloc;
 use alloc::format;
@@ -22,9 +22,9 @@ use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::proto::Phase;
 use metallium_window::ui::{Frame, Ink, Menu, Scroll, Tone, Touch};
 
-/// The rate of a saved clip: half the microphone's.
-const RATE: usize = 24_000;
-const MAX_SECS: usize = 300;
+/// The rate of a saved clip: the microphone's.
+const RATE: usize = 48_000;
+const MAX_SECS: usize = 1800;
 const HEADER: usize = 44;
 /// Sound is gathered to this many bytes before it is written.
 const CHUNK: usize = 8192;
@@ -75,8 +75,13 @@ fn list(dir: &str) -> Vec<Clip> {
         .into_iter()
         .map(|file| {
             // (from the size, not the header: a clip whose recording was cut off still says its length)
-            let len = fs::metadata(&format!("{dir}/{file}")).map_or(0, |m| m.len);
-            let secs = (len.saturating_sub(HEADER as u64) / (RATE as u64 * 2)) as u32;
+            let path = format!("{dir}/{file}");
+            let len = fs::metadata(&path).map_or(0, |m| m.len);
+            // (the rate from the header: clips of an earlier version are at half of this one's)
+            let mut h = [0u8; HEADER];
+            let rate = File::open(&path).ok().filter(|_| len >= HEADER as u64).and_then(|mut f| f.read_exact(&mut h).ok()).map(|()| u32::from_le_bytes([h[24], h[25], h[26], h[27]]));
+            let rate = rate.filter(|r| (8_000..=192_000).contains(r)).unwrap_or(RATE as u32);
+            let secs = (len.saturating_sub(HEADER as u64) / (rate as u64 * 2)) as u32;
             let name = number(&file).map_or_else(|| file.clone(), |n| format!("Recording {n}"));
             Clip { file, name, secs }
         })
@@ -105,8 +110,6 @@ struct Writing {
     mic: Recorder,
     file: File,
     pending: Vec<u8>,
-    /// A sample of the microphone that waits for its pair.
-    odd: Option<i16>,
     samples: usize,
     /// The second whose header is on the disk.
     headed: usize,
@@ -118,7 +121,7 @@ impl Writing {
         let next = list(dir).iter().filter_map(|c| number(&c.file)).max().unwrap_or(0) + 1;
         let mut file = File::create(&format!("{dir}/recording-{next:03}.wav")).ok()?;
         file.write_all(&header(0)).ok()?;
-        Some(Writing { mic, file, pending: Vec::with_capacity(CHUNK + 4096), odd: None, samples: 0, headed: 0 })
+        Some(Writing { mic, file, pending: Vec::with_capacity(CHUNK + 4096), samples: 0, headed: 0 })
     }
 
     /// Take what the microphone has; the loudest of it. `None`: it could not be written (the storage is full).
@@ -132,13 +135,9 @@ impl Writing {
             }
             for &s in &buf[..n] {
                 peak = peak.max((s as i32).unsigned_abs());
-                match self.odd.take() {
-                    None => self.odd = Some(s),
-                    Some(first) if self.samples < RATE * MAX_SECS => {
-                        self.pending.extend_from_slice(&(((first as i32 + s as i32) / 2) as i16).to_le_bytes());
-                        self.samples += 1;
-                    }
-                    Some(_) => {}
+                if self.samples < RATE * MAX_SECS {
+                    self.pending.extend_from_slice(&s.to_le_bytes());
+                    self.samples += 1;
                 }
             }
             if self.pending.len() >= CHUNK {
@@ -182,6 +181,7 @@ struct Playing {
     buf: Vec<i16>,
     at: usize,
     sent: usize,
+    rate: usize,
     ended: bool,
 }
 
@@ -196,7 +196,7 @@ impl Playing {
             return Err("Not a clip this app can play");
         }
         let stream = Stream::open(rate, 1).map_err(|_| "Could not open the speaker")?;
-        Ok(Playing { stream, file, buf: Vec::new(), at: 0, sent: 0, ended: false })
+        Ok(Playing { stream, file, buf: Vec::new(), at: 0, sent: 0, rate: rate as usize, ended: false })
     }
 
     /// Feed the speaker. `false`: the clip is over.
@@ -218,7 +218,7 @@ impl Playing {
     }
 
     fn secs(&self) -> u32 {
-        (self.sent.saturating_sub(self.stream.queued() as usize) / RATE) as u32
+        (self.sent.saturating_sub(self.stream.queued() as usize) / self.rate) as u32
     }
 }
 
@@ -339,7 +339,7 @@ async fn pump(win: AppWindow, sh: Rc<RefCell<Shared>>) {
             } else if !w.mic.running() {
                 done = Some("The microphone stopped");
             } else if w.samples >= RATE * MAX_SECS {
-                done = Some("Five minutes: the longest a clip can be");
+                done = Some("Thirty minutes: the longest a clip can be");
             } else if stop {
                 done = Some("Saved");
             }
