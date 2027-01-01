@@ -16,6 +16,9 @@ const SCENE_ENTRIES: usize = 256;
 /// Of those, how many at most go over Magic that windows paint themselves, and how many a small piece of it (a button, a slider) has of its own, as few of the others cross it.
 const OVER_WINDOWS: usize = 120;
 const FEW: u64 = 7;
+/// How many drift in a recents card (as thick as on the screen, the card being smaller), and the scene's entries left for what comes after.
+const IN_CARD: u64 = 40;
+const CARD_SPARE: usize = 60;
 /// How long after a session's tiles or first app have drawn the particles come.
 const SETTLE_MS: u64 = 700;
 
@@ -104,6 +107,20 @@ impl Magic {
     }
 }
 
+/// `r`, a rectangle of a window `height` high, as it shows while the window's page is pulled down (`pull`: from which row, how far): what is above that row where
+/// it was, the rest that much lower and cut at the window's bottom.
+fn pulled(r: Rect, pull: (i32, i32), height: i32) -> impl Iterator<Item = Rect> {
+    let (top, by) = pull;
+    let pieces = if by > 0 {
+        let above = Rect::new(r.x, r.y, r.w, r.bottom().min(top) - r.y);
+        let y = r.y.max(top);
+        [above, Rect::new(r.x, y + by, r.w, r.bottom().min(height - by) - y)]
+    } else {
+        [r, Rect::new(0, 0, 0, 0)]
+    };
+    pieces.into_iter().filter(|p| !p.is_empty())
+}
+
 /// The sine of `step` direction steps (`Theme::DIRECTION_STEP` degrees each), in thousandths.
 fn sine(step: u8) -> i64 {
     const QUARTER: [i64; 7] = [0, 259, 500, 707, 866, 966, 1000];
@@ -134,6 +151,11 @@ fn spread(blur: u8) -> i32 {
     100 + (blur.min(200) as i32 - 50).max(0) * 2
 }
 
+/// The part of the dot's picture that `part` of the dot drawn at `d` is.
+fn dot_part(part: Rect, d: Rect) -> Rect {
+    Rect::new((part.x - d.x) * DOT / d.w, (part.y - d.y) * DOT / d.h, (part.w * DOT / d.w).max(1), (part.h * DOT / d.h).max(1))
+}
+
 /// A white dot, premultiplied, as soft as `blur` (0 to 200) says: from a sharp disc, by way of solid in the middle and gone at the rim (50) and all glow (100), to a faint haze.
 fn dot(blur: u8) -> alloc::vec::Vec<u32> {
     let b = blur.min(200) as i64;
@@ -160,10 +182,11 @@ fn dot(blur: u8) -> alloc::vec::Vec<u32> {
 impl<P: Pages> WindowService<P> {
     /// Whether Magic may be on the screen: at home, or an app in front whose page is open somewhere.
     fn magic_shows(&self) -> bool {
-        if !self.cards.is_empty() && self.home_card().is_none() {
-            return false;
+        // (recents' cards have theirs)
+        if !self.cards.is_empty() {
+            return true;
         }
-        if self.cards.is_empty() && self.wins.iter().any(|w| w.kind != Kind::Wallpaper && !(w.magic.at.is_empty() && w.magic.open.is_empty()) && self.is_shown(w)) {
+        if self.wins.iter().any(|w| w.kind != Kind::Wallpaper && !(w.magic.at.is_empty() && w.magic.open.is_empty()) && self.is_shown(w)) {
             return true;
         }
         let Some(top) = self.top_app() else { return true };
@@ -317,28 +340,51 @@ impl<P: Pages> WindowService<P> {
         ok
     }
 
+    /// The particles over the wallpaper in the recents card at `d`: the screen's, fitted into the card.
+    pub(crate) fn card_particles(&mut self, gpu: &mut dyn SceneGpu, d: Rect, entries: &mut Vec<[u32; 8]>) -> bool {
+        let mut ok = true;
+        if !self.theme.particles() || !self.particles_ready {
+            return ok;
+        }
+        let Some(id) = self.dot_picture(gpu, &mut ok) else { return ok };
+        let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
+        for i in 0..IN_CARD {
+            let (f, fade) = self.flake(i, screen, i32::MAX);
+            let f = Self::fit_in_card(f, d, screen);
+            let part = f.intersect(&d).intersect(&screen);
+            if part.is_empty() || entries.len() + CARD_SPARE >= SCENE_ENTRIES {
+                continue;
+            }
+            entries.push(Entry::faded(Entry::scaled(id, dot_part(part, f), part, true), fade));
+        }
+        ok
+    }
+
     /// The particles over the Magic window `i` paints itself, put after its own entries: `at` is where its list's origin is on the screen, `shows` what of it is
     /// seen, `used` how many such entries the scene has so far. The same particles as over the wallpaper, cut to the window's Magic, none touching what is
-    /// written or drawn over it.
-    pub(crate) fn window_particles(&mut self, gpu: &mut dyn SceneGpu, i: usize, at: (i32, i32), shows: Rect, used: &mut usize, entries: &mut Vec<[u32; 8]>) -> bool {
+    /// written or drawn over it. `fit`: the window is in a recents card, and what is here on the screen shows there (the card, and the place on the screen it stands for).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn window_particles(&mut self, gpu: &mut dyn SceneGpu, i: usize, at: (i32, i32), shows: Rect, fit: Option<(Rect, Rect)>, used: &mut usize, entries: &mut Vec<[u32; 8]>) -> bool {
         let mut ok = true;
         let w = &self.wins[i];
-        if !self.theme.particles() || !self.particles_ready || !self.cards.is_empty() || w.kind == Kind::Wallpaper || (w.magic.at.is_empty() && w.magic.open.is_empty()) {
+        if !self.theme.particles() || !self.particles_ready || w.kind == Kind::Wallpaper || (w.magic.at.is_empty() && w.magic.open.is_empty()) {
             return ok;
         }
         let Some(id) = self.dot_picture(gpu, &mut ok) else { return ok };
         let w = &self.wins[i];
         let moved = |r: Rect| Rect::new(r.x + at.0, r.y + at.1, r.w, r.h);
-        let clear: Vec<Rect> = w.magic.clear.iter().map(|&r| moved(r)).collect();
+        // (a pulled page's Magic and writing have moved down with it)
+        let (pull, height) = if w.kind == Kind::App { (w.pull, w.scene.pic.map_or(0, |p| p.2)) } else { ((0, 0), 0) };
+        let fitted = |r: Rect| fit.map_or(r, |(card, from)| Self::fit_in_card(r, card, from));
+        let clear: Vec<Rect> = w.magic.clear.iter().flat_map(|&r| pulled(r, pull, height)).map(|r| fitted(moved(r))).collect();
         let screen = Rect::new(0, 0, self.screen.0, self.screen.1);
         let mut put = |d: Rect, fade: u8, on: Rect| {
+            let (d, on) = (fitted(d), fitted(on).intersect(&screen));
             let part = d.intersect(&on);
             if part.is_empty() || *used >= OVER_WINDOWS || entries.len() >= SCENE_ENTRIES || clear.iter().any(|c| !c.intersect(&d).is_empty()) {
                 return;
             }
-            // (the part of the dot's picture that the part of the dot is)
-            let src = Rect::new((part.x - d.x) * DOT / d.w, (part.y - d.y) * DOT / d.h, (part.w * DOT / d.w).max(1), (part.h * DOT / d.h).max(1));
-            entries.push(Entry::faded(Entry::scaled(id, src, part, true), fade));
+            entries.push(Entry::faded(Entry::scaled(id, dot_part(part, d), part, true), fade));
             *used += 1;
         };
         // (a place left open shows the particles behind it already: only a thin strip, a slider or the refresh bar, which few of them cross, has some of its
@@ -347,6 +393,7 @@ impl<P: Pages> WindowService<P> {
         let small = |r: Rect| (r.w.max(0) as u64 * r.h.max(0) as u64) * COUNT < (screen.w.max(1) as u64 * screen.h.max(1) as u64) * FEW;
         let pieces = w.magic.open.iter().filter(|p| strip(p.1)).map(|p| (p, true)).chain(w.magic.at.iter().map(|p| (p, small(p.1))));
         for (&(r, whole), own) in pieces {
+          for (r, whole) in pulled(r, pull, height).map(|r| (r, if pull.1 > 0 && whole.y >= pull.0 { Rect::new(whole.x, whole.y + pull.1, whole.w, whole.h) } else { whole })) {
             let on = moved(r).intersect(&shows).intersect(&screen);
             if on.is_empty() {
                 continue;
@@ -363,6 +410,7 @@ impl<P: Pages> WindowService<P> {
                     put(d, fade, on);
                 }
             }
+          }
         }
         ok
     }
@@ -379,6 +427,15 @@ mod tests {
         let mut at = alloc::vec![(tile, tile)];
         cover(&mut at, Rect::new(0, 60, 400, 20));
         assert_eq!(at, [(Rect::new(0, 0, 400, 60), tile), (Rect::new(0, 80, 400, 320), tile)]);
+    }
+
+    #[test]
+    fn magic_moves_down_with_a_pulled_page() {
+        // (a page pulled 100 down from row 200: a piece across that row parts there, one below it moves, one above stays)
+        let at = |r| pulled(r, (200, 100), 1000).collect::<Vec<_>>();
+        assert_eq!(at(Rect::new(0, 150, 50, 100)), [Rect::new(0, 150, 50, 50), Rect::new(0, 300, 50, 50)]);
+        assert_eq!(at(Rect::new(0, 400, 50, 100)), [Rect::new(0, 500, 50, 100)]);
+        assert_eq!(at(Rect::new(0, 50, 50, 100)), [Rect::new(0, 50, 50, 100)]);
     }
 
     #[test]

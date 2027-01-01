@@ -166,6 +166,13 @@ impl<P: Pages> WindowService<P> {
         (at, shows.intersect(&screen), size)
     }
 
+    /// The picture of the wallpaper that lies under apps: the launcher's, with the look it is treated in now. The lock screen's stays behind after a login with the
+    /// look of that time, so it is taken only where there is no other.
+    fn wallpaper_pic(&self) -> Option<(u8, i32, i32)> {
+        let walls = || self.wins.iter().filter(|x| x.kind == Kind::Wallpaper && x.scene.pic.is_some());
+        walls().find(|x| self.is_launcher(x.client)).or_else(|| walls().next()).and_then(|x| x.scene.pic)
+    }
+
     /// Draw a frame (see the module): the windows' pictures brought up to date, then the scene, the whole screen. `false` when `gpu` refused something (the caller then
     /// gives the GPU up, calls [`scene_lost`](Self::scene_lost) and draws with [`SoftScene`](crate::SoftScene) from then on).
     pub fn compose_scene(&mut self, gpu: &mut dyn SceneGpu) -> bool {
@@ -297,6 +304,7 @@ impl<P: Pages> WindowService<P> {
                         }
                     }
                 }
+                ok &= self.window_particles(gpu, i, at, shows, Some((card, pr)), &mut over_magic, &mut entries);
                 continue;
             }
             // (one the launcher scales itself, the overview's pages: its scaled place fitted into the home card)
@@ -324,10 +332,13 @@ impl<P: Pages> WindowService<P> {
                 }
                 // (an app's card has the wallpaper in it: the app's page is open where it shows Magic, and in recents the screen's own wallpaper is not drawn)
                 if card.is_some() && w.kind == Kind::App && !d.intersect(&screen).is_empty() {
-                    if let Some((wid, ww, wh)) = self.wins.iter().find(|x| x.kind == Kind::Wallpaper && x.scene.pic.is_some()).and_then(|x| x.scene.pic) {
+                    if let Some((wid, ww, wh)) = self.wallpaper_pic() {
                         entries.push(Entry::scaled(wid, Rect::new(0, 0, ww, wh), d, false));
+                        // (and the particles over it, as over the screen's)
+                        ok &= self.card_particles(gpu, d, &mut entries);
                     }
                 }
+                let w = &self.wins[i];
                 // (its surface, fitted in with it)
                 if let Some((sid, sr)) = w.surface.as_ref().and_then(|s| s.pic.map(|p| (p, s))) {
                     let r = Rect::new(d.x + kx(sr.dest.x), d.y + ky(sr.dest.y), kx(sr.dest.w), ky(sr.dest.h));
@@ -340,6 +351,10 @@ impl<P: Pages> WindowService<P> {
                     if let Some((cid, _, _)) = w.scene.content {
                         entries.push(Entry::faded(Entry::scaled(cid, Rect::new(0, 0, pw, ph), d, true), w.text_fade));
                     }
+                }
+                if card.is_some() && w.kind == Kind::App {
+                    let from = Rect::new(at.0, at.1, size.0, size.1);
+                    ok &= self.window_particles(gpu, i, at, shows, Some((d, from)), &mut over_magic, &mut entries);
                 }
                 continue;
             }
@@ -373,7 +388,7 @@ impl<P: Pages> WindowService<P> {
                 entries.push(Entry::glass(r, &spec));
             }
             if w.magic_under {
-                if let Some((wid, ww, wh)) = self.wins.iter().find(|x| x.kind == Kind::Wallpaper && x.scene.pic.is_some()).and_then(|x| x.scene.pic) {
+                if let Some((wid, ww, wh)) = self.wallpaper_pic() {
                     let on = shows.intersect(&Rect::new(at.0, at.1, size.0, size.1)).intersect(&Rect::new(0, 0, ww, wh));
                     if !on.is_empty() {
                         entries.push(Entry::picture(wid, (on.x, on.y), (on.x, on.y), (on.w, on.h), false));
@@ -427,7 +442,7 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             // (particles over what Magic it paints itself, under the windows after it)
-            ok &= self.window_particles(gpu, i, at, shows, &mut over_magic, &mut entries);
+            ok &= self.window_particles(gpu, i, at, shows, None, &mut over_magic, &mut entries);
         }
         if let Some((_, left)) = black {
             entries.push(over(left));

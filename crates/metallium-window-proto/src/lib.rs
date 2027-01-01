@@ -573,12 +573,12 @@ impl Theme {
         self.flags & Self::NO_PARTICLES == 0
     }
     /// The particles' speed in the system's own look, and the step of their direction in degrees.
-    pub const PARTICLE_SPEED: u8 = 25;
-    pub const PARTICLE_OPACITY: u8 = 15;
+    pub const PARTICLE_SPEED: u8 = 5;
+    pub const PARTICLE_OPACITY: u8 = 10;
     /// How soft they are in the system\'s own look.
-    pub const PARTICLE_BLUR: u8 = 50;
+    pub const PARTICLE_BLUR: u8 = 160;
     /// Their size in the system's own look, and the steps a size is kept in (percent).
-    pub const PARTICLE_SIZE: u16 = 100;
+    pub const PARTICLE_SIZE: u16 = 240;
     pub const SIZE_STEP: u16 = 5;
     /// Down and to the right (in steps of [`Theme::DIRECTION_STEP`] from straight up).
     pub const PARTICLE_DIRECTION: u8 = 9;
