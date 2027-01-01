@@ -1911,3 +1911,37 @@ fn an_apps_card_in_recents_keeps_the_wallpaper_where_its_page_is_open() {
     t.compose();
     assert_eq!((t.px(50, 60), t.px(50, 140), t.px(5, 5)), (0x3366CC, 0x111111, 0), "the card has the wallpaper behind the page; round it, black");
 }
+
+#[test]
+fn particles_drift_over_the_wallpaper_and_never_over_a_page() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(3, true);
+    assert_eq!(t.create(3, 0, Kind::Wallpaper, SW as u32, SH as u32), 0);
+    t.draw(3, 0, &list_fill(SW, SH, 0x000000));
+    t.create(1, 0, Kind::App, 0, 0);
+    // (the page over the lower half only)
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, SH / 2, SW, SH / 2), 0x111111).unwrap();
+    t.draw(1, 0, &l);
+    t.s.set_front(Some(1));
+    let lit = |t: &T, y0: i32, y1: i32, ground: u32| (y0..y1).flat_map(|y| (0..SW).map(move |x| (x, y))).filter(|&(x, y)| t.px(x, y) != ground).count();
+    let mut seen = 0;
+    for step in 1..200u64 {
+        t.s.animate(step * 500);
+        t.compose();
+        assert_eq!(lit(&t, SH / 2, SH, 0x111111), 0, "none over the page");
+        seen += lit(&t, 0, SH / 2, 0);
+    }
+    assert_eq!(seen, 0, "off unless the look says so");
+    let w = Theme { flags: Theme::PARTICLES, ..Theme::default() }.pack();
+    assert_eq!(t.req(3, op::SET_THEME, 0, 0, w[0], w[1])[0], 0);
+    assert_eq!(t.req(3, op::SET_THEME, 0, 1, w[2], w[3])[0], 0);
+    for step in 200..600u64 {
+        t.s.animate(step * 500);
+        t.compose();
+        assert_eq!(lit(&t, SH / 2, SH, 0x111111), 0, "none over the page");
+        seen += lit(&t, 0, SH / 2, 0);
+    }
+    assert!(seen > 0, "they show where the wallpaper does");
+}

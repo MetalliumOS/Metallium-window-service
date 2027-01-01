@@ -256,6 +256,8 @@ enum Target {
     Reset,
     /// Look & feel: apps' own tile tints off or on.
     TileTints,
+    /// Advanced: particles on Magic.
+    Particles,
     /// Apps: the page of packages in internal storage; one of them; and installing it.
     InstallStorage,
     Package(u8),
@@ -1127,6 +1129,10 @@ impl View for SettingsView {
                     slide(f, &mut y, &mut hits, "Blur", &format!("{}", shown.blur), ((shown.blur as i32 - BLUR_MIN) * 100 / (BLUR_MAX - BLUR_MIN)).clamp(0, 100) as u8, Target::Blur);
                     slide(f, &mut y, &mut hits, "Tint", &format!("{} %", shown.tile_alpha as i32 * 100 / 255), ((shown.tile_alpha as i32 - OPACITY_MIN) * 100 / (OPACITY_MAX - OPACITY_MIN)).clamp(0, 100) as u8, Target::Opacity);
                     slide(f, &mut y, &mut hits, "Vibrancy", &format!("{} %", shown.vibrancy), (shown.vibrancy as i32 * 100 / VIBRANCY_MAX).clamp(0, 100) as u8, Target::Vibrancy);
+                    let r = Rect::new(x, y, w, row_h);
+                    f.switch_row(at(r), "Particles", "Light drifting up through Magic", th.particles(), true, pressed == Some(Target::Particles));
+                    hits.push((r, Target::Particles));
+                    y += r.h;
                     // how the wallpaper is treated in the squares: a row that opens a menu of the styles
                     let r = Rect::new(x, y, w, line);
                     f.list_row(at(r), None, "Style", "", Theme::STYLES.get(th.style as usize).copied().unwrap_or("Normal"), opens, pressed == Some(Target::Style));
@@ -1516,7 +1522,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::TileTints | Target::Style | Target::Reset));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::TileTints | Target::Particles | Target::Style | Target::Reset));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1558,6 +1564,14 @@ impl View for SettingsView {
                             let now = s.theme().unwrap_or_default();
                             if s.set_theme(&Theme { flags: now.flags ^ Theme::NO_TILE_TINTS, ..now }).is_err() {
                                 self.said = String::from("The tiles could not be changed");
+                            }
+                        }
+                    }
+                    Some(Target::Particles) => {
+                        if let Some(s) = self.sys {
+                            let now = s.theme().unwrap_or_default();
+                            if s.set_theme(&Theme { flags: now.flags ^ Theme::PARTICLES, ..now }).is_err() {
+                                self.said = String::from("The particles could not be changed");
                             }
                         }
                     }

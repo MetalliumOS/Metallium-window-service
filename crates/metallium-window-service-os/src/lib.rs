@@ -1382,8 +1382,9 @@ impl Os {
             self.hidden = hidden;
         }
         if self.service.needs_frame() && !self.hidden {
+            let idle = self.service.take_particles_frame();
             self.render_frame();
-            busy = true;
+            busy |= !idle;
         }
         // apps out of sight for a while: their memory is compressed, a call of a few pages in a step that had nothing else to do, until none is left
         if !busy && now.saturating_sub(self.last_squeeze) >= 20 {

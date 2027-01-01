@@ -95,7 +95,7 @@ fn tiles_in(v: i32) -> i32 {
     (v + TILE - 1) / TILE
 }
 const MIXED: u8 = 1;
-const OPAQUE: u8 = 2;
+pub(crate) const OPAQUE: u8 = 2;
 
 /// A window's picture on the GPU: its id and size, and what of it is old (in the window's own coordinates; `None`: all of it).
 #[derive(Clone, Debug, Default)]
@@ -190,7 +190,14 @@ impl<P: Pages> WindowService<P> {
         let mut black: Option<(u32, u8)> = None;
         let (bw, bh) = self.screen;
         let over = move |left: u8| Entry::faded(Entry::fill(0, Rect::new(0, 0, bw, bh)), 255 - left);
+        // (where the particles go: over the wallpaper, under what comes after it)
+        let (mut walled, mut over_wall) = (false, None::<usize>);
         for &i in &order {
+            if self.wins[i].kind == Kind::Wallpaper {
+                walled = true;
+            } else if walled && over_wall.is_none() {
+                over_wall = Some(entries.len());
+            }
             if let Some((app, left)) = black {
                 if self.app_under(&self.wins[i]).map_or(true, |a| a.id != app) {
                     entries.push(over(left));
@@ -458,6 +465,9 @@ impl<P: Pages> WindowService<P> {
                 }
             }
             entries.splice(at..at, pieces);
+        }
+        if walled {
+            ok &= self.particle_entries(gpu, over_wall.unwrap_or(entries.len()), &mut entries);
         }
         ok &= gpu.scene(&entries, &rects);
         self.stats.frames += 1;

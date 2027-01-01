@@ -532,6 +532,13 @@ impl Theme {
     pub fn dock(&self) -> bool {
         self.flags & Self::NO_DOCK == 0
     }
+    /// `flags`: particles drift through Magic.
+    pub const PARTICLES: u8 = 8;
+
+    pub fn particles(&self) -> bool {
+        self.flags & Self::PARTICLES != 0
+    }
+
     /// `flags`: apps' own tile tints are not used; every tile takes the accent.
     pub const NO_TILE_TINTS: u8 = 4;
     /// Whether a tile takes its app's own tint, where it has one.

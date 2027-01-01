@@ -24,6 +24,7 @@ use metallium_window_proto::*;
 
 pub use metallium_glass as glass;
 mod scene;
+mod particles;
 mod wave;
 mod soft;
 pub use scene::{Entry, SceneGpu, SCENE_PICS, TILE};
@@ -225,6 +226,10 @@ pub struct WindowService<P: Pages> {
     anim_at: u64,
     /// The tiles leaving home as an app is started.
     wave: Option<wave::Wave>,
+    /// The particles: when they last moved, whether the frame wanted is theirs alone, and their dot's picture.
+    particles_at: u64,
+    particles_frame: bool,
+    particles_pic: Option<u8>,
     /// The time `animate` was last given (ms).
     clock: u64,
     /// The client that has the picture held (`op::HOLD`), and until when at most.
@@ -394,6 +399,9 @@ impl<P: Pages> WindowService<P> {
             stamp: 0,
             anim_at: 0,
             wave: None,
+            particles_at: 0,
+            particles_frame: false,
+            particles_pic: None,
             clock: 0,
             held: None,
             focus: None,
@@ -460,6 +468,7 @@ impl<P: Pages> WindowService<P> {
     /// not be read): the one replaces the other as soon as it has drawn. Whether something is still fading (the next frame is wanted).
     pub fn animate(&mut self, now_ms: u64) -> bool {
         self.clock = now_ms;
+        self.animate_particles(now_ms);
         let first = self.anim_at == 0;
         let dt = if first { 0 } else { now_ms.saturating_sub(self.anim_at).min(FADE_STEP_MS) };
         let step = (dt * 255 / FADE_MS) as u8;
@@ -644,6 +653,7 @@ impl<P: Pages> WindowService<P> {
         self.scene_ids = [false; SCENE_PICS];
         self.scene_frees.clear();
         self.shadow_pics.clear();
+        self.particles_pic = None;
         self.dirty = true;
     }
 
