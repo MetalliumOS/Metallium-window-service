@@ -578,7 +578,7 @@ impl Theme {
     /// How soft they are in the system\'s own look.
     pub const PARTICLE_BLUR: u8 = 160;
     /// Their size in the system's own look, and the steps a size is kept in (percent).
-    pub const PARTICLE_SIZE: u16 = 240;
+    pub const PARTICLE_SIZE: u16 = 300;
     pub const SIZE_STEP: u16 = 5;
     /// Down and to the right (in steps of [`Theme::DIRECTION_STEP`] from straight up).
     pub const PARTICLE_DIRECTION: u8 = 9;

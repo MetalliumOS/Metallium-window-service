@@ -393,7 +393,9 @@ impl<P: Pages> WindowService<P> {
         let small = |r: Rect| (r.w.max(0) as u64 * r.h.max(0) as u64) * COUNT < (screen.w.max(1) as u64 * screen.h.max(1) as u64) * FEW;
         let pieces = w.magic.open.iter().filter(|p| strip(p.1)).map(|p| (p, true)).chain(w.magic.at.iter().map(|p| (p, small(p.1))));
         for (&(r, whole), own) in pieces {
-          for (r, whole) in pulled(r, pull, height).map(|r| (r, if pull.1 > 0 && whole.y >= pull.0 { Rect::new(whole.x, whole.y + pull.1, whole.w, whole.h) } else { whole })) {
+          // (a small piece's own particles are its shape's: which they are and where they drift go by where it lies unpulled, and they are moved down with it)
+          let down = if whole.y >= pull.0 { pull.1 } else { 0 };
+          for r in pulled(r, pull, height) {
             let on = moved(r).intersect(&shows).intersect(&screen);
             if on.is_empty() {
                 continue;
@@ -402,7 +404,7 @@ impl<P: Pages> WindowService<P> {
                 let first = COUNT + (whole.x.unsigned_abs() as u64 + whole.y.unsigned_abs() as u64 * 7) % 1000;
                 for k in 0..FEW {
                     let (d, fade) = self.flake(first + k, moved(whole), (whole.h / 8).max(5).min(if strip(whole) { whole.h } else { i32::MAX }));
-                    put(d, fade, on);
+                    put(Rect::new(d.x, d.y + down, d.w, d.h), fade, on);
                 }
             } else {
                 for k in 0..COUNT {
