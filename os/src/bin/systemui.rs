@@ -533,6 +533,9 @@ struct Pop {
     win: Window,
     ch: i32,
     dim: Window,
+    /// What the card is taller by at its top: over a full screen app, whose status bar is hidden, it begins at the top of the screen (`ch` counts this too), with
+    /// what it shows where it always is.
+    pad: i32,
     /// When it began to come.
     t0: u64,
     /// When it began to go.
@@ -1064,9 +1067,9 @@ impl Ui {
     }
 
     /// Whether the bars should be hidden now: a full-screen app is in front, no swipe showed them lately, and nothing of theirs is in use (the shade, a finger on a
-    /// button, recents). Nor while a card is up under the status bar: without the bar the app would show above the card.
+    /// button, recents).
     fn want_hidden(&self) -> bool {
-        self.fullscreen && ticks() >= self.reveal_until && self.shade.is_none() && self.pull.is_none() && self.shade_h == 0 && self.nav_down.is_none() && self.recents.is_none() && self.vol.is_none() && self.ask.is_none() && self.low_warn.is_none()
+        self.fullscreen && ticks() >= self.reveal_until && self.shade.is_none() && self.pull.is_none() && self.shade_h == 0 && self.nav_down.is_none() && self.recents.is_none()
     }
 
     /// The bars follow `want_hidden`: hidden, each is a thin strip at its edge that draws nothing and only catches a swipe in; shown, as usual (over the app, which
@@ -1898,7 +1901,6 @@ impl Ui {
         // a message box across the top (8.1's): a dark band the screen's width, the question, two outlined buttons; the app under it dimmed
         let m = w / 20;
         let ch = (h / 4).max(520);
-        let card = Rect::new(0, 0, w, ch);
         let bh = card_button_height(h);
         let bw = (w - 3 * m) / 2;
         let by = ch - bh - m;
@@ -1907,6 +1909,7 @@ impl Ui {
         let Some(mut pop) = self.card_windows("Permission", ch) else { return };
         let win = pop.win;
         let photo = self.give_photo(win);
+        let (card, buttons) = (Rect::new(0, 0, w, pop.ch), buttons.map(|r| Rect::new(r.x, r.y + pop.pad, r.w, r.h)));
         self.ask = Some(Ask { pop, id, k, win, buttons, card, photo, down: None, lines: [format!("Allow {name}"), format!("to {}?", p.what())] });
         self.draw_ask();
         // (the time counts from when the card is drawn: the wallpaper's upload is not part of the motion)
@@ -1916,13 +1919,16 @@ impl Ui {
         }
     }
 
-    /// A card's windows, `ch` high: the dim, drawn here, then the card above it, both not yet shown.
+    /// A card's windows, `ch` high (and the status bar's height more where that is hidden, see [`Pop::pad`]): the dim, drawn here, then the card above it, both
+    /// not yet shown.
     fn card_windows(&mut self, title: &str, ch: i32) -> Option<Pop> {
         let (w, h) = self.size;
-        let wh = (h - self.bar_h - self.gest_h).max(1);
+        let pad = if self.hidden { self.bar_h } else { 0 };
+        let (top, wh) = if self.hidden { (0, h) } else { (self.bar_h, (h - self.bar_h - self.gest_h).max(1)) };
+        let ch = ch + pad;
         let dim = self.win.create(Kind::Overlay, (w as u32, wh as u32), None).ok()?;
         let _ = self.win.set_title(dim, "Dim");
-        let _ = self.win.set_rect(dim, 0, self.bar_h, w as u32, wh as u32);
+        let _ = self.win.set_rect(dim, 0, top, w as u32, wh as u32);
         let _ = self.win.set_fade(dim, 255);
         let mut l = CommandList::new();
         let _ = l.fill_blend(Rect::new(0, 0, w, wh), BG, POP_DIM);
@@ -1932,15 +1938,15 @@ impl Ui {
             return None;
         };
         let _ = self.win.set_title(win, title);
-        let _ = self.win.set_rect(win, 0, self.bar_h - ch * KB_RISE_PCT / 100, w as u32, ch as u32);
+        let _ = self.win.set_rect(win, 0, self.bar_h - pad - ch * KB_RISE_PCT / 100, w as u32, ch as u32);
         let _ = self.win.set_fade(win, 255);
-        Some(Pop { win, ch, dim, t0: ticks(), gone: None, settled: false })
+        Some(Pop { win, ch, dim, pad, t0: ticks(), gone: None, settled: false })
     }
 
     /// Put a card's windows where they are now.
     fn card_move(&mut self, pop: Pop) {
         let (y, fade) = pop.at();
-        let _ = self.win.set_rect(pop.win, 0, self.bar_h + y, self.size.0 as u32, pop.ch as u32);
+        let _ = self.win.set_rect(pop.win, 0, self.bar_h - pop.pad + y, self.size.0 as u32, pop.ch as u32);
         let _ = self.win.set_fade(pop.win, fade);
         let _ = self.win.set_fade(pop.dim, fade);
     }
@@ -1990,8 +1996,8 @@ impl Ui {
     }
 
     /// A regular button that is Magic while a finger is on it: the blurred wallpaper, where it lies on the screen, under the accent's tint (the accent where the
-    /// window has no wallpaper). For the cards under the status bar (`photo`: the window has the picture).
-    fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool, photo: bool) {
+    /// window has no wallpaper). For the cards under the status bar (`photo`: the window has the picture; `pad`: its [`Pop::pad`]).
+    fn magic_button(&self, f: &mut ui::Frame, r: Rect, label: &str, down: bool, photo: bool, pad: i32) {
         f.button(r, ui::Tone::Control, label, down);
         let (t, at, l) = (self.theme, self.photo_at(), f.list());
         if !down {
@@ -1999,7 +2005,7 @@ impl Ui {
         }
         if photo {
             let _ = l.push_clip(r);
-            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - self.bar_h, at.w, at.h), 0, 255);
+            let _ = l.blit_scaled(ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - (self.bar_h - pad), at.w, at.h), 0, 255);
             let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
             let _ = l.pop_clip();
         } else {
@@ -2022,10 +2028,10 @@ impl Ui {
         let mut f = ui::Frame::new((w as u32, card.h as u32), (0, 0), self.theme);
         let [no, yes] = a.buttons;
         f.card(card);
-        text(f.list(), m, m, FaceId::Large, INK, 255, &a.lines[0]);
-        text(f.list(), m, m + 90, FaceId::Large, INK, 255, &a.lines[1]);
+        text(f.list(), m, a.pop.pad + m, FaceId::Large, INK, 255, &a.lines[0]);
+        text(f.list(), m, a.pop.pad + m + 90, FaceId::Large, INK, 255, &a.lines[1]);
         for (i, (r, s)) in [(no, "Don't allow"), (yes, "Allow")].into_iter().enumerate() {
-            self.magic_button(&mut f, r, s, a.down == Some(i), a.photo);
+            self.magic_button(&mut f, r, s, a.down == Some(i), a.photo, a.pop.pad);
         }
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
@@ -2090,7 +2096,7 @@ impl Ui {
         let bw = (w - 3 * m) / 2;
         println!("[systemui] battery low: {percent} %");
         let photo = self.give_photo(win);
-        self.low_warn = Some(LowWarn { pop, win, percent, size: (w, ch), ok: Rect::new(w - m - bw, ch - bh - m, bw, bh), down: false, photo });
+        self.low_warn = Some(LowWarn { pop, win, percent, size: (w, pop.ch), ok: Rect::new(w - m - bw, pop.ch - bh - m, bw, bh), down: false, photo });
         self.draw_low();
         pop.t0 = ticks();
         if let Some(a) = self.low_warn.as_mut() {
@@ -2104,9 +2110,9 @@ impl Ui {
         let m = w / 20;
         let mut f = ui::Frame::new((w as u32, ch as u32), (0, 0), self.theme);
         f.card(Rect::new(0, 0, w, ch));
-        f.text(m, m, FaceId::Large, Ink::Primary, "Battery low");
-        f.text(m, m + 90, FaceId::Body, Ink::Secondary, &format!("{} % left. Connect the charger.", a.percent));
-        self.magic_button(&mut f, a.ok, "OK", a.down, a.photo);
+        f.text(m, a.pop.pad + m, FaceId::Large, Ink::Primary, "Battery low");
+        f.text(m, a.pop.pad + m + 90, FaceId::Body, Ink::Secondary, &format!("{} % left. Connect the charger.", a.percent));
+        self.magic_button(&mut f, a.ok, "OK", a.down, a.photo, a.pop.pad);
         let _ = self.win.draw(a.win, &f.into_list(), false);
     }
 
@@ -2159,7 +2165,7 @@ impl Ui {
             let Some(mut pop) = self.card_windows("Volume", bh) else { return };
             let win = pop.win;
             let m = w / 20;
-            let track = Rect::new(m, bh * 3 / 5, w - 2 * m, ui::slider_height());
+            let track = Rect::new(m, pop.pad + bh * 3 / 5, w - 2 * m, ui::slider_height());
             let photo = self.give_photo(win);
             self.vol = Some(Vol { pop, win, level, until: 0, track, touching: false, photo });
             self.draw_vol();
@@ -2177,11 +2183,10 @@ impl Ui {
 
     fn draw_vol(&mut self) {
         let Some(v) = self.vol.as_ref() else { return };
-        let (w, h) = self.size;
-        let bh = (h / 9).max(200);
+        let (w, _) = self.size;
         let m = w / 20;
-        let mut f = ui::Frame::new((w as u32, bh as u32), (0, 0), self.theme);
-        f.card(Rect::new(0, 0, w, bh));
+        let mut f = ui::Frame::new((w as u32, v.pop.ch as u32), (0, 0), self.theme);
+        f.card(Rect::new(0, 0, w, v.pop.ch));
         let track = v.track;
         // (as a slider in Settings: what it sets at the left, its value at the right, the slider under them)
         let (th, bh2) = (ui::bounds(FaceId::Title, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
@@ -2190,7 +2195,7 @@ impl Ui {
         f.text_right(w - m, y + (th - bh2) * 2 / 3, FaceId::Body, Ink::Secondary, &format!("{} %", v.level));
         if v.photo {
             let at = self.photo_at();
-            f.slider_magic(track, v.level, ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - self.bar_h, at.w, at.h));
+            f.slider_magic(track, v.level, ImageId(wallpaper::PHOTO_ID), Rect::new(at.x, at.y - (self.bar_h - v.pop.pad), at.w, at.h));
         } else {
             f.slider(track, v.level);
         }
