@@ -1767,14 +1767,18 @@ impl Ui {
         f.hero(gap, hy, &clock, &date.map(date_text).unwrap_or_default());
         let bh = ui::bounds(FaceId::Title, "0").h;
         bars::battery(f.list(), w - gap, hy + (cb.h - bh) / 2, bh, FaceId::Body, self.battery);
-        // the quick actions: squares, the accent when on, a fainter one when off; the toolkit's symbol in each and its name along its bottom edge
+        // the quick actions: squares, Magic (the blurred wallpaper under the accent) when on, grey when off; the toolkit's symbol in each and its name along its bottom edge
         let ty = self.tiles_y();
         let cap = ui::bounds(FaceId::Caption, "Ag").h;
         for (i, (name, icon)) in TILE_LOOKS.iter().enumerate() {
             let r = Rect::new(gap + i as i32 * (side + tile_gap), ty, side, side);
-            // (the accent's tint when on, a fainter one when off, over the blurred backdrop)
+            // (on: the accent's tint over the blurred backdrop, which shows in the square's cut-out; off: grey over it)
             let on = self.tiles[i];
-            let _ = f.list().fill_round(r, 0, t.accent, if on { (t.tile_alpha as u32 + 110).min(255) } else { t.tile_alpha as u32 });
+            let (color, alpha) = match on {
+                true => (t.accent, if self.photo_up { t.tile_alpha as u32 } else { 255 }),
+                false => (ui::CONTROL, 255),
+            };
+            let _ = f.list().fill_round(r, 0, color, alpha);
             let is = side * 2 / 5;
             f.icon(Rect::new(r.x + (side - is) / 2, r.y + (side - cap - 16 - is) / 2 + 4, is, is), *icon, if on { Ink::Primary } else { Ink::Secondary });
             let l = f.list();

@@ -1,7 +1,7 @@
 //! start: the start screen (the launcher, `role = launcher`) on the window service, in the manner of Windows Phone 8.1's: the pinned apps as tiles that are windows onto the
 //! wallpaper (it stays still while they scroll over it), on a dark page; a swipe to the left shows every app in order of name.
 //! - Start: tiles small, medium or wide in a grid that scrolls up and down. A tap starts the app; a long press offers to unpin it, uninstall it, or edit home: the
-//!   tile is in hand (the others dim), it is dragged to move it, and a bar at the bottom, in the system's look, has Unpin, Resize and Done.
+//!   tile is in hand, it is dragged to move it, and a card at the top, as the system's other cards, has Unpin, Resize and Done.
 //! - Apps: the installed apps under letter squares. A tap starts one; a long press offers the same (with pin to start where it is not pinned); a tap on a letter shows all letters.
 //!
 //! Drawn for the GPU compositor: each page's content is cut into strips of [`PIECE`] rows, each a window whose picture the window service keeps; scrolling and sliding only
@@ -207,8 +207,29 @@ const LETTERS: &str = "#abcdefghijklmnopqrstuvwxyz";
 /// How long an app closed to be uninstalled has to end (ticks of 10 ms).
 const REMOVE_WAIT: u64 = 500;
 
-/// How dark the tiles not in hand are while home is edited (of 255).
-const DIMMED: u32 = 150;
+/// The editor's card: how long it takes to come or go (ticks of 10 ms) and how far above its place it begins (percent of its height), as the system's other cards.
+const CARD_TICKS: u64 = 20;
+const CARD_RISE_PCT: i32 = 33;
+
+/// The editor's card, a window of its own over the status bar.
+#[derive(Clone, Copy)]
+struct Card {
+    win: Window,
+    /// Its height, the status bar's part of it included.
+    h: i32,
+    /// It is going, not coming.
+    going: bool,
+    /// When it began to move, set once what changed with it is on the screen: drawing the page again takes about as long as the move itself.
+    t0: Option<u64>,
+    /// When that was asked to be said.
+    asked: Option<u64>,
+    /// It is where it stays.
+    settled: bool,
+    /// How far down on the screen the page went as this card began to move (less than zero: up): the page moves that far with it.
+    shift: i32,
+    /// It has the photo, for a pressed button's Magic.
+    photo: bool,
+}
 
 /// A long press (ticks of 10 ms), and how far a finger moves before it is not a tap.
 const HOLD_TICKS: u64 = 45;
@@ -461,13 +482,6 @@ enum Mode {
     Done,
 }
 
-/// Two fingers on a tile: the tile, and the squared distance between the fingers a step was last made at (or they began at).
-#[derive(Clone, Copy, Debug)]
-struct Pinch {
-    tile: usize,
-    d2: i64,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Finger {
     id: u8,
@@ -511,6 +525,8 @@ enum Item {
     Pin,
     Unpin,
     Uninstall,
+    /// The tile's next size (medium, small, wide).
+    Resize,
     /// The app's page in Settings (its permissions).
     Permissions,
     EditHome,
@@ -524,6 +540,7 @@ impl Item {
             Item::Unpin => "unpin from start",
             Item::Uninstall if armed => "tap again to uninstall",
             Item::Uninstall => "uninstall",
+            Item::Resize => "resize",
             Item::Permissions => "permissions",
             Item::EditHome => "edit home",
         }
@@ -561,6 +578,11 @@ struct Ui {
     over_at: Option<(i32, i32, i32, i32)>,
     /// The editor's button under a finger.
     bar_down: Option<Edit>,
+    /// The editor's card, while home is edited and as it goes.
+    card: Option<Card>,
+    /// How much of the top of start the card takes (0 while not edited), and how far the last packing moved what is on the screen.
+    under: i32,
+    shift: i32,
     /// The blurred photo is in the window over everything too (for the editor's Done button, which shows it).
     over_photo: bool,
     size: (i32, i32),
@@ -592,9 +614,6 @@ struct Ui {
     /// Where on the tile the finger holds it (from its top left), and where (view x, content y) the last swap happened.
     grab: (i32, i32),
     swap_at: Option<(i32, i32)>,
-    /// A second finger on start (id and place), and the pinch it makes on a tile: spread grows the tile, squeeze makes it smaller.
-    second: Option<(u8, i32, i32)>,
-    pinch: Option<Pinch>,
     menu: Option<Menu>,
     /// A tile being pinned or unpinned.
     pop: Option<Pop>,
@@ -622,7 +641,7 @@ impl Ui {
     }
     fn page_h(&self, p: Page) -> i32 {
         match p {
-            Page::Start => self.content_h + if self.edit.is_some() { self.bar_h() } else { 0 },
+            Page::Start => self.content_h,
             Page::Apps => self.rows_top() + self.rows.len() as i32 * self.row_h() + self.size.0 / 24,
         }
     }
@@ -663,11 +682,19 @@ impl Ui {
         let gr = self.grid();
         let (rects, end) = pack(&self.tiles, &gr);
         self.rects = rects;
-        self.content_h = end + gr.g + self.size.0 / 6;
+        // (while home is edited the page begins under the card)
+        let was = self.under - self.start_scroll.offset();
+        let under = if self.edit.is_some() { self.card_h() - self.top() } else { 0 };
+        for r in &mut self.rects {
+            r.y += under;
+        }
+        self.content_h = end + under + gr.g + self.size.0 / 6;
         let vh = self.view().1;
         let (sh, ah) = (self.page_h(Page::Start), self.page_h(Page::Apps));
         self.start_scroll.set_bounds(vh, sh);
         self.apps_scroll.set_bounds(vh, ah);
+        self.under = under;
+        self.shift = under - self.start_scroll.offset() - was;
     }
 
     fn all_apps_rect(&self) -> Rect {
@@ -708,10 +735,12 @@ impl Ui {
             // (the page off the screen keeps the strips of its view drawn, beside the screen, so a slide starts with nothing to draw; the page in front one more
             // each way at rest, for a scroll)
             let off = self.scroll(p).offset();
+            // (while the page moves with the card, what is seen now and what will be)
+            let lift = self.lift(p);
             let margin = if moving || p != front { 0 } else { 1 };
             let last = (self.page_h(p).max(vh) - 1) / PIECE + 1;
-            let first = (off.div_euclid(PIECE) - margin).max(-1);
-            let end = ((off + vh - 1).div_euclid(PIECE) + margin).min(last);
+            let first = (off.min(off - lift).div_euclid(PIECE) - margin).max(-1);
+            let end = ((off.max(off - lift) + vh - 1).div_euclid(PIECE) + margin).min(last);
             for k in first..=end {
                 want.push((p, k));
             }
@@ -736,7 +765,7 @@ impl Ui {
                     None => continue,
                 },
             };
-            let layer = (self.page_x(a.0), top + a.1 * PIECE - self.scroll(a.0).offset(), w as u32, PIECE as u32);
+            let layer = (self.page_x(a.0), top + a.1 * PIECE - self.scroll(a.0).offset() + self.lift(a.0), w as u32, PIECE as u32);
             if self.pieces[i].layer != layer {
                 let _ = self.win.set_layer_rect(self.pieces[i].win, layer);
                 self.pieces[i].layer = layer;
@@ -763,7 +792,7 @@ impl Ui {
         let mut l = CommandList::new();
         let local = |r: Rect| Rect::new(r.x, r.y - y0, r.w, r.h);
         // (every tile's place is open to the wallpaper, the one in hand's too: at rest that tile, drawn in its own window, looks as any other; while it is moved its
-        // place shows where it will land, dimmed as the others are)
+        // place shows where it will land)
         // (a tile on its way in or out is not drawn here: its place is empty, and the tile is a window of its own, `ghost`)
         let gone = self.pop.and_then(|p| self.tiles.iter().position(|t| t.app == p.app));
         let holes: Vec<Rect> = self.rects.iter().enumerate().filter(|(i, _)| Some(*i) != gone).map(|(_, r)| local(*r)).collect();
@@ -779,15 +808,11 @@ impl Ui {
             if Some(i) == self.edit {
                 if self.held_at.is_some() {
                     let _ = l.fill_round(r, 0, tile_tint(self.tiles[i].app), t.tile_alpha as u32);
-                    let _ = l.fill_blend(r, BG, DIMMED);
                 }
                 continue;
             }
             let _ = l.fill_round(r, 0, tile_tint(self.tiles[i].app), t.tile_alpha as u32);
             self.live_face(&mut l, r, i);
-            if self.edit.is_some() {
-                let _ = l.fill_blend(r, BG, DIMMED);
-            }
         }
         let a = self.all_apps_rect();
         if a.bottom() > y0 && a.y < y0 + PIECE {
@@ -873,7 +898,7 @@ impl Ui {
 
     /// Turn the live tiles that are due, while the home screen is in sight and at rest.
     fn turn_tiles(&mut self) {
-        if self.covered || self.edit.is_some() || self.finger.is_some() || self.letters || self.menu.is_some() || self.starting.is_some() {
+        if self.covered || self.edit.is_some() || self.card.is_some() || self.finger.is_some() || self.letters || self.menu.is_some() || self.starting.is_some() {
             return;
         }
         let mut changed = false;
@@ -998,8 +1023,8 @@ impl Ui {
                     for bar in ring(sq) {
                         let _ = l.fill_round(bar, 0, t.accent, t.tile_alpha as u32);
                     }
-                    let s = c.encode_utf8(&mut b);
-                    let bb = ui::bounds(FaceId::Title, "a");
+                    let s = c.to_ascii_uppercase().encode_utf8(&mut b);
+                    let bb = ui::bounds(FaceId::Title, "A");
                     text(&mut l, sq.x + side / 8, sq.y + side - bb.h - side / 8, FaceId::Title, INK, alpha, s);
                 }
                 Row::App(a) => self.app_line(&mut l, a, sq, y, alpha),
@@ -1031,64 +1056,160 @@ impl Ui {
         text(l, m + side + m, y + (rh - b.h) / 2, FaceId::Title, INK, alpha, name);
     }
 
-    /// The editor's bar at the bottom of the view: its height, and its buttons in its own coordinates.
-    fn bar_h(&self) -> i32 {
-        let m = self.size.0 / 22;
-        m + ui::bounds(FaceId::Title, "Ag").h + m / 3 + ui::bounds(FaceId::Body, "Ag").h + m + self.row_h() * 3 / 4 + m
+    /// The editor's card: its height (the status bar's, which it covers, included), its buttons' height, and its buttons.
+    fn card_h(&self) -> i32 {
+        let (w, _) = self.size;
+        let m = w / 20;
+        self.top() + m + ui::bounds(FaceId::Large, "Ag").h + m + self.card_button_h() + m
     }
-    fn bar_buttons(&self) -> [(Rect, Edit); 3] {
+    fn card_button_h(&self) -> i32 {
+        ((self.size.1 / 6).max(360) / 4).max(110)
+    }
+    fn card_buttons(&self) -> Vec<(Rect, Edit)> {
         let w = self.size.0;
-        let m = w / 22;
-        let (bh, gap) = (self.row_h() * 3 / 4, m / 2);
-        let y = self.bar_h() - m - bh;
+        let m = w / 20;
+        let bh = self.card_button_h();
         // (a widget with one size has no Resize: the other two share the row)
         let one_size = self.edit.and_then(|e| self.tiles.get(e)).is_some_and(|t| app_fixed(t.app).is_some());
-        let n = if one_size { 2 } else { 3 };
-        let bw = (w - 2 * m - (n - 1) * gap) / n;
-        [Edit::Unpin, Edit::Resize, Edit::Done].map(|e| {
-            let at = if one_size && e == Edit::Done { 1 } else { e as i32 };
-            let shown = if one_size && e == Edit::Resize { 0 } else { bw };
-            (Rect::new(m + at * (bw + gap), y, shown, bh), e)
-        })
+        let all: &[Edit] = if one_size { &[Edit::Unpin, Edit::Done] } else { &[Edit::Unpin, Edit::Resize, Edit::Done] };
+        let n = all.len() as i32;
+        let bw = (w - (n + 1) * m) / n;
+        all.iter().enumerate().map(|(i, &e)| (Rect::new(m + i as i32 * (bw + m), self.card_h() - bh - m, bw, bh), e)).collect()
     }
 
-    /// The editor's bar, in the system's look: the app in hand and its tile's size, what can be done, and the buttons.
-    fn draw_bar(&self) -> CommandList {
-        let (w, bh) = (self.size.0, self.bar_h());
-        let m = w / 22;
-        let mut f = ui::Frame::new((w as u32, bh as u32), (0, 0), th());
-        let _ = f.list().fill(Rect::new(0, 0, w, bh), BG);
-        // (a hairline between the tiles and the bar)
-        let _ = f.list().fill(Rect::new(0, 0, w, 2), 0x262626);
-        if let Some(t) = self.edit.and_then(|e| self.tiles.get(e)) {
-            let (th_h, body_h) = (ui::bounds(FaceId::Title, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
-            f.text(m, m, FaceId::Title, ui::Ink::Primary, app_name(t.app));
-            f.text_right(w - m, m + (th_h - body_h) * 2 / 3, FaceId::Body, ui::Ink::Secondary, t.size.name());
-            let hint = if app_fixed(t.app).is_some() { "Drag to move; this widget has one size" } else { "Drag to move, pinch to resize" };
-            f.text(m, m + th_h + m / 3, FaceId::Body, ui::Ink::Dim, hint);
-        }
-        for (r, e) in self.bar_buttons() {
-            if r.w == 0 {
-                continue;
+    /// The card follows the editor: it comes when a tile is taken in hand, shows that tile's name and size, and goes when editing ends.
+    fn sync_card(&mut self) {
+        if self.edit.is_none() {
+            if let Some(c) = self.card.as_mut().filter(|c| !c.going) {
+                (c.going, c.t0, c.asked, c.settled, c.shift) = (true, None, None, false, self.shift);
             }
-            let (label, tone) = match e {
-                Edit::Unpin => ("Unpin", ui::Tone::Control),
-                Edit::Resize => ("Resize", ui::Tone::Control),
-                Edit::Done => ("Done", ui::Tone::Accent),
+            return;
+        }
+        // (one that was going is made anew: it lies over whatever came since)
+        if let Some(c) = self.card.filter(|c| c.going) {
+            self.win.destroy(c.win);
+            self.card = None;
+        }
+        if self.card.is_none() {
+            let (w, h) = (self.size.0, self.card_h());
+            let Ok(win) = self.win.create(Kind::Overlay, (w as u32, h as u32), None) else { return };
+            let _ = self.win.set_title(win, "Edit home");
+            let _ = self.win.set_rect(win, 0, -(h * CARD_RISE_PCT / 100), w as u32, h as u32);
+            let _ = self.win.set_fade(win, 255);
+            self.card = Some(Card { win, h, going: false, t0: None, asked: None, settled: false, shift: self.shift, photo: false });
+        }
+        self.draw_card();
+    }
+
+    fn draw_card(&mut self) {
+        let Some(c) = self.card.filter(|c| !c.going) else { return };
+        let Some(t) = self.edit.and_then(|e| self.tiles.get(e)).copied() else { return };
+        let (w, top) = (self.size.0, self.top());
+        let m = w / 20;
+        let mut f = ui::Frame::new((w as u32, c.h as u32), (0, 0), th());
+        f.card(Rect::new(0, 0, w, c.h));
+        let (large, body) = (ui::bounds(FaceId::Large, "Ag").h, ui::bounds(FaceId::Body, "Ag").h);
+        f.text(m, top + m, FaceId::Large, ui::Ink::Primary, app_name(t.app));
+        f.text_right(w - m, top + m + (large - body) * 2 / 3, FaceId::Body, ui::Ink::Secondary, t.size.name());
+        // (buttons as every card's: Magic while a finger is on one)
+        for (r, e) in self.card_buttons() {
+            let label = match e {
+                Edit::Unpin => "Unpin",
+                Edit::Resize => "Resize",
+                Edit::Done => "Done",
             };
             let down = self.bar_down == Some(e);
-            if e == Edit::Done && self.over_photo {
+            f.button(r, ui::Tone::Control, label, down);
+            if down {
                 let l = f.list();
-                self.magic(l, r, self.top() + self.view().1 - bh);
-                if down {
-                    let _ = l.fill_blend(r, INK, 40);
+                if c.photo {
+                    self.magic(l, r, 0);
+                } else {
+                    let _ = l.fill(r, th().accent);
                 }
-                centred(l, r, FaceId::Title, INK, 255, label);
-                continue;
+                ui::label_centred(l, r, if r.h >= 120 { FaceId::Large } else { FaceId::Title }, INK, 255, label);
             }
-            f.button(r, tone, label, down);
         }
-        f.into_list()
+        let _ = self.win.draw(c.win, &f.into_list(), false);
+    }
+
+    /// What changed with the card is on the screen: it begins to move.
+    fn card_start(&mut self) {
+        if let Some(c) = self.card.as_mut().filter(|c| c.t0.is_none() && c.asked.is_some()) {
+            c.t0 = Some(ticks());
+        }
+    }
+
+    /// How far from its place a page is drawn while it moves with the card: the whole way before the card starts, none when it is there.
+    fn lift(&self, p: Page) -> i32 {
+        let Some(c) = self.card.filter(|c| !c.settled && p == Page::Start) else { return 0 };
+        let k = c.t0.map_or(0, |t0| (ticks().saturating_sub(t0).min(CARD_TICKS) * 1000 / CARD_TICKS) as i32);
+        -c.shift * (1000 - ui::ease_out(k)) / 1000
+    }
+
+    /// The card comes or goes: it slides and fades. Whether it moved (the page moves with it).
+    fn step_card(&mut self) -> bool {
+        let Some(mut c) = self.card.filter(|c| !c.settled) else { return false };
+        // (first, once: to be told when the page as it now is has been shown, by an empty frame sent after it; the clock starts then, or after a second without word)
+        let Some(t0) = c.t0 else {
+            match c.asked {
+                None => {
+                    let _ = self.win.draw(self.touch, &CommandList::new(), true);
+                    self.card = Some(Card { asked: Some(ticks()), ..c });
+                }
+                Some(a) if ticks().saturating_sub(a) >= 100 => self.card_start(),
+                Some(_) => {}
+            }
+            return false;
+        };
+        let t = ticks().saturating_sub(t0);
+        if t >= CARD_TICKS && c.going {
+            self.win.destroy(c.win);
+            self.card = None;
+            return true;
+        }
+        let k = (t.min(CARD_TICKS) * 1000 / CARD_TICKS) as i32;
+        let e = if c.going { 1000 - ui::ease_out(k) } else { ui::ease_out(k) };
+        // (the fade: smooth at both ends)
+        let a = e * e * (3000 - 2 * e) / 1_000_000;
+        let _ = self.win.set_rect(c.win, 0, -(c.h * CARD_RISE_PCT / 100) * (1000 - e) / 1000, self.size.0 as u32, c.h as u32);
+        let _ = self.win.set_fade(c.win, (255 - 255 * a / 1000) as u8);
+        c.settled = t >= CARD_TICKS;
+        self.card = Some(c);
+        true
+    }
+
+    /// A finger on the card: the button it went down on is done if it lifts on it.
+    fn card_pointer(&mut self, phase: Phase, x: i32, y: i32) {
+        let Some(c) = self.card.filter(|c| !c.going) else { return };
+        let on = self.card_buttons().into_iter().find(|b| b.0.contains(x, y)).map(|b| b.1);
+        match phase {
+            Phase::Down => {
+                // (the photo, for the pressed button's Magic: sent at the first press, so that the card does not wait for it to come)
+                if !c.photo && on.is_some() {
+                    if let Some(b) = self.photo_blur {
+                        let mut img = self.photo_base.clone();
+                        wallpaper::vivid(&mut img, b.1);
+                        wallpaper::styled(&mut img, b.2, b.3);
+                        let photo = self.win.upload_image(c.win, PHOTO_ID, PHOTO_W, PHOTO_H, &img).is_ok();
+                        self.card = Some(Card { photo, ..c });
+                    }
+                }
+                self.bar_down = on;
+                self.draw_card();
+            }
+            Phase::Move | Phase::Hover => {}
+            Phase::Up | Phase::Cancel => {
+                let was = self.bar_down.take();
+                if phase == Phase::Up && was.is_some() && was == on {
+                    if let Some(e) = on {
+                        self.bar_tap(e);
+                    }
+                }
+                self.draw_card();
+                self.sync();
+            }
+        }
     }
 
     /// One of the editor's buttons, tapped.
@@ -1101,6 +1222,7 @@ impl Ui {
                 self.repack();
                 self.stale(Some(Page::Start));
                 self.draw_held();
+                self.draw_card();
                 self.save();
             }
             Edit::Done => self.leave_edit(),
@@ -1116,7 +1238,7 @@ impl Ui {
         }
         Some(match self.held_at {
             Some((x, y)) => Rect::new(x, y, r.w, r.h),
-            None => Rect::new(r.x + self.page_x(Page::Start), r.y - self.start_scroll.offset(), r.w, r.h),
+            None => Rect::new(r.x + self.page_x(Page::Start), r.y - self.start_scroll.offset() + self.lift(Page::Start), r.w, r.h),
         })
     }
 
@@ -1170,28 +1292,18 @@ impl Ui {
         let _ = l.fill_round(r, 0, t.accent, t.tile_alpha as u32);
     }
 
-    /// The window over everything: the letters' grid or the menu over the whole view, else the editor's bar at the bottom of it while home is edited; none: it goes.
+    /// The window over everything, for the letters' grid or the menu; neither: it goes. (The editor's card follows from here too.)
     fn draw_over(&mut self) {
         let (w, vh) = self.view();
         let top = self.top();
-        let full = self.letters || self.menu.is_some();
-        let want = if full {
-            Some((0, top, w, vh))
-        } else if self.edit.is_some() {
-            Some((0, top + vh - self.bar_h(), w, self.bar_h()))
-        } else {
-            None
-        };
+        self.sync_card();
+        let want = (self.letters || self.menu.is_some()).then_some((0, top, w, vh));
         if want != self.over_at {
             let r = want.unwrap_or((0, 0, 0, 0));
             let _ = self.win.set_rect(self.over, r.0, r.1, r.2 as u32, r.3 as u32);
             self.over_at = want;
         }
         if want.is_none() {
-            return;
-        }
-        if !full {
-            let _ = self.win.draw(self.over, &self.draw_bar(), false);
             return;
         }
         let t = th();
@@ -1212,7 +1324,7 @@ impl Ui {
                     let _ = l.fill_round(r, 0, 0x262626, 255);
                 }
                 let mut b = [0u8; 4];
-                text(&mut l, r.x + g * 2, r.y + r.h - ui::bounds(FaceId::Large, "a").h - g * 2, FaceId::Large, INK, if on { 255 } else { 90 }, c.encode_utf8(&mut b));
+                text(&mut l, r.x + g * 2, r.y + r.h - ui::bounds(FaceId::Large, "A").h - g * 2, FaceId::Large, INK, if on { 255 } else { 90 }, c.to_ascii_uppercase().encode_utf8(&mut b));
             }
         } else if let Some(menu) = self.menu.as_ref() {
             let r = self.menu_rect(menu);
@@ -1251,9 +1363,13 @@ impl Ui {
     }
 
     /// The menu of a long press on app `a`, at `at`.
-    fn open_menu(&mut self, a: u8, at: Rect) {
+    fn open_menu(&mut self, a: u8, at: Rect, on_tile: bool) {
         let pinned = self.tiles.iter().any(|t| t.app == a);
         let mut items = alloc::vec![if pinned { Item::Unpin } else { Item::Pin }];
+        // (on start only, and not a widget that has one size)
+        if on_tile && app_fixed(a).is_none() {
+            items.push(Item::Resize);
+        }
         if metallium_programs::apps::removable(app_id(a)) {
             items.push(Item::Uninstall);
         }
@@ -1279,6 +1395,14 @@ impl Ui {
         let Some(&item) = menu.items.get(((y - r.y) / self.row_h()) as usize) else { return };
         match item {
             Item::Pin | Item::Unpin => self.toggle_pin(a),
+            Item::Resize => {
+                if let Some(i) = self.tiles.iter().position(|t| t.app == a) {
+                    self.tiles[i].size = self.tiles[i].size.next();
+                    self.repack();
+                    self.stale(Some(Page::Start));
+                    self.save();
+                }
+            }
             Item::Uninstall if !menu.armed => {
                 // (it takes the app's data with it: asked twice)
                 menu.armed = true;
@@ -1441,8 +1565,8 @@ impl Ui {
         self.bar_down = None;
         self.repack();
         self.stale(Some(Page::Start));
-        self.draw_held();
         self.draw_over();
+        self.draw_held();
     }
 
     fn leave_edit(&mut self) {
@@ -1461,11 +1585,8 @@ impl Ui {
         let vr = self.view_rect();
         match phase {
             Phase::Down => {
-                if let Some(f) = self.finger {
-                    if page == Page::Start && f.page == Page::Start && f.id != id && self.second.is_none() && !matches!(f.mode, Mode::Slide(_)) && self.page_x(Page::Start) == 0 {
-                        self.begin_pinch(f, id, x, y);
-                        self.sync();
-                    }
+                // (one finger at a time)
+                if self.finger.is_some() {
                     return;
                 }
                 let mut f = Finger { id, page, sx0: x + self.page_x(page), x0: x, y0: y, x, y, t0: now, mode: Mode::Still };
@@ -1482,12 +1603,6 @@ impl Ui {
                 self.finger = Some(f);
             }
             Phase::Move => {
-                if let Some((sid, _, _)) = self.second.filter(|s| s.0 == id) {
-                    self.second = Some((sid, x, y));
-                    self.pinch_step();
-                    self.sync();
-                    return;
-                }
                 let Some(mut f) = self.finger.filter(|f| f.id == id) else { return };
                 let (dx, dy) = (x - f.x0, y - f.y0);
                 f.x = x;
@@ -1530,19 +1645,10 @@ impl Ui {
                     _ => {}
                 }
                 self.finger = Some(f);
-                if self.second.is_some() {
-                    self.pinch_step();
-                }
             }
             Phase::Up | Phase::Cancel => {
-                if self.second.is_some_and(|s| s.0 == id) {
-                    self.end_pinch();
-                    self.sync();
-                    return;
-                }
                 let Some(f) = self.finger.filter(|f| f.id == id) else { return };
                 self.finger = None;
-                self.end_pinch();
                 let lit = self.lit;
                 self.set_lit(page, None);
                 match f.mode {
@@ -1573,69 +1679,6 @@ impl Ui {
             Phase::Hover => {}
         }
         self.sync();
-    }
-
-    /// A second finger came down: a pinch on the tile under both (or under either), the first finger's scroll or drag is over.
-    fn begin_pinch(&mut self, f: Finger, id: u8, x: i32, y: i32) {
-        let vr = self.view_rect();
-        let _ = self.scroll_mut(Page::Start).pointer(vr, f.id, Phase::Cancel, f.x, f.y, ticks());
-        self.set_lit(Page::Start, None);
-        self.held_at = None;
-        self.finger = Some(Finger { mode: Mode::Done, ..f });
-        self.second = Some((id, x, y));
-        let off = self.start_scroll.offset();
-        let tile = [((f.x + x) / 2, (f.y + y) / 2 + off), (f.x, f.y + off), (x, y + off)]
-            .iter()
-            .find_map(|&(px, py)| self.rects.iter().position(|r| r.contains(px, py)))
-            .filter(|&i| i < self.tiles.len());
-        self.pinch = tile.map(|tile| Pinch { tile, d2: self.pinch_dist(f.x, f.y, x, y) });
-    }
-
-    /// The squared distance between the fingers, at least half a cell (so two fingers almost together do not change a tile at the slightest move).
-    fn pinch_dist(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> i64 {
-        let (dx, dy) = ((x0 - x1) as i64, (y0 - y1) as i64);
-        let min = (self.grid().cell / 2) as i64;
-        (dx * dx + dy * dy).max(min * min)
-    }
-
-    /// The fingers moved: a third wider than where the last step was made grows the tile one size, a quarter narrower makes it smaller.
-    fn pinch_step(&mut self) {
-        let (Some(f), Some((_, sx, sy)), Some(p)) = (self.finger, self.second, self.pinch) else { return };
-        if p.tile >= self.tiles.len() {
-            return;
-        }
-        let d2 = self.pinch_dist(f.x, f.y, sx, sy);
-        let (grow, shrink) = (d2 * 100 > p.d2 * 169, d2 * 169 < p.d2 * 100);
-        if !grow && !shrink {
-            return;
-        }
-        self.pinch = Some(Pinch { d2, ..p });
-        let from = self.tiles[p.tile].size;
-        let to = match (from, grow) {
-            (Size::Small, true) => Size::Medium,
-            (Size::Medium, true) => Size::Wide,
-            (Size::Wide, false) => Size::Medium,
-            (Size::Medium, false) => Size::Small,
-            (s, _) => s,
-        };
-        if to == from {
-            return;
-        }
-        self.tiles[p.tile].size = to;
-        self.repack();
-        self.stale(Some(Page::Start));
-        if self.edit == Some(p.tile) {
-            self.draw_held();
-            self.draw_over();
-        }
-        let _ = self.win.vibrate(12, 50);
-    }
-
-    fn end_pinch(&mut self) {
-        if self.second.take().is_some() {
-            self.pinch = None;
-            self.save();
-        }
     }
 
     fn drag_to(&mut self, x: i32, y: i32) {
@@ -1698,23 +1741,10 @@ impl Ui {
         match phase {
             Phase::Down if self.finger.is_none() => {
                 self.finger = Some(Finger { id, page: Page::Apps, sx0: x, x0: x, y0: y, x, y, t0: ticks(), mode: Mode::Done });
-                if !self.letters && self.menu.is_none() && self.edit.is_some() {
-                    self.bar_down = self.bar_buttons().iter().find(|b| b.0.contains(x, y)).map(|b| b.1);
-                    self.draw_over();
-                }
             }
             Phase::Up | Phase::Cancel => {
                 let Some(f) = self.finger.filter(|f| f.id == id) else { return };
                 self.finger = None;
-                if let Some(e) = self.bar_down.take() {
-                    // (the editor's bar: the button the finger went down on, if it lifts on it)
-                    if phase == Phase::Up && self.bar_buttons().iter().any(|b| b.1 == e && b.0.contains(x, y)) {
-                        self.bar_tap(e);
-                    }
-                    self.draw_over();
-                    self.sync();
-                    return;
-                }
                 if phase == Phase::Cancel || (x - f.x0).abs() > SLOP || (y - f.y0).abs() > SLOP {
                     return;
                 }
@@ -1924,7 +1954,7 @@ impl Ui {
             (Page::Start, Some(Lit::Tile(i))) if self.edit.is_none() => {
                 self.finger = Some(Finger { mode: Mode::Done, ..f });
                 if let (Some(t), Some(r)) = (self.tiles.get(i).copied(), self.rects.get(i).copied()) {
-                    self.open_menu(t.app, Rect::new(r.x, r.y - self.start_scroll.offset(), r.w, r.h));
+                    self.open_menu(t.app, Rect::new(r.x, r.y - self.start_scroll.offset(), r.w, r.h), true);
                 }
             }
             (Page::Apps, Some(Lit::Row(i))) => {
@@ -1932,7 +1962,7 @@ impl Ui {
                 if let Some(Row::App(a)) = self.rows.get(i).copied() {
                     let rh = self.row_h();
                     let y = self.rows_top() + i as i32 * rh - self.apps_scroll.offset();
-                    self.open_menu(a, Rect::new(0, y, self.view().0, rh));
+                    self.open_menu(a, Rect::new(0, y, self.view().0, rh), false);
                 }
             }
             _ => self.finger = Some(Finger { mode: Mode::Done, ..f }),
@@ -1984,9 +2014,9 @@ impl Ui {
                 let vh = self.view().1;
                 let edge = vh / 10;
                 let off = self.start_scroll.offset();
-                if f.y > vh - self.bar_h() - edge {
+                if f.y > vh - edge {
                     self.start_scroll.reveal(off + vh, 12);
-                } else if f.y < edge {
+                } else if f.y < self.card_h() - self.top() + edge {
                     self.start_scroll.reveal((off - 12).max(0), 1);
                 }
                 if self.start_scroll.offset() != off {
@@ -1999,11 +2029,14 @@ impl Ui {
         if moved {
             self.sync();
         }
+        if self.step_card() {
+            self.sync();
+        }
     }
 
     fn busy(&self) -> bool {
         let now = ticks();
-        (self.turning() && !self.covered) || self.finger.is_some() || self.slide != self.slide_to || self.start_scroll.moving(now) || self.apps_scroll.moving(now) || self.pop.is_some()
+        (self.turning() && !self.covered) || self.finger.is_some() || self.slide != self.slide_to || self.start_scroll.moving(now) || self.apps_scroll.moving(now) || self.pop.is_some() || self.card.is_some_and(|c| !c.settled)
     }
 
     /// Back or home while start is up: what is open closes, then the app list goes back to start, and start to its top.
@@ -2064,8 +2097,6 @@ impl Ui {
         self.bar_down = None;
         self.held_at = None;
         self.repack();
-        self.second = None;
-        self.pinch = None;
         self.slide = if self.slide_to > 0 { self.view().0 } else { 0 };
         self.slide_to = self.slide;
         for pc in &mut self.pieces {
@@ -2080,6 +2111,7 @@ impl Ui {
     fn event(&mut self, e: Event) {
         match e {
             Event::Close { .. } => self.close(),
+            Event::FrameDone { window } if window == self.touch.0 => self.card_start(),
             Event::Configure { window, state, .. } if window == self.touch.0 => {
                 let covered = state & 1 == 0;
                 if self.covered && !covered {
@@ -2087,6 +2119,9 @@ impl Ui {
                     self.load_live();
                 }
                 self.covered = covered;
+                if covered {
+                    self.leave_edit();
+                }
             }
             Event::Configure { window, w: cw, h: ch, .. } if window == self.wall.0 => {
                 let mut again = false;
@@ -2101,7 +2136,9 @@ impl Ui {
             }
             Event::Pointer { window, id, phase, x, y } => {
                 let top = self.top();
-                if window == self.over.0 {
+                if self.card.is_some_and(|c| c.win.0 == window) {
+                    self.card_pointer(phase, x, y);
+                } else if window == self.over.0 {
                     self.over_pointer(id, phase, x, y);
                 } else if window == self.held.0 {
                     // (the tile picked up: its picture's coordinates, from its layer's corner)
@@ -2237,6 +2274,9 @@ fn setup() -> Option<(Windows, Ui)> {
         held_layer: None,
         over_at: None,
         bar_down: None,
+        card: None,
+        under: 0,
+        shift: 0,
         over_photo: false,
         size: (sw as i32, sh as i32),
         tiles: Vec::new(),
@@ -2259,8 +2299,6 @@ fn setup() -> Option<(Windows, Ui)> {
         held_at: None,
         grab: (0, 0),
         swap_at: None,
-        second: None,
-        pinch: None,
         menu: None,
         pop: None,
         removing: None,
