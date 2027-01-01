@@ -1,7 +1,7 @@
 //! start: the start screen (the launcher, `role = launcher`) on the window service, in the manner of Windows Phone 8.1's: the pinned apps as tiles that are windows onto the
 //! wallpaper (it stays still while they scroll over it), on a dark page; a swipe to the left shows every app in order of name.
 //! - Start: tiles small, medium or wide in a grid that scrolls up and down. A tap starts the app; a long press offers to unpin it, uninstall it, or edit home: the
-//!   tile is in hand, it is dragged to move it, and a card at the top, as the system's other cards, has Unpin, Resize and Done.
+//!   any tile is dragged to move it (the last one touched is in hand), and a card at the top, as the system's other cards, has Done.
 //! - Apps: the installed apps under letter squares. A tap starts one; a long press offers the same (with pin to start where it is not pinned); a tap on a letter shows all letters.
 //!
 //! Drawn for the GPU compositor: each page's content is cut into strips of [`PIECE`] rows, each a window whose picture the window service keeps; scrolling and sliding only
@@ -510,8 +510,6 @@ struct Piece {
 /// The editor's buttons, left to right.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Edit {
-    Unpin,
-    Resize,
     Done,
 }
 
@@ -1057,9 +1055,7 @@ impl Ui {
         let w = self.size.0;
         let m = w / 20;
         let bh = self.card_button_h();
-        // (a widget with one size has no Resize: the other two share the row)
-        let one_size = self.edit.and_then(|e| self.tiles.get(e)).is_some_and(|t| app_fixed(t.app).is_some());
-        let all: &[Edit] = if one_size { &[Edit::Unpin, Edit::Done] } else { &[Edit::Unpin, Edit::Resize, Edit::Done] };
+        let all: &[Edit] = &[Edit::Done];
         let n = all.len() as i32;
         let bw = (w - (n + 1) * m) / n;
         all.iter().enumerate().map(|(i, &e)| (Rect::new(m + i as i32 * (bw + m), self.card_h() - bh - m, bw, bh), e)).collect()
@@ -1102,8 +1098,6 @@ impl Ui {
         // (buttons as every card's: Magic while a finger is on one)
         for (r, e) in self.card_buttons() {
             let label = match e {
-                Edit::Unpin => "Unpin",
-                Edit::Resize => "Resize",
                 Edit::Done => "Done",
             };
             let down = self.bar_down == Some(e);
@@ -1190,17 +1184,7 @@ impl Ui {
 
     /// One of the editor's buttons, tapped.
     fn bar_tap(&mut self, e: Edit) {
-        let Some(i) = self.edit.filter(|&i| i < self.tiles.len()) else { return };
         match e {
-            Edit::Unpin => self.unpin(self.tiles[i].app),
-            Edit::Resize => {
-                self.tiles[i].size = self.tiles[i].size.next();
-                self.repack();
-                self.stale(Some(Page::Start));
-                self.draw_held();
-                self.draw_card();
-                self.save();
-            }
             Edit::Done => self.leave_edit(),
         }
     }
@@ -1614,12 +1598,18 @@ impl Ui {
                     return;
                 }
                 let mut f = Finger { id, page, sx0: x + self.page_x(page), x0: x, y0: y, x, y, t0: now, mode: Mode::Still };
-                if let (Page::Start, Some(r)) = (page, self.held_rect()) {
-                    if r.contains(x, y) {
-                        f.mode = Mode::Held;
-                        self.finger = Some(f);
-                        return;
+                // (editing: any tile the finger comes down on is in hand at once, and moves with it)
+                if let (Page::Start, true, Some(Lit::Tile(i))) = (page, self.edit.is_some(), self.hit(page, x, y)) {
+                    // (a flick that still runs stops, as under any finger)
+                    let _ = self.scroll_mut(page).pointer(vr, id, Phase::Down, x, y, now);
+                    let _ = self.scroll_mut(page).pointer(vr, id, Phase::Cancel, x, y, now);
+                    if self.edit != Some(i) {
+                        self.pick_up(i);
+                        self.sync();
                     }
+                    f.mode = Mode::Held;
+                    self.finger = Some(f);
+                    return;
                 }
                 let _ = self.scroll_mut(page).pointer(vr, id, Phase::Down, x, y, now);
                 let l = self.hit(page, x, y).filter(|_| self.edit.is_none());
@@ -1734,12 +1724,10 @@ impl Ui {
     fn tap(&mut self, page: Page, x: i32, y: i32, lit: Option<Lit>) {
         match page {
             Page::Start => {
-                // (while home is edited a tap takes another tile in hand; one beside the tiles is done)
+                // (while home is edited the tiles are taken in hand as the finger comes down on them: a tap beside them is done)
                 if self.edit.is_some() {
-                    match self.hit(page, x, y) {
-                        Some(Lit::Tile(i)) if Some(i) == self.edit => {}
-                        Some(Lit::Tile(i)) => self.pick_up(i),
-                        _ => self.leave_edit(),
+                    if !matches!(self.hit(page, x, y), Some(Lit::Tile(_))) {
+                        self.leave_edit();
                     }
                     return;
                 }
