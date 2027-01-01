@@ -12,8 +12,17 @@ use metallium_window_proto::{Theme, MAGIC_IMAGE};
 const COUNT: u64 = 100;
 const STEP_MS: u64 = 33;
 const DOT: i32 = 24;
-/// The dots lie side by side in one picture, one for each of this many colours between the wallpaper's two.
-const TINTS: i32 = 8;
+/// The dots lie in rows of [`ACROSS`] in one picture (one long row would be wider than the display driver makes a picture), one for each of this many colours between the wallpaper's two: so many that a particle going from one colour's
+/// place to the other's fades, and does not step.
+const TINTS: i32 = 64;
+const ACROSS: i32 = 8;
+/// That picture's size each way.
+const ATLAS: (i32, i32) = (DOT * ACROSS, DOT * (TINTS / ACROSS));
+
+/// Where the dot of colour `k` lies in the dots' picture.
+fn cell(k: i32) -> (i32, i32) {
+    (k % ACROSS * DOT, k / ACROSS * DOT)
+}
 const SCENE_ENTRIES: usize = 256;
 /// Of those, how many at most go over Magic that windows paint themselves, and how many a small piece of it (a button, a slider) has of its own, as few of the others cross it.
 const OVER_WINDOWS: usize = 120;
@@ -302,24 +311,30 @@ impl<P: Pages> WindowService<P> {
         core::mem::take(&mut self.particles_frame)
     }
 
-    /// The dots' picture ([`TINTS`] side by side, each a screen of one of the colours from the wallpaper's first to its second); `None` when there is no
+    /// The dots' picture ([`TINTS`] of them, each a screen of one of the colours from the wallpaper's first to its second); `None` when there is no
     /// picture to spare, or the GPU refused it (then `ok` is false).
     fn dot_picture(&mut self, gpu: &mut dyn SceneGpu, ok: &mut bool) -> Option<u8> {
         let now = (self.theme.particle_blur, self.theme.color_a, self.theme.color_b);
         if self.particles_pic.map(|p| p.1) != Some(Some(now)) {
             let id = match self.particles_pic {
                 Some((id, _)) => id,
-                None => self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, DOT * TINTS, DOT))? as u8,
+                None => self.scene_ids.iter().position(|u| !u).filter(|&id| gpu.make(id as u8, ATLAS.0, ATLAS.1))? as u8,
             };
             self.scene_ids[id as usize] = true;
+            // (all of them at once: one upload)
+            let mut atlas = alloc::vec![0u32; (ATLAS.0 * ATLAS.1) as usize];
             for k in 0..TINTS {
                 let tint = screened(between(Theme::rgb(now.1), Theme::rgb(now.2), k));
-                if !gpu.upload(id, (k * DOT, 0), DOT, DOT, &dot(now.0, tint)) {
-                    // (drawn again next time)
-                    self.particles_pic = Some((id, None));
-                    *ok = false;
-                    return None;
+                for (y, row) in dot(now.0, tint).chunks_exact(DOT as usize).enumerate() {
+                    let at = (cell(k).1 as usize + y) * ATLAS.0 as usize + cell(k).0 as usize;
+                    atlas[at..at + DOT as usize].copy_from_slice(row);
                 }
+            }
+            if !gpu.upload(id, (0, 0), ATLAS.0, ATLAS.1, &atlas) {
+                // (drawn again next time)
+                self.particles_pic = Some((id, None));
+                *ok = false;
+                return None;
             }
             self.particles_pic = Some((id, Some(now)));
         }
@@ -327,22 +342,27 @@ impl<P: Pages> WindowService<P> {
     }
 
     /// Where in the dots' picture the dot for a particle at `d` of the screen begins: the one of the wallpaper's colour there.
-    fn tint_at(&self, d: Rect) -> i32 {
+    fn tint_at(&self, d: Rect) -> (i32, i32) {
         let (w, h) = ((self.screen.0 / crate::wallpaper::SCALE).max(8), (self.screen.1 / crate::wallpaper::SCALE).max(8));
         if self.wall_px.len() != (w * h) as usize {
-            return 0;
+            return (0, 0);
         }
-        let x = ((d.x + d.w / 2) * w / self.screen.0.max(1)).clamp(0, w - 1);
-        let y = ((d.y + d.h / 2) * h / self.screen.1.max(1)).clamp(0, h - 1);
+        // (where the particle's middle is, in 256ths of a wallpaper pixel from the first pixel's middle: the four pixels round it, each by how near)
+        let at = |v: i32, screen: i32, n: i32| ((v as i64 * n as i64 * 256 / screen.max(1) as i64) - 128).clamp(0, (n - 1) as i64 * 256);
+        let (x, y) = (at(d.x + d.w / 2, self.screen.0, w), at(d.y + d.h / 2, self.screen.1, h));
         // (how far along from the first colour to the second the pixel there is)
-        let (p, a, b) = (self.wall_px[(y * w + x) as usize], Theme::rgb(self.theme.color_a), Theme::rgb(self.theme.color_b));
+        let (a, b) = (Theme::rgb(self.theme.color_a), Theme::rgb(self.theme.color_b));
         let of = |c: u32, s: u32| (c >> s & 255) as i64;
         let (mut along, mut whole) = (0, 0);
         for s in [16, 8, 0] {
-            along += (of(p, s) - of(a, s)) * (of(b, s) - of(a, s));
-            whole += (of(b, s) - of(a, s)) * (of(b, s) - of(a, s));
+            let px = |dx: i64, dy: i64| of(self.wall_px[((y / 256 + dy).min(h as i64 - 1) * w as i64 + (x / 256 + dx).min(w as i64 - 1)) as usize], s);
+            let (fx, fy) = (x % 256, y % 256);
+            let p = (px(0, 0) * (256 - fx) * (256 - fy) + px(1, 0) * fx * (256 - fy) + px(0, 1) * (256 - fx) * fy + px(1, 1) * fx * fy) / 256;
+            along += (p - of(a, s) * 256) * (of(b, s) - of(a, s));
+            whole += (of(b, s) - of(a, s)) * (of(b, s) - of(a, s)) * 256;
         }
-        ((along * (TINTS - 1) as i64 + whole / 2) / whole.max(1)).clamp(0, TINTS as i64 - 1) as i32 * DOT
+        let k = ((along * (TINTS - 1) as i64 + whole / 2) / whole.max(1)).clamp(0, TINTS as i64 - 1);
+        cell(k as i32)
     }
 
     /// Particle `i` within `field` as it is now: its square and what is left of its strength (a fade, out of 255).
@@ -380,7 +400,7 @@ impl<P: Pages> WindowService<P> {
         let mut flakes = Vec::new();
         for i in 0..COUNT.min(SCENE_ENTRIES.saturating_sub(entries.len()) as u64) {
             let (d, fade) = self.flake(i, screen, i32::MAX);
-            flakes.push(Entry::faded(Entry::scaled(id, Rect::new(self.tint_at(d), 0, DOT, DOT), d, true), fade));
+            flakes.push(Entry::faded(Entry::scaled(id, Rect::new(self.tint_at(d).0, self.tint_at(d).1, DOT, DOT), d, true), fade));
         }
         entries.splice(at..at, flakes);
         ok
@@ -403,7 +423,7 @@ impl<P: Pages> WindowService<P> {
                 continue;
             }
             let src = dot_part(part, f);
-            entries.push(Entry::faded(Entry::scaled(id, Rect::new(src.x + tint, src.y, src.w, src.h), part, true), fade));
+            entries.push(Entry::faded(Entry::scaled(id, Rect::new(src.x + tint.0, src.y + tint.1, src.w, src.h), part, true), fade));
         }
         ok
     }
@@ -434,7 +454,7 @@ impl<P: Pages> WindowService<P> {
                 return;
             }
             let src = dot_part(part, d);
-            entries.push(Entry::faded(Entry::scaled(id, Rect::new(src.x + tint, src.y, src.w, src.h), part, true), fade));
+            entries.push(Entry::faded(Entry::scaled(id, Rect::new(src.x + tint.0, src.y + tint.1, src.w, src.h), part, true), fade));
             *used += 1;
         };
         // (a place left open shows the particles behind it already: only a thin strip, a slider or the refresh bar, which few of them cross, has some of its
