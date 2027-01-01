@@ -508,6 +508,8 @@ struct Vol {
     until: u64,
     track: Rect,
     touching: bool,
+    /// This window has the blurred wallpaper (for the slider's Magic).
+    photo: bool,
 }
 
 const VOL_STEP: i32 = 5;
@@ -515,6 +517,11 @@ const VOL_STEP: i32 = 5;
 const VOL_SHOW: u64 = 200;
 const VOL_HOLD: u64 = 40;
 const VOL_EVERY: u64 = 10;
+
+/// The height of the buttons of the cards under the status bar (the low battery warning, the permission question), on a screen `h` high.
+fn card_button_height(h: i32) -> i32 {
+    ((h / 6).max(360) / 4).max(110)
+}
 
 /// The low battery warning: a card under the status bar, until "OK" or the charger.
 struct LowWarn {
@@ -1841,7 +1848,7 @@ impl Ui {
         let m = w / 20;
         let ch = (h / 4).max(520);
         let card = Rect::new(0, 0, w, ch);
-        let bh = (ch / 5).max(120);
+        let bh = card_button_height(h);
         let bw = (w - 3 * m) / 2;
         let by = ch - bh - m;
         let buttons = [Rect::new(m + bw + m, by, bw, bh), Rect::new(m, by, bw, bh)];
@@ -1937,7 +1944,7 @@ impl Ui {
         let _ = self.win.set_title(win, "Battery low");
         let _ = self.win.set_rect(win, 0, self.bar_h, w as u32, ch as u32);
         let m = w / 20;
-        let bh = (ch / 4).max(110);
+        let bh = card_button_height(h);
         let bw = (w - 3 * m) / 2;
         println!("[systemui] battery low: {percent} %");
         let photo = self.give_photo(win);
@@ -2007,7 +2014,8 @@ impl Ui {
             let _ = self.win.set_rect(win, 0, 0, w as u32, bh as u32);
             let m = w / 20;
             let track = Rect::new(m, bh * 3 / 5, w - 2 * m, ui::slider_height());
-            self.vol = Some(Vol { win, level, until: 0, track, touching: false });
+            let photo = self.give_photo(win);
+            self.vol = Some(Vol { win, level, until: 0, track, touching: false, photo });
         }
         let Some(v) = self.vol.as_mut() else { return };
         v.level = level;
@@ -2028,7 +2036,11 @@ impl Ui {
         let y = v.track.y - th - 28;
         f.text(m, y, FaceId::Title, Ink::Primary, "Volume");
         f.text_right(w - m, y + (th - bh2) * 2 / 3, FaceId::Body, Ink::Secondary, &format!("{} %", v.level));
-        f.slider(v.track, v.level);
+        if v.photo {
+            f.slider_magic(v.track, v.level, ImageId(wallpaper::PHOTO_ID), self.photo_at());
+        } else {
+            f.slider(v.track, v.level);
+        }
         let _ = self.win.draw(v.win, &f.into_list(), false);
     }
 

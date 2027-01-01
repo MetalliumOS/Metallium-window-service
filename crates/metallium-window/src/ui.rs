@@ -692,6 +692,23 @@ impl Frame {
         self.paint(|p, h, s| (p.slider)(h, s, area(r), value as u32));
     }
 
+    /// A [`slider`](Self::slider) on a card, in a window of its own, with the Magic of the sliders on a page: the wallpaper's picture (`image`, lying at `at` in
+    /// window coordinates) under the accent's tint, on the line up to the thumb and on the thumb.
+    pub fn slider_magic(&mut self, r: Rect, value: u8, image: metallium_draw::ImageId, at: Rect) {
+        self.slider(r, value);
+        let (accent, alpha) = (self.theme.accent, self.theme.tile_alpha as u32);
+        for a in asked(|_, h| paint::slider_accent(h, area(r), value as u32)) {
+            let part = Rect::new(a.x, a.y, a.w, a.h);
+            if part.is_empty() {
+                continue;
+            }
+            let _ = self.list.push_clip(part);
+            let _ = self.list.blit_scaled(image, at, 0, 255);
+            let _ = self.list.fill_round(part, 0, accent, alpha);
+            let _ = self.list.pop_clip();
+        }
+    }
+
     /// The Magic colour's slider: colours fading into one another ([`magic_color`] says which `value` is).
     pub fn magic_slider(&mut self, r: Rect, value: u8) {
         self.paint(|p, h, s| (p.magic_slider)(h, s, area(r), value as u32));

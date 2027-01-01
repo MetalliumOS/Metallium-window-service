@@ -337,6 +337,15 @@ pub extern "C" fn switch(h: &Host, s: &Style, r: Area, on: u32, enabled: u32) {
 
 /// A slider (0 to 100): a line, the accent up to the value, and a square thumb standing across it. Over the wallpaper the hole is all of `r`, whatever the value (so
 /// that dragging does not move it), and the page is painted back round the line and the thumb.
+/// What of a [`slider`] in `r` is in the accent: the line left of the thumb, and the thumb.
+pub(crate) fn slider_accent(h: &Host, r: Area, value: u32) -> [Area; 2] {
+    let r = slider_area(h, r);
+    let th = line_height(r.h);
+    let tw = (r.h / 3).max(8);
+    let tx = (r.x + r.w * value.min(100) as i32 / 100 - tw / 2).clamp(r.x, r.x + r.w - tw);
+    [area(r.x, r.y + (r.h - th) / 2, tx - r.x, th), area(tx, r.y, tw, r.h)]
+}
+
 pub extern "C" fn slider(h: &Host, s: &Style, r: Area, value: u32) {
     let r = slider_area(h, r);
     let th = line_height(r.h);
