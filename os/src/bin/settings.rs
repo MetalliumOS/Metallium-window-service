@@ -178,8 +178,6 @@ const STRENGTH_MIN: i32 = 10;
 const SOFT_MAX: i32 = 200;
 const SIZE_MIN: i32 = 25;
 const SIZE_MAX: i32 = 300;
-/// How often the accent colour under the finger is applied (ticks): the wallpaper is redone for each.
-const LIVE_TICKS: u64 = 20;
 const TURN: i32 = 360 / Theme::DIRECTION_STEP;
 
 /// The menu of the wallpaper styles (`menu_chosen`'s tag).
@@ -405,8 +403,6 @@ struct SettingsView {
     /// Where the finger has a slider of the look (0 to 100). The look itself changes when the finger lifts: every new one is blurred into the wallpaper again by
     /// several programs (a quarter of a second each), which a moving thumb would wait for.
     drag: Option<(Target, u8)>,
-    /// When the accent colour under the finger was last applied (ticks).
-    live_at: u64,
     users: Vec<User>,
     /// The administrator's view of the children: all of them for the list, and the one whose page shows.
     children: Vec<Child>,
@@ -653,31 +649,10 @@ impl SettingsView {
         }
     }
 
-    /// The accent colour under the finger, when it is not yet the system's.
-    fn pending_accent(&self) -> Option<Theme> {
-        let drag = self.drag.filter(|d| d.0 == Target::Magic)?;
-        let now = self.sys?.theme().ok()?;
-        let new = dragged(now, Some(drag));
-        (new != now).then_some(new)
-    }
-
-    /// The accent colour is the one slider applied while the finger is down: what it looks like is also in the wallpaper (the style), so nothing short of the
-    /// whole system shows it. A few times a second; what is left goes on a later frame.
-    fn apply_live(&mut self) {
-        if metallium_programs::ticks() < self.live_at + LIVE_TICKS {
-            return;
-        }
-        if let (Some(new), Some(s)) = (self.pending_accent(), self.sys) {
-            let _ = s.set_theme(&new);
-            self.live_at = metallium_programs::ticks();
-        }
-    }
-
-    /// A slider of the look at `pct` (0 to 100): while the finger is down only the page follows it, and the look changes when it lifts (the accent colour: at once).
+    /// A slider of the look at `pct` (0 to 100): while the finger is down only the page follows it, and the look changes when it lifts.
     fn set_look(&mut self, which: Target, pct: u8, done: bool) {
         if !done {
             self.drag = Some((which, pct));
-            self.apply_live();
             self.redraw();
             return;
         }
@@ -886,7 +861,6 @@ impl View for SettingsView {
     }
 
     fn draw(&mut self, f: &mut Frame) {
-        self.apply_live();
         // (an app's page asked for from outside: opened before anything is drawn; back from it is the list of apps)
         let wanted = self.want.borrow_mut().take();
         if let Some(id) = wanted {
@@ -925,7 +899,7 @@ impl View for SettingsView {
             let tiles = [(Rect::new(x, y, medium, medium), "A", true), (Rect::new(x + medium + gap, y, small, small), "B", false), (Rect::new(x + medium + gap + small + gap, y, small, small), "C", false), (Rect::new(x + medium + gap, y + small + gap, small, small), "D", false), (Rect::new(x + medium + gap + small + gap, y + small + gap, small, small), "E", false)];
             for (r, letter, big) in tiles {
                 // (as home's tiles are: the wallpaper itself and its particles, not a picture of them)
-                // (the accent the system has, not the one under the finger: the tint and the wallpaper's style change together)
+                // (the accent the system has, not the one under the finger: the tint and the wallpaper's style change together, as the finger lifts)
                 let accent = f.theme().accent;
                 f.magic_tile(r, accent);
                 let face = if big { FaceId::Large } else { FaceId::Body };
@@ -1553,7 +1527,7 @@ impl View for SettingsView {
 
     fn animating(&self, now: u64) -> bool {
         // (also while the users have not been read yet: the role comes a moment after the start)
-        self.scroll.moving(now) || self.pending_accent().is_some() || (self.page == Page::Storage && self.apps_list.is_empty()) || ((self.users.is_empty() || (self.wifi.borrow().is_none() && !self.no_wifi)) && self.tries < 300)
+        self.scroll.moving(now) || (self.page == Page::Storage && self.apps_list.is_empty()) || ((self.users.is_empty() || (self.wifi.borrow().is_none() && !self.no_wifi)) && self.tries < 300)
     }
 
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
@@ -1872,7 +1846,6 @@ impl UIAbility for Settings {
             volume: 60,
             sliding: None,
             drag: None,
-            live_at: 0,
             users: Vec::new(), children: Vec::new(), limits: 0, child: Child::default(), 
             space: None,
             said: String::new(),
