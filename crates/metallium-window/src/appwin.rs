@@ -298,6 +298,8 @@ pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWin
 
 /// How long a finger is held still for a context menu, how far it may wander meanwhile, and how long a menu takes to open and to close (ticks of 10 ms).
 const HOLD_TICKS: u64 = 50;
+/// The least time between two steps of something that moves over the page (ms): under the screen's 16.7, over nothing.
+const STEP_MS: u128 = 8;
 const HOLD_SLOP: i32 = 24;
 const OPEN_TICKS: u64 = 24;
 const CLOSE_TICKS: u64 = 18;
@@ -418,6 +420,8 @@ struct State<V: View> {
     page_sent: Vec<u8>,
     /// The picker over the view's page, while one is asked for.
     picker: Option<Picker>,
+    /// When what the system draws over the page last moved.
+    stepped: metallium_programs::time::Instant,
     /// The page last drawn is still on its way to how it looks (`Frame::is_fading`).
     fading: bool,
     /// The dropdown that is open, the rows of the dropdowns the page has, and where a finger last was on the window.
@@ -483,7 +487,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     if let Ok(z) = win.time_zone(None) {
         crate::clock::set_zone(z);
     }
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: None, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, fading: false, drop: None, drops: Vec::new(), touched: (0, 0), dialog: None, notice: None };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: None, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, fading: false, stepped: metallium_programs::time::Instant::now(), drop: None, drops: Vec::new(), touched: (0, 0), dialog: None, notice: None };
     // (sending the last picture took long: the window service was waited for)
     let mut paced = false;
     loop {
@@ -714,6 +718,8 @@ impl<V: View> State<V> {
         let list = Dropdown::new(tag, items, chosen, anchor, size, insets);
         let r = list.rect;
         let Ok(win) = self.win.create(Kind::Popup, (r.w as u32, r.h as u32), Some(self.w)) else { return };
+        // (its picture is the whole list all along, and its rectangle what of it shows: unrolling draws nothing)
+        let _ = self.win.set_layer_rect(win, (r.x, r.y, r.w as u32, r.h as u32));
         let _ = self.win.set_rect(win, r.x, if list.up { r.y + r.h - 1 } else { r.y }, r.w as u32, 1);
         // (the chosen item is Magic: the wallpaper in its letters)
         let _ = self.win.magic_under(win, true);
@@ -750,8 +756,15 @@ impl<V: View> State<V> {
         }
     }
 
+    /// Whether what moves over the page moved too lately to move again. (Every request brings events, which woke the loop again at once: with the time between ticks
+    /// each wake found it a little further on, and the requests came faster than the window service could draw them.)
+    fn hurried(&self) -> bool {
+        self.stepped.elapsed().as_millis() < STEP_MS
+    }
+
     /// The dropdown's next step: how much of it shows, and its items where they are now.
     fn step_dropdown(&mut self) {
+        let hurried = self.hurried();
         let Some(d) = self.drop.as_mut() else { return };
         let now = ticks();
         crate::anim::frame();
@@ -766,19 +779,25 @@ impl<V: View> State<V> {
                 from * (1000 - ui::ease_out(k)) / 1000
             }
         };
+        let first = d.drawn < 0;
         let moved = t != d.drawn;
-        if !moved && !d.stale && !d.list.animating(now) {
+        let scrolls = d.list.animating(now);
+        if (!moved && !d.stale && !scrolls) || (hurried && !first && !d.stale && t != 1000) {
             return;
         }
+        let redraw = first || d.stale || scrolls;
         d.drawn = t;
         d.stale = false;
+        self.stepped = metallium_programs::time::Instant::now();
         let r = d.list.rect;
         if moved {
             let h = (r.h * t / 1000).max(1);
             let _ = self.win.set_rect(d.win, r.x, if d.list.up { r.y + r.h - h } else { r.y }, r.w as u32, h as u32);
         }
-        let list = d.list.list(&self.theme, now);
-        let _ = self.win.draw(d.win, &list, false);
+        if redraw {
+            let list = d.list.list(&self.theme, now);
+            let _ = self.win.draw(d.win, &list, false);
+        }
     }
 
     /// Show the notice the view asked for.
@@ -804,6 +823,7 @@ impl<V: View> State<V> {
 
     /// The notice's next step: in, staying, out.
     fn step_notice(&mut self) {
+        let hurried = self.hurried();
         let Some(n) = self.notice.as_mut() else { return };
         let now = ticks();
         crate::anim::frame();
@@ -818,8 +838,9 @@ impl<V: View> State<V> {
             self.drop_notice();
             return;
         };
-        if t != n.drawn {
+        if t != n.drawn && (!hurried || n.drawn < 0 || t == 1000) {
             n.drawn = t;
+            self.stepped = metallium_programs::time::Instant::now();
             let list = dialog::notice_list(&self.theme, (n.r.w, n.r.h), &n.text, t);
             let _ = self.win.draw(n.win, &list, false);
         }
@@ -828,6 +849,7 @@ impl<V: View> State<V> {
     /// The dialog's next step: how far in it is. It is drawn once and moved, which costs next to nothing.
     fn step_dialog(&mut self) {
         let (size, insets) = self.room();
+        let hurried = self.hurried();
         let Some(d) = self.dialog.as_mut() else { return };
         let now = ticks();
         crate::anim::frame();
@@ -847,10 +869,11 @@ impl<V: View> State<V> {
             let list = d.what.list(&self.theme, size, insets, d.pressed);
             let _ = self.win.draw(d.win, &list, false);
         }
-        if t == d.drawn {
+        if t == d.drawn || (hurried && d.drawn >= 0 && t != 1000) {
             return;
         }
         d.drawn = t;
+        self.stepped = metallium_programs::time::Instant::now();
         let panel = d.what.panel(size, insets);
         // (a dialog comes down from beyond the top, a sheet up from beyond the bottom)
         let away = panel.h * CARD_RISE_PCT / 100 * (1000 - t) / 1000;
@@ -1258,6 +1281,7 @@ impl<V: View> State<V> {
 
     /// The menu's next step: its place, glass, shadow and picture for how far open it is now.
     fn step_menu(&mut self) {
+        let hurried = self.hurried();
         let Some(m) = self.menu.as_mut() else { return };
         let now = ticks();
         crate::anim::frame();
@@ -1280,13 +1304,19 @@ impl<V: View> State<V> {
                 }
             }
         };
-        if t == m.drawn {
+        let redraw = m.drawn < 0;
+        if t == m.drawn || (hurried && !redraw && t != 1000) {
             return;
         }
         m.drawn = t;
+        self.stepped = metallium_programs::time::Instant::now();
         let (s, _, _) = ui::menu_step(&self.theme, m.r, m.at, t);
         let shown = (255 * t / 1000) as u32;
-        let _ = self.win.draw(m.win, &ui::menu_list(&self.theme, (m.r.w, m.r.h), &m.menu, m.pressed, shown), false);
+        // (the picture is drawn whole once: drawn again at every step it took the processor longer than a picture of the screen lasts)
+        if redraw {
+            let _ = self.win.draw(m.win, &ui::menu_list(&self.theme, (m.r.w, m.r.h), &m.menu, m.pressed, 255), false);
+        }
+        let _ = self.win.set_fade(m.win, (255 - shown.min(255)) as u8);
         let _ = self.win.set_scale(m.win, if t >= 1000 { None } else { Some((s.x, s.y, s.w as u32, s.h as u32)) });
     }
 }

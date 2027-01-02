@@ -180,10 +180,15 @@ impl<P: Pages> WindowService<P> {
             // (a window wholly off the screen has nothing to draw: its rectangle is clipped to nothing while its origin is far away, and the difference was a picture of
             // 20000 x 20000 that took the service down)
             None if w.rect.is_empty() => (0, 0),
-            None => {
-                let o = w.origin();
-                (w.rect.right() - o.0, w.rect.bottom() - o.1)
-            }
+            // (a window placed by its client keeps its whole picture while it is partly off the screen: cut to what shows, a sheet coming up from below had a new
+            // size at every step, and was drawn whole again each time)
+            None => match w.asked.filter(|a| !a.is_empty()) {
+                Some(a) => (a.w, a.h),
+                None => {
+                    let o = w.origin();
+                    (w.rect.right() - o.0, w.rect.bottom() - o.1)
+                }
+            },
         };
         // (no picture larger than twice the screen either way, nor than the GPU takes, whatever a client asks)
         let size = (size.0.min(2 * sw).min(MAX_PICTURE), size.1.min(2 * sh).min(MAX_PICTURE));

@@ -11,7 +11,7 @@ Last checked against the code: 2027-01-02.
 - [x] Switch, and a row with a switch (`switch`, `switch_row`)
 - [x] Checkbox (`checkbox`)
 - [x] Radio button (`radio`)
-- [x] Dropdown: the list drops down from its box over the page (`dropdown`, `Pick::List`)
+- [x] Dropdown: the list drops down from its box over the page (`dropdown`, `Pick::List`). It is drawn once and only more of it uncovered as it opens
 - [x] Number stepper, repeating while held (`stepper`, `Stepper`)
 - [x] Slider, fine slider, hue slider, slider showing the wallpaper (`slider`, `slider_fine`, `hue_slider`, `slider_magic`)
 - [x] Progress bar, with a known amount (`progress`)
@@ -66,11 +66,11 @@ Last checked against the code: 2027-01-02.
 ### Messages
 - [x] Dialog box, one or two buttons, a card from the top with nothing darkened (`AppWindow::dialog`, `View::answered`)
 - [x] Short pop-up notice inside an app (`AppWindow::notice`)
-- [x] Panel that slides up from the bottom (`AppWindow::sheet`, `View::sheet_chosen`)
+- [x] Panel that slides up from the bottom (`AppWindow::sheet`, `View::sheet_chosen`). Moved without being drawn again
 - [x] Spinner for work of unknown length (`spinner`)
 
 ### Menus and touch
-- [x] Long-press context menu (`Menu`, `View::context_menu`)
+- [x] Long-press context menu (`Menu`, `View::context_menu`). Drawn once, then grown and faded in as a whole; what moves over the page takes one step a picture of the screen
 - [x] Scrolling with fling, spring-back and a position bar (`Scroll`, `scrolled`)
 - [x] Smooth scrolling: only the pieces are moved while a page scrolls, the page behind them is sent again only when it changed (about 50 frames a second on the phone)
 - [x] Pull down to refresh (`View::refresh`, `can_refresh`)

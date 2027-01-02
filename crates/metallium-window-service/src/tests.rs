@@ -2509,3 +2509,31 @@ fn the_shells_overlay_swings_away_before_the_app_comes_in() {
     run(&mut t, 600);
     assert_eq!((t.px(2, 2), t.px(x, y)), (0xAA0000, 0xAA0000));
 }
+
+// (a sheet slides up from beyond the bottom: with its picture cut to what shows, it had a new size at every step and was drawn whole again each time, 50 ms a step)
+#[test]
+fn a_sheet_coming_up_from_below_is_moved_without_drawing_again() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.create(1, 0, Kind::App, 0, 0);
+    t.draw(1, 0, &list_fill(SW, SH, 0x111111));
+    t.s.set_front(Some(1));
+    let h = SH / 2;
+    assert_eq!(t.req(1, op::CREATE, 1, Kind::Popup as u64, size_word(SW as u32, h as u32), 1)[0], 0);
+    let mut l = CommandList::new();
+    l.fill(DRect::new(0, 0, SW, h / 2), 0xAA0000).unwrap();
+    l.fill(DRect::new(0, h / 2, SW, h / 2), 0x00AA00).unwrap();
+    t.draw(1, 1, &l);
+    let place = |t: &mut T, y: i32| assert_eq!(t.req(1, op::SET_RECT, 1, 0, pos_word(0, y), size_word(SW as u32, h as u32))[0], 0);
+    place(&mut t, SH - h / 4);
+    t.compose();
+    assert_eq!(t.px(5, SH - 3), 0xAA0000, "its top shows first");
+    t.s.take_stats();
+    for y in [SH - h / 2, SH - h * 3 / 4, SH - h] {
+        place(&mut t, y);
+        t.compose();
+        assert_eq!((t.px(5, y + 3), t.px(5, y - 3)), (0xAA0000, 0x111111));
+    }
+    assert_eq!(t.px(5, SH - 3), 0x00AA00);
+    assert_eq!(t.s.take_stats().redrawn_px, 0, "moved, not drawn again");
+}
