@@ -37,6 +37,8 @@ enum Target {
     Card,
     /// The full screen button (`AppWindow::set_fullscreen`).
     Fullscreen,
+    /// The slider of the Rows section.
+    Slider,
     /// A switch of the Rows section (0 the first, 1 the second): a tap on its row turns it.
     Switch(u8),
     /// A check box of the Checkboxes section: a tap ticks it or not.
@@ -148,8 +150,7 @@ const SHEET_ITEMS: [(Icon, &str); 3] = [(Icon::Share, "Share"), (Icon::Edit, "Re
 
 struct ToolkitView {
     tabs: Tabs,
-    /// The finger that went down on the tabs, and where they are (the window's coordinates).
-    tab_finger: Option<u8>,
+    /// Where the tabs' names are (the window's coordinates).
     tabs_at: Rect,
     /// Where the tabs' pages move.
     pages_at: Rect,
@@ -192,6 +193,9 @@ struct ToolkitView {
     /// The sideways strip: how far it is scrolled, the finger in it and which way that finger goes, the chip chosen.
     strip: HScroll,
     strip_finger: Option<u8>,
+    /// What the Controls tab's slider is set to, and the finger setting it.
+    level: u8,
+    slider_finger: Option<u8>,
     axis: DragAxis,
     chip: usize,
     /// The picture: how it is zoomed, the fingers on it, whether it was given to the window yet.
@@ -656,7 +660,9 @@ impl ToolkitView {
         f.switch_row(at(Rect::new(x, y, w, rh)), "Disabled", "Off, and cannot be used now", false, false, false);
         y += rh + m / 2;
         y += f.section(x, top + y, "A SECTION HEADING") + m / 2;
-        f.slider(at(Rect::new(x, y, w, rh / 2)), 60);
+        let r = Rect::new(x, y, w, rh / 2);
+        f.slider(at(r), self.level);
+        hits.push((r, Target::Slider));
         y += rh / 2 + m * 2;
 
         let bw = (w - 2 * gap) / 3;
@@ -766,7 +772,7 @@ impl ToolkitView {
             y += line_h(FaceId::Body) + 14;
         }
         y += m;
-        f.text(x, top + y, FaceId::Caption, Ink::Dim, "Tabs: tap a name, or drag the page");
+        f.text(x, top + y, FaceId::Caption, Ink::Dim, "Tabs: tap a name, or drag the names or the page");
         y += line_h(FaceId::Caption) + m;
         y
     }
@@ -1005,42 +1011,35 @@ impl View for ToolkitView {
             // (before any page with it comes into sight)
             self.upload();
         }
-        // the tabs' names
-        if phase == Phase::Down && self.tabs_at.contains(x, y) {
-            self.tab_finger = Some(id);
-            return false;
-        }
-        if self.tab_finger == Some(id) {
-            if ended {
-                self.tab_finger = None;
-                if phase == Phase::Up && self.tabs.tap(self.tabs_at, &TABS, x, y, ticks()) {
-                    self.changed_tab();
-                    return true;
-                }
-            }
-            return false;
-        }
         let down_on = if phase == Phase::Down { self.hit_on_screen(x, y) } else { None };
-        // the pages: a sideways drag takes them, where nothing else moves sideways
-        let own = match down_on {
-            Some(Target::Row(_)) => !self.selection.is_active(),
-            Some(Target::Strip) => true,
-            Some(Target::Picture) => self.zoom.zoomed(),
-            Some(Target::Field(i)) => self.fields[i].takes_drags(self.place(Target::Field(i))),
-            _ => false,
-        };
-        if !own {
-            let touch = self.tabs.pointer(self.pages_at, id, phase, x, y, ticks());
-            if touch != TabTouch::None {
-                // (what else followed the finger lets go)
+        // the tabs: every finger is theirs to look at; what moves sideways keeps its own (the toolkit knows where those were drawn)
+        let touch = self.tabs.pointer(self.pages_at, id, phase, x, y, ticks());
+        if touch != TabTouch::None {
+            // (what else followed the finger lets go)
+            self.scrolls[self.tabs.index].pointer(self.page, id, Phase::Cancel, x, y, ticks());
+            self.stepper.cancel();
+            self.pressed = None;
+            self.field_finger = None;
+            self.zoom_fingers.clear();
+            if touch == TabTouch::Changed {
+                self.changed_tab();
+            }
+            return true;
+        }
+        // the slider: sideways it is set, up and down the page scrolls
+        if down_on == Some(Target::Slider) {
+            self.slider_finger = Some(id);
+            self.axis.down(x, y);
+        }
+        if self.slider_finger == Some(id) {
+            let way = if phase == Phase::Move { self.axis.moved(x, y) } else { None };
+            if ended || way == Some(Axis::Down) {
+                self.slider_finger = None;
+            }
+            if way == Some(Axis::Across) || phase == Phase::Up {
+                let r = self.place(Target::Slider);
+                self.level = ui::slider_value(r, x);
                 self.scrolls[self.tabs.index].pointer(self.page, id, Phase::Cancel, x, y, ticks());
-                self.stepper.cancel();
-                self.pressed = None;
-                self.field_finger = None;
-                self.zoom_fingers.clear();
-                if touch == TabTouch::Changed {
-                    self.changed_tab();
-                }
                 return true;
             }
         }
@@ -1146,7 +1145,7 @@ impl View for ToolkitView {
                             let r = self.hits.iter().find(|(_, t)| *t == Target::Row(i)).map_or(Rect::default(), |h| h.0);
                             ui::action_at(r, ROW_ACTIONS.len(), cx + page.x, cy).map(|a| Target::RowAction(i, a))
                         }
-                        what => what.filter(|t| !matches!(t, Target::Field(_) | Target::Card | Target::Strip | Target::Picture)),
+                        what => what.filter(|t| !matches!(t, Target::Field(_) | Target::Card | Target::Strip | Target::Picture | Target::Slider)),
                     };
                     self.pressed.is_some()
                 }
@@ -1237,7 +1236,6 @@ impl UIAbility for Toolkit {
         let view = ToolkitView {
             win: slot.clone(),
             tabs: Tabs::new(TABS.len()),
-            tab_finger: None,
             tabs_at: Rect::default(),
             pages_at: Rect::default(),
             chosen: Choices::new(),
@@ -1265,6 +1263,8 @@ impl UIAbility for Toolkit {
             cell: None,
             strip: HScroll::default(),
             strip_finger: None,
+            level: 60,
+            slider_finger: None,
             axis: DragAxis::default(),
             chip: 0,
             zoom: Zoom::default(),

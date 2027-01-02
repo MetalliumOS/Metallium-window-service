@@ -344,6 +344,8 @@ impl Frame {
     /// The actions of a row swiped open (`offset` pixels so far), at its right: grey squares with symbols. Draw the row itself shifted left by `offset`
     /// first, clipped to its place.
     pub fn row_actions(&mut self, r: Rect, actions: &[Icon], offset: i32, pressed: Option<usize>) {
+        // (a row that swipes keeps its sideways drags, open or shut)
+        self.sideways(r, false);
         if offset <= 0 {
             return;
         }
@@ -366,6 +368,7 @@ impl Frame {
 
     /// A strip in `r` whose content, `content_w` wide, scrolls sideways: `draw` draws it with its left edge at the `x` it is given.
     pub fn strip(&mut self, r: Rect, s: &mut HScroll, content_w: i32, draw: impl FnOnce(&mut Frame, i32)) {
+        self.sideways(r, true);
         s.0.set_bounds(r.w, content_w);
         s.0.update(self.now);
         let _ = self.list.push_clip(r);
@@ -378,6 +381,10 @@ impl Frame {
 
     /// The picture `image` of `size` in `r`, zoomed and moved as `zoom` has it.
     pub fn zoomed_picture(&mut self, r: Rect, image: ImageId, size: (i32, i32), zoom: &Zoom) {
+        // (zoomed in, one finger moves it about)
+        if zoom.zoomed() {
+            self.sideways(r, false);
+        }
         let _ = self.list.push_clip(r);
         let _ = self.list.blit_scaled(image, zoom.rect(r, size), 0, 255);
         let _ = self.list.pop_clip();

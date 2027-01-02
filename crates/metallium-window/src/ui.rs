@@ -367,6 +367,10 @@ pub struct Frame {
     slide: Option<(Rect, i32)>,
     /// The rows of the dropdowns drawn, on the window: a list asked for drops from the one that was tapped.
     drops: Vec<Rect>,
+    /// Where the controls drawn that a finger moves sideways are (sliders, strips, swipe rows, ...): a tab's page is not dragged from there.
+    sideways: Vec<Rect>,
+    /// A tab's page that is not the showing one is being drawn: only the pieces on the screen's height, none above or below them ([`Frame::pivot`]).
+    on_screen_only: bool,
     /// Something drawn is on its way to how it looks (a text box's edge): draw again next tick.
     fading: bool,
     /// While a part that scrolls is drawn: what of the frame is drawn ([`visible`](Self::visible)).
@@ -548,7 +552,7 @@ impl Frame {
         crate::lang::set(crate::lang::Lang::from_u8(theme.lang));
         metallium_draw_soft::set_text_scale(theme.text_percent());
         let theme = theme.effective();
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, drops: Vec::new(), fading: false, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, drops: Vec::new(), sideways: Vec::new(), on_screen_only: false, fading: false, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -578,6 +582,17 @@ impl Frame {
     }
 
     /// The places marked with [`see_through`](Self::see_through) so far.
+    /// Something a finger moves sideways is drawn at `r`: its whole row, across the window, is its own (`tall`: at least a row's height, for a thin slider).
+    pub(crate) fn sideways(&mut self, r: Rect, tall: bool) {
+        let h = if tall { (r.h + 24).max(self.row_height()) } else { r.h };
+        self.sideways.push(Rect::new(0, r.y + r.h / 2 - h / 2, self.size.0, h));
+    }
+
+    /// Where the controls drawn that move sideways are ([`Frame::pivot`] leaves those fingers to them).
+    pub fn sideways_areas(&self) -> &[Rect] {
+        &self.sideways
+    }
+
     /// Whether something drawn is still on its way to how it looks: draw again next tick (`os::app` does).
     pub fn is_fading(&self) -> bool {
         self.fading
@@ -642,8 +657,9 @@ impl Frame {
         if self.layered {
             let off = s.offset();
             let last = (content_h.max(r.h) - 1) / PIECE;
-            let first = ((off / PIECE) - 2).max(0);
-            let end = (((off + r.h - 1) / PIECE) + 2).min(last);
+            let margin = if self.on_screen_only { 0 } else { 2 };
+            let first = ((off / PIECE) - margin).max(0);
+            let end = (((off + r.h - 1) / PIECE) + margin).min(last);
             // (the part's number in this frame, for the keys)
             let part = self.parts_seen;
             self.parts_seen += 1;
@@ -682,7 +698,7 @@ impl Frame {
                     self.holes.push(shows);
                 }
                 // (pulled beyond an end, a page with nothing on it shows there: before the first piece, after the last)
-                for k in [(first == 0).then_some(-1), (end == last).then_some(last + 1)].into_iter().flatten() {
+                for k in [(first == 0).then_some(-1), (end == last).then_some(last + 1)].into_iter().flatten().filter(|_| !self.on_screen_only) {
                     let mut sub = blank(self);
                     fill_page(&mut sub.list, page, &[]);
                     pieces.push((k, sub));
@@ -693,7 +709,10 @@ impl Frame {
                 self.fading |= sub.fading;
                 // (a piece's own coordinates start where its window does)
                 let dy = r.y + k * PIECE - off;
-                self.drops.extend(sub.drops.iter().map(|d| Rect::new(d.x, d.y + dy, d.w, d.h)).filter(|d| d.y + d.h > r.y && d.y < r.y + r.h));
+                let moved = |d: &Rect| Rect::new(d.x, d.y + dy, d.w, d.h);
+                let within = |d: &Rect| d.y + d.h > r.y && d.y < r.y + r.h;
+                self.drops.extend(sub.drops.iter().map(moved).filter(within));
+                self.sideways.extend(sub.sideways.iter().map(moved).filter(within));
                 self.subs.push(Scrolled { at: shows, top: r.y + k * PIECE - off, left, key: part << 16 | (k as u32 & 0xFFFF), list: sub.list, holes: sub.holes, paged: now_paged });
             }
             let _ = self.list.push_clip(r);
@@ -816,6 +835,7 @@ impl Frame {
 
     /// A slider over a run of colours: `color(0)` at its left to `color(100)` at its right, a thumb at `value`.
     pub fn gradient_slider(&mut self, r: Rect, value: u8, color: impl Fn(u32) -> u32) {
+        self.sideways(r, true);
         const STRIPS: i32 = 36;
         let h = self.slider_height().min(r.h);
         let (y, line, thumb) = (r.y + (r.h - h) / 2, (h / 3).max(4), (h / 4).max(6));
@@ -890,12 +910,14 @@ impl Frame {
 
     /// A slider in `r` (a value from 0 to 100). [`slider_value`] turns a finger's x into the value.
     pub fn slider(&mut self, r: Rect, value: u8) {
+        self.sideways(r, true);
         self.paint(|p, h, s| (p.slider)(h, s, area(r), value as u32));
     }
 
     /// A [`slider`](Self::slider) at a value of 0 to 10 000: for a position that moves by itself (a track playing) or follows a finger, which moves by the
     /// pixel and not in steps of a hundredth. [`slider_value_fine`] turns a finger's x into the value.
     pub fn slider_fine(&mut self, r: Rect, value: u16) {
+        self.sideways(r, true);
         self.paint(|p, h, s| (p.slider_fine)(h, s, area(r), value as u32));
     }
 
@@ -1078,6 +1100,10 @@ impl Frame {
     pub fn text_field(&mut self, r: Rect, field: &TextField, hint: &str) {
         if field.wants_keyboard() {
             self.input = Some((field.kind, field.moved));
+        }
+        if field.takes_drags(r) {
+            // (what is selected, or lines that scroll: a drag in it is the field's)
+            self.sideways(r, false);
         }
         if field.multiline {
             self.text_lines(r, field, hint);
