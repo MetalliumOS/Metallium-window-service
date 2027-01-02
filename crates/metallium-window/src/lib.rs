@@ -436,6 +436,13 @@ impl Connection {
         check(t.call([word0(op::USB_CONTROL, 0, arg), 0, 0])).map(|r| (r[1] != op::USB_NONE as u64).then_some(r[1] == 1))
     }
 
+    /// The machine's time zone (`clock::ZONES`' number); with `set`, a new one (the Settings app only, see `op::TIME_ZONE`).
+    pub fn time_zone(&mut self, t: &mut dyn Transport, set: Option<u16>) -> Result<u16, Error> {
+        let (arg, z) = set.map_or((0, 0), |z| (1, z));
+        let r = check(t.call([word0(op::TIME_ZONE, 0, arg), z as u64, 0]))?;
+        Ok(set.unwrap_or(r[1] as u16))
+    }
+
     /// Restart the machine into its boot loader (the Settings app only, see `op::USB_CONTROL`). The machine goes a few seconds later and stays there until a
     /// computer on the cable brings it back.
     pub fn boot_loader(&mut self, t: &mut dyn Transport) -> Result<(), Error> {

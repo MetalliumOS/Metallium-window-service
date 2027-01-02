@@ -313,6 +313,10 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     // (the system's look: read now and again whenever the window is told something, since a new look comes with a CONFIGURE; the window service puts its glass under the
     // window itself)
     let theme = win.theme().unwrap_or_default();
+    // (the time zone comes the same way)
+    if let Ok(z) = win.time_zone(None) {
+        crate::clock::set_zone(z);
+    }
     let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new() };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
@@ -326,6 +330,10 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
                 s.handle(e);
             }
             if configured {
+                if let Some(z) = s.win.time_zone(None).ok().filter(|&z| z != crate::clock::zone_id()) {
+                    crate::clock::set_zone(z);
+                    s.h.dirty.set(true);
+                }
                 if let Ok(t) = s.win.theme() {
                     if t != s.theme {
                         s.theme = t;

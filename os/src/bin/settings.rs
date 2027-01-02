@@ -45,6 +45,8 @@ enum Page {
     Storage,
     Users,
     Time,
+    /// The zones to choose the machine's from, opened from Date & time.
+    Zone,
     About,
     Developer,
     /// The installed programs, and one program's permissions (`SettingsView::app`).
@@ -78,6 +80,7 @@ impl Page {
             Page::Children => "Child accounts",
             Page::Child => "Child account",
             Page::Time => "Date & time",
+            Page::Zone => "Time zone",
             Page::About => "About",
             Page::Developer => "Developer options",
             Page::Apps => "Apps",
@@ -102,7 +105,7 @@ impl Page {
             Page::Battery => Icon::Battery,
             Page::Storage => Icon::Storage,
             Page::Users | Page::Children | Page::Child => Icon::User,
-            Page::Time => Icon::Time,
+            Page::Time | Page::Zone => Icon::Time,
             Page::Apps | Page::App | Page::Install | Page::Package => Icon::Apps,
             Page::About | Page::Main => Icon::About,
             Page::Developer => Icon::Code,
@@ -260,6 +263,8 @@ enum Target {
     Open(Page),
     /// The main page's row of who is logged in (it opens Users).
     Account,
+    /// A zone of the Time zone page (its number).
+    Zone(u16),
     Brightness,
     Timeout,
     /// The system volume's slider (Sound).
@@ -759,7 +764,7 @@ impl SettingsView {
             Page::About => String::from("MetalliumOS"),
             Page::Developer => String::from("Running programs"),
             Page::Apps => String::from("Permissions"),
-            Page::Main | Page::WifiJoin | Page::Wallpaper | Page::Particles | Page::App | Page::Install | Page::Package => String::new(),
+            Page::Main | Page::Zone | Page::WifiJoin | Page::Wallpaper | Page::Particles | Page::App | Page::Install | Page::Package => String::new(),
         }
     }
 }
@@ -776,22 +781,17 @@ fn bytes(n: u64) -> String {
     }
 }
 
-/// The date and the time (UTC), if the machine knows them.
+/// The date and the time in the chosen zone, if the machine knows them.
 fn clock() -> Option<(String, String)> {
-    let s = SystemTime::now()?.unix_secs();
-    let (days, rem) = (s / 86400, s % 86400);
-    // (days since 1970-01-01 to a civil date: H. Hinnant's algorithm)
-    let z = days as i64 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + (m <= 2) as i64;
+    let s = metallium_window::clock::local(SystemTime::now()?.unix_secs() as i64);
+    let ((hh, mm), (y, m, d, _)) = metallium_window::clock::civil(s);
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    Some((format!("{d} {} {y}", MONTHS[(m - 1) as usize]), format!("{:02}:{:02}", rem / 3600, rem % 3600 / 60)))
+    Some((format!("{d} {} {y}", MONTHS[(m as usize - 1) % 12]), format!("{hh:02}:{mm:02}")))
+}
+
+/// Now, for how far a zone is from UTC (summer time or not).
+fn utc_now() -> i64 {
+    SystemTime::now().map_or(0, |t| t.unix_secs() as i64)
 }
 
 /// What the machine says of itself: (processors, memory pages, free pages, ticks a second).
@@ -1454,8 +1454,24 @@ impl View for SettingsView {
                 }
                 Page::Time => {
                     let (d, t) = clock().unwrap_or((String::from("Not set"), String::from("--:--")));
-                    y += f.hero(x + pad, top + y, &t, &format!("{d}, UTC")) + m;
-                    later(f, &mut y, &["Set the time", "Time zone"]);
+                    y += f.hero(x + pad, top + y, &t, &d) + m;
+                    let zone = metallium_window::clock::zone(metallium_window::clock::zone_id());
+                    let r = Rect::new(x, y, w, row_h);
+                    f.list_row(at(r), None, "Time zone", &format!("{} ({})", zone.name, zone.label(utc_now())), "", opens, pressed == Some(Target::Open(Page::Zone)));
+                    hits.push((r, Target::Open(Page::Zone)));
+                    y += r.h;
+                    later(f, &mut y, &["Set the time"]);
+                }
+                Page::Zone => {
+                    let now = utc_now();
+                    let chosen = metallium_window::clock::zone_id();
+                    for z in metallium_window::clock::ZONES {
+                        let r = Rect::new(x, y, w, row_h);
+                        let what = if z.id == chosen { format!("{}, chosen", z.label(now)) } else { z.label(now) };
+                        f.list_row(at(r), None, z.name, &what, "", RowLook { divider: true, ..look }, pressed == Some(Target::Zone(z.id)));
+                        hits.push((r, Target::Zone(z.id)));
+                        y += r.h;
+                    }
                 }
                 Page::About => {
                     let (cpus, pages, free, hz) = machine();
@@ -1525,7 +1541,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset ));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Zone(_) | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset ));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1544,6 +1560,17 @@ impl View for SettingsView {
                 match what {
                     Some(Target::Open(p)) => self.open(p),
                     Some(Target::Account) => self.open(Page::Users),
+                    Some(Target::Zone(id)) => {
+                        if let Some(s) = self.sys {
+                            match s.time_zone(Some(id)) {
+                                Ok(z) => {
+                                    metallium_window::clock::set_zone(z);
+                                    self.return_to(Page::Time);
+                                }
+                                Err(_) => self.said = String::from("The time zone could not be changed"),
+                            }
+                        }
+                    }
                     Some(Target::Scan) => self.wifi_send(wp::Command::new(0, wp::Op::Scan)),
                     Some(Target::Disconnect) => self.wifi_send(wp::Command::new(0, wp::Op::Disconnect)),
                     Some(Target::WifiSwitch) => {
@@ -1741,6 +1768,10 @@ impl View for SettingsView {
             }
             Page::Wallpaper | Page::Particles => {
                 self.return_to(Page::Look);
+                true
+            }
+            Page::Zone => {
+                self.return_to(Page::Time);
                 true
             }
             Page::WifiJoin => {

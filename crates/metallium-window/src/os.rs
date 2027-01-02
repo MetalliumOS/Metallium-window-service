@@ -229,6 +229,9 @@ impl Windows {
     pub fn usb_control(&self, set: Option<bool>) -> Result<Option<bool>, Error> {
         self.with(|c, t| c.usb_control(t, set))
     }
+    pub fn time_zone(&self, set: Option<u16>) -> Result<u16, Error> {
+        self.with(|c, t| c.time_zone(t, set))
+    }
     pub fn boot_loader(&self) -> Result<(), Error> {
         self.with(|c, t| c.boot_loader(t))
     }

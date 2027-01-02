@@ -1700,6 +1700,11 @@ impl Ui {
     /// The system's look, read again: if it is another, everything is drawn in it and it is kept for the next boot. Asked at a CONFIGURE and now and then, since
     /// a change whose notice was missed would otherwise stay missed, and the old look be what is kept and brought back.
     fn check_look(&mut self) {
+        // (another time zone, told the same way: the bar's clock and the date are drawn again)
+        if let Some(z) = self.win.time_zone(None).ok().filter(|&z| z != metallium_window::clock::zone_id()) {
+            metallium_window::clock::set_zone(z);
+            self.dirty = true;
+        }
         let Ok(t) = self.win.theme() else { return };
         if t == self.theme {
             return;
@@ -2506,6 +2511,7 @@ fn setup() -> Option<(Windows, Ui)> {
     }
     // the look kept from before (Settings changed it), or the system's: put back only while the window service still has the system's own, since a look it has
     // already (SystemUI restarted, the service did not) is newer than any copy
+    metallium_window::clock::set_zone(ui.win.time_zone(None).unwrap_or(0));
     let current = ui.win.theme().unwrap_or_default();
     if current == Theme::default() {
         if let Some(t) = kept_theme() {

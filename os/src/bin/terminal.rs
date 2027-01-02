@@ -136,10 +136,12 @@ impl Term {
             },
             "date" => match time::SystemTime::now() {
                 Some(t) => {
-                    let s = t.unix_secs();
+                    // (in the zone chosen in Settings, with how far that is from UTC)
+                    let zone = metallium_window::clock::zone(metallium_window::clock::zone_id());
+                    let s = metallium_window::clock::local(t.unix_secs() as i64) as u64;
                     let (d, r) = (s / 86400, s % 86400);
                     let (y, m, day) = civil(d as i64);
-                    self.out(&format!("{y:04}-{m:02}-{day:02} {:02}:{:02}:{:02} UTC", r / 3600, r / 60 % 60, r % 60));
+                    self.out(&format!("{y:04}-{m:02}-{day:02} {:02}:{:02}:{:02} {}", r / 3600, r / 60 % 60, r % 60, zone.label(t.unix_secs() as i64)));
                 }
                 None => self.out("the clock is not set"),
             },

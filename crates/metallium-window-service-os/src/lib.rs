@@ -102,7 +102,8 @@ const SS_THEME_GET: u64 = 15;
 const SS_USB_SET: u64 = 16;
 const SS_FILES: u64 = 17;
 const SS_LOGS: u64 = 18;
-/// The session service sets the wall clock from the machine's clock counter, and keeps the difference between the two; how often it is told the count (ms).
+/// The session service sets the wall clock from the machine's clock counter, and keeps the difference between the two; it keeps the time zone as well. How
+/// often it is told the count and asked for the zone (ms).
 const SS_CLOCK: u64 = 21;
 const CLOCK_KEEP_MS: u64 = 10_000;
 /// `CHILD` (`what << 8 | uid << 16`; 5: the sender's own session's blocked bits) and `APPS` (a child's apps, `stage << 8`).
@@ -683,20 +684,34 @@ impl Os {
         }
     }
 
-    /// The time of day before any network has told it. A machine whose own clock only counts (`CLOCK_COUNTER`, a phone's power chip) has the difference
-    /// between that count and the time of day kept by the session service, which is told the count: it sets the wall clock from the two at start, and keeps
-    /// the difference right as the network (or anyone) sets the clock.
+    /// The time of day before any network has told it, and the time zone. A machine whose own clock only counts (`CLOCK_COUNTER`, a phone's power chip)
+    /// has the difference between that count and the time of day kept by the session service, which is told the count: it sets the wall clock from the two
+    /// at start, and keeps the difference right as the network (or anyone) sets the clock. Its answer has the zone chosen in Settings, which it keeps too.
     fn keep_clock(&mut self, now: u64) {
+        if self.cfg.sessions == 0 {
+            return;
+        }
+        // (a zone just chosen is kept at once, before the one kept is asked for again)
+        if let Some(zone) = self.service.take_zone() {
+            if !matches!(call(self.cfg.sessions, [SS_CLOCK | 1 << 8, zone as u64, 0]), (0, r) if r[0] == SS_OK) {
+                metallium_driver_rt::println!("[window-service] the session service did not keep the time zone");
+            }
+        }
         // (not before the data can be read; until it has been told once, tried again soon)
         let every = if self.clock_told { CLOCK_KEEP_MS } else { 500 };
-        if self.cfg.sessions == 0 || self.volume != 0 || (self.clock_checked != 0 && now < self.clock_checked + every) {
+        if self.volume != 0 || (self.clock_checked != 0 && now < self.clock_checked + every) {
             return;
         }
         self.clock_checked = now.max(1);
-        if let (0, r) = call(self.cfg.input, [metallium_driver_rt::proto::input::CLOCK_COUNTER, 0, 0]) {
-            if r[0] == 1 {
-                // (answered is told: the consoles of other ttys are refused, and need not ask twice a second for ever)
-                self.clock_told = matches!(call(self.cfg.sessions, [SS_CLOCK, r[1], 0]), (0, _));
+        let counter = match call(self.cfg.input, [metallium_driver_rt::proto::input::CLOCK_COUNTER, 0, 0]) {
+            (0, r) if r[0] == 1 => r[1],
+            _ => 0,
+        };
+        if let (0, r) = call(self.cfg.sessions, [SS_CLOCK, counter, 0]) {
+            // (answered is told: a console that is refused need not ask twice a second for ever)
+            self.clock_told = true;
+            if r[0] == SS_OK {
+                self.service.load_zone(r[2] as u16);
             }
         }
     }
@@ -731,12 +746,12 @@ impl Os {
         }
         // the lock screen's status bar: the time, the battery and Wi-Fi
         let wall = svc(CLOCK, 1, 0, 0, 0, 0)[0] as i64;
-        let time = (wall > 0).then(|| {
-            let secs = (wall / 1_000_000_000).rem_euclid(86_400);
-            (secs / 3600, secs / 60 % 60)
-        });
+        // (in the zone chosen in Settings)
+        metallium_window::clock::set_zone(self.service.zone());
+        let local = (wall > 0).then(|| metallium_window::clock::local(wall / 1_000_000_000));
+        let time = local.map(|secs| metallium_window::clock::civil(secs).0);
         l.set_status(time, self.power, self.service.online());
-        l.set_date((wall > 0).then_some(wall / 1_000_000_000));
+        l.set_date(local);
         l.step(&mut InProc { os: self }, now);
         if l.take_remove_cancel() {
             self.remove_armed = false;

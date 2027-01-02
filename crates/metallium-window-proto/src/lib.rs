@@ -230,6 +230,9 @@ pub mod op {
     /// For a program's own window: `arg` = 1: the wallpaper, where it lies on the screen, is drawn under this window, so that what the window leaves open is
     /// Magic whatever is behind it (the refresh bar, over its app's page); 0: no longer. Reply `[0, 0, 0]`.
     pub const MAGIC_UNDER: u8 = 56;
+    /// The machine's time zone, by its number (`metallium_window::clock::ZONES`). `arg` 0: asks (any client); reply `[0, zone, 0]`. `arg` 1: `w1` is the
+    /// new one (the Settings app only, in a session that is not locked): it is kept for the whole machine, and every window is told again, as with a new look.
+    pub const TIME_ZONE: u8 = 59;
     pub const LEAVE_GO: u64 = 1 << 16;
     /// From the right (a page opened), from the left (back to the one before), from below (a dialog, something brought up).
     pub const TRANSITION_FORWARD: u64 = 1;

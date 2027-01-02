@@ -4,6 +4,7 @@ use crate::clockfont::{CAP, GLYPHS};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU16, Ordering};
 use metallium_draw::CommandList;
 
 fn glyph(c: char) -> &'static (i32, &'static [(i16, i16)]) {
@@ -32,7 +33,150 @@ pub fn figures(l: &mut CommandList, x: i32, y: i32, h: i32, text: &str, color: u
     }
 }
 
-/// The time of day (hours, minutes) and the date (year, month 1-12, day, weekday 0 = Sunday) at `secs` seconds since 1970 (UTC).
+// ---- time zones ----------------------------------------------------------------------------------------------------------------------------------
+//
+// The machine's clock tells UTC. What a user reads is that moved by the zone chosen in Settings > Date & time, which the window service keeps for the whole
+// machine (`op::TIME_ZONE`): a program with windows is told it as it is told the system's look (`os::app` takes it from there), and `local` applies it.
+
+/// When a zone puts its clocks an hour forward.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dst {
+    Never,
+    /// From the last Sunday of March to the last Sunday of October, at 01:00 UTC.
+    Europe,
+    /// From the second Sunday of March to the first Sunday of November, at 02:00 local time.
+    NorthAmerica,
+    /// From the first Sunday of October to the first Sunday of April (the south-east of Australia).
+    Australia,
+    /// From the last Sunday of September to the first Sunday of April.
+    NewZealand,
+}
+
+/// A zone: its number (kept by the machine: never reused for another), the places it is named by, how far its clocks are ahead of UTC (minutes, outside
+/// summer time) and its summer time.
+#[derive(Clone, Copy, Debug)]
+pub struct Zone {
+    pub id: u16,
+    pub name: &'static str,
+    ahead: i16,
+    dst: Dst,
+}
+
+macro_rules! zones {
+    ($(($id:literal, $name:literal, $ahead:literal, $dst:ident)),* $(,)?) => { &[$(Zone { id: $id, name: $name, ahead: $ahead, dst: Dst::$dst }),*] };
+}
+
+/// The zones there are to choose from, from west to east. `0` (UTC) is what a machine has until one is chosen.
+pub const ZONES: &[Zone] = zones![
+    (0, "UTC", 0, Never),
+    (1, "Honolulu", -600, Never),
+    (2, "Anchorage", -540, NorthAmerica),
+    (3, "Los Angeles, Vancouver", -480, NorthAmerica),
+    (4, "Phoenix", -420, Never),
+    (5, "Denver", -420, NorthAmerica),
+    (6, "Mexico City", -360, Never),
+    (7, "Chicago", -360, NorthAmerica),
+    (8, "Bogota, Lima", -300, Never),
+    (9, "New York, Toronto", -300, NorthAmerica),
+    (10, "Caracas", -240, Never),
+    (11, "Halifax", -240, NorthAmerica),
+    (12, "Sao Paulo, Buenos Aires", -180, Never),
+    (13, "Azores", -60, Europe),
+    (14, "Reykjavik, Accra", 0, Never),
+    (15, "London, Dublin, Lisbon", 0, Europe),
+    (16, "Lagos, Algiers", 60, Never),
+    (17, "Amsterdam, Berlin, Paris", 60, Europe),
+    (18, "Athens, Helsinki, Kyiv", 120, Europe),
+    (19, "Johannesburg", 120, Never),
+    (20, "Istanbul, Moscow", 180, Never),
+    (21, "Riyadh, Nairobi", 180, Never),
+    (22, "Tehran", 210, Never),
+    (23, "Dubai", 240, Never),
+    (24, "Karachi", 300, Never),
+    (25, "India", 330, Never),
+    (26, "Kathmandu", 345, Never),
+    (27, "Dhaka", 360, Never),
+    (28, "Bangkok, Jakarta", 420, Never),
+    (29, "Beijing, Singapore, Perth", 480, Never),
+    (30, "Tokyo, Seoul", 540, Never),
+    (31, "Darwin", 570, Never),
+    (32, "Adelaide", 570, Australia),
+    (33, "Brisbane", 600, Never),
+    (34, "Sydney, Melbourne", 600, Australia),
+    (35, "Auckland", 720, NewZealand),
+];
+
+/// The zone numbered `id` (UTC for a number there is none for).
+pub fn zone(id: u16) -> &'static Zone {
+    ZONES.iter().find(|z| z.id == id).unwrap_or(&ZONES[0])
+}
+
+/// Days since 1970-01-01 of a civil date (H. Hinnant's algorithm).
+fn days(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Midnight UTC of the `n`th Sunday of a month (from 1), and of its last one.
+fn sunday(y: i64, m: u32, n: i64) -> i64 {
+    let first = days(y, m, 1);
+    // (1970-01-01 was a Thursday: day 3 after a Sunday is day 0)
+    (first + (7 - (first + 4).rem_euclid(7)) % 7 + 7 * (n - 1)) * 86_400
+}
+
+fn last_sunday(y: i64, m: u32) -> i64 {
+    // (March, September and October have 31, 30 and 31 days)
+    let last = days(y, m, if m == 9 { 30 } else { 31 });
+    (last - (last + 4).rem_euclid(7)) * 86_400
+}
+
+impl Zone {
+    /// How far this zone's clocks are ahead of UTC at `utc` (seconds since 1970), in seconds.
+    pub fn offset_at(&self, utc: i64) -> i64 {
+        let std = self.ahead as i64 * 60;
+        let y = civil(utc + std).1 .0;
+        let summer = match self.dst {
+            Dst::Never => false,
+            Dst::Europe => utc >= last_sunday(y, 3) + 3600 && utc < last_sunday(y, 10) + 3600,
+            // (02:00 by the clock then in force: standard time in March, summer time in November)
+            Dst::NorthAmerica => utc >= sunday(y, 3, 2) + 7200 - std && utc < sunday(y, 11, 1) + 3600 - std,
+            // (in the south summer spans the new year)
+            Dst::Australia => utc >= sunday(y, 10, 1) + 7200 - std || utc < sunday(y, 4, 1) + 7200 - std,
+            Dst::NewZealand => utc >= last_sunday(y, 9) + 7200 - std || utc < sunday(y, 4, 1) + 7200 - std,
+        };
+        std + if summer { 3600 } else { 0 }
+    }
+
+    /// The offset at `utc` in words: "UTC+01:00".
+    pub fn label(&self, utc: i64) -> String {
+        let o = self.offset_at(utc) / 60;
+        format!("UTC{}{:02}:{:02}", if o < 0 { '-' } else { '+' }, o.abs() / 60, o.abs() % 60)
+    }
+}
+
+/// The zone this program was last told of.
+static ZONE: AtomicU16 = AtomicU16::new(0);
+
+/// Take the machine's zone (`op::TIME_ZONE`'s answer).
+pub fn set_zone(id: u16) {
+    ZONE.store(id, Ordering::Relaxed);
+}
+
+pub fn zone_id() -> u16 {
+    ZONE.load(Ordering::Relaxed)
+}
+
+/// `utc` (seconds since 1970) moved to the machine's zone: what [`civil`] then reads is the time and date the user's clocks show.
+pub fn local(utc: i64) -> i64 {
+    utc + zone(zone_id()).offset_at(utc)
+}
+
+/// The time of day (hours, minutes) and the date (year, month 1-12, day, weekday 0 = Sunday) at `secs` seconds since 1970 (UTC; give it [`local`]'s for
+/// the user's).
 pub fn civil(secs: i64) -> ((i64, i64), (i64, u32, u32, u32)) {
     let days = secs.div_euclid(86_400);
     let rest = secs.rem_euclid(86_400);
@@ -69,6 +213,29 @@ mod tests {
         assert_eq!((time, date), ((14, 32), (2027, 1, 2, 6)));
         assert_eq!(date_text(date), "Saturday, 2 January");
         assert_eq!(civil(0), ((0, 0), (1970, 1, 1, 4)));
+    }
+
+    #[test]
+    fn summer_time_begins_and_ends_when_each_part_of_the_world_has_it() {
+        let at = |y, m, d, h: i64, min: i64| days(y, m, d) * 86_400 + h * 3600 + min * 60;
+        let hours = |id, t| zone(id).offset_at(t) / 60;
+        assert_eq!((days(1970, 1, 1), days(2027, 1, 2) * 86_400), (0, 1_798_848_000));
+        // Amsterdam: +1, +2 from 28 March 01:00 UTC to 31 October 01:00 UTC (2027)
+        assert_eq!((hours(17, at(2027, 1, 2, 12, 0)), hours(17, at(2027, 7, 1, 12, 0))), (60, 120));
+        assert_eq!((hours(17, at(2027, 3, 28, 0, 59)), hours(17, at(2027, 3, 28, 1, 0))), (60, 120));
+        assert_eq!((hours(17, at(2027, 10, 31, 0, 59)), hours(17, at(2027, 10, 31, 1, 0))), (120, 60));
+        // New York: -5, -4 from 14 March 07:00 UTC to 7 November 06:00 UTC
+        assert_eq!((hours(9, at(2027, 3, 14, 6, 59)), hours(9, at(2027, 3, 14, 7, 0))), (-300, -240));
+        assert_eq!((hours(9, at(2027, 11, 7, 5, 59)), hours(9, at(2027, 11, 7, 6, 0))), (-240, -300));
+        // Sydney and Auckland: summer over the new year
+        assert_eq!((hours(34, at(2027, 1, 15, 0, 0)), hours(34, at(2027, 7, 15, 0, 0))), (660, 600));
+        assert_eq!((hours(35, at(2027, 9, 25, 13, 59)), hours(35, at(2027, 9, 25, 14, 0))), (720, 780));
+        // and what is read
+        assert_eq!(civil(at(2027, 1, 2, 23, 30) + zone(17).offset_at(at(2027, 1, 2, 23, 30))), ((0, 30), (2027, 1, 3, 0)));
+        assert_eq!((zone(25).label(0), zone(3).label(0)), ("UTC+05:30".into(), "UTC-08:00".into()));
+        assert_eq!(zone(999).name, "UTC");
+        // (a number names one zone only)
+        assert!(ZONES.iter().enumerate().all(|(i, z)| ZONES[i + 1..].iter().all(|o| o.id != z.id)));
     }
 
     #[test]

@@ -296,6 +296,9 @@ pub struct WindowService<P: Pages> {
     usb_files: bool,
     /// A change of it that is yet to be kept.
     usb_files_want: Option<bool>,
+    /// The time zone (`op::TIME_ZONE`), and a choice of it the machine has yet to keep.
+    zone: u16,
+    zone_want: Option<u16>,
     /// Whether the system log is kept in files, as the session service last told it, and a change it has yet to be given.
     logs: bool,
     logs_want: Option<bool>,
@@ -513,6 +516,8 @@ impl<P: Pages> WindowService<P> {
             usb_want: None,
             usb_files: false,
             usb_files_want: None,
+            zone: 0,
+            zone_want: None,
             logs: false,
             logs_want: None,
             boot_loader_want: false,
@@ -853,6 +858,28 @@ impl<P: Pages> WindowService<P> {
         self.relayout();
     }
 
+    /// The machine's time zone, as kept (the programs are told again when it is another).
+    pub fn load_zone(&mut self, zone: u16) {
+        if zone == self.zone {
+            return;
+        }
+        self.zone = zone;
+        for x in &mut self.wins {
+            x.told = None;
+        }
+        self.dirty = true;
+        self.relayout();
+    }
+
+    pub fn zone(&self) -> u16 {
+        self.zone
+    }
+
+    /// A zone chosen in Settings since the last call: the machine keeps it.
+    pub fn take_zone(&mut self) -> Option<u16> {
+        self.zone_want.take()
+    }
+
     /// Take a look kept from before (the login screen shows it before anybody has set one).
     pub fn load_theme(&mut self, w: [u64; 4]) {
         self.theme = Theme::unpack(w);
@@ -1126,6 +1153,20 @@ impl<P: Pages> WindowService<P> {
             return match arg {
                 0 => [0, w4[0], w4[1]],
                 1 => [0, w4[2], w4[3]],
+                _ => [E_INVAL, 0, 0],
+            };
+        }
+        if op == op::TIME_ZONE {
+            return match arg {
+                0 => [0, self.zone as u64, 0],
+                1 => {
+                    if !self.clients[ci].settings || self.session_locked || w[1] > u16::MAX as u64 {
+                        return [E_PERM, 0, 0];
+                    }
+                    self.load_zone(w[1] as u16);
+                    self.zone_want = Some(self.zone);
+                    [0, 0, 0]
+                }
                 _ => [E_INVAL, 0, 0],
             };
         }

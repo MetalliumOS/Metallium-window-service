@@ -2131,7 +2131,12 @@ impl Ui {
 
     /// The system's look, read again (at a CONFIGURE and now and then): whether it is another.
     fn new_look(&mut self) -> bool {
-        match self.win.theme() {
+        // (another time zone is another clock on the tile: drawn again the same way)
+        let moved = self.win.time_zone(None).ok().filter(|&z| z != metallium_window::clock::zone_id());
+        if let Some(z) = moved {
+            metallium_window::clock::set_zone(z);
+        }
+        moved.is_some() | match self.win.theme() {
             Ok(t) if Some(t) != *THEME.lock() => {
                 println!("[start] a new look");
                 *THEME.lock() = Some(t);
@@ -2189,6 +2194,7 @@ impl Ui {
 fn setup() -> Option<(Windows, Ui)> {
     let win = metallium_window::os::connect()?;
     *THEME.lock() = Some(win.theme().unwrap_or_default());
+    metallium_window::clock::set_zone(win.time_zone(None).unwrap_or(0));
     let (sw, sh) = win.screen();
     let mut made: Vec<Window> = Vec::new();
     let mut ok = true;

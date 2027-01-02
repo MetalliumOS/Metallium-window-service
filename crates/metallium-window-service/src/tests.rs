@@ -1890,6 +1890,23 @@ fn a_child_without_developer_options_cannot_reach_its_switches_by_asking() {
 }
 
 #[test]
+fn the_time_zone_is_anyones_to_read_and_the_settings_apps_to_choose() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.s.set_settings(2, true);
+    assert_eq!(t.req(1, op::TIME_ZONE, 0, 0, 0, 0)[..2], [0, 0]);
+    assert_eq!(t.req(1, op::TIME_ZONE, 0, 1, 17, 0)[0], E_PERM);
+    assert!(t.s.take_zone().is_none());
+    assert_eq!(t.req(2, op::TIME_ZONE, 0, 1, 17, 0)[0], 0);
+    assert_eq!((t.s.take_zone(), t.s.zone()), (Some(17), 17));
+    assert_eq!(t.req(1, op::TIME_ZONE, 0, 0, 0, 0)[..2], [0, 17]);
+    // (what the machine kept, taken at start, is not a choice to keep again)
+    t.s.load_zone(9);
+    assert!(t.s.zone() == 9 && t.s.take_zone().is_none());
+}
+
+#[test]
 fn only_an_apps_own_page_can_be_pulled_down() {
     let mut t = T::new();
     t.client(1, false);
