@@ -1907,6 +1907,26 @@ fn the_time_zone_is_anyones_to_read_and_the_settings_apps_to_choose() {
 }
 
 #[test]
+fn the_time_is_set_by_hand_only_by_the_settings_app_with_the_network_off() {
+    let mut t = T::new();
+    t.client(1, false);
+    t.client(2, false);
+    t.s.set_settings(2, true);
+    for (arg, v) in [(0, 0), (1, 0), (2, 1_800_000_000)] {
+        assert_eq!(t.req(1, op::TIME_SET, 0, arg, v, 0)[0], E_PERM, "{arg}");
+    }
+    assert_eq!(t.req(2, op::TIME_SET, 0, 0, 0, 0)[..2], [0, 1]);
+    // (not while the network gives the time)
+    assert_eq!(t.req(2, op::TIME_SET, 0, 2, 1_800_000_000, 0)[0], E_INVAL);
+    assert_eq!(t.req(2, op::TIME_SET, 0, 1, 0, 0)[0], 0);
+    assert_eq!(t.req(2, op::TIME_SET, 0, 0, 0, 0)[..2], [0, 0]);
+    assert_eq!(t.req(2, op::TIME_SET, 0, 2, 1_800_000_000, 0)[0], 0);
+    assert_eq!(t.req(2, op::TIME_SET, 0, 2, 5, 0)[0], E_INVAL);
+    assert_eq!(t.s.take_time_wants(), [(false, 0), (true, 1_800_000_000)]);
+    assert!(t.s.take_time_wants().is_empty());
+}
+
+#[test]
 fn only_an_apps_own_page_can_be_pulled_down() {
     let mut t = T::new();
     t.client(1, false);

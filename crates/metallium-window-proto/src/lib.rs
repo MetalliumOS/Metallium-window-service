@@ -233,6 +233,10 @@ pub mod op {
     /// The machine's time zone, by its number (`metallium_window::clock::ZONES`). `arg` 0: asks (any client); reply `[0, zone, 0]`. `arg` 1: `w1` is the
     /// new one (the Settings app only, in a session that is not locked): it is kept for the whole machine, and every window is told again, as with a new look.
     pub const TIME_ZONE: u8 = 59;
+    /// The time set by hand (the Settings app only, in a session that is not locked). `arg` 0: asks; reply `[0, auto, 0]`, auto 1 while the time comes from
+    /// the network. `arg` 1: `w1` = 1 from the network, 0 by hand (the network's is refused from then on, over restarts too). `arg` 2: `w1` = the time, in
+    /// seconds since 1970 (UTC), while it is set by hand. The window service has the session service do either.
+    pub const TIME_SET: u8 = 60;
     pub const LEAVE_GO: u64 = 1 << 16;
     /// From the right (a page opened), from the left (back to the one before), from below (a dialog, something brought up).
     pub const TRANSITION_FORWARD: u64 = 1;

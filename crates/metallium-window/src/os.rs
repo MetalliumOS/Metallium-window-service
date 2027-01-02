@@ -232,6 +232,12 @@ impl Windows {
     pub fn time_zone(&self, set: Option<u16>) -> Result<u16, Error> {
         self.with(|c, t| c.time_zone(t, set))
     }
+    pub fn time_auto(&self, set: Option<bool>) -> Result<bool, Error> {
+        self.with(|c, t| c.time_auto(t, set))
+    }
+    pub fn set_time(&self, utc: u64) -> Result<(), Error> {
+        self.with(|c, t| c.set_time(t, utc))
+    }
     pub fn boot_loader(&self) -> Result<(), Error> {
         self.with(|c, t| c.boot_loader(t))
     }

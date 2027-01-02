@@ -134,6 +134,20 @@ fn last_sunday(y: i64, m: u32) -> i64 {
     (last - (last + 4).rem_euclid(7)) * 86_400
 }
 
+/// The days of a month.
+pub fn month_days(y: i64, m: u32) -> u32 {
+    let next = if m == 12 { days(y + 1, 1, 1) } else { days(y, m + 1, 1) };
+    (next - days(y, m, 1)) as u32
+}
+
+/// Seconds since 1970 (UTC) of a date and time as the clocks of the machine's zone show them. (An hour that summer time skips or shows twice is taken as one
+/// of the two it can mean.)
+pub fn from_local(y: i64, m: u32, d: u32, hh: u32, mm: u32) -> i64 {
+    let shown = days(y, m, d) * 86_400 + hh as i64 * 3600 + mm as i64 * 60;
+    let z = zone(zone_id());
+    shown - z.offset_at(shown - z.offset_at(shown))
+}
+
 impl Zone {
     /// How far this zone's clocks are ahead of UTC at `utc` (seconds since 1970), in seconds.
     pub fn offset_at(&self, utc: i64) -> i64 {
@@ -230,6 +244,15 @@ mod tests {
         // Sydney and Auckland: summer over the new year
         assert_eq!((hours(34, at(2027, 1, 15, 0, 0)), hours(34, at(2027, 7, 15, 0, 0))), (660, 600));
         assert_eq!((hours(35, at(2027, 9, 25, 13, 59)), hours(35, at(2027, 9, 25, 14, 0))), (720, 780));
+        // a time typed in the zone is the same instant back
+        set_zone(17);
+        for (y, m, d, hh, mm) in [(2027, 1, 2, 0, 30), (2027, 7, 1, 23, 59), (2028, 2, 29, 12, 0)] {
+            let t = from_local(y, m, d, hh, mm);
+            assert_eq!(civil(local(t)).0, (hh as i64, mm as i64));
+            assert_eq!((civil(local(t)).1 .0, civil(local(t)).1 .1, civil(local(t)).1 .2), (y, m, d));
+        }
+        set_zone(0);
+        assert_eq!((month_days(2027, 2), month_days(2028, 2), month_days(2027, 12), month_days(2027, 4)), (28, 29, 31, 30));
         // and what is read
         assert_eq!(civil(at(2027, 1, 2, 23, 30) + zone(17).offset_at(at(2027, 1, 2, 23, 30))), ((0, 30), (2027, 1, 3, 0)));
         assert_eq!((zone(25).label(0), zone(3).label(0)), ("UTC+05:30".into(), "UTC-08:00".into()));

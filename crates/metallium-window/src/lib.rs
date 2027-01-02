@@ -443,6 +443,18 @@ impl Connection {
         Ok(set.unwrap_or(r[1] as u16))
     }
 
+    /// Whether the time comes from the network; with `set`, switched (the Settings app only, see `op::TIME_SET`).
+    pub fn time_auto(&mut self, t: &mut dyn Transport, set: Option<bool>) -> Result<bool, Error> {
+        let (arg, v) = set.map_or((0, 0), |on| (1, on as u64));
+        let r = check(t.call([word0(op::TIME_SET, 0, arg), v, 0]))?;
+        Ok(set.unwrap_or(r[1] == 1))
+    }
+
+    /// Set the time by hand (seconds since 1970, UTC), while it does not come from the network (the Settings app only, see `op::TIME_SET`).
+    pub fn set_time(&mut self, t: &mut dyn Transport, utc: u64) -> Result<(), Error> {
+        check(t.call([word0(op::TIME_SET, 0, 2), utc, 0])).map(|_| ())
+    }
+
     /// Restart the machine into its boot loader (the Settings app only, see `op::USB_CONTROL`). The machine goes a few seconds later and stays there until a
     /// computer on the cable brings it back.
     pub fn boot_loader(&mut self, t: &mut dyn Transport) -> Result<(), Error> {

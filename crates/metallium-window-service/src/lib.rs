@@ -299,6 +299,9 @@ pub struct WindowService<P: Pages> {
     /// The time zone (`op::TIME_ZONE`), and a choice of it the machine has yet to keep.
     zone: u16,
     zone_want: Option<u16>,
+    /// Whether the time comes from the network (`op::TIME_SET`), and what the machine has yet to do about it.
+    time_auto: bool,
+    time_want: Vec<(bool, u64)>,
     /// Whether the system log is kept in files, as the session service last told it, and a change it has yet to be given.
     logs: bool,
     logs_want: Option<bool>,
@@ -518,6 +521,8 @@ impl<P: Pages> WindowService<P> {
             usb_files_want: None,
             zone: 0,
             zone_want: None,
+            time_auto: true,
+            time_want: Vec::new(),
             logs: false,
             logs_want: None,
             boot_loader_want: false,
@@ -880,6 +885,16 @@ impl<P: Pages> WindowService<P> {
         self.zone_want.take()
     }
 
+    /// Whether the time comes from the network, as kept.
+    pub fn load_time_auto(&mut self, auto: bool) {
+        self.time_auto = auto;
+    }
+
+    /// What was asked of the clock since the last call, in order: `(false, auto)` the switch, `(true, seconds)` a time set by hand.
+    pub fn take_time_wants(&mut self) -> Vec<(bool, u64)> {
+        core::mem::take(&mut self.time_want)
+    }
+
     /// Take a look kept from before (the login screen shows it before anybody has set one).
     pub fn load_theme(&mut self, w: [u64; 4]) {
         self.theme = Theme::unpack(w);
@@ -1165,6 +1180,26 @@ impl<P: Pages> WindowService<P> {
                     }
                     self.load_zone(w[1] as u16);
                     self.zone_want = Some(self.zone);
+                    [0, 0, 0]
+                }
+                _ => [E_INVAL, 0, 0],
+            };
+        }
+        if op == op::TIME_SET {
+            if !self.clients[ci].settings {
+                return [E_PERM, 0, 0];
+            }
+            return match arg {
+                0 => [0, self.time_auto as u64, 0],
+                1 | 2 if self.session_locked => [E_PERM, 0, 0],
+                1 if w[1] <= 1 => {
+                    self.time_auto = w[1] == 1;
+                    self.time_want.push((false, w[1]));
+                    [0, 0, 0]
+                }
+                // (by hand only, and a time the clock can be set to: 2024 to 2100)
+                2 if !self.time_auto && (1_704_067_200..4_102_444_800).contains(&w[1]) => {
+                    self.time_want.push((true, w[1]));
                     [0, 0, 0]
                 }
                 _ => [E_INVAL, 0, 0],

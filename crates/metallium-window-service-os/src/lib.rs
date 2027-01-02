@@ -697,6 +697,14 @@ impl Os {
                 metallium_driver_rt::println!("[window-service] the session service did not keep the time zone");
             }
         }
+        // (the switch, and a time set by hand: done by the session service; the count is then sent at once, so that the time set is kept over a restart)
+        for (set, value) in self.service.take_time_wants() {
+            let action = if set { 3 } else { 2 };
+            if !matches!(call(self.cfg.sessions, [SS_CLOCK | action << 8, value, 0]), (0, r) if r[0] == SS_OK) {
+                metallium_driver_rt::println!("[window-service] the session service did not set the time");
+            }
+            self.clock_checked = 0;
+        }
         // (not before the data can be read; until it has been told once, tried again soon)
         let every = if self.clock_told { CLOCK_KEEP_MS } else { 500 };
         if self.volume != 0 || (self.clock_checked != 0 && now < self.clock_checked + every) {
@@ -712,6 +720,7 @@ impl Os {
             self.clock_told = true;
             if r[0] == SS_OK {
                 self.service.load_zone(r[2] as u16);
+                self.service.load_time_auto(r[1] & 2 == 0);
             }
         }
     }
