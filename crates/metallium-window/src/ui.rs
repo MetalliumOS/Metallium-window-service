@@ -371,6 +371,8 @@ pub struct Frame {
     sideways: Vec<Rect>,
     /// A tab's page that is not the showing one is being drawn: only the pieces on the screen's height, none above or below them ([`Frame::pivot`]).
     on_screen_only: bool,
+    /// The tabs' pages are on their way ([`Frame::pivot`]): no piece is added that does not show.
+    moving_pages: bool,
     /// Something drawn is on its way to how it looks (a text box's edge): draw again next tick.
     fading: bool,
     /// While a part that scrolls is drawn: what of the frame is drawn ([`visible`](Self::visible)).
@@ -552,7 +554,7 @@ impl Frame {
         crate::lang::set(crate::lang::Lang::from_u8(theme.lang));
         metallium_draw_soft::set_text_scale(theme.text_percent());
         let theme = theme.effective();
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, drops: Vec::new(), sideways: Vec::new(), on_screen_only: false, fading: false, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, drops: Vec::new(), sideways: Vec::new(), on_screen_only: false, moving_pages: false, fading: false, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -691,7 +693,11 @@ impl Frame {
                 draw(&mut sub, -k * PIECE);
                 sub
             };
-            let mut pieces: Vec<(i32, Frame)> = (first..=end).map(|k| (k, with_page(self, k, paged.then(|| holes_of(k))))).collect();
+            // (while the pages move, a piece that does not show and is not there yet waits: drawn now, it took a share of every moving picture's 16.7 ms)
+            let shows_now = |k: i32| (k + 1) * PIECE > off && k * PIECE < off + r.h;
+            let there = |k: i32| known.iter().any(|p| p.0 == part << 16 | (k as u32 & 0xFFFF));
+            let wanted = (first..=end).filter(|&k| !self.moving_pages || shows_now(k) || there(k));
+            let mut pieces: Vec<(i32, Frame)> = wanted.map(|k| (k, with_page(self, k, paged.then(|| holes_of(k))))).collect();
             let now_paged = paged || pieces.iter().any(|p| !p.1.holes.is_empty());
             for (k, sub) in &mut pieces {
                 if now_paged != paged || (now_paged && sub.holes != holes_of(*k)) {
@@ -704,7 +710,7 @@ impl Frame {
                     self.holes.push(shows);
                 }
                 // (pulled beyond an end, a page with nothing on it shows there: before the first piece, after the last)
-                for k in [(first == 0).then_some(-1), (end == last).then_some(last + 1)].into_iter().flatten().filter(|_| !self.on_screen_only) {
+                for k in [(first == 0).then_some(-1), (end == last).then_some(last + 1)].into_iter().flatten().filter(|&k| !self.on_screen_only && (!self.moving_pages || there(k))) {
                     let mut sub = blank(self);
                     fill_page(&mut sub.list, page, &[]);
                     pieces.push((k, sub));

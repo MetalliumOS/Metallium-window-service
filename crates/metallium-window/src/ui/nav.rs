@@ -193,6 +193,9 @@ impl Tabs {
     }
 }
 
+/// The keys of the two pieces that hold the names (a page's own pieces are counted from 0).
+const NAMES_KEY: u32 = 0xFFFF_0000;
+
 /// The space between two names.
 fn header_gap(r: Rect) -> i32 {
     r.h * 2 / 5
@@ -224,6 +227,9 @@ impl Frame {
             return;
         }
         let (gap, now) = (header_gap(r), self.now);
+        if self.layered && r.h <= PIECE && self.tabs_moved(r, labels, tabs) {
+            return;
+        }
         let mut names = Vec::new();
         let mut x = r.x + tabs.header_shift(labels, gap, now);
         // (the one before the chosen comes in from the left as the names move right)
@@ -246,11 +252,56 @@ impl Frame {
         *tabs.drawn.names.borrow_mut() = (Rect::new(0, r.y, self.size.0, r.h), names);
     }
 
+    /// The names of [`tabs`](Self::tabs) in pieces of their own, which only move: drawn into the page, the row was drawn again at every step of a slide, and on
+    /// the phone that alone took the screen past its 16.7 ms. Two pieces side by side hold them, one after the other and round again; together they cover the
+    /// screen wherever the names have got to. (False: names longer in all than the screen is wide, which two pieces cannot hold round.)
+    fn tabs_moved(&mut self, r: Rect, labels: &[&str], tabs: &Tabs) -> bool {
+        let (gap, now, sw, n) = (header_gap(r), self.now, self.size.0, labels.len());
+        let widths: Vec<i32> = labels.iter().map(|l| header_width(l, gap)).collect();
+        let total: i32 = widths.iter().sum();
+        if total <= 0 || total > sw {
+            return false;
+        }
+        // (where the first name of the first round lies: left of the screen's edge, by less than a round; the chosen one is then at `r.x`, moved as the pages are)
+        let before: i32 = widths[..tabs.index.min(n)].iter().sum();
+        let left = (r.x + tabs.header_shift(labels, gap, now) - before).rem_euclid(total) - total;
+        for half in 0..2 {
+            let mut sub = Frame::new((sw as u32, self.size.1 as u32), (self.insets.0 as u32, self.insets.1 as u32), self.theme).at(now);
+            sub.visible = Some(Rect::new(0, 0, sw, PIECE));
+            sub.wallpaper = self.wallpaper;
+            let from = half * sw;
+            let (mut x, mut i) = (0, 0);
+            while x < from + sw {
+                let w = widths[i % n];
+                if x + w > from {
+                    let t = Rect::new(x - from, 0, w, r.h);
+                    sub.paint(|p, h, s| (p.tab)(h, s, area(t), paint::Str::new(labels[i % n]), (i % n == tabs.index) as u32));
+                }
+                x += w;
+                i += 1;
+            }
+            self.subs.push(Scrolled { at: Rect::new(0, r.y, sw, r.h), top: r.y, left: left + from, key: NAMES_KEY + half as u32, list: sub.list, holes: Vec::new(), paged: false });
+        }
+        let mut names = Vec::new();
+        let (mut x, mut i) = (left, 0);
+        while x < sw {
+            let w = widths[i % n];
+            if x + w > 0 {
+                names.push((Rect::new(x - gap / 2, r.y, w, r.h), i % n));
+            }
+            x += w;
+            i += 1;
+        }
+        *tabs.drawn.names.borrow_mut() = (Rect::new(0, r.y, sw, r.h), names);
+        true
+    }
+
     /// The pages of the tabs, over `area` (the window's whole width, under the names): `draw` is called for the chosen tab and, while the pages move, for the
     /// one beside it. It draws that tab with [`scrolled`](Self::scrolled), at the same place for each: the toolkit puts the pieces where the page is.
     pub fn pivot(&mut self, area: Rect, tabs: &Tabs, mut draw: impl FnMut(&mut Frame, usize)) {
         let (base, now) = (self.parts_seen, self.now);
         let mut used = 0;
+        self.moving_pages = tabs.moving(now);
         for (tab, left) in tabs.showing(now) {
             // (each tab's pieces are known by its number, not by the order they are drawn in: a page that changes places keeps them)
             let part = base + tab as u32;
@@ -270,6 +321,7 @@ impl Frame {
             used = used.max(self.parts_seen.max(part + 1));
         }
         self.slide = None;
+        self.moving_pages = false;
         // (none that is not there yet while something moves: drawing it would take time from the moving pictures; it comes when the page has settled)
         let (moving, before) = (tabs.moving(now), tabs.drawn.there.get());
         let mut there = tabs.showing(now).fold(0u32, |m, (t, _)| m | 1 << t.min(31));

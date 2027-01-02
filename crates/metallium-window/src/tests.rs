@@ -250,3 +250,94 @@ fn preview() {
     f.button(Rect::new(c.x + pad, y, c.w - 2 * pad, line), crate::ui::Tone::Control, "Scan again", false);
     save("values", f);
 }
+
+// (on the phone a step of a slide that draws anything takes longer than the screen's 16.7 ms: the row of names alone, drawn into the page, did)
+#[test]
+fn a_slide_between_tabs_draws_nothing_again() {
+    use crate::pieces::{self, Part, Stage};
+    use crate::scroll::Scroll;
+    use crate::ui::{Frame, TabTouch, Tabs, Tone};
+    const W: i32 = 1080;
+    const H: i32 = 2340;
+    /// The app window's side of [`pieces::place`].
+    struct Screen<'a>(&'a mut Connection, &'a mut Loop, Window);
+    impl Stage<Window> for Screen<'_> {
+        fn hold(&mut self) -> bool {
+            self.0.hold(self.1, self.2, true).is_ok()
+        }
+        fn create(&mut self, size: (u32, u32)) -> Option<Window> {
+            self.0.create(self.1, Kind::Popup, size, Some(self.2)).ok()
+        }
+        fn destroy(&mut self, w: Window) {
+            self.0.destroy(self.1, w)
+        }
+        fn draw(&mut self, w: Window, list: &CommandList) {
+            self.0.draw(self.1, w, list, false).unwrap()
+        }
+        fn set_layer(&mut self, w: Window, l: pieces::Layer) {
+            self.0.set_layer_rect(self.1, w, l).unwrap()
+        }
+        fn move_layers(&mut self, m: &[(Window, pieces::Layer)]) {
+            self.0.set_layer_rects(self.1, m).unwrap()
+        }
+        fn set_rect(&mut self, w: Window, r: DRect) {
+            self.0.set_rect(self.1, w, r.x, r.y, r.w as u32, r.h as u32).unwrap()
+        }
+    }
+    let mut s = WindowService::new(W, H, HeapPages::default());
+    assert!(s.connect(1, false));
+    let mut t = Loop { s, id: 1, waits: std::vec::Vec::new(), soft: SoftScene::default() };
+    let mut c = Connection::connect(&mut t).unwrap();
+    let app = c.create(&mut t, Kind::App, (0, 0), None).unwrap();
+    let mut buf = std::vec![0u32; (W * H) as usize];
+    let (names, area) = (DRect::new(0, 280, W, 100), DRect::new(0, 400, W, 1800));
+    let mut tabs = Tabs::new(4);
+    let mut scrolls: [Scroll; 4] = core::array::from_fn(|_| Scroll::new());
+    let mut parts: std::vec::Vec<Part<Window>> = std::vec::Vec::new();
+    let mut known = std::vec::Vec::new();
+    // one picture of the app, as the app window makes it, then the screen's; `settle`: until nothing is left to draw. The pixels drawn again.
+    let mut step = |t: &mut Loop, c: &mut Connection, tabs: &Tabs, now: u64, settle: bool| {
+        let mut f = Frame::new((W as u32, H as u32), (80, 120), Default::default()).at(now).layered().over_wallpaper().remembering(known.clone());
+        f.tabs(names, &["Controls", "Text", "Lists", "Look"], tabs);
+        f.pivot(area, tabs, |f, tab| {
+            f.scrolled(area, &mut scrolls[tab], 4000, |f, y| {
+                for i in 0..36 {
+                    f.button(DRect::new(40, y + 20 + i * 110, 1000, 96), Tone::Control, "A button", false);
+                }
+            })
+        });
+        let (list, subs) = f.into_parts();
+        known = subs.iter().map(|p| (p.key, p.paged, p.holes.clone())).collect();
+        let (new, held) = pieces::place(&mut Screen(c, t, app), core::mem::take(&mut parts), W as u32, subs);
+        parts = new;
+        c.draw(t, app, &list, false).unwrap();
+        if held {
+            c.hold(t, app, false).unwrap();
+        }
+        for _ in 0..200 {
+            assert!(t.s.compose_scene(&mut SoftFrame { soft: &mut t.soft, buf: &mut buf, stride: W as usize, size: (W, H) }));
+            if !settle || !t.s.needs_frame() {
+                break;
+            }
+        }
+        t.s.take_stats().redrawn_px
+    };
+    step(&mut t, &mut c, &tabs, 100, true);
+    tabs.pointer(area, 1, Phase::Down, 900, 900, 200);
+    for (i, x) in [800, 650, 400].into_iter().enumerate() {
+        let now = 201 + i as u64;
+        tabs.pointer(area, 1, Phase::Move, x, 900, now);
+        assert_eq!(step(&mut t, &mut c, &tabs, now, false), 0, "a step of the drag, to {x}");
+    }
+    assert_eq!(tabs.pointer(area, 1, Phase::Up, 400, 900, 204), TabTouch::Changed);
+    // (the chosen name is another now: the names are drawn once more)
+    step(&mut t, &mut c, &tabs, 205, false);
+    for now in [210, 218, 226] {
+        assert_eq!(step(&mut t, &mut c, &tabs, now, false), 0, "a step of the slide, at {now}");
+    }
+    step(&mut t, &mut c, &tabs, 260, true);
+    // the names are still where they are tapped: the one after the chosen ("Lists") stands right of it
+    tabs.pointer(names, 2, Phase::Down, 300, 330, 300);
+    assert_eq!(tabs.pointer(names, 2, Phase::Up, 300, 330, 301), TabTouch::Changed);
+    assert_eq!((tabs.index, step(&mut t, &mut c, &tabs, 360, true) > 0), (2, true));
+}
