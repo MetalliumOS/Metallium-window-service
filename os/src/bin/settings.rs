@@ -1571,6 +1571,116 @@ impl View for SettingsView {
                         }
                     }
                     Some(Target::Reset) => self.reset_look(),
+                    Some(Target::DeleteAccount) => {
+                        if let Some(s) = self.sys {
+                            if s.remove_user(0).is_err() {
+                                self.said = String::from("The account cannot be deleted here");
+                            }
+                        }
+                    }
+                    Some(Target::DeleteChild(uid)) => {
+                        if let Some(s) = self.sys {
+                            if s.remove_user(uid).is_err() {
+                                self.said = String::from("The account cannot be deleted here");
+                            }
+                        }
+                    }
+                    Some(Target::Child(uid)) => {
+                        if let Some(c) = self.children.iter().find(|c| c.uid == uid as u32) {
+                            self.child = c.clone();
+                            self.open(Page::Child);
+                        }
+                    }
+                    Some(Target::Limit(i)) => {
+                        let bit = LIMITS.get(i as usize).map_or(0, |l| l.0);
+                        self.change_child(child::SET, self.child.bits ^ bit, 0);
+                    }
+                    Some(Target::ChildApp(i)) => {
+                        if let Some((id, _, blocked)) = self.child.apps.get(i as usize) {
+                            let mut raw = [0u8; 16];
+                            let n = id.len().min(16);
+                            raw[..n].copy_from_slice(&id.as_bytes()[..n]);
+                            let what = if *blocked { child::ALLOW } else { child::BLOCK };
+                            self.change_child(what, u64::from_le_bytes(raw[..8].try_into().unwrap()), u64::from_le_bytes(raw[8..].try_into().unwrap()));
+                        }
+                    }
+                    Some(Target::AddChild) => {
+                        let w = self.win.borrow().as_ref().and_then(|a| a.window());
+                        if let (Some(s), Some(w)) = (self.sys, w) {
+                            if s.add_user(w).is_err() {
+                                self.said = String::from("An account cannot be added here");
+                            }
+                        }
+                    }
+                    Some(Target::SwitchAccount) => {
+                        if let Some(s) = self.sys {
+                            if s.sign_out().is_err() {
+                                self.said = String::from("Cannot sign out here");
+                            }
+                        }
+                    }
+                    Some(Target::UsbControl) => {
+                        if let (Some(s), Some(on)) = (self.sys, self.usb) {
+                            match s.usb_control(Some(!on)) {
+                                Ok(v) => self.usb = v,
+                                Err(_) => self.said = String::from("USB control could not be changed"),
+                            }
+                        }
+                    }
+                    Some(Target::BootLoader) => {
+                        if !self.confirm_boot {
+                            self.confirm_boot = true;
+                        } else if let Some(s) = self.sys {
+                            self.confirm_boot = false;
+                            self.said = match s.boot_loader() {
+                                Ok(()) => String::from("Restarting to fastboot..."),
+                                Err(_) => String::from("Cannot restart to fastboot here"),
+                            };
+                        }
+                    }
+                    Some(Target::Restart) => {
+                        if !self.confirm_restart {
+                            self.confirm_restart = true;
+                        } else if let Some(s) = self.sys {
+                            self.confirm_restart = false;
+                            self.said = match s.restart() {
+                                Ok(()) => String::from("Restarting..."),
+                                Err(_) => String::from("Cannot restart here"),
+                            };
+                        }
+                    }
+                    Some(Target::ShutDown) => {
+                        if !self.confirm_off {
+                            self.confirm_off = true;
+                        } else if let Some(s) = self.sys {
+                            self.confirm_off = false;
+                            self.said = match s.shut_down() {
+                                Ok(()) => String::from("Shutting down..."),
+                                Err(_) => String::from("Cannot shut down here"),
+                            };
+                        }
+                    }
+                    Some(Target::Logs) => {
+                        if let (Some(s), Some(on)) = (self.sys, self.logs) {
+                            match s.keep_logs(Some(!on)) {
+                                Ok(v) => self.logs = v,
+                                Err(_) => self.said = String::from("Logs could not be changed"),
+                            }
+                        }
+                    }
+                    Some(Target::UsbFiles) => {
+                        if let (Some(s), Some(on)) = (self.sys, self.usb_files) {
+                            match s.usb_files(Some(!on)) {
+                                Ok(v) => self.usb_files = v,
+                                Err(_) => self.said = String::from("Storage access could not be changed"),
+                            }
+                        }
+                    }
+                    Some(Target::App(i)) => {
+                        self.from_developer = self.page == Page::Developer;
+                        self.app = i as usize;
+                        self.open(Page::App);
+                    }
                     Some(Target::InstallStorage) => {
                         self.found = None;
                         self.open(Page::Install);
@@ -1583,7 +1693,11 @@ impl View for SettingsView {
                     Some(Target::Perm(i)) => self.toggle(i as usize),
                     Some(Target::Consent(k)) => self.toggle_consent(k as usize),
                     Some(Target::Remove) => self.remove(),
-                    _ => {}
+                    // (the sliders follow the finger above, and the field was given the tap: a tap does nothing more)
+                    Some(Target::Brightness | Target::Timeout | Target::Volume | Target::HueA | Target::LightA | Target::HueB | Target::LightB | Target::Smooth | Target::Drift) => {}
+                    Some(Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size | Target::Field) => {}
+                    // (no `_` here: a target without an arm does not build. A tap's handlers were once lost unnoticed behind one.)
+                    None => {}
                 }
                 true
             }
