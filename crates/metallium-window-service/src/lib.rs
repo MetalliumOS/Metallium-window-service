@@ -446,8 +446,9 @@ const FADE_MS: u64 = 220;
 /// last step): the fade then takes that much longer instead of jumping.
 const FADE_STEP_MS: u64 = 32;
 
-/// How long a page takes to move in (`op::TRANSITION`).
+/// How long a page takes to move in (`op::TRANSITION`), and one brought up over the page for a choice (`TRANSITION_RISE`).
 const SLIDE_MS: u64 = 250;
+const RISE_MS: u64 = 150;
 /// How long a page takes to fade in while it rises into place (`TRANSITION_FADE`).
 const PAGE_FADE_MS: u64 = 300;
 /// The longest an app is held back for the picture it said it would fade in with.
@@ -666,6 +667,15 @@ impl<P: Pages> WindowService<P> {
         moving
     }
 
+    /// How long a page of `kind` is on its way.
+    fn transition_ms(kind: u64) -> u64 {
+        match kind {
+            op::TRANSITION_FADE => PAGE_FADE_MS,
+            op::TRANSITION_RISE => RISE_MS,
+            _ => SLIDE_MS,
+        }
+    }
+
     /// Move the pages that are on their way in: whether any still is.
     fn animate_slides(&mut self, now_ms: u64) -> bool {
         let mut moving = false;
@@ -685,7 +695,7 @@ impl<P: Pages> WindowService<P> {
             // (a late frame makes the move longer, not a jump, as the fades)
             s.ms += if s.last == 0 { 0 } else { now_ms.saturating_sub(s.last).min(FADE_STEP_MS) };
             s.last = now_ms.max(1);
-            let over = s.ms >= if s.kind == op::TRANSITION_FADE { PAGE_FADE_MS } else { SLIDE_MS } || !self.is_shown(&self.wins[i]);
+            let over = s.ms >= Self::transition_ms(s.kind) || !self.is_shown(&self.wins[i]);
             self.wins[i].slide = (!over).then_some(s);
             self.dirty = true;
             moving |= !over;
@@ -699,7 +709,7 @@ impl<P: Pages> WindowService<P> {
         let app = if w.kind == Kind::App { Some(w) } else { self.app_under(w) };
         let Some(s) = app.and_then(|a| a.slide).filter(|s| !s.waiting && self.cards.is_empty()) else { return (0, 0) };
         // (quick at first, gentle as it arrives: what is left of the way, squared)
-        let whole = if s.kind == op::TRANSITION_FADE { PAGE_FADE_MS } else { SLIDE_MS };
+        let whole = Self::transition_ms(s.kind);
         let left = whole.saturating_sub(s.ms) as i64;
         let part = |way: i32| (way as i64 * left * left / (whole * whole) as i64) as i32;
         match s.kind {

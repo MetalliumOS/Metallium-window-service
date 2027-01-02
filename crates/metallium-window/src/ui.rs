@@ -373,6 +373,8 @@ pub struct Frame {
     parts_seen: u32,
     /// While a tab's page is drawn ([`pivot`](Self::pivot)): where the pages are, and how far this one is from its place.
     slide: Option<(Rect, i32)>,
+    /// The rows of the dropdowns drawn, on the window: a list asked for drops from the one that was tapped.
+    drops: Vec<Rect>,
     /// While a part that scrolls is drawn: what of the frame is drawn ([`visible`](Self::visible)).
     visible: Option<Rect>,
     /// Places the page is not to cover ([`see_through`](Self::see_through)).
@@ -552,7 +554,7 @@ impl Frame {
         crate::lang::set(crate::lang::Lang::from_u8(theme.lang));
         metallium_draw_soft::set_text_scale(theme.text_percent());
         let theme = theme.effective();
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, drops: Vec::new(), visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -582,6 +584,11 @@ impl Frame {
     }
 
     /// The places marked with [`see_through`](Self::see_through) so far.
+    /// The rows of the dropdowns drawn, where they are on the window.
+    pub fn dropdowns(&self) -> &[Rect] {
+        &self.drops
+    }
+
     pub fn holes(&self) -> &[Rect] {
         &self.holes
     }
@@ -684,6 +691,9 @@ impl Frame {
             }
             for (k, sub) in pieces {
                 self.input = self.input.or(sub.input);
+                // (a piece's own coordinates start where its window does)
+                let dy = r.y + k * PIECE - off;
+                self.drops.extend(sub.drops.iter().map(|d| Rect::new(d.x, d.y + dy, d.w, d.h)).filter(|d| d.y + d.h > r.y && d.y < r.y + r.h));
                 self.subs.push(Scrolled { at: shows, top: r.y + k * PIECE - off, left, key: part << 16 | (k as u32 & 0xFFFF), list: sub.list, holes: sub.holes, paged: now_paged });
             }
             let _ = self.list.push_clip(r);
@@ -937,8 +947,10 @@ impl Frame {
         self.paint(|p, h, s| (p.radio)(h, s, area(r), paint::Str::new(label), chosen as u32, enabled as u32, pressed as u32));
     }
 
-    /// A dropdown in the row `r`: `label`, and `value` in a box with an arrow. A tap on it is for the app to ask for the list ([`crate::pick::Picker::list`]).
+    /// A dropdown in the row `r`: `label`, and `value` in a box with an arrow. A tap on it is for the app to ask for the list
+    /// ([`AppWindow::pick`](crate::os::app::AppWindow::pick) with [`Pick::List`](crate::pick::Pick::List)), which drops down from the box.
     pub fn dropdown(&mut self, r: Rect, label: &str, value: &str, enabled: bool, pressed: bool) {
+        self.drops.push(r);
         self.paint(|p, h, s| (p.dropdown)(h, s, area(r), paint::Str::new(label), paint::Str::new(value), enabled as u32, pressed as u32));
     }
 

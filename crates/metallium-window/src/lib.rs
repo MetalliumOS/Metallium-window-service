@@ -26,6 +26,7 @@ pub mod appicon;
 pub mod bars;
 pub mod clock;
 pub mod dialog;
+pub mod dropdown;
 mod clockfont;
 pub mod gesture;
 pub mod keyboard;

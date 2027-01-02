@@ -1,4 +1,4 @@
-//! A dialog box: a panel that comes down from the top over the app's page, which darkens, with a title, a message and one or two buttons
+//! A dialog box: a card that comes down from the top over the app's page, as the volume card does (nothing is darkened), with a title, a message and one or two buttons
 //! ([`crate::os::app::AppWindow::dialog`], [`crate::os::app::View::answered`]). Nothing in it is chosen, so nothing in it is Magic: its buttons are grey.
 use crate::lang::tr;
 use crate::ui::{self, Frame, Icon, Ink, Theme, Tone};
@@ -22,9 +22,6 @@ pub struct Layout {
     /// Empty where there is only one button.
     pub cancel: Rect,
 }
-
-/// How dark the page behind gets (of 255).
-const SCRIM: u32 = 170;
 
 impl Dialog {
     /// One that asks: "OK" and "Cancel".
@@ -77,25 +74,21 @@ impl Dialog {
         }
     }
 
-    /// The picture of its window (the whole of the app's), `t` (of 1000) of the way in: the page darkens and the panel comes down.
-    pub fn list(&self, theme: &Theme, size: (i32, i32), insets: (i32, i32), pressed: Option<bool>, t: i32) -> CommandList {
-        let t = t.clamp(0, 1000);
+    /// The picture of its window, which is the card alone (`layout`'s panel).
+    pub fn list(&self, theme: &Theme, size: (i32, i32), insets: (i32, i32), pressed: Option<bool>) -> CommandList {
         let l = self.layout(size, insets);
-        let dy = -(l.panel.h * (1000 - t) / 1000);
-        let down = |r: Rect| Rect::new(r.x, r.y + dy, r.w, r.h);
-        let mut f = Frame::new((size.0 as u32, size.1 as u32), (insets.0 as u32, insets.1 as u32), *theme);
-        let _ = f.list().fill_round(Rect::new(0, 0, size.0, size.1), 0, 0x000000, SCRIM * t as u32 / 1000);
-        let _ = f.list().fill(down(l.panel), ui::CHROME);
+        let mut f = Frame::new((l.panel.w as u32, l.panel.h as u32), (0, 0), *theme);
+        let _ = f.list().fill(l.panel, ui::CHROME);
         let m = (size.0 / 24).max(16);
-        let mut y = insets.0 + m + dy;
+        let mut y = insets.0 + m;
         f.text_fit(m, y, size.0 - 2 * m, FaceId::Large, Ink::Primary, &self.title);
         y += ui::line_step(FaceId::Large) + m;
-        let _ = f.list().push_clip(Rect::new(m, y, size.0 - 2 * m, (l.ok.y + dy - m / 2 - y).max(0)));
+        let _ = f.list().push_clip(Rect::new(m, y, size.0 - 2 * m, (l.ok.y - m / 2 - y).max(0)));
         f.paragraph(m, y, size.0 - 2 * m, FaceId::Body, Ink::Secondary, &self.message);
         let _ = f.list().pop_clip();
-        f.button(down(l.ok), Tone::Accent, &self.ok, pressed == Some(true));
+        f.button(l.ok, Tone::Accent, &self.ok, pressed == Some(true));
         if let Some(c) = &self.cancel {
-            f.button(down(l.cancel), Tone::Control, c, pressed == Some(false));
+            f.button(l.cancel, Tone::Control, c, pressed == Some(false));
         }
         f.into_list()
     }
@@ -142,21 +135,18 @@ impl Sheet {
         self.layout(size, insets).1.iter().position(|r| r.contains(x, y))
     }
 
-    /// The picture of its window (the whole of the app's), `t` (of 1000) of the way up.
-    pub fn list(&self, theme: &Theme, size: (i32, i32), insets: (i32, i32), pressed: Option<usize>, t: i32) -> CommandList {
-        let t = t.clamp(0, 1000);
+    /// The picture of its window, which is the panel alone (`layout`'s).
+    pub fn list(&self, theme: &Theme, size: (i32, i32), insets: (i32, i32), pressed: Option<usize>) -> CommandList {
         let (panel, rows) = self.layout(size, insets);
-        let dy = panel.h * (1000 - t) / 1000;
-        let down = |r: Rect| Rect::new(r.x, r.y + dy, r.w, r.h);
-        let mut f = Frame::new((size.0 as u32, size.1 as u32), (insets.0 as u32, insets.1 as u32), *theme);
-        let _ = f.list().fill_round(Rect::new(0, 0, size.0, size.1), 0, 0x000000, SCRIM * t as u32 / 1000);
-        let _ = f.list().fill(down(panel), ui::CHROME);
+        let own = |r: Rect| Rect::new(r.x, r.y - panel.y, r.w, r.h);
+        let mut f = Frame::new((panel.w as u32, panel.h as u32), (0, 0), *theme);
+        let _ = f.list().fill(own(panel), ui::CHROME);
         let m = (size.0 / 24).max(16);
         if !self.title.is_empty() {
-            f.text_fit(m, panel.y + dy + m / 2, size.0 - 2 * m, FaceId::Large, Ink::Primary, &self.title);
+            f.text_fit(m, m / 2, size.0 - 2 * m, FaceId::Large, Ink::Primary, &self.title);
         }
         for (i, (r, (icon, label))) in rows.iter().zip(&self.items).enumerate() {
-            let r = down(*r);
+            let r = own(*r);
             if pressed == Some(i) {
                 let _ = f.list().fill(r, ui::CONTROL);
             }
@@ -172,12 +162,12 @@ impl Sheet {
     }
 }
 
-/// Where a short notice of `text` goes: a strip above the bottom of the safe part.
+/// Where a short notice of `text` goes: a strip standing on the navigation bar.
 pub fn notice_rect(size: (i32, i32), insets: (i32, i32), text: &str) -> Rect {
     let m = (size.0 / 24).max(16);
     let w = size.0 - 2 * m;
     let h = ui::wrap(FaceId::Body, text, w - 2 * m).len().min(4) as i32 * ui::line_step(FaceId::Body) + 2 * m;
-    Rect::new(m, size.1 - insets.1 - h - m, w, h)
+    Rect::new(m, size.1 - insets.1 - h, w, h)
 }
 
 /// The picture of a notice's own window, of `size`, `t` (of 1000) of the way in: it rises into its place.
@@ -207,7 +197,7 @@ mod tests {
         let many = (0..40).fold(Sheet::new(""), |s, _| s.item("x"));
         assert!(many.layout(size, insets).0.y >= insets.0, "never taller than the screen");
         let n = notice_rect(size, insets, "Saved");
-        assert!(n.y + n.h <= 2340 - 120 && n.w < 1080);
+        assert!(n.y + n.h == 2340 - 120 && n.w < 1080, "it stands on the bar");
     }
 
     use super::*;

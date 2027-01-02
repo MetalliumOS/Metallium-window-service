@@ -11,7 +11,7 @@ Last checked against the code: 2027-01-02.
 - [x] Switch, and a row with a switch (`switch`, `switch_row`)
 - [x] Checkbox (`checkbox`)
 - [x] Radio button (`radio`)
-- [x] Dropdown (`dropdown`, opening `Pick::List`)
+- [x] Dropdown: the list drops down from its box over the page (`dropdown`, `Pick::List`)
 - [x] Number stepper, repeating while held (`stepper`, `Stepper`)
 - [x] Slider, fine slider, hue slider, slider showing the wallpaper (`slider`, `slider_fine`, `hue_slider`, `slider_magic`)
 - [x] Progress bar, with a known amount (`progress`)
@@ -59,11 +59,11 @@ Last checked against the code: 2027-01-02.
 ### Pickers (`AppWindow::pick`, `View::picked`)
 - [x] Date (`Pick::Date`)
 - [x] Time, 24 hours (`Pick::Time`)
-- [x] One of a list (`Pick::List`)
+- [x] One of a list is a dropdown, not a page (`Pick::List`, `dropdown.rs`)
 - [x] Full colour: hue, saturation, brightness (`Pick::Color`)
 
 ### Messages
-- [x] Dialog box, one or two buttons (`AppWindow::dialog`, `View::answered`)
+- [x] Dialog box, one or two buttons, a card from the top with nothing darkened (`AppWindow::dialog`, `View::answered`)
 - [x] Short pop-up notice inside an app (`AppWindow::notice`)
 - [x] Panel that slides up from the bottom (`AppWindow::sheet`, `View::sheet_chosen`)
 - [x] Spinner for work of unknown length (`spinner`)
@@ -110,4 +110,4 @@ Last checked against the code: 2027-01-02.
 - [ ] Emoji beyond the 30 on the keyboard
 
 ## Where Magic goes
-Magic shows what is chosen or on: the row in a picker, the radio dot, the stepper's number, a picker's headline, switches, checkboxes, sliders. What is pressed to act (buttons, Done, Cancel, minus, plus, the dropdown's box) is grey.
+Magic shows what is chosen or on: the chosen item of a dropdown, the radio dot, the stepper's number, switches, checkboxes, sliders. The date and time pickers have none. What is pressed to act (buttons, Done, Cancel, minus, plus, the dropdown's box) is grey.

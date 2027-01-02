@@ -1,8 +1,8 @@
 //! The pickers: a page the toolkit shows over an app's own for one choice (a date, a time, one of a list, a colour), and gives the app the answer
 //! ([`crate::os::app::AppWindow::pick`], [`crate::os::app::View::picked`]). An app draws nothing and handles no touch for them.
 //!
-//! Magic shows what is chosen (the row in the middle of a date or time picker, the chosen item of a list, the headline saying what will be set); what
-//! is pressed to act (Done, Cancel) is grey, as every button.
+//! There is no Magic in a picker: the row in the middle of a date or time lies on grey, and the buttons (Done, Cancel) are grey, as every button. A list
+//! (a dropdown's) is not a page of its own: it drops down from its box ([`crate::dropdown`]).
 use crate::clock;
 use crate::lang::tr;
 use crate::scroll::{Scroll, Touch};
@@ -152,7 +152,6 @@ enum State {
     Date { first: i32, columns: [Column; 3] },
     /// Hour, minute.
     Time { columns: [Column; 2] },
-    List { title: String, items: Vec<String>, chosen: usize, scroll: Scroll, area: Rect, row: i32, revealed: bool },
     /// `hsv`: hue, saturation and brightness, each 0 to 100; `held`: the slider a finger is on.
     Color { title: String, rgb: u32, hsv: [u8; 3], sliders: [Rect; 3], held: Option<(u8, usize)> },
 }
@@ -168,7 +167,8 @@ pub struct Picker {
 }
 
 impl Picker {
-    pub fn new(tag: u32, pick: Pick) -> Picker {
+    /// A picker's page for `pick`. None for a list: that is a [`Dropdown`](crate::dropdown::Dropdown).
+    pub fn new(tag: u32, pick: Pick) -> Option<Picker> {
         let state = match pick {
             Pick::Date { year, month, day, first, last } => {
                 let (first, last) = (first.min(last), last.max(first));
@@ -178,10 +178,10 @@ impl Picker {
                 State::Date { first, columns }
             }
             Pick::Time { hour, minute } => State::Time { columns: [Column::new(24, hour as usize), Column::new(60, minute as usize)] },
-            Pick::List { title, items, chosen } => State::List { title, items, chosen, scroll: Scroll::new(), area: Rect::default(), row: 1, revealed: false },
+            Pick::List { .. } => return None,
             Pick::Color { title, rgb } => State::Color { title, rgb: rgb & 0xFF_FFFF, hsv: to_hsv(rgb), sliders: [Rect::default(); 3], held: None },
         };
-        Picker { tag, state, done: Rect::default(), cancel: Rect::default(), pressed: None }
+        Some(Picker { tag, state, done: Rect::default(), cancel: Rect::default(), pressed: None })
     }
 
     /// What Done would give now.
@@ -192,7 +192,6 @@ impl Picker {
                 Picked::Date { year, month, day: (columns[0].at() as u32 + 1).min(clock::month_days(year as i64, month)) }
             }
             State::Time { columns } => Picked::Time { hour: columns[0].at() as u32, minute: columns[1].at() as u32 },
-            State::List { chosen, .. } => Picked::Item(*chosen),
             State::Color { rgb, .. } => Picked::Color(*rgb),
         }
     }
@@ -202,7 +201,6 @@ impl Picker {
         match &self.state {
             State::Date { columns, .. } => columns.iter().any(|c| c.moving(now)),
             State::Time { columns } => columns.iter().any(|c| c.moving(now)),
-            State::List { scroll, .. } => scroll.moving(now),
             State::Color { .. } => false,
         }
     }
@@ -213,23 +211,16 @@ impl Picker {
         let title = match &self.state {
             State::Date { .. } => String::from(tr("Date")),
             State::Time { .. } => String::from(tr("Time")),
-            State::List { title, .. } | State::Color { title, .. } => title.clone(),
+            State::Color { title, .. } => title.clone(),
         };
         let top = f.title(&title);
         let (c, safe, m) = (f.content(), f.safe(), f.margin());
-        // (the buttons at the bottom: a list is chosen from by tapping it, so it has only Cancel)
         let bh = 140;
         let buttons = Rect::new(c.x, safe.y + safe.h - bh - m, c.w, bh);
         let half = (c.w - m / 2) / 2;
-        if matches!(self.state, State::List { .. }) {
-            self.done = Rect::default();
-            self.cancel = buttons;
-        } else {
-            self.done = Rect::new(c.x, buttons.y, half, bh);
-            self.cancel = Rect::new(c.x + c.w - half, buttons.y, half, bh);
-            let lit = self.pressed.map(|p| p.1);
-            f.button(self.done, Tone::Accent, tr("Done"), lit == Some(true));
-        }
+        self.done = Rect::new(c.x, buttons.y, half, bh);
+        self.cancel = Rect::new(c.x + c.w - half, buttons.y, half, bh);
+        f.button(self.done, Tone::Accent, tr("Done"), self.pressed.map(|p| p.1) == Some(true));
         f.button(self.cancel, Tone::Control, tr("Cancel"), self.pressed.map(|p| p.1) == Some(false));
         let body = Rect::new(c.x, top, c.w, (buttons.y - m - top).max(0));
         match &mut self.state {
@@ -247,7 +238,7 @@ impl Picker {
                 let year = *first + columns[2].at() as i32;
                 columns[0].settle(a, clock::month_days(year as i64, columns[1].at() as u32 + 1) as usize, now);
                 let band = band(area, columns[0].row());
-                f.magic_tile(band);
+                let _ = f.list().fill(band, ui::CONTROL);
                 columns[0].draw(f, band, &|i| format!("{}", i + 1));
                 columns[1].draw(f, band, &|i| String::from(tr(MONTHS[i % 12])));
                 let first = *first;
@@ -260,28 +251,9 @@ impl Picker {
                 columns[0].settle(Rect::new(area.x, area.y, half, area.h), 24, now);
                 columns[1].settle(Rect::new(area.x + area.w - half, area.y, half, area.h), 60, now);
                 let band = band(area, columns[0].row());
-                f.magic_tile(band);
+                let _ = f.list().fill(band, ui::CONTROL);
                 columns[0].draw(f, band, &|i| format!("{i:02}"));
                 columns[1].draw(f, band, &|i| format!("{i:02}"));
-            }
-            State::List { items, chosen, scroll, area, row, revealed, .. } => {
-                *area = body;
-                *row = f.row_height();
-                scroll.set_bounds(body.h, items.len() as i32 * *row);
-                if !*revealed {
-                    *revealed = true;
-                    scroll.reveal(*chosen as i32 * *row, *row);
-                }
-                scroll.update(now);
-                let (off, row) = (scroll.offset(), *row);
-                f.clipped(body, |f| {
-                    for (i, item) in items.iter().enumerate() {
-                        let r = Rect::new(body.x, body.y + i as i32 * row - off, body.w, row);
-                        if r.y + r.h > body.y && r.y < body.y + body.h {
-                            f.radio(r, item, i == *chosen, true, false);
-                        }
-                    }
-                });
             }
             State::Color { rgb, hsv, sliders, .. } => {
                 let preview = Rect::new(body.x, body.y + m, body.w, (body.h / 4).max(80));
@@ -331,17 +303,6 @@ impl Picker {
         match &mut self.state {
             State::Date { columns, .. } => changed(columns.iter_mut().fold(false, |any, c| c.pointer(id, phase, x, y, now) | any)),
             State::Time { columns } => changed(columns.iter_mut().fold(false, |any, c| c.pointer(id, phase, x, y, now) | any)),
-            State::List { items, chosen, scroll, area, row, .. } => match scroll.pointer(*area, id, phase, x, y, now) {
-                Touch::Tap(_, y) => match usize::try_from(y.div_euclid(*row)).ok().filter(|&i| i < items.len()) {
-                    Some(i) => {
-                        *chosen = i;
-                        Outcome::Done(Picked::Item(i))
-                    }
-                    None => Outcome::Nothing,
-                },
-                Touch::None => changed(scroll.held()),
-                _ => Outcome::Changed,
-            },
             State::Color { rgb, hsv, sliders, held, .. } => {
                 match phase {
                     Phase::Down if held.is_none() => *held = sliders.iter().position(|r| r.contains(x, y)).map(|i| (id, i)),
@@ -366,12 +327,11 @@ impl Picker {
     }
 }
 
-/// The headline saying what will be set (Magic), and under it where the columns go.
+/// The headline saying what will be set, and under it where the columns go.
 fn columns_area(f: &mut Frame, body: Rect, headline: &str) -> Rect {
     let m = f.margin();
     let lh = ui::measure(FaceId::Large, "Ag").1;
-    let ink = f.magic_ink();
-    let _ = f.list().label(body.x, body.y + m / 2, FaceId::Large, ink, 255, headline);
+    f.text(body.x, body.y + m / 2, FaceId::Large, Ink::Primary, headline);
     let y = body.y + m / 2 + lh + m;
     let h = (body.y + body.h - y).max(ROWS);
     // (rows as high as a row of a list and a half, less when there is no room)
@@ -463,7 +423,7 @@ mod tests {
 
     #[test]
     fn a_date_picker_starts_on_its_date_and_done_gives_it() {
-        let mut p = Picker::new(1, Pick::Date { year: 2027, month: 1, day: 2, first: 2026, last: 2036 });
+        let mut p = Picker::new(1, Pick::Date { year: 2027, month: 1, day: 2, first: 2026, last: 2036 }).unwrap();
         let now = rest(&mut p, 10);
         assert_eq!(p.picked(), Picked::Date { year: 2027, month: 1, day: 2 });
         let (x, y) = middle(p.done);
@@ -472,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_tap_on_a_row_brings_it_to_the_middle_and_a_short_month_keeps_the_day_in_it() {
-        let mut p = Picker::new(1, Pick::Date { year: 2027, month: 1, day: 31, first: 2026, last: 2036 });
+        let mut p = Picker::new(1, Pick::Date { year: 2027, month: 1, day: 31, first: 2026, last: 2036 }).unwrap();
         let mut now = rest(&mut p, 10);
         // (the row under the middle of the month's column: February)
         let r = columns(&p)[1].r;
@@ -486,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_dragged_column_comes_to_rest_on_a_row() {
-        let mut p = Picker::new(1, Pick::Time { hour: 10, minute: 30 });
+        let mut p = Picker::new(1, Pick::Time { hour: 10, minute: 30 }).unwrap();
         let now = rest(&mut p, 10);
         let (r, row) = (columns(&p)[1].r, columns(&p)[1].row());
         let (x, y) = middle(r);
@@ -505,22 +465,17 @@ mod tests {
     }
 
     #[test]
-    fn cancel_and_a_list_item() {
-        let items = (0..40).map(|i| format!("Item {i}")).collect();
-        let mut p = Picker::new(2, Pick::List { title: String::from("Zone"), items, chosen: 30 });
+    fn cancel_gives_nothing_and_a_list_is_no_page() {
+        assert!(Picker::new(2, Pick::List { title: String::from("Zone"), items: Vec::new(), chosen: 0 }).is_none());
+        let mut p = Picker::new(2, Pick::Time { hour: 10, minute: 30 }).unwrap();
         draw(&mut p, 10);
-        let State::List { area, row, ref scroll, .. } = p.state else { panic!() };
-        // (the chosen one is shown)
-        let y = area.y + 30 * row - scroll.offset();
-        assert!(y >= area.y && y + row <= area.y + area.h);
-        assert_eq!(tap(&mut p, area.x + 20, y - row / 2, 20), Outcome::Done(Picked::Item(29)));
         let (x, y) = middle(p.cancel);
         assert_eq!(tap(&mut p, x, y, 30), Outcome::Cancelled);
     }
 
     #[test]
     fn a_colour_keeps_its_value_until_a_slider_moves() {
-        let mut p = Picker::new(3, Pick::Color { title: String::from("Colour"), rgb: 0x3366CC });
+        let mut p = Picker::new(3, Pick::Color { title: String::from("Colour"), rgb: 0x3366CC }).unwrap();
         draw(&mut p, 10);
         assert_eq!(p.picked(), Picked::Color(0x3366CC));
         let State::Color { sliders, .. } = p.state else { panic!() };
@@ -584,9 +539,9 @@ mod preview {
             }
             std::fs::write(std::format!("{dir}/{name}.ppm"), out).unwrap();
         };
-        let mut date = Picker::new(1, Pick::Date { year: 2027, month: 1, day: 2, first: 2024, last: 2099 });
+        let mut date = Picker::new(1, Pick::Date { year: 2027, month: 1, day: 2, first: 2024, last: 2099 }).unwrap();
         save("date", &mut |f| date.draw(f));
-        let mut colour = Picker::new(1, Pick::Color { title: String::from("Colour"), rgb: 0x3366CC });
+        let mut colour = Picker::new(1, Pick::Color { title: String::from("Colour"), rgb: 0x3366CC }).unwrap();
         save("colour", &mut |f| colour.draw(f));
         save("controls", &mut |f| {
             let c = f.content();
@@ -615,7 +570,7 @@ mod preview {
             f.title("Notes");
             let c = f.content();
             f.button(Rect::new(c.x, 900, c.w, 140), Tone::Control, "A button on the page", false);
-            let l = dialog.list(&Theme::default(), (1080, 2340), (80, 120), None, 1000);
+            let l = dialog.list(&Theme::default(), (1080, 2340), (80, 120), None);
             metallium_draw_soft_append(f.list(), &l);
         });
     }

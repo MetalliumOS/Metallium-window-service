@@ -34,6 +34,7 @@ pub use crate::gesture::Swipe;
 use crate::ui::{self, Frame, Menu, Theme};
 pub use crate::dialog::{Dialog, Sheet};
 use crate::dialog;
+use crate::dropdown::{self, Dropdown};
 use crate::lang::tr;
 pub use crate::pick::{Pick, Picked};
 use crate::pick::{Outcome, Picker};
@@ -177,14 +178,17 @@ impl Modal {
             Modal::Sheet(s) => s.item_at(size, insets, x, y),
         }
     }
-    /// Whether (x, y) is off the panel: a touch there closes a sheet.
-    fn outside(&self, size: (i32, i32), insets: (i32, i32), x: i32, y: i32) -> bool {
-        matches!(self, Modal::Sheet(s) if !s.layout(size, insets).0.contains(x, y))
-    }
-    fn list(&self, theme: &ui::Theme, size: (i32, i32), insets: (i32, i32), pressed: Option<usize>, t: i32) -> metallium_draw::CommandList {
+    /// Where its panel lies once it is there: its window.
+    fn panel(&self, size: (i32, i32), insets: (i32, i32)) -> Rect {
         match self {
-            Modal::Dialog(d) => d.list(theme, size, insets, pressed.map(|p| p == 1), t),
-            Modal::Sheet(s) => s.list(theme, size, insets, pressed, t),
+            Modal::Dialog(d) => d.layout(size, insets).panel,
+            Modal::Sheet(s) => s.layout(size, insets).0,
+        }
+    }
+    fn list(&self, theme: &ui::Theme, size: (i32, i32), insets: (i32, i32), pressed: Option<usize>) -> metallium_draw::CommandList {
+        match self {
+            Modal::Dialog(d) => d.list(theme, size, insets, pressed.map(|p| p == 1)),
+            Modal::Sheet(s) => s.list(theme, size, insets, pressed),
         }
     }
 }
@@ -297,6 +301,13 @@ const HOLD_TICKS: u64 = 50;
 const HOLD_SLOP: i32 = 24;
 const OPEN_TICKS: u64 = 24;
 const CLOSE_TICKS: u64 = 18;
+/// How long a dialog or a sheet takes to come and to go, and a dropdown to unroll and roll up (ticks).
+const CARD_IN_TICKS: u64 = 15;
+const CARD_OUT_TICKS: u64 = 10;
+const DROP_IN_TICKS: u64 = 12;
+const DROP_OUT_TICKS: u64 = 8;
+/// A dialog comes from this far beyond its place (percent of its height), fading in, as the system's cards do.
+const CARD_RISE_PCT: i32 = 33;
 /// How long a short notice is there.
 const NOTICE_TICKS: u64 = 250;
 
@@ -359,6 +370,19 @@ struct OpenDialog {
     pressed: Option<usize>,
     /// The last step drawn (of 1000; -1: none).
     drawn: i32,
+    /// Its picture is old (a finger came on a button, or left).
+    stale: bool,
+}
+
+/// A dropdown's list on screen.
+struct OpenDrop {
+    list: Dropdown,
+    win: Window,
+    t0: u64,
+    /// When it began to roll up: how far open it was.
+    closing: Option<i32>,
+    drawn: i32,
+    stale: bool,
 }
 
 struct State<V: View> {
@@ -394,6 +418,10 @@ struct State<V: View> {
     page_sent: Vec<u8>,
     /// The picker over the view's page, while one is asked for.
     picker: Option<Picker>,
+    /// The dropdown that is open, the rows of the dropdowns the page has, and where a finger last was on the window.
+    drop: Option<OpenDrop>,
+    drops: Vec<Rect>,
+    touched: (i32, i32),
     /// A short notice at its bottom.
     notice: Option<OpenNotice>,
     /// The dialog box over it.
@@ -453,11 +481,11 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     if let Ok(z) = win.time_zone(None) {
         crate::clock::set_zone(z);
     }
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: None, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, dialog: None, notice: None };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: None, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, drop: None, drops: Vec::new(), touched: (0, 0), dialog: None, notice: None };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.picker.as_ref().map_or_else(|| s.view.animating(ticks()), |p| p.animating(ticks()));
-        let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) || s.dialog.as_ref().is_some_and(|d| d.closing || d.drawn != 1000) || s.notice.as_ref().is_some_and(|n| n.drawn != 1000) { 1 } else if s.hold.is_some() || s.notice.is_some() { 5 } else { 10 };
+        let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) || s.dialog.as_ref().is_some_and(|d| d.closing || d.drawn != 1000) || s.drop.as_ref().is_some_and(|d| d.closing.is_some() || d.drawn != 1000 || d.list.animating(ticks())) || s.notice.as_ref().is_some_and(|n| n.drawn != 1000) { 1 } else if s.hold.is_some() || s.notice.is_some() { 5 } else { 10 };
         if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
             let mut configured = matches!(e, Event::Configure { .. });
             s.handle(e);
@@ -496,6 +524,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.drop_menu();
             s.drop_bar();
             s.drop_notice();
+            s.drop_dropdown();
             s.hold = None;
             s.gesture = None;
         }
@@ -519,7 +548,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         s.step_spring();
         let size = s.win.size(s.w);
         // (under a dialog the page stays as it is: a part drawn anew would come to lie over it)
-        if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 && s.dialog.as_ref().is_none_or(|d| d.closing) {
+        if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 && s.dialog.as_ref().is_none_or(|d| d.closing) && s.drop.as_ref().is_none_or(|d| d.closing.is_some()) {
             s.h.dirty.set(false);
             let (insets, now) = (s.win.insets(s.w), ticks());
             let mut frame = s.picture(size, insets, now);
@@ -533,6 +562,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.scrolled_down = frame.scrolled_down().to_vec();
             s.gives = frame.gives();
             s.page_top = frame.body();
+            s.drops = frame.dropdowns().to_vec();
             let (list, parts) = frame.into_parts();
             s.piece_holes = parts.iter().map(|p| (p.key, p.paged, p.holes.clone())).collect();
             let way = s.h.way.replace(0);
@@ -557,6 +587,8 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
                 let _ = s.win.input_as(s.w, input.is_some(), kind, serial);
             }
         }
+        s.open_dropdown();
+        s.step_dropdown();
         s.open_dialog();
         s.step_dialog();
         s.open_notice();
@@ -586,12 +618,20 @@ impl<V: View> State<V> {
         self.drop_dialog();
         self.hold = None;
         self.gesture = None;
-        let size = self.win.size(self.w);
-        let Ok(win) = self.win.create(Kind::Popup, size, Some(self.w)) else { return };
-        self.dialog = Some(OpenDialog { tag, what, win, t0: ticks(), closing: false, pressed: None, drawn: -1 });
-        // (its first step is given whole before it has a place)
+        self.drop_dropdown();
+        let (size, insets) = self.room();
+        let panel = what.panel(size, insets);
+        let Ok(win) = self.win.create(Kind::Popup, (panel.w as u32, panel.h as u32), Some(self.w)) else { return };
+        // (not to be seen until its first step has put it where it comes from)
+        let _ = self.win.set_fade(win, 255);
+        self.dialog = Some(OpenDialog { tag, what, win, t0: ticks(), closing: false, pressed: None, drawn: -1, stale: true });
         self.step_dialog();
-        let _ = self.win.set_rect(win, 0, 0, size.0, size.1);
+    }
+
+    /// The window's size, and what the bars take of it (top, bottom).
+    fn room(&self) -> ((i32, i32), (i32, i32)) {
+        let (size, insets) = (self.win.size(self.w), self.win.insets(self.w));
+        ((size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32))
     }
 
     fn drop_dialog(&mut self) {
@@ -616,17 +656,14 @@ impl<V: View> State<V> {
         self.h.dirty.set(true);
     }
 
+    /// A finger on the dialog's or sheet's own window.
     fn dialog_pointer(&mut self, phase: Phase, x: i32, y: i32) {
-        let size = self.win.size(self.w);
-        let insets = self.win.insets(self.w);
-        let (size, insets) = ((size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32));
+        let (size, insets) = self.room();
         let Some(d) = self.dialog.as_mut().filter(|d| !d.closing) else { return };
-        let on = d.what.at(size, insets, x, y);
+        let panel = d.what.panel(size, insets);
+        let on = d.what.at(size, insets, x + panel.x, y + panel.y);
+        let was = d.pressed;
         match phase {
-            Phase::Down if d.what.outside(size, insets, x, y) => {
-                self.answer_dialog(None);
-                return;
-            }
             Phase::Down => d.pressed = on,
             Phase::Move if d.pressed != on => d.pressed = None,
             Phase::Move => return,
@@ -639,7 +676,90 @@ impl<V: View> State<V> {
             }
             _ => d.pressed = None,
         }
-        d.drawn = -1;
+        d.stale |= d.pressed != was;
+    }
+
+    /// Show the dropdown the view asked for, under the box that was tapped.
+    fn open_dropdown(&mut self) {
+        if !self.h.shown.get() || !matches!(*self.h.asked_pick.borrow(), Some((_, Pick::List { .. }))) {
+            return;
+        }
+        let Some((tag, Pick::List { items, chosen, .. })) = self.h.asked_pick.borrow_mut().take() else { return };
+        self.drop_menu();
+        self.drop_dropdown();
+        self.hold = None;
+        self.gesture = None;
+        let (size, insets) = self.room();
+        // (asked for some other way than by a tap on a dropdown: under the finger)
+        let (x, y) = self.touched;
+        let anchor = self.drops.iter().find(|r| r.contains(x, y)).map_or(Rect::new(x, y, 1, 1), |&r| dropdown::value_box(r));
+        let list = Dropdown::new(tag, items, chosen, anchor, size, insets);
+        let r = list.rect;
+        let Ok(win) = self.win.create(Kind::Popup, (r.w as u32, r.h as u32), Some(self.w)) else { return };
+        let _ = self.win.set_rect(win, r.x, if list.up { r.y + r.h - 1 } else { r.y }, r.w as u32, 1);
+        // (the chosen item is Magic: the wallpaper in its letters)
+        let _ = self.win.magic_under(win, true);
+        self.drop = Some(OpenDrop { list, win, t0: ticks(), closing: None, drawn: -1, stale: true });
+        self.step_dropdown();
+    }
+
+    fn drop_dropdown(&mut self) {
+        if let Some(d) = self.drop.take() {
+            self.win.destroy(d.win);
+        }
+    }
+
+    /// Roll the dropdown up (from as far open as it is).
+    fn close_dropdown(&mut self) {
+        if let Some(d) = self.drop.as_mut().filter(|d| d.closing.is_none()) {
+            d.closing = Some(d.drawn.max(0));
+            d.t0 = ticks();
+            self.h.dirty.set(true);
+        }
+    }
+
+    fn dropdown_pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) {
+        let Some(d) = self.drop.as_mut().filter(|d| d.closing.is_none()) else { return };
+        match d.list.pointer(id, phase, x, y, ticks()) {
+            dropdown::Outcome::Nothing => {}
+            dropdown::Outcome::Changed => d.stale = true,
+            dropdown::Outcome::Chosen(i) => {
+                let tag = d.list.tag;
+                self.close_dropdown();
+                self.view.picked(tag, Picked::Item(i));
+                self.h.dirty.set(true);
+            }
+        }
+    }
+
+    /// The dropdown's next step: how much of it shows, and its items where they are now.
+    fn step_dropdown(&mut self) {
+        let Some(d) = self.drop.as_mut() else { return };
+        let (now, dt) = (ticks(), ticks().saturating_sub(d.t0));
+        let t = match d.closing {
+            None => ui::ease_out((dt * 1000 / DROP_IN_TICKS).min(1000) as i32),
+            Some(from) => {
+                let k = (dt * 1000 / DROP_OUT_TICKS).min(1000) as i32;
+                if k >= 1000 {
+                    self.drop_dropdown();
+                    return;
+                }
+                from * (1000 - ui::ease_out(k)) / 1000
+            }
+        };
+        let moved = t != d.drawn;
+        if !moved && !d.stale && !d.list.animating(now) {
+            return;
+        }
+        d.drawn = t;
+        d.stale = false;
+        let r = d.list.rect;
+        if moved {
+            let h = (r.h * t / 1000).max(1);
+            let _ = self.win.set_rect(d.win, r.x, if d.list.up { r.y + r.h - h } else { r.y }, r.w as u32, h as u32);
+        }
+        let list = d.list.list(&self.theme, now);
+        let _ = self.win.draw(d.win, &list, false);
     }
 
     /// Show the notice the view asked for.
@@ -684,14 +804,13 @@ impl<V: View> State<V> {
         }
     }
 
-    /// The dialog's next step: how far in it is, drawn.
+    /// The dialog's next step: how far in it is. It is drawn once and moved, which costs next to nothing.
     fn step_dialog(&mut self) {
-        let size = self.win.size(self.w);
-        let insets = self.win.insets(self.w);
+        let (size, insets) = self.room();
         let Some(d) = self.dialog.as_mut() else { return };
         let dt = ticks().saturating_sub(d.t0);
         let t = if d.closing {
-            let k = (dt * 1000 / CLOSE_TICKS).min(1000) as i32;
+            let k = (dt * 1000 / CARD_OUT_TICKS).min(1000) as i32;
             if k >= 1000 {
                 self.drop_dialog();
                 self.h.dirty.set(true);
@@ -699,24 +818,38 @@ impl<V: View> State<V> {
             }
             1000 - ui::ease_out(k)
         } else {
-            ui::ease_out((dt * 1000 / OPEN_TICKS).min(1000) as i32)
+            ui::ease_out((dt * 1000 / CARD_IN_TICKS).min(1000) as i32)
         };
+        if d.stale {
+            d.stale = false;
+            let list = d.what.list(&self.theme, size, insets, d.pressed);
+            let _ = self.win.draw(d.win, &list, false);
+        }
         if t == d.drawn {
             return;
         }
         d.drawn = t;
-        let list = d.what.list(&self.theme, (size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32), d.pressed, t);
-        let _ = self.win.draw(d.win, &list, false);
+        let panel = d.what.panel(size, insets);
+        // (a dialog comes down from beyond the top, a sheet up from beyond the bottom)
+        let away = panel.h * CARD_RISE_PCT / 100 * (1000 - t) / 1000;
+        let y = if matches!(d.what, Modal::Dialog(_)) { panel.y - away } else { panel.y + away };
+        let seen = t as i64 * t as i64 * (3000 - 2 * t as i64) / 1_000_000;
+        let _ = self.win.set_rect(d.win, panel.x, y, panel.w as u32, panel.h as u32);
+        let _ = self.win.set_fade(d.win, (255 - 255 * seen / 1000) as u8);
     }
 
     /// Show the picker the view asked for.
     fn open_picker(&mut self) {
+        // (a list is a dropdown, opened over the page as it is: `open_dropdown`)
+        if matches!(*self.h.asked_pick.borrow(), Some((_, Pick::List { .. }))) {
+            return;
+        }
         let Some((tag, what)) = self.h.asked_pick.borrow_mut().take() else { return };
         self.drop_menu();
         self.drop_bar();
         self.hold = None;
         self.gesture = None;
-        self.picker = Some(Picker::new(tag, what));
+        self.picker = Picker::new(tag, what);
         self.h.transition(Transition::Rise);
         self.h.dirty.set(true);
     }
@@ -727,14 +860,11 @@ impl<V: View> State<V> {
             Outcome::Nothing => return,
             Outcome::Changed => {}
             Outcome::Done(value) => {
+                // (the page is back at once: a way out that takes its time is only in the way)
                 let Some(p) = self.picker.take() else { return };
-                self.h.transition(Transition::Fade);
                 self.view.picked(p.tag, value);
             }
-            Outcome::Cancelled => {
-                self.picker = None;
-                self.h.transition(Transition::Fade);
-            }
+            Outcome::Cancelled => self.picker = None,
         }
         self.h.dirty.set(true);
     }
@@ -770,6 +900,25 @@ impl<V: View> State<V> {
             Event::Configure { window, state, .. } if Some(window) == menu_win => self.menu_in_card(crate::proto::card_progress(state)),
             Event::Pointer { window, id, phase, x, y } if Some(window) == menu_win => self.menu_pointer(id, phase, x, y),
             Event::Pointer { window, phase, x, y, .. } if self.dialog.as_ref().is_some_and(|d| d.win.0 == window) => self.dialog_pointer(phase, x, y),
+            // (a touch beside a dialog does nothing; beside a sheet it closes it)
+            Event::Pointer { window, id, phase: Phase::Down, .. } if window == w.0 && self.dialog.as_ref().is_some_and(|d| !d.closing) => {
+                self.swallow = Some(id);
+                if self.dialog.as_ref().is_some_and(|d| matches!(d.what, Modal::Sheet(_))) {
+                    self.answer_dialog(None);
+                }
+            }
+            Event::Pointer { window, id, phase, x, y } if self.drop.as_ref().is_some_and(|d| d.win.0 == window) => self.dropdown_pointer(id, phase, x, y),
+            // (a touch beside a dropdown closes it, and only that)
+            Event::Pointer { window, id, phase: Phase::Down, .. } if window == w.0 && self.drop.as_ref().is_some_and(|d| d.closing.is_none()) => {
+                self.swallow = Some(id);
+                self.close_dropdown();
+            }
+            Event::Key { window, code, down, .. } if self.drop.as_ref().is_some_and(|d| d.closing.is_none() && (window == w.0 || window == d.win.0)) => {
+                if code == ui::keymap::ESC && down {
+                    self.close_dropdown();
+                }
+            }
+            Event::Close { window } if self.drop.as_ref().is_some_and(|d| d.closing.is_none() && (window == w.0 || window == d.win.0)) => self.close_dropdown(),
             Event::Key { window, code, down, .. } if self.dialog.as_ref().is_some_and(|d| !d.closing && (window == w.0 || window == d.win.0)) => {
                 if code == ui::keymap::ESC && down {
                     self.answer_dialog(None);
@@ -814,6 +963,7 @@ impl<V: View> State<V> {
                         }
                     }
                 }
+                self.touched = (x, y);
                 let phase = self.gesture(id, phase, x, y);
                 if self.view.pointer(id, phase, x, y) {
                     h.dirty.set(true);
