@@ -31,6 +31,8 @@ use super::{connect, Windows};
 use crate::gesture;
 pub use crate::gesture::Swipe;
 use crate::ui::{self, Frame, Menu, Theme};
+pub use crate::pick::{Pick, Picked};
+use crate::pick::{Outcome, Picker};
 use crate::Window;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -76,6 +78,8 @@ pub trait View {
     fn menu_chosen(&mut self, _tag: u32, _item: usize) -> bool {
         false
     }
+    /// The user chose in the picker `tag` ([`AppWindow::pick`]). It is gone and the view is drawn again. (Cancelled, nothing is said.)
+    fn picked(&mut self, _tag: u32, _value: Picked) {}
     /// Something of the view moves on its own at tick `now` (a list scrolling after a flick: [`ui::Scroll::moving`]): it is drawn again every tick while it does.
     fn animating(&self, _now: u64) -> bool {
         false
@@ -125,6 +129,8 @@ pub struct AppWindow {
     way: Rc<Cell<u64>>,
     /// The connection, once there is one.
     sys: Rc<Cell<Option<Windows>>>,
+    /// A picker asked for.
+    asked_pick: Rc<RefCell<Option<(u32, Pick)>>>,
 }
 
 /// How a new page comes in ([`AppWindow::transition`]). The window service moves it: a view draws its pages as ever and writes no animation.
@@ -146,6 +152,12 @@ impl AppWindow {
         self.win.get()
     }
     /// The view shows another page now: it is drawn again and moves in. Call it where the view changes its page (`back` needs no call).
+    /// Ask the user for one thing: a date, a time, one of a list (a dropdown's) or a colour. The toolkit shows the picker over the app's page and tells the
+    /// view the answer ([`View::picked`], with `tag`, the view's own name for it). Back or Cancel: nothing is told.
+    pub fn pick(&self, tag: u32, what: Pick) {
+        *self.asked_pick.borrow_mut() = Some((tag, what));
+    }
+
     pub fn transition(&self, how: Transition) {
         use metallium_window_proto::op;
         self.way.set(match how {
@@ -202,7 +214,7 @@ impl AppWindow {
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)), sys: Rc::new(Cell::new(None)) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)), sys: Rc::new(Cell::new(None)), asked_pick: Rc::new(RefCell::new(None)) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
@@ -282,6 +294,8 @@ struct State<V: View> {
     holes: Vec<Rect>,
     /// And those of the pieces of its parts that scroll, by their keys ([`ui::Frame::remembering`]).
     piece_holes: Vec<(u32, bool, Vec<Rect>)>,
+    /// The picker over the view's page, while one is asked for.
+    picker: Option<Picker>,
 }
 
 /// A part that scrolls, as its window was last given it: what it shows (encoded, to send it again only when it changes), its layer's rectangle and where it shows.
@@ -317,10 +331,10 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     if let Ok(z) = win.time_zone(None) {
         crate::clock::set_zone(z);
     }
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new() };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), picker: None };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
-        let moving = s.h.shown.get() && s.view.animating(ticks());
+        let moving = s.h.shown.get() && s.picker.as_ref().map_or_else(|| s.view.animating(ticks()), |p| p.animating(ticks()));
         let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
         if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
             let mut configured = matches!(e, Event::Configure { .. });
@@ -364,6 +378,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         s.h.shown.set(shown);
         s.h.in_card.set(shown && s.win.is_in_card(s.w));
         s.long_press();
+        s.open_picker();
         let asked = s.h.menu.borrow_mut().take();
         if let Some((at, m)) = asked {
             if shown {
@@ -417,8 +432,41 @@ impl<V: View> State<V> {
     fn picture(&mut self, size: (u32, u32), insets: (u32, u32), now: u64) -> Frame {
         let mut frame = Frame::new(size, insets, self.theme).at(now).layered().over_wallpaper().remembering(self.piece_holes.clone());
         ui::fill_page(frame.list(), Rect::new(0, 0, size.0 as i32, size.1 as i32), &self.holes);
-        self.view.draw(&mut frame);
+        match self.picker.as_mut() {
+            Some(p) => p.draw(&mut frame),
+            None => self.view.draw(&mut frame),
+        }
         frame
+    }
+
+    /// Show the picker the view asked for.
+    fn open_picker(&mut self) {
+        let Some((tag, what)) = self.h.asked_pick.borrow_mut().take() else { return };
+        self.drop_menu();
+        self.drop_bar();
+        self.hold = None;
+        self.gesture = None;
+        self.picker = Some(Picker::new(tag, what));
+        self.h.transition(Transition::Rise);
+        self.h.dirty.set(true);
+    }
+
+    /// What a touch on the picker, or a key, made of it.
+    fn picker_did(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Nothing => return,
+            Outcome::Changed => {}
+            Outcome::Done(value) => {
+                let Some(p) = self.picker.take() else { return };
+                self.h.transition(Transition::Fade);
+                self.view.picked(p.tag, value);
+            }
+            Outcome::Cancelled => {
+                self.picker = None;
+                self.h.transition(Transition::Fade);
+            }
+        }
+        self.h.dirty.set(true);
     }
 
     /// The pieces of the view's parts that scroll into their windows: a piece's picture is sent only when it changed (a window that had another piece is given
@@ -506,6 +554,18 @@ impl<V: View> State<V> {
             Event::Configure { window, .. } if window == w.0 => h.dirty.set(true),
             Event::Configure { window, state, .. } if Some(window) == menu_win => self.menu_in_card(crate::proto::card_progress(state)),
             Event::Pointer { window, id, phase, x, y } if Some(window) == menu_win => self.menu_pointer(id, phase, x, y),
+            Event::Pointer { window, id, phase, x, y } if window == w.0 && self.picker.is_some() => {
+                if let Some(p) = self.picker.as_mut() {
+                    let outcome = p.pointer(id, phase, x, y, ticks());
+                    self.picker_did(outcome);
+                }
+            }
+            Event::Key { window, code, down, .. } if window == w.0 && self.picker.is_some() => {
+                if code == ui::keymap::ESC && down {
+                    self.picker_did(Outcome::Cancelled);
+                }
+            }
+            Event::Close { window } if window == w.0 && self.picker.is_some() => self.picker_did(Outcome::Cancelled),
             Event::Pointer { window, id, phase, x, y } if window == w.0 => {
                 if self.swallow == Some(id) {
                     if matches!(phase, Phase::Up | Phase::Cancel) {

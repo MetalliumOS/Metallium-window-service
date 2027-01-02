@@ -30,6 +30,7 @@ pub mod gesture;
 pub mod keyboard;
 pub mod paint;
 pub mod photo;
+pub mod pick;
 pub mod scroll;
 pub mod ui;
 

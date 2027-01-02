@@ -116,6 +116,16 @@ pub const SWITCH_HEIGHT: u32 = 2;
 pub const MENU_ITEM: u32 = 3;
 pub const SLIDER_HEIGHT: u32 = 4;
 
+/// Where a stepper in a row `r` has its minus and its plus.
+pub fn stepper_parts(r: Area) -> (Area, Area) {
+    let pad = (r.h / 5).max(12);
+    let side = r.h * 3 / 4;
+    let y = r.y + (r.h - side) / 2;
+    let plus = area(r.x + r.w - pad - side, y, side, side);
+    // (between them the value, as wide as two buttons and a little)
+    (area(plus.x - side * 9 / 4 - side, y, side, side), plus)
+}
+
 /// The tones of [`Painter::tile`].
 pub const TONE_CONTROL: u32 = 0;
 pub const TONE_ACCENT: u32 = 1;
@@ -168,6 +178,12 @@ pub struct Painter {
     pub slider_fine: extern "C" fn(&Host, &Style, Area, value: u32),
     /// [`checkbox`]: a box that is ticked or not, with its label.
     pub checkbox: extern "C" fn(&Host, &Style, Area, label: Str, checked: u32, enabled: u32, pressed: u32),
+    /// A row with a radio button.
+    pub radio: extern "C" fn(&Host, &Style, Area, label: Str, chosen: u32, enabled: u32, pressed: u32),
+    /// A row with a dropdown's box: what is chosen, and an arrow down.
+    pub dropdown: extern "C" fn(&Host, &Style, Area, label: Str, value: Str, enabled: u32, pressed: u32),
+    /// A row with a number stepper ([`stepper_parts`]); `pressed`: 0 none, 1 minus, 2 plus.
+    pub stepper: extern "C" fn(&Host, &Style, Area, label: Str, value: Str, pressed: u32),
 }
 
 /// The painters as built into this program.
@@ -201,6 +217,9 @@ pub const BUILT_IN: Painter = Painter {
     hero,
     slider_fine,
     checkbox,
+    radio,
+    dropdown,
+    stepper,
 };
 
 static CURRENT: AtomicPtr<Painter> = AtomicPtr::new(core::ptr::null_mut());
@@ -386,6 +405,102 @@ pub(crate) fn slider_accent(h: &Host, r: Area, value: u32) -> [Area; 2] {
     let tw = (r.h / 3).max(8);
     let tx = (r.x + r.w * value.min(100) as i32 / 100 - tw / 2).clamp(r.x, r.x + r.w - tw);
     [area(r.x, r.y + (r.h - th) / 2, tx - r.x, th), area(tx, r.y, tw, r.h)]
+}
+
+/// A radio button in a row of `r`, with its label. Chosen, it is a disc of Magic with a black dot (what is chosen is Magic); else a ring.
+pub extern "C" fn radio(h: &Host, s: &Style, r: Area, label: Str, chosen: u32, enabled: u32, pressed: u32) {
+    let (chosen, enabled) = (chosen != 0, enabled != 0);
+    let a = if enabled { 255 } else { s.ink_alpha[DISABLED] };
+    let ink = mix(PAGE, s.ink, a);
+    let side = switch_height(h);
+    let pad = (r.h / 5).max(12);
+    let b = area(r.x + pad, r.y + (r.h - side) / 2, side, side);
+    let lit = pressed != 0 && enabled;
+    let under = if lit { CONTROL } else { PAGE };
+    let wall = s.wallpaper != 0 && chosen;
+    if lit {
+        // (the highlight goes round the button, which may be a hole)
+        h.fill(area(r.x, r.y, r.w, b.y - r.y), 0, CONTROL, 255);
+        h.fill(area(r.x, b.y + side, r.w, r.y + r.h - b.y - side), 0, CONTROL, 255);
+        h.fill(area(r.x, b.y, b.x - r.x, side), 0, CONTROL, 255);
+        h.fill(area(b.x + side, b.y, r.x + r.w - b.x - side, side), 0, CONTROL, 255);
+    }
+    if chosen {
+        if wall {
+            h.hole(b);
+            h.fill(b, 0, s.plain, s.magic * a / 255);
+            // (a hole is square: what is round of it is made by the page coming back over its corners)
+            corners(h, b, under);
+        } else {
+            h.fill(b, side / 2, mix(PAGE, s.plain, a), 255);
+        }
+        let d = (side * 2 / 5) & !1;
+        h.fill(area(b.x + (side - d) / 2, b.y + (side - d) / 2, d, d), d / 2, PAGE, 255);
+    } else {
+        let w = (s.width / 190).max(2);
+        h.fill(b, side / 2, ink, 255);
+        h.fill(area(b.x + w, b.y + w, side - 2 * w, side - 2 * w), side / 2 - w, under, 255);
+    }
+    let th = h.height(TITLE);
+    h.label(b.x + side + pad, r.y + (r.h - th) / 2, TITLE, s.ink, s.ink_alpha[if enabled { PRIMARY } else { DISABLED }], label);
+}
+
+/// The four corners of the square `b` outside its circle, filled with `color`.
+fn corners(h: &Host, b: Area, color: u32) {
+    // (cos and sin of 0, 10, .. 90 degrees, of 1024)
+    const ARC: [(i32, i32); 10] = [(1024, 0), (1008, 178), (962, 350), (887, 512), (784, 658), (658, 784), (512, 887), (350, 962), (178, 1008), (0, 1024)];
+    let half = b.w * 8;
+    let (cx, cy) = (b.x * 16 + half, b.y * 16 + half);
+    for (sx, sy) in [(-1, -1), (1, -1), (1, 1), (-1, 1)] {
+        let mut pts = [[0i32; 2]; 11];
+        pts[0] = [cx + sx * half, cy + sy * half];
+        for (i, &(c, sn)) in ARC.iter().enumerate() {
+            pts[i + 1] = [cx + sx * half * c / 1024, cy + sy * half * sn / 1024];
+        }
+        (h.poly)(h.ctx, pts.as_ptr(), pts.len(), color);
+    }
+}
+
+/// A row with a dropdown: the label at the left, at the right a grey box (pressed as a button is) with what is chosen and an arrow down.
+pub extern "C" fn dropdown(h: &Host, s: &Style, r: Area, label: Str, value: Str, enabled: u32, pressed: u32) {
+    let enabled = enabled != 0;
+    let alpha = s.ink_alpha[if enabled { PRIMARY } else { DISABLED }];
+    let pad = (r.h / 5).max(12);
+    let (bw, bh) = (r.w * 11 / 20, r.h * 3 / 4);
+    let b = area(r.x + r.w - pad - bw, r.y + (r.h - bh) / 2, bw, bh);
+    let th = h.height(TITLE);
+    h.label(r.x + pad, r.y + (r.h - th) / 2, TITLE, s.ink, alpha, label);
+    h.fill(b, 0, if pressed != 0 && enabled { PRESSED } else { CONTROL }, 255);
+    let c = bh / 3;
+    (h.push_clip)(h.ctx, area(b.x + pad, b.y, b.w - 3 * pad - c, b.h));
+    h.label(b.x + pad, b.y + (b.h - th) / 2, TITLE, s.ink, alpha, value);
+    (h.pop_clip)(h.ctx);
+    // (the arrow: two strokes, in sixteenths of a pixel)
+    let (x, y, w) = ((b.x + b.w - pad - c) * 16, (b.y + b.h / 2 - c / 4) * 16, (c / 8).max(3) * 16);
+    let ink = mix(CONTROL, s.ink, alpha);
+    (h.line)(h.ctx, x, y, x + c * 8, y + c * 8, w, ink);
+    (h.line)(h.ctx, x + c * 8, y + c * 8, x + c * 16, y, w, ink);
+}
+
+/// A row with a number stepper: the label, and at the right a grey minus, the value (Magic: it is what has been chosen) and a grey plus.
+pub extern "C" fn stepper(h: &Host, s: &Style, r: Area, label: Str, value: Str, pressed: u32) {
+    let pad = (r.h / 5).max(12);
+    let (minus, plus) = stepper_parts(r);
+    let th = h.height(TITLE);
+    h.label(r.x + pad, r.y + (r.h - th) / 2, TITLE, s.ink, s.ink_alpha[PRIMARY], label);
+    for (i, b) in [minus, plus].iter().enumerate() {
+        h.fill(*b, 0, if pressed == i as u32 + 1 { PRESSED } else { CONTROL }, 255);
+        let (len, t) = (b.w * 2 / 5, (b.w / 14).max(4));
+        let (cx, cy) = (b.x + b.w / 2, b.y + b.h / 2);
+        h.fill(area(cx - len / 2, cy - t / 2, len, t), 0, s.ink, 255);
+        if i == 1 {
+            h.fill(area(cx - t / 2, cy - len / 2, t, len), 0, s.ink, 255);
+        }
+    }
+    let m = (h.measure)(h.ctx, LARGE, value);
+    let mid = (minus.x + minus.w + plus.x) / 2;
+    let color = if s.wallpaper != 0 { Theme::MAGIC_INK } else { s.ink };
+    h.label(mid - m.w / 2 - m.x, r.y + (r.h - h.height(LARGE)) / 2, LARGE, color, 255, value);
 }
 
 pub extern "C" fn slider(h: &Host, s: &Style, r: Area, value: u32) {

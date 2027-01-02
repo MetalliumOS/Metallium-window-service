@@ -141,6 +141,21 @@ impl Scroll {
     pub fn offset(&self) -> i32 {
         self.offset
     }
+
+    /// Put the content at `offset` (a picker's column going to a row).
+    pub(crate) fn set_offset(&mut self, offset: i32) {
+        self.offset = offset;
+    }
+
+    /// No finger, no flick, no spring: it stays where it is.
+    pub(crate) fn is_still(&self) -> bool {
+        self.drag.is_none() && self.v == 0 && self.spring.is_none()
+    }
+
+    /// A finger is on it.
+    pub(crate) fn held(&self) -> bool {
+        self.drag.is_some()
+    }
     fn max(&self) -> i32 {
         (self.content - self.view).max(0)
     }

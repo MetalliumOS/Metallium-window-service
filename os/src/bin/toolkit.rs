@@ -11,10 +11,12 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use metallium_draw::{FaceId, Rect};
 use metallium_programs::app::*;
+use metallium_programs::time::SystemTime;
 use metallium_programs::*;
-use metallium_window::os::app::{self, AppWindow, View};
+use metallium_window::clock;
+use metallium_window::os::app::{self, AppWindow, Pick, Picked, View};
 use metallium_window::proto::{Phase, Theme};
-use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, TextField, Tone, Touch};
+use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, Stepper, TextField, Tone, Touch};
 
 /// What can be touched on the page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,6 +34,13 @@ enum Target {
     Switch(u8),
     /// A check box of the Checkboxes section: a tap ticks it or not.
     Check(u8),
+    /// Choosing things: one of the radio buttons, the dropdown, the stepper, the date, time and colour pickers.
+    Radio(u8),
+    Drop,
+    Stepper,
+    Date,
+    Time,
+    Color,
     /// Files: pick a photo (`picker::pick_photo`), share a note (`picker::share`).
     Pick,
     Share,
@@ -45,11 +54,50 @@ fn direction(step: u8) -> &'static str {
 
 const BUTTONS: [(&str, Tone); 4] = [("Control", Tone::Control), ("Strong", Tone::Accent), ("Card", Tone::Card), ("Large button", Tone::Accent)];
 
+const SIZES: [&str; 3] = ["Small", "Medium", "Large"];
+const FRUITS: [&str; 6] = ["Apple", "Banana", "Cherry", "Mango", "Orange", "Pear"];
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// The pickers' tags.
+const PICK_FRUIT: u32 = 10;
+const PICK_DATE: u32 = 11;
+const PICK_TIME: u32 = 12;
+const PICK_COLOR: u32 = 13;
+
+/// What has been chosen in "Choosing things".
+struct Choices {
+    size: u8,
+    fruit: usize,
+    count: u32,
+    date: (i32, u32, u32),
+    time: (u32, u32),
+    color: u32,
+}
+
+impl Choices {
+    /// With today's date and the time it is.
+    fn new() -> Choices {
+        let now = SystemTime::now().map_or(0, |t| t.unix_secs() as i64);
+        let (date, time) = match now {
+            0 => ((2027, 1, 1), (12, 0)),
+            t => {
+                let ((hh, mm), (y, m, d, _)) = clock::civil(clock::local(t));
+                ((y as i32, m, d), (hh as u32, mm as u32))
+            }
+        };
+        Choices { size: 1, fruit: 0, count: 3, date, time, color: 0x3366CC }
+    }
+}
+
 /// The menus' tags.
 const MENU_BUTTON: u32 = 1;
 const MENU_CARD: u32 = 2;
 
 struct ToolkitView {
+    chosen: Choices,
+    /// The finger on the number stepper, and where the stepper is (content coordinates).
+    stepper: Stepper,
+    stepper_at: Rect,
     /// The window (given once it is open: the menu button opens a menu through it).
     win: Rc<RefCell<Option<AppWindow>>>,
     field: TextField,
@@ -82,6 +130,11 @@ impl ToolkitView {
     /// A place of the page (x the window's, y the content's) on the screen (the window's coordinates).
     fn on_screen(&self, r: Rect) -> Rect {
         Rect::new(r.x, r.y + self.page.y - self.scroll.offset(), r.w, r.h)
+    }
+
+    /// One step of the number (-1, 0 or 1), kept from 0 to 99.
+    fn step(&mut self, by: i32) {
+        self.chosen.count = self.chosen.count.saturating_add_signed(by).min(99);
     }
 
     fn field_at(&self) -> Rect {
@@ -152,6 +205,12 @@ impl View for ToolkitView {
         let pressed = self.pressed;
         let switches = self.switches;
         let checks = self.checks;
+        // (a stepper held down steps again and again)
+        let step = self.stepper.tick(ticks());
+        self.step(step);
+        let Choices { size, fruit, count, date, time, color } = self.chosen;
+        let held = self.stepper.held();
+        let mut stepper_at = self.stepper_at;
         let field = self.field.clone();
         let said_now = self.said.clone();
         let mut hits = Vec::new();
@@ -275,6 +334,38 @@ impl View for ToolkitView {
             f.checkbox(at(Rect::new(x, y, w, 110)), "Disabled, and cannot be ticked now", false, false, false);
             y += 110 + m * 2;
 
+            // Choosing things
+            y = heading(f, x, top, y, "Choosing things", m);
+            let rh = f.row_height();
+            for (i, name) in SIZES.iter().enumerate() {
+                let r = Rect::new(x, y, w, 110);
+                f.radio(at(r), name, size == i as u8, true, pressed == Some(Target::Radio(i as u8)));
+                hits.push((r, Target::Radio(i as u8)));
+                y += r.h;
+            }
+            let r = Rect::new(x, y + gap, w, rh);
+            f.dropdown(at(r), "Fruit", FRUITS[fruit], true, pressed == Some(Target::Drop));
+            hits.push((r, Target::Drop));
+            y = r.y + r.h;
+            let r = Rect::new(x, y, w, rh);
+            f.stepper(at(r), "Number", &format!("{count}"), held);
+            hits.push((r, Target::Stepper));
+            stepper_at = r;
+            y += r.h + gap;
+            let (yy, mm, dd) = date;
+            let buttons = [
+                (format!("Date: {dd} {} {yy}", MONTHS[(mm as usize + 11) % 12]), Target::Date),
+                (format!("Time: {:02}:{:02}", time.0, time.1), Target::Time),
+                (format!("Colour: #{color:06X}"), Target::Color),
+            ];
+            for (label, t) in buttons {
+                let r = Rect::new(x, y, w, 110);
+                f.button(at(r), Tone::Control, &label, pressed == Some(t));
+                hits.push((r, t));
+                y += r.h + gap;
+            }
+            y += m * 2;
+
             // Tones
             y = heading(f, x, top, y, "Tones", m);
             for (row, press) in [false, true].iter().enumerate() {
@@ -377,6 +468,7 @@ impl View for ToolkitView {
         });
         self.scroll = scroll;
         self.hits = hits;
+        self.stepper_at = stepper_at;
         // (the first drawing, or the page's height changed (a line about what happened came): drawn again at once with the right height)
         if self.end != end {
             self.end = end;
@@ -387,17 +479,31 @@ impl View for ToolkitView {
     }
 
     fn animating(&self, now: u64) -> bool {
-        self.scroll.moving(now)
+        self.scroll.moving(now) || self.stepper.held() != 0
+    }
+
+    fn picked(&mut self, tag: u32, value: Picked) {
+        match (tag, value) {
+            (PICK_FRUIT, Picked::Item(i)) => self.chosen.fruit = i,
+            (PICK_DATE, Picked::Date { year, month, day }) => self.chosen.date = (year, month, day),
+            (PICK_TIME, Picked::Time { hour, minute }) => self.chosen.time = (hour, minute),
+            (PICK_COLOR, Picked::Color(c)) => self.chosen.color = c,
+            _ => {}
+        }
     }
 
     fn pointer(&mut self, id: u8, phase: Phase, x: i32, y: i32) -> bool {
         match self.scroll.pointer(self.page, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share | Target::Switch(_) | Target::Check(_)));
+                if self.hit(cx, cy) == Some(Target::Stepper) {
+                    self.stepper.press(self.stepper_at, cx + self.page.x, cy, ticks());
+                }
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Radio(_) | Target::Drop | Target::Stepper | Target::Date | Target::Time | Target::Color | Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share | Target::Switch(_) | Target::Check(_)));
                 self.pressed.is_some()
             }
             Touch::Scrolling => {
                 self.pressed = None;
+                self.stepper.cancel();
                 true
             }
             Touch::Tap(cx, cy) => {
@@ -406,7 +512,21 @@ impl View for ToolkitView {
                 // (a tap on the field starts typing there; anywhere else it stops)
                 let fr = self.field_at();
                 self.field.tap(fr, x, y);
+                let step = self.stepper.release();
+                self.step(step);
+                let c = &self.chosen;
+                let pick = match what {
+                    Some(Target::Drop) => Some((PICK_FRUIT, Pick::List { title: String::from("Fruit"), items: FRUITS.iter().map(|&f| String::from(f)).collect(), chosen: c.fruit })),
+                    Some(Target::Date) => Some((PICK_DATE, Pick::Date { year: c.date.0, month: c.date.1, day: c.date.2, first: 2000, last: 2099 })),
+                    Some(Target::Time) => Some((PICK_TIME, Pick::Time { hour: c.time.0, minute: c.time.1 })),
+                    Some(Target::Color) => Some((PICK_COLOR, Pick::Color { title: String::from("Colour"), rgb: c.color })),
+                    _ => None,
+                };
+                if let (Some((tag, pick)), Some(w)) = (pick, self.win.borrow().as_ref()) {
+                    w.pick(tag, pick);
+                }
                 match what {
+                    Some(Target::Radio(i)) => self.chosen.size = i,
                     Some(Target::Button(i)) => self.said[1] = format!("Tapped: {}", BUTTONS[i as usize].0),
                     Some(Target::Switch(i)) => self.switches[i as usize] = !self.switches[i as usize],
                     Some(Target::Check(i)) => self.checks[i as usize] = !self.checks[i as usize],
@@ -437,6 +557,9 @@ impl View for ToolkitView {
                 true
             }
             Touch::None => {
+                if matches!(phase, Phase::Up | Phase::Cancel) {
+                    self.stepper.cancel();
+                }
                 if matches!(phase, Phase::Up | Phase::Cancel) && self.pressed.take().is_some() {
                     return true;
                 }
@@ -488,6 +611,9 @@ impl UIAbility for Toolkit {
         let slot = Rc::new(RefCell::new(None));
         let view = ToolkitView {
             win: slot.clone(),
+            chosen: Choices::new(),
+            stepper: Stepper::default(),
+            stepper_at: Rect::default(),
             field: TextField::with_max(80),
             said: [String::new(), String::new(), String::new()],
             pressed: None,

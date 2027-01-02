@@ -269,6 +269,59 @@ impl Icon {
     }
 }
 
+/// Where a stepper in the row `r` has its minus and its plus.
+pub fn stepper_parts(r: Rect) -> (Rect, Rect) {
+    let (m, p) = paint::stepper_parts(area(r));
+    (Rect::new(m.x, m.y, m.w, m.h), Rect::new(p.x, p.y, p.w, p.h))
+}
+
+/// A finger on a stepper's minus or plus: a tap steps once; held, it steps again and again. The app says when it goes down ([`press`](Stepper::press)),
+/// comes up ([`release`](Stepper::release)) or scrolls the page instead ([`cancel`](Stepper::cancel)), and asks [`tick`](Stepper::tick) while it is held
+/// ([`View::animating`](crate::os::app::View::animating)). Each answers with the step to take: -1, 0 or 1.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stepper {
+    held: i32,
+    next: u64,
+    repeated: bool,
+}
+
+impl Stepper {
+    /// How long a finger is held before it repeats, and how often then (ticks of 10 ms).
+    const DELAY: u64 = 40;
+    const EVERY: u64 = 10;
+
+    /// A finger went down at (x, y) of a stepper in the row `r`. Whether it is on a button of it.
+    pub fn press(&mut self, r: Rect, x: i32, y: i32, now: u64) -> bool {
+        let (minus, plus) = stepper_parts(r);
+        *self = Stepper { held: if minus.contains(x, y) { -1 } else { plus.contains(x, y) as i32 }, next: now + Self::DELAY, repeated: false };
+        self.held != 0
+    }
+
+    /// Which button is held (for [`Frame::stepper`]).
+    pub fn held(&self) -> i32 {
+        self.held
+    }
+
+    pub fn tick(&mut self, now: u64) -> i32 {
+        if self.held == 0 || now < self.next {
+            return 0;
+        }
+        self.next = now + Self::EVERY;
+        self.repeated = true;
+        self.held
+    }
+
+    pub fn release(&mut self) -> i32 {
+        let step = if self.repeated { 0 } else { self.held };
+        self.held = 0;
+        step
+    }
+
+    pub fn cancel(&mut self) {
+        self.held = 0;
+    }
+}
+
 /// How a [`Frame::list_row`] looks: an arrow at its right, dimmed, a line under it, its symbol with no square.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowLook {
@@ -711,16 +764,35 @@ impl Frame {
     /// A slider for a hue: the hues from red round to red along its line, the thumb at `value` (0 to 100; [`slider_value`] turns a finger's x into one).
     /// As high as every slider ([`slider_height`](Self::slider_height)), in the middle of `r`.
     pub fn hue_slider(&mut self, r: Rect, value: u8) {
+        self.gradient_slider(r, value, |i| Theme::rgb(Theme::color((i * 359 / 100) as u16, 50)));
+    }
+
+    /// A slider over a run of colours: `color(0)` at its left to `color(100)` at its right, a thumb at `value`.
+    pub fn gradient_slider(&mut self, r: Rect, value: u8, color: impl Fn(u32) -> u32) {
         const STRIPS: i32 = 36;
         let h = self.slider_height().min(r.h);
         let (y, line, thumb) = (r.y + (r.h - h) / 2, (h / 3).max(4), (h / 4).max(6));
         for i in 0..STRIPS {
             let (x0, x1) = (r.x + r.w * i / STRIPS, r.x + r.w * (i + 1) / STRIPS);
-            let color = Theme::rgb(Theme::color((i * 359 / (STRIPS - 1)) as u16, 50));
-            let _ = self.list.fill(Rect::new(x0, y + (h - line) / 2, x1 - x0, line), color);
+            let _ = self.list.fill(Rect::new(x0, y + (h - line) / 2, x1 - x0, line), color((i * 100 / (STRIPS - 1)) as u32));
         }
         let x = r.x + (r.w - thumb) * value.min(100) as i32 / 100;
         let _ = self.list.fill(Rect::new(x, y, thumb, h), self.theme.ink);
+    }
+
+    /// Draw only inside `r`: what `f` draws is cut to it, its Magic too.
+    pub(crate) fn clipped(&mut self, r: Rect, f: impl FnOnce(&mut Frame)) {
+        let was = self.visible;
+        self.visible = Some(r.intersect(&self.visible()));
+        let _ = self.list.push_clip(r);
+        f(self);
+        let _ = self.list.pop_clip();
+        self.visible = was;
+    }
+
+    /// The tick this picture is drawn at.
+    pub(crate) fn tick(&self) -> u64 {
+        self.now
     }
 
     /// A picture to choose among others (a wallpaper): `image` filling `r`, lighter under the finger, framed in ink when it is the chosen one.
@@ -821,6 +893,27 @@ impl Frame {
     /// what a finger taps: the app turns `checked` over.
     pub fn checkbox(&mut self, r: Rect, label: &str, checked: bool, enabled: bool, pressed: bool) {
         self.paint(|p, h, s| (p.checkbox)(h, s, area(r), paint::Str::new(label), checked as u32, enabled as u32, pressed as u32));
+    }
+
+    /// A radio button with its label in the row `r`: one of a few of which one is chosen. Chosen, it is Magic.
+    pub fn radio(&mut self, r: Rect, label: &str, chosen: bool, enabled: bool, pressed: bool) {
+        self.paint(|p, h, s| (p.radio)(h, s, area(r), paint::Str::new(label), chosen as u32, enabled as u32, pressed as u32));
+    }
+
+    /// A dropdown in the row `r`: `label`, and `value` in a box with an arrow. A tap on it is for the app to ask for the list ([`crate::pick::Picker::list`]).
+    pub fn dropdown(&mut self, r: Rect, label: &str, value: &str, enabled: bool, pressed: bool) {
+        self.paint(|p, h, s| (p.dropdown)(h, s, area(r), paint::Str::new(label), paint::Str::new(value), enabled as u32, pressed as u32));
+    }
+
+    /// A number stepper in the row `r`: `label`, minus, `value` and plus. `pressed`: -1 the minus is held, 1 the plus, 0 neither. Its touches are
+    /// [`Stepper`]'s, on the places [`stepper_parts`] names.
+    pub fn stepper(&mut self, r: Rect, label: &str, value: &str, pressed: i32) {
+        let which = match pressed {
+            -1 => 1,
+            1 => 2,
+            _ => 0,
+        };
+        self.paint(|p, h, s| (p.stepper)(h, s, area(r), paint::Str::new(label), paint::Str::new(value), which));
     }
 
     /// A row of a settings list in `r`: `title`, and under it `summary` (dim) if there is one; at its right `value` (secondary). Lit while `pressed`. (`chevron`: a row

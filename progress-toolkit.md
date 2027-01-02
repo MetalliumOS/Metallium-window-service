@@ -10,6 +10,9 @@ Last checked against the code: 2027-01-02.
 - [x] Button (`button`)
 - [x] Switch, and a row with a switch (`switch`, `switch_row`)
 - [x] Checkbox (`checkbox`)
+- [x] Radio button (`radio`)
+- [x] Dropdown (`dropdown`, opening `Pick::List`)
+- [x] Number stepper, repeating while held (`stepper`, `Stepper`)
 - [x] Slider, fine slider, hue slider, slider showing the wallpaper (`slider`, `slider_fine`, `hue_slider`, `slider_magic`)
 - [x] Progress bar, with a known amount (`progress`)
 - [x] Colour swatch (`swatch`)
@@ -27,6 +30,12 @@ Last checked against the code: 2027-01-02.
 - [x] Copy, paste and clear from a long-press menu, on the whole field (`field_menu`)
 - [x] On-screen keyboard: English QWERTY and two symbol layers, shift, repeating backspace, haptics
 - [x] Hardware keys (`keymap`)
+
+### Pickers (`AppWindow::pick`, `View::picked`)
+- [x] Date (`Pick::Date`)
+- [x] Time, 24 hours (`Pick::Time`)
+- [x] One of a list (`Pick::List`)
+- [x] Full colour: hue, saturation, brightness (`Pick::Color`)
 
 ### Menus and touch
 - [x] Long-press context menu (`Menu`, `View::context_menu`)
@@ -54,14 +63,6 @@ Last checked against the code: 2027-01-02.
 - [x] Large time figures (`clock::figures`)
 
 ## Not implemented
-
-### Choosing things
-- [ ] Date picker
-- [ ] Time picker
-- [ ] Dropdown (one from a short list)
-- [ ] Radio buttons
-- [ ] Number stepper (minus and plus)
-- [ ] Full colour picker
 
 ### Text
 - [ ] Multi-line text field or editor
@@ -107,8 +108,9 @@ Last checked against the code: 2027-01-02.
 - [ ] Action icons: add, delete, search, share, edit, close, play
 
 ## Suggested order
-1. Date and time picker
-2. Dialog box
-3. Multi-line text and wrapping
-4. Dropdown and radio buttons
-5. Action icons
+1. Dialog box
+2. Multi-line text and wrapping
+3. Action icons
+
+## Where Magic goes
+Magic shows what is chosen or on: the row in a picker, the radio dot, the stepper's number, a picker's headline, switches, checkboxes, sliders. What is pressed to act (buttons, Done, Cancel, minus, plus, the dropdown's box) is grey.

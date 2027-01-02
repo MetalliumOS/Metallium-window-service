@@ -267,8 +267,9 @@ enum Target {
     Zone(u16),
     /// Date & time: the "Set time automatically" switch; a slider of the time set by hand (hour, minute, day, month, year); and the button that sets it.
     TimeAuto,
-    When(u8),
-    SetTime,
+    /// The rows that open the date and the time picker (a time set by hand).
+    SetDate,
+    SetClock,
     Brightness,
     Timeout,
     /// The system volume's slider (Sound).
@@ -383,10 +384,8 @@ struct SettingsView {
     bright: u8,
     /// How long the screen stays on untouched (seconds; 0: for ever).
     timeout: u16,
-    /// The time comes from the network; the time being set by hand (`None`: the sliders follow the clock); until when (ticks) the page is drawn again
-    /// and again after it was set, for the clock to show it.
+    /// The time comes from the network; until when (ticks) the page is drawn again after it was set by hand (the clock is set a moment later).
     time_auto: bool,
-    when: Option<When>,
     settling: u64,
     /// The system volume (percent), as the audio service has it.
     volume: u8,
@@ -590,7 +589,6 @@ impl SettingsView {
             }
             if matches!(self.page, Page::Time) {
                 self.time_auto = s.time_auto(None).unwrap_or(true);
-                self.when = None;
             }
             if self.page == Page::Developer {
                 self.usb = s.usb_control(None).unwrap_or(None);
@@ -651,15 +649,15 @@ impl SettingsView {
         }
     }
 
-    /// One of the five of the time set by hand, from its slider.
-    fn set_when(&mut self, k: u8, pct: u8) {
-        let k = (k as usize).min(4);
-        let mut when = self.when.unwrap_or_else(when_now);
-        let (lo, hi) = when_range(&when, k);
-        when[k] = lo + (pct.min(100) as u32 * (hi - lo) + 50) / 100;
-        // (a shorter month takes the day back with it)
-        when[2] = when[2].min(when_range(&when, 2).1);
-        self.when = Some(when);
+    /// Set the clock to this date and time of the chosen zone.
+    fn set_clock(&mut self, (y, m, d): (i64, u32, u32), (hh, mm): (u32, u32)) {
+        let Some(s) = self.sys else { return };
+        let utc = metallium_window::clock::from_local(y, m, d, hh, mm);
+        match s.set_time(utc.max(0) as u64) {
+            // (the clock is set a moment after the answer: the page shows it as it comes)
+            Ok(()) => self.settling = ticks() + 100,
+            Err(_) => self.said = String::from("The time could not be set"),
+        }
     }
 
     /// The system volume from its slider (the audio service keeps it; a program that cannot reach the service just sees it not change).
@@ -805,6 +803,10 @@ fn bytes(n: u64) -> String {
     }
 }
 
+/// The pickers' tags.
+const PICK_DATE: u32 = 1;
+const PICK_TIME: u32 = 2;
+
 /// The date and the time in the chosen zone, if the machine knows them.
 fn clock() -> Option<(String, String)> {
     let s = metallium_window::clock::local(SystemTime::now()?.unix_secs() as i64);
@@ -818,29 +820,14 @@ fn utc_now() -> i64 {
     SystemTime::now().map_or(0, |t| t.unix_secs() as i64)
 }
 
-/// The time set by hand, before it is set: hour, minute, day, month, year. It starts at what the clock shows (or at noon on 1 January 2027 where it shows
-/// nothing).
-type When = [u32; 5];
-
-fn when_now() -> When {
+/// Now in the chosen zone, as (year, month, day) and (hour, minute): where a picker starts. Noon on 1 January 2027 where the clock shows nothing.
+fn date_and_time() -> ((i64, u32, u32), (u32, u32)) {
     let t = utc_now();
     if t == 0 {
-        return [12, 0, 1, 1, 2027];
+        return ((2027, 1, 1), (12, 0));
     }
     let ((hh, mm), (y, m, d, _)) = metallium_window::clock::civil(metallium_window::clock::local(t));
-    [hh as u32, mm as u32, d, m, (y as u32).clamp(WHEN[4].0, WHEN[4].1)]
-}
-
-/// What each of the five may be, and what it is called.
-const WHEN: [(u32, u32); 5] = [(0, 23), (0, 59), (1, 31), (1, 12), (2024, 2099)];
-const WHEN_NAMES: [&str; 5] = ["Hour", "Minute", "Day", "Month", "Year"];
-
-fn when_range(when: &When, k: usize) -> (u32, u32) {
-    if k == 2 {
-        (1, metallium_window::clock::month_days(when[4] as i64, when[3]))
-    } else {
-        WHEN[k]
-    }
+    ((y, m, d), (hh as u32, mm as u32))
 }
 
 /// What the machine says of itself: (processors, memory pages, free pages, ticks a second).
@@ -863,6 +850,16 @@ impl View for SettingsView {
             self.found = None;
         }
         SettingsView::refresh(self);
+    }
+
+    fn picked(&mut self, _tag: u32, value: app::Picked) {
+        // (a picked date keeps the time of day; a picked time keeps the date)
+        let (date, time) = date_and_time();
+        match value {
+            app::Picked::Date { year, month, day } => self.set_clock((year as i64, month, day), time),
+            app::Picked::Time { hour, minute } => self.set_clock(date, (hour, minute)),
+            _ => {}
+        }
     }
 
     fn draw(&mut self, f: &mut Frame) {
@@ -975,7 +972,7 @@ impl View for SettingsView {
         let join = self.join;
         let (apps_list, pol, consent) = (self.apps_list.clone(), self.pol, self.consent);
         let (found, package) = (self.found.clone(), self.package);
-        let (time_auto, when) = (self.time_auto, self.when);
+        let time_auto = self.time_auto;
         let sum = |p: Page| SECTIONS.iter().position(|&s| s == p).map_or("", |i| summaries[i].as_str());
         let (th_h, body_h) = (line_h(FaceId::Title), line_h(FaceId::Body));
         f.scrolled(area, &mut scroll, self.end.max(1), |f, top| {
@@ -1511,24 +1508,14 @@ impl View for SettingsView {
                     hits.push((r, Target::TimeAuto));
                     y += r.h + m;
                     if !time_auto {
-                        let when = when.unwrap_or_else(when_now);
-                        const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-                        for k in 0..5 {
-                            let (lo, hi) = when_range(&when, k);
-                            let value = match k {
-                                0 | 1 => format!("{:02}", when[k]),
-                                3 => String::from(MONTHS[(when[3] as usize - 1) % 12]),
-                                _ => format!("{}", when[k]),
-                            };
-                            let pos = ((when[k].saturating_sub(lo) * 100 + (hi - lo) / 2) / (hi - lo)) as u8;
-                            slide(f, &mut y, &mut hits, WHEN_NAMES[k], &value, pos, Target::When(k as u8));
+                        for (name, value, t) in [("Date", d.as_str(), Target::SetDate), ("Time", t.as_str(), Target::SetClock)] {
+                            let r = Rect::new(x, y, w, row_h);
+                            f.list_row(at(r), None, name, "", value, opens, pressed == Some(t));
+                            hits.push((r, t));
+                            y += r.h;
                         }
-                        let r = Rect::new(bx, y, bw, bh);
-                        f.button(at(r), Tone::Control, "Set date and time", pressed == Some(Target::SetTime));
-                        hits.push((r, Target::SetTime));
-                        y += bh + m;
-                        f.text(x + pad, top + y, FaceId::Body, Ink::Secondary, "With a wrong date, secure connections fail.");
-                        y += body_h + m;
+                        f.text(x + pad, top + y + 12, FaceId::Body, Ink::Secondary, "With a wrong date, secure connections fail.");
+                        y += body_h + m + 12;
                     }
                     let zone = metallium_window::clock::zone(metallium_window::clock::zone_id());
                     let r = Rect::new(x, y, w, row_h);
@@ -1590,7 +1577,6 @@ impl View for SettingsView {
                 Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), done),
                 Target::Volume => self.set_volume(ui::slider_value(r, x)),
                 Target::Timeout => self.set_timeout(ui::slider_value(r, x)),
-                Target::When(k) => self.set_when(k, ui::slider_value(r, x)),
                 _ => self.set_brightness(ui::slider_value(r, x), done),
             }
             if done {
@@ -1600,7 +1586,7 @@ impl View for SettingsView {
         }
         if phase == Phase::Down {
             if let Some((cx, cy)) = self.content_at(x, y) {
-                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::When(_) | Target::Brightness | Target::Timeout | Target::Volume | Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
+                let which = self.hit(cx, cy).filter(|t| matches!(t, Target::Brightness | Target::Timeout | Target::Volume | Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size));
                 if let Some(which) = which {
                     self.sliding = Some((id, which));
                     let r = track(&self.hits, which);
@@ -1608,8 +1594,7 @@ impl View for SettingsView {
                         Target::HueA | Target::HueB | Target::LightA | Target::LightB | Target::Smooth | Target::Drift | Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size => self.set_look(which, ui::slider_value(r, x), false),
                         Target::Volume => self.set_volume(ui::slider_value(r, x)),
                         Target::Timeout => self.set_timeout(ui::slider_value(r, x)),
-                        Target::When(k) => self.set_when(k, ui::slider_value(r, x)),
-                        _ => self.set_brightness(ui::slider_value(r, x), false),
+                                _ => self.set_brightness(ui::slider_value(r, x), false),
                     }
                     return true;
                 }
@@ -1617,7 +1602,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Zone(_) | Target::TimeAuto | Target::SetTime | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset ));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Zone(_) | Target::TimeAuto | Target::SetDate | Target::SetClock | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset ));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1802,27 +1787,23 @@ impl View for SettingsView {
                             match s.time_auto(Some(!self.time_auto)) {
                                 Ok(on) => {
                                     self.time_auto = on;
-                                    self.when = None;
                                 }
                                 Err(_) => self.said = String::from("The time could not be changed"),
                             }
                         }
                     }
-                    Some(Target::SetTime) => {
-                        if let Some(s) = self.sys {
-                            let [hh, mm, d, m, y] = self.when.unwrap_or_else(when_now);
-                            let utc = metallium_window::clock::from_local(y as i64, m, d, hh, mm);
-                            match s.set_time(utc.max(0) as u64) {
-                                Ok(()) => {
-                                    self.when = None;
-                                    // (the clock is set a moment after the answer: the page shows it as it comes)
-                                    self.settling = ticks() + 100;
-                                }
-                                Err(_) => self.said = String::from("The time could not be set"),
-                            }
+                    Some(Target::SetDate) => {
+                        let (y, m, d) = date_and_time().0;
+                        if let Some(w) = self.win.borrow().as_ref() {
+                            w.pick(PICK_DATE, app::Pick::Date { year: y as i32, month: m, day: d, first: 2024, last: 2099 });
                         }
                     }
-                    Some(Target::When(_)) => {}
+                    Some(Target::SetClock) => {
+                        let (hour, minute) = date_and_time().1;
+                        if let Some(w) = self.win.borrow().as_ref() {
+                            w.pick(PICK_TIME, app::Pick::Time { hour, minute });
+                        }
+                    }
                     Some(Target::Brightness | Target::Timeout | Target::Volume | Target::HueA | Target::LightA | Target::HueB | Target::LightB | Target::Smooth | Target::Drift) => {}
                     Some(Target::Direction | Target::Speed | Target::Strength | Target::Softness | Target::Size | Target::Field) => {}
                     // (no `_` here: a target without an arm does not build. A tap's handlers were once lost unnoticed behind one.)
@@ -1911,7 +1892,7 @@ impl UIAbility for Settings {
             end: 0,
             hits: Vec::new(),
             pressed: None,
-            bright: 100, time_auto: true, when: None, settling: 0,
+            bright: 100, time_auto: true, settling: 0,
             timeout: 60,
             volume: 60,
             sliding: None,
