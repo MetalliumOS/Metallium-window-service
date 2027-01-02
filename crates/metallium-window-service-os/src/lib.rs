@@ -102,6 +102,9 @@ const SS_THEME_GET: u64 = 15;
 const SS_USB_SET: u64 = 16;
 const SS_FILES: u64 = 17;
 const SS_LOGS: u64 = 18;
+/// The session service sets the wall clock from the machine's clock counter, and keeps the difference between the two; how often it is told the count (ms).
+const SS_CLOCK: u64 = 21;
+const CLOCK_KEEP_MS: u64 = 10_000;
 /// `CHILD` (`what << 8 | uid << 16`; 5: the sender's own session's blocked bits) and `APPS` (a child's apps, `stage << 8`).
 const SS_CHILD: u64 = 19;
 const SS_APPS: u64 = 20;
@@ -474,6 +477,9 @@ pub struct Os {
     battery_checked: u64,
     /// The battery as last read, for the lock screen's status bar.
     power: Option<metallium_window_proto::Battery>,
+    /// Whether the session service has been told the clock's count, and when it was last tried.
+    clock_told: bool,
+    clock_checked: u64,
     /// Screenshots (a debugging aid): the buffer on the screen, and whether the volume keys are down.
     front: usize,
     vol: u8,
@@ -619,7 +625,7 @@ impl Os {
         let desc = BufferDesc::new(w, h, w, Format::Xrgb8888).expect("the screen's size is a buffer's");
         let presenter = Presenter::new(GpuLink { gpu: cfg.gpu }, proto, desc, fence, fb2.is_some());
         let service = WindowService::new(w, h, OsPages::default());
-        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, remove_armed: false, remove_target: [0, 0], copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, battery_checked: 0, power: None, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0, files_told: None, files_loaded: false };
+        let mut os = Os { gpu_resets: 0, theme_kept: None, service, cfg, fb, fb2, shadow: Vec::new(), soft: None, w, presenter, scene_px: 0, idle_since: 0, last_tick: 0, last_squeeze: 0, hib: metallium_window_service::hibernate::Hibernate::new(), squeeze: Vec::new(), waiting: [0; 3], mouse: (0, 0, false), touchscreen: false, present_ns: 0, report_at: 0, finger: (0, 0, 0, 0, 0, 0, 0, 0, 0), frames_total: 0, verify_fails: 0, verify_after: 0, remove_armed: false, remove_target: [0, 0], copy_ns: 0, upload_ns: 0, slowest_ns: 0, hidden: false, hidden_checked: 0, battery_checked: 0, clock_told: false, clock_checked: 0, power: None, front: 0, vol: 0, rec: Vec::new(), rec_on: false, grab_seq: 0, grab_last: 0, grab_pending: false, grab_on: false, snap: map_snapshot(), rec_enabled: false, rec_end: 0, lock: None, logged_in: true, switch_checked: 0, open_form: false, busy_user: None, volume: 0, files_told: None, files_loaded: false };
         // (on, whatever a window service before this one left; and off again after a minute with nobody there)
         let _ = call(os.cfg.gpu, [GPU_BACKLIGHT, DISPLAY_ON, 0]);
         os.service.set_screen_timeout(SCREEN_TIMEOUT);
@@ -674,6 +680,24 @@ impl Os {
                 metallium_driver_rt::println!("[window-service] app task {task} out of sight: {done} pages compressed");
             }
             self.squeeze.remove(0);
+        }
+    }
+
+    /// The time of day before any network has told it. A machine whose own clock only counts (`CLOCK_COUNTER`, a phone's power chip) has the difference
+    /// between that count and the time of day kept by the session service, which is told the count: it sets the wall clock from the two at start, and keeps
+    /// the difference right as the network (or anyone) sets the clock.
+    fn keep_clock(&mut self, now: u64) {
+        // (not before the data can be read; until it has been told once, tried again soon)
+        let every = if self.clock_told { CLOCK_KEEP_MS } else { 500 };
+        if self.cfg.sessions == 0 || self.volume != 0 || (self.clock_checked != 0 && now < self.clock_checked + every) {
+            return;
+        }
+        self.clock_checked = now.max(1);
+        if let (0, r) = call(self.cfg.input, [metallium_driver_rt::proto::input::CLOCK_COUNTER, 0, 0]) {
+            if r[0] == 1 {
+                // (answered is told: the consoles of other ttys are refused, and need not ask twice a second for ever)
+                self.clock_told = matches!(call(self.cfg.sessions, [SS_CLOCK, r[1], 0]), (0, _));
+            }
         }
     }
 
@@ -1295,6 +1319,8 @@ impl Os {
                 }
             }
         }
+        // (before the lock screen's step: the first picture of it has the time, where it can be had)
+        self.keep_clock(now);
         self.step_lock();
         // the brightness a shell client set (the display driver's `GPU_BACKLIGHT`: it obeys the screen task, which this is), the latest of a step's only
         if let Some(p) = self.service.take_brightness() {
