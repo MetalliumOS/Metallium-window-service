@@ -47,6 +47,7 @@ Last checked against the code: 2027-01-02.
 ### Menus and touch
 - [x] Long-press context menu (`Menu`, `View::context_menu`)
 - [x] Scrolling with fling, spring-back and a position bar (`Scroll`, `scrolled`)
+- [x] Smooth scrolling: only the pieces are moved while a page scrolls, the page behind them is sent again only when it changed (about 50 frames a second on the phone)
 - [x] Pull down to refresh (`View::refresh`, `can_refresh`)
 - [x] Quick swipe left or right on a page (`View::swipe`)
 - [x] Back (`View::back`)

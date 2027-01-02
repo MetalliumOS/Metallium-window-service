@@ -319,6 +319,8 @@ struct State<V: View> {
     holes: Vec<Rect>,
     /// And those of the pieces of its parts that scroll, by their keys ([`ui::Frame::remembering`]).
     piece_holes: Vec<(u32, bool, Vec<Rect>)>,
+    /// The page (all but what scrolls) as it was last sent; empty: to be sent whatever it is.
+    page_sent: Vec<u8>,
     /// The picker over the view's page, while one is asked for.
     picker: Option<Picker>,
     /// The dialog box over it.
@@ -378,7 +380,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     if let Ok(z) = win.time_zone(None) {
         crate::clock::set_zone(z);
     }
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), picker: None, dialog: None };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, dialog: None };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.picker.as_ref().map_or_else(|| s.view.animating(ticks()), |p| p.animating(ticks()));
@@ -416,6 +418,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             s.h.dirty.set(true); // (it was hidden: what it shows may be old)
         }
         if !shown {
+            s.page_sent.clear();
             // (the app left the screen: its menu goes at once, a held finger is forgotten)
             s.drop_menu();
             s.drop_bar();
@@ -461,9 +464,16 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             let way = s.h.way.replace(0);
             if way != 0 {
                 let _ = s.win.transition(s.w, way);
+                // (what moves in is the picture that comes after: it is sent, the same or not)
+                s.page_sent.clear();
             }
             let held = s.place_parts(size.0, parts);
-            let _ = s.win.draw(s.w, &list, false);
+            // (the page itself, behind what scrolls, is the same from frame to frame while a page scrolls: sending it again would only wait for the window
+            // service to finish its frame, and hold the next move back by that long)
+            let page = metallium_draw::wire::encode(&list).unwrap_or_default();
+            if page != s.page_sent && s.win.draw(s.w, &list, false).is_ok() {
+                s.page_sent = page;
+            }
             if held {
                 let _ = s.win.hold(s.w, false);
             }
@@ -625,7 +635,10 @@ impl<V: View> State<V> {
         let (h, w) = (self.h.clone(), self.w);
         let menu_win = self.menu.as_ref().map(|m| m.win.0);
         match e {
-            Event::Configure { window, .. } if window == w.0 => h.dirty.set(true),
+            Event::Configure { window, .. } if window == w.0 => {
+                self.page_sent.clear();
+                h.dirty.set(true);
+            }
             Event::Configure { window, state, .. } if Some(window) == menu_win => self.menu_in_card(crate::proto::card_progress(state)),
             Event::Pointer { window, id, phase, x, y } if Some(window) == menu_win => self.menu_pointer(id, phase, x, y),
             Event::Pointer { window, phase, x, y, .. } if self.dialog.as_ref().is_some_and(|d| d.win.0 == window) => self.dialog_pointer(phase, x, y),
