@@ -924,6 +924,10 @@ impl Event {
 
     /// An event from words a compositor wrote (a client trusts the compositor, but a torn or unknown event is `None`, never a panic).
     pub fn decode(w: &[u32; session::EVENT_WORDS]) -> Option<Event> {
+        // (the one event with no window: its second word is the keyboard's kind and the count of cursor moves, not a window's number)
+        if w[0] == ev::INPUT {
+            return Some(Event::Input { on: w[2] != 0, kind: InputKind::from_u8(w[1] as u8), serial: (w[1] >> 8) as u16 });
+        }
         let window = u8::try_from(w[1]).ok()?;
         Some(match w[0] {
             ev::CONFIGURE => Event::Configure { window, w: w[2], h: w[3], state: w[4] },
@@ -945,7 +949,6 @@ impl Event {
             ev::FOCUS => Event::Focus { window, gained: w[2] != 0 },
             ev::CLOSE => Event::Close { window },
             ev::FRAME_DONE => Event::FrameDone { window },
-            ev::INPUT => Event::Input { on: w[2] != 0, kind: InputKind::from_u8(w[1] as u8), serial: (w[1] >> 8) as u16 },
             _ => return None,
         })
     }
@@ -1096,6 +1099,16 @@ mod tests {
         w[0] = ev::CLOSE;
         w[1] = 1000;
         assert_eq!(Event::decode(&w), None);
+    }
+
+    #[test]
+    fn the_keyboard_is_asked_for_whatever_the_cursor_has_done() {
+        for kind in [InputKind::Text, InputKind::Number, InputKind::Email, InputKind::Password] {
+            for serial in [0, 1, 2, 255, 256, u16::MAX] {
+                let e = Event::Input { on: true, kind, serial };
+                assert_eq!(Event::decode(&e.encode()), Some(e), "{kind:?} {serial}");
+            }
+        }
     }
 
     #[test]
