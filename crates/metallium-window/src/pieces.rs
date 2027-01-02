@@ -71,7 +71,7 @@ pub(crate) fn place<W: Copy>(stage: &mut dyn Stage<W>, old: Vec<Part<W>>, sw: u3
         stage.destroy(f.win);
     }
     // the pieces that only move, all at once, first: what shows is one place of the content throughout
-    let layer_of = |p: &Scrolled| (0, p.top, sw, ui::PIECE as u32);
+    let layer_of = |p: &Scrolled| (p.left, p.top, sw, ui::PIECE as u32);
     let mut moves = Vec::new();
     for (i, p, _) in &placed {
         let part = &mut kept[*i];
@@ -184,7 +184,7 @@ mod tests {
             .map(|k| {
                 let mut list = CommandList::new();
                 let _ = list.fill(Rect::new(0, 0, 1080, ui::PIECE), k as u32);
-                Scrolled { at: AT, top: AT.y + k * ui::PIECE - off, key: k as u32, list, holes: Vec::new(), paged: false }
+                Scrolled { at: AT, top: AT.y + k * ui::PIECE - off, left: 0, key: k as u32, list, holes: Vec::new(), paged: false }
             })
             .collect()
     }

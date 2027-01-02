@@ -1227,7 +1227,7 @@ impl Lock {
             Key::Space => self.push(b' '),
             Key::Backspace => self.backspace(),
             Key::Enter => return self.enter(t, now),
-            Key::Shift | Key::Symbols(_) | Key::More(_) => {}
+            Key::Shift | Key::Symbols(_) | Key::More(_) | Key::Lang | Key::Emoji(_) => {}
         }
         // (a capital is for one letter, as on a phone; the page keys change the layer)
         self.pad.press(k);

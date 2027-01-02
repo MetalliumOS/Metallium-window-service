@@ -360,6 +360,10 @@ impl Windows {
     pub fn input(&self, w: Window, on: bool) -> Result<(), Error> {
         self.with(|c, t| c.input(t, w, on))
     }
+    /// [`input`](Self::input) saying which keyboard suits it (see [`Connection::input_as`]).
+    pub fn input_as(&self, w: Window, on: bool, kind: crate::proto::InputKind, serial: u16) -> Result<(), Error> {
+        self.with(|c, t| c.input_as(t, w, on, kind, serial))
+    }
     /// The on-screen keyboard's key for the window typed into (shell only).
     pub fn type_key(&self, code: u32, down: bool, mods: u32) -> Result<(), Error> {
         self.with(|c, t| c.type_key(t, code, down, mods))

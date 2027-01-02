@@ -20,8 +20,9 @@ use metallium_programs::*;
 use metallium_window::bars;
 use metallium_window::proto::Battery;
 use metallium_window::os::Windows;
-use metallium_window::proto::{Event, Kind, Phase};
-use metallium_window::keyboard::{self as kbd, Key, Pad};
+use metallium_window::proto::{Event, InputKind, Kind, Lang, Phase};
+use metallium_window::keyboard::{self as kbd, Key, Layer, Pad};
+use metallium_window::suggest::{self, Suggest};
 use metallium_window::ui::{self, Icon, Ink, Theme};
 use metallium_window::Window;
 
@@ -673,6 +674,16 @@ struct Ask {
     lines: [String; 2],
 }
 
+/// The keyboard's layout for the system's language ([`kbd::LAYOUTS`]).
+fn layout_of(lang: u8) -> u8 {
+    match Lang::from_u8(lang) {
+        Lang::De => 1,
+        Lang::Fr => 2,
+        Lang::Es => 3,
+        Lang::En | Lang::Nl => 0,
+    }
+}
+
 /// The on-screen keyboard: a window at the bottom (above the handle's strip, which stays under it for the home swipe), slid up while an app types (`Event::Input`).
 struct Keyboard {
     win: Window,
@@ -685,6 +696,12 @@ struct Keyboard {
     keys: Vec<(Rect, Key)>,
     /// The picture is to be drawn again.
     dirty: bool,
+    /// The app's count of cursor moves (`Event::Input`): another one, and the word being typed is another.
+    serial: u16,
+    /// The words offered over the keys (text in English; never a password), and the finger on one.
+    suggest: Suggest,
+    strip: bool,
+    picking: Option<(u8, usize)>,
 }
 
 /// Haptic feedback (the vibration motor, `op::VIBRATE`): a key of the keyboard as a finger goes down on it, a navigation bar button as it is pressed (ms, percent).
@@ -698,12 +715,29 @@ const KB_RISE_PCT: i32 = 33;
 impl Ui {
     /// How high the keyboard's window is: its keys, and the handle's strip under them.
     fn kb_height(&self) -> i32 {
-        kbd::keys_height(self.size.0) + self.gest_h
+        kbd::keys_height(self.size.0) + self.gest_h + self.kb_strip()
     }
 
-    /// An app started or stopped typing.
-    fn kb_want(&mut self, on: bool) {
+    /// How high the strip of words over the keys is (0: none).
+    fn kb_strip(&self) -> i32 {
+        if self.kb.strip { kbd::strip_height(self.size.0) } else { 0 }
+    }
+
+    /// An app started or stopped typing, in a field of `kind`, its cursor moved `serial` times.
+    fn kb_want(&mut self, on: bool, kind: InputKind, serial: u16) {
+        let other = on && (kind != self.kb.pad.layer.kind || serial != self.kb.serial);
+        if other {
+            self.kb.serial = serial;
+            self.kb.suggest.forget();
+            self.kb.dirty = true;
+        }
         if on == self.kb.on {
+            // (from one field to another of another kind, the keyboard up: the other keys)
+            if on && kind != self.kb.pad.layer.kind {
+                self.kb.pad.release();
+                self.kb.pad.layer = Layer { lang: self.kb.pad.layer.lang, kind, extras: true, ..Layer::default() };
+                self.kb_restrip();
+            }
             return;
         }
         self.kb.on = on;
@@ -711,12 +745,33 @@ impl Ui {
         if !self.hidden {
             self.draw_nav();
         }
+        self.kb.pad.release();
+        self.kb.picking = None;
+        if on {
+            self.kb.pad.layer = Layer { lang: self.kb.pad.layer.lang, kind, extras: true, ..Layer::default() };
+            self.kb.dirty = true;
+            self.kb_restrip();
+        }
         self.kb.from = self.kb.shown;
         self.kb.t0 = ticks();
-        self.kb.pad.release();
-        if on {
-            self.kb.pad.layer = Default::default();
-            self.kb.dirty = true;
+    }
+
+    /// The strip of words comes or goes with the field and the layout; the window is as high as both.
+    fn kb_restrip(&mut self) {
+        let layer = self.kb.pad.layer;
+        let strip = layer.kind == InputKind::Text && layer.lang == 0;
+        if strip == self.kb.strip {
+            return;
+        }
+        let up = self.kb.shown != 0 && self.kb.shown == self.kb_height();
+        self.kb.strip = strip;
+        self.kb.dirty = true;
+        // (up and at rest: it grows or shrinks where it is)
+        if up {
+            let (w, h) = self.size;
+            let full = self.kb_height();
+            (self.kb.shown, self.kb.from) = (full, full);
+            let _ = self.win.set_rect(self.kb.win, 0, h - full, w as u32, full as u32);
         }
     }
 
@@ -724,14 +779,28 @@ impl Ui {
     fn kb_step(&mut self) {
         let (w, h) = self.size;
         let full = self.kb_height();
+        let strip = self.kb_strip();
+        if let Some(key) = self.kb.pad.tick(&self.kb.keys, ticks() * 10) {
+            self.kb_send(key);
+        }
+        // (a held letter's accents came up)
+        self.kb.dirty |= self.kb.pad.take_changed();
         if self.kb.dirty {
             self.kb.dirty = false;
             self.kb.keys = kbd::keys(self.kb.pad.layer, w);
+            for k in &mut self.kb.keys {
+                k.0.y += strip;
+            }
             // (the system's one keyboard, `keyboard::Pad`, as the lock screen's is; its ground the whole window, the handle's strip under the keys too. It lies
             // over the app: the wallpaper is drawn under it, so that a pressed key's Magic is the wallpaper)
             let _ = self.win.magic_under(self.kb.win, true);
             let mut f = ui::Frame::new((w as u32, full as u32), (0, 0), self.theme).over_wallpaper();
             self.kb.pad.draw(&mut f, &self.kb.keys, Rect::new(0, 0, w, full));
+            // (a held letter's accents reach up over the strip: the words make room)
+            if strip > 0 && !self.kb.pad.choosing() {
+                let words = self.kb.suggest.words();
+                suggest::draw(&mut f, Rect::new(0, 0, w, strip), &words, self.kb.picking.map(|p| p.1));
+            }
             let _ = self.win.draw(self.kb.win, &f.into_list(), false);
         }
         let target = if self.kb.on { full } else { 0 };
@@ -754,9 +823,6 @@ impl Ui {
                 let _ = self.win.set_rect(self.kb.win, 0, h - full + below, w as u32, full as u32);
             }
         }
-        if let Some(key) = self.kb.pad.tick(&self.kb.keys, ticks() * 10) {
-            self.kb_send(key);
-        }
     }
 
     fn kb_moving(&self) -> bool {
@@ -770,7 +836,28 @@ impl Ui {
             let _ = self.win.type_key(code, true, mods);
             let _ = self.win.type_key(code, false, mods);
         }
+        if self.kb.strip {
+            self.kb.suggest.typed(key, before.shift && !before.symbols);
+            self.kb.dirty = true;
+        }
         self.kb.dirty |= self.kb.pad.layer != before;
+        if self.kb.pad.layer.lang != before.lang {
+            self.kb.suggest.forget();
+            self.kb_restrip();
+        }
+    }
+
+    /// A word of the strip was tapped: what differs from what was typed is taken back, and the word typed, a space after it.
+    fn kb_word(&mut self, i: usize) {
+        let words = self.kb.suggest.words();
+        let Some(word) = words.get(i) else { return };
+        let (back, text) = self.kb.suggest.accept(word);
+        let keys = core::iter::repeat_n((ui::keymap::BACKSPACE, 0), back).chain(text.chars().filter_map(ui::keymap::key_of));
+        for (code, mods) in keys {
+            let _ = self.win.type_key(code, true, mods);
+            let _ = self.win.type_key(code, false, mods);
+        }
+        self.kb.dirty = true;
     }
 
     /// The navigation bar's back: the keyboard goes, and the app is sent Escape, which ends the typing in its field (so a tap on the field brings the keyboard
@@ -778,11 +865,32 @@ impl Ui {
     fn kb_dismiss(&mut self) {
         let _ = self.win.type_key(ui::keymap::ESC, true, 0);
         let _ = self.win.type_key(ui::keymap::ESC, false, 0);
-        self.kb_want(false);
+        self.kb_want(false, self.kb.pad.layer.kind, self.kb.serial);
     }
 
     /// A finger on the keyboard.
     fn kb_touch(&mut self, id: u8, phase: Phase, x: i32, y: i32) {
+        let strip = self.kb_strip();
+        // (a finger that went down on the strip is the strip's: a key's accents may reach up into it)
+        if phase == Phase::Down && y < strip {
+            let at = suggest::places(Rect::new(0, 0, self.size.0, strip)).iter().position(|r| r.contains(x, y));
+            if let Some(i) = at.filter(|&i| i < self.kb.suggest.words().len()) {
+                self.kb.picking = Some((id, i));
+                self.kb.dirty = true;
+                let _ = self.win.vibrate(KEY_BUZZ.0, KEY_BUZZ.1);
+            }
+            return;
+        }
+        if let Some((_, i)) = self.kb.picking.filter(|p| p.0 == id) {
+            if matches!(phase, Phase::Up | Phase::Cancel) {
+                self.kb.picking = None;
+                self.kb.dirty = true;
+                if phase == Phase::Up && y < strip {
+                    self.kb_word(i);
+                }
+            }
+            return;
+        }
         let act = self.kb.pad.touch(&self.kb.keys, id, phase, x, y, ticks() * 10);
         if act.buzz {
             let _ = self.win.vibrate(KEY_BUZZ.0, KEY_BUZZ.1);
@@ -1710,6 +1818,11 @@ impl Ui {
             return;
         }
         keep_theme(&t);
+        // (a language chosen: the keyboard starts in its layout; the layout key still goes round them all)
+        if t.lang != self.theme.lang {
+            self.kb.pad.layer.lang = layout_of(t.lang);
+            self.kb.suggest.forget();
+        }
         self.theme = t;
         self.dirty = true;
         self.kb.dirty = true;
@@ -2286,7 +2399,7 @@ impl Ui {
             }
             // (the overlay is under the status bar: its y is the screen's less the bar)
             Event::Pointer { window, phase, x, y, .. } if self.recents.as_ref().is_some_and(|r| r.win.is_some_and(|o| o.0 == window)) => self.recents_touch(phase, x, y + self.bar_h),
-            Event::Input { on } => self.kb_want(on),
+            Event::Input { on, kind, serial } => self.kb_want(on, kind, serial),
             Event::Pointer { window, id, phase, x, y } if window == self.kb.win.0 => self.kb_touch(id, phase, x, y),
             Event::Pointer { window, phase, x, y, .. } if self.gest.iter().any(|g| g.0 == window) => {
                 let which = self.gest.iter().position(|g| g.0 == window).unwrap_or(0);
@@ -2490,7 +2603,7 @@ fn setup() -> Option<(Windows, Ui)> {
     let gest = [win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?, win.create(Kind::Gesture, (0, 0), None).ok()?];
     // (the keyboard's height as it is made is what the apps are told it takes: its keys and the handle's strip, as `layout_gestures` reckons it)
     let kb_h = kbd::keys_height(sw as i32) + (sh as i32 / 18).max(48);
-    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, pad: Pad::default(), keys: Vec::new(), dirty: true };
+    let kb = Keyboard { win: win.create(Kind::Keyboard, (sw, kb_h as u32), None).ok()?, on: false, shown: 0, from: 0, t0: 0, pad: Pad::default(), keys: Vec::new(), dirty: true, serial: 0, suggest: Suggest::default(), strip: false, picking: None };
     let _ = win.set_title(kb.win, "Keyboard");
     let _ = metallium_programs::thread::Builder::new().spawn(|| loop {
         MIC_ON.store(metallium_programs::audio::recording(), core::sync::atomic::Ordering::Relaxed);
@@ -2523,6 +2636,7 @@ fn setup() -> Option<(Windows, Ui)> {
         keep_theme(&current);
     }
     ui.theme = ui.win.theme().unwrap_or_default();
+    ui.kb.pad.layer.lang = layout_of(ui.theme.lang);
     ui.layout();
     Some((win, ui))
 }

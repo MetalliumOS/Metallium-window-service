@@ -26,6 +26,13 @@ metallium-tls = { path = "../Metallium-networking/crates/metallium-tls" }
 metallium-http = { path = "../Metallium-networking/crates/metallium-http" }
 metallium-net-client = { path = "../Metallium-networking/crates/metallium-net-client" }
 
+# (and the graphics repository's, next to this one too)
+[patch."https://github.com/MetalliumOS/Metallium-graphics"]
+metallium-draw = { path = "../Metallium-graphics/crates/metallium-draw" }
+metallium-draw-soft = { path = "../Metallium-graphics/crates/metallium-draw-soft" }
+metallium-glass = { path = "../Metallium-graphics/crates/metallium-glass" }
+metallium-surface = { path = "../Metallium-graphics/crates/metallium-surface" }
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

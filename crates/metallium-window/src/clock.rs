@@ -1,5 +1,6 @@
 //! The time in large figures, and the date in words: what the home screen's clock tile and the lock screen's cover show.
 
+use crate::lang::tr;
 use crate::clockfont::{CAP, GLYPHS};
 use alloc::format;
 use alloc::string::String;
@@ -208,12 +209,12 @@ pub fn civil(secs: i64) -> ((i64, i64), (i64, u32, u32, u32)) {
     ((rest / 3600, rest / 60 % 60), (y, m, d, wd))
 }
 
-/// A date in words: the weekday, the day and the month.
+/// A date in words, in the system's language: the weekday, the day and the month.
 pub fn date_text(d: (i64, u32, u32, u32)) -> String {
     const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     // (the day before the month, as Settings writes a date)
-    format!("{}, {} {}", DAYS[d.3 as usize % 7], d.2, MONTHS[(d.1 as usize + 11) % 12])
+    format!("{}, {} {}", tr(DAYS[d.3 as usize % 7]), d.2, tr(MONTHS[(d.1 as usize + 11) % 12]))
 }
 
 #[cfg(test)]

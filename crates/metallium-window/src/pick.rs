@@ -4,6 +4,7 @@
 //! Magic shows what is chosen (the row in the middle of a date or time picker, the chosen item of a list, the headline saying what will be set); what
 //! is pressed to act (Done, Cancel) is grey, as every button.
 use crate::clock;
+use crate::lang::tr;
 use crate::scroll::{Scroll, Touch};
 use crate::ui::{self, Frame, Ink, Tone};
 use alloc::format;
@@ -210,8 +211,8 @@ impl Picker {
         let now = f.tick();
         let picked = self.picked();
         let title = match &self.state {
-            State::Date { .. } => String::from("Date"),
-            State::Time { .. } => String::from("Time"),
+            State::Date { .. } => String::from(tr("Date")),
+            State::Time { .. } => String::from(tr("Time")),
             State::List { title, .. } | State::Color { title, .. } => title.clone(),
         };
         let top = f.title(&title);
@@ -227,9 +228,9 @@ impl Picker {
             self.done = Rect::new(c.x, buttons.y, half, bh);
             self.cancel = Rect::new(c.x + c.w - half, buttons.y, half, bh);
             let lit = self.pressed.map(|p| p.1);
-            f.button(self.done, Tone::Accent, "Done", lit == Some(true));
+            f.button(self.done, Tone::Accent, tr("Done"), lit == Some(true));
         }
-        f.button(self.cancel, Tone::Control, "Cancel", self.pressed.map(|p| p.1) == Some(false));
+        f.button(self.cancel, Tone::Control, tr("Cancel"), self.pressed.map(|p| p.1) == Some(false));
         let body = Rect::new(c.x, top, c.w, (buttons.y - m - top).max(0));
         match &mut self.state {
             State::Date { first, columns } => {
@@ -248,7 +249,7 @@ impl Picker {
                 let band = band(area, columns[0].row());
                 f.magic_tile(band);
                 columns[0].draw(f, band, &|i| format!("{}", i + 1));
-                columns[1].draw(f, band, &|i| String::from(MONTHS[i % 12]));
+                columns[1].draw(f, band, &|i| String::from(tr(MONTHS[i % 12])));
                 let first = *first;
                 columns[2].draw(f, band, &|i| format!("{}", first + i as i32));
             }
@@ -290,7 +291,7 @@ impl Picker {
                 y += ui::measure(FaceId::Caption, "#").1 + m;
                 let sh = f.slider_height();
                 let [h, s, v] = *hsv;
-                for (i, name) in ["Hue", "Saturation", "Brightness"].iter().enumerate() {
+                for (i, name) in ["Hue", "Saturation", "Brightness"].into_iter().map(tr).enumerate() {
                     f.text(body.x, y, FaceId::Body, Ink::Secondary, name);
                     y += ui::measure(FaceId::Body, name).1 + 8;
                     sliders[i] = Rect::new(body.x, y, body.w, sh);

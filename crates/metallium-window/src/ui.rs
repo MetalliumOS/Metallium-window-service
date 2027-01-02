@@ -17,6 +17,12 @@ use metallium_window_proto::{GlassSpec, ShadowSpec};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use metallium_window_proto::Phase;
+
+mod lists;
+mod nav;
+pub use lists::*;
+pub use nav::*;
 
 /// An app's page: black, as 8.1's dark theme.
 pub const PAGE: u32 = 0x000000;
@@ -249,6 +255,8 @@ pub enum Icon {
     Edit,
     Close,
     Play,
+    /// Three lines: what a row is dragged by.
+    Drag,
     /// The row's title's first letter (in a [`Frame::list_row`]).
     Letter,
 }
@@ -280,6 +288,7 @@ impl Icon {
             Icon::Edit => paint::ICON_EDIT,
             Icon::Close => paint::ICON_CLOSE,
             Icon::Play => paint::ICON_PLAY,
+            Icon::Drag => paint::ICON_DRAG,
             Icon::Letter => paint::ICON_LETTER,
         }
     }
@@ -353,8 +362,8 @@ pub struct Frame {
     size: (i32, i32),
     insets: (i32, i32),
     theme: Theme,
-    /// A text field drawn into this frame is being typed in (the app wants the keyboard).
-    input: bool,
+    /// A text field drawn into this frame is being typed in (the app wants the keyboard): which kind, and how often its cursor was put somewhere.
+    input: Option<(InputKind, u16)>,
     /// The tick it is drawn at (10 ms; what scrolling moves by).
     now: u64,
     /// Parts that scroll are drawn apart, each as a layer the window service moves ([`scrolled`](Self::scrolled)), and what they are.
@@ -362,6 +371,8 @@ pub struct Frame {
     subs: Vec<Scrolled>,
     /// Parts that scroll drawn so far in this frame.
     parts_seen: u32,
+    /// While a tab's page is drawn ([`pivot`](Self::pivot)): where the pages are, and how far this one is from its place.
+    slide: Option<(Rect, i32)>,
     /// While a part that scrolls is drawn: what of the frame is drawn ([`visible`](Self::visible)).
     visible: Option<Rect>,
     /// Places the page is not to cover ([`see_through`](Self::see_through)).
@@ -521,6 +532,8 @@ fn fill_but(l: &mut CommandList, area: Rect, holes: &[Rect], color: u32) {
 pub struct Scrolled {
     pub at: Rect,
     pub top: i32,
+    /// How far to the side it lies ([`Frame::pivot`]: a tab's page on its way).
+    pub left: i32,
     pub key: u32,
     pub list: CommandList,
     /// Where its page is cut out (the piece's coordinates).
@@ -535,7 +548,11 @@ pub const PIECE: i32 = 512;
 impl Frame {
     /// A frame for a window of `size` with the shell's bars over its top and bottom (`insets`), in the look `theme` (the window service's: `os::app` gives it).
     pub fn new(size: (u32, u32), insets: (u32, u32), theme: Theme) -> Frame {
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: false, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
+        // (the system's words and the size of text are this program's from here on; with high contrast the look is drawn as that makes it)
+        crate::lang::set(crate::lang::Lang::from_u8(theme.lang));
+        metallium_draw_soft::set_text_scale(theme.text_percent());
+        let theme = theme.effective();
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -631,10 +648,12 @@ impl Frame {
                 sub
             };
             let page = Rect::new(0, 0, self.size.0, PIECE);
+            // (a tab's page: it shows across the whole of the pages' place, wherever it is in it, and brings its own ground with it)
+            let (shows, left) = self.slide.map_or((r, 0), |(area, left)| (Rect::new(area.x, r.y, area.w, r.h), left));
             // (a piece with holes: the page under the whole part is cut out, and every piece brings its own page, holes and all, which moves with it over the
             // wallpaper. The page goes first, so it is laid where the holes were last time; a piece whose holes are elsewhere is drawn again)
             let known: Vec<(u32, bool, Vec<Rect>)> = self.known.iter().filter(|p| p.0 >> 16 == part).cloned().collect();
-            let paged = known.iter().any(|p| p.1);
+            let paged = self.slide.is_some() || known.iter().any(|p| p.1);
             let holes_of = |k: i32| known.iter().find(|p| p.0 == part << 16 | k as u32).map_or(&[][..], |p| &p.2[..]);
             let mut with_page = |f: &Frame, k: i32, holes: Option<&[Rect]>| {
                 let mut sub = blank(f);
@@ -653,7 +672,9 @@ impl Frame {
                 }
             }
             if now_paged {
-                self.holes.push(r);
+                if !self.holes.contains(&shows) {
+                    self.holes.push(shows);
+                }
                 // (pulled beyond an end, a page with nothing on it shows there: before the first piece, after the last)
                 for k in [(first == 0).then_some(-1), (end == last).then_some(last + 1)].into_iter().flatten() {
                     let mut sub = blank(self);
@@ -662,8 +683,8 @@ impl Frame {
                 }
             }
             for (k, sub) in pieces {
-                self.input |= sub.input;
-                self.subs.push(Scrolled { at: r, top: r.y + k * PIECE - off, key: part << 16 | (k as u32 & 0xFFFF), list: sub.list, holes: sub.holes, paged: now_paged });
+                self.input = self.input.or(sub.input);
+                self.subs.push(Scrolled { at: shows, top: r.y + k * PIECE - off, left, key: part << 16 | (k as u32 & 0xFFFF), list: sub.list, holes: sub.holes, paged: now_paged });
             }
             let _ = self.list.push_clip(r);
         } else {
@@ -1013,21 +1034,59 @@ impl Frame {
     }
 
     /// A text field in `r`: its text (or `hint`, dimmed, while it is empty) on a control's body; while it is being typed in, an edge and the cursor, and the
-    /// keyboard comes up for it. Longer text than fits scrolls so that the cursor stays in sight.
+    /// keyboard comes up for it. Longer text than fits scrolls so that the cursor stays in sight. What of it is selected is marked; a password shows as dots.
     pub fn text_field(&mut self, r: Rect, field: &TextField, hint: &str) {
-        use paint::Str;
-        if field.focused {
-            self.input |= field.keyboard;
+        if field.wants_keyboard() {
+            self.input = Some((field.kind, field.moved));
         }
         if field.multiline {
             self.text_lines(r, field, hint);
             return;
         }
-        let cursor = field.byte_at(field.cursor);
-        self.paint(|p, h, s| (p.field)(h, s, area(r), Str::new(&field.text), cursor, field.focused as u32, Str::new(hint)));
+        let focused = field.focused;
+        let inner = self.paint(|p, h, s| (p.field_body)(h, s, area(r), focused as u32));
+        let inner = Rect::new(inner.x, inner.y, inner.w, inner.h);
+        let (ink, faint) = if focused { (0x000000, 0x666666) } else { (0xFFFFFF, 0x9A9A9A) };
+        let high = measure(FIELD_FACE, "Ag").1;
+        let y = r.y + (r.h - high) / 2;
+        let _ = self.list.push_clip(inner);
+        if field.text.is_empty() {
+            let _ = self.list.label(inner.x, y, FIELD_FACE, faint, 255, hint);
+        }
+        let before = field.width_of(0, field.cursor);
+        // (longer text than fits scrolls so that the cursor stays in sight)
+        let shift = if focused { (before - inner.w + 8).max(0) } else { 0 };
+        let x = inner.x - shift;
+        self.field_text(field, (0, field.text.len()), x, y, r.y + r.h / 5, r.h * 3 / 5, ink);
+        if focused && field.selection().is_none() {
+            let _ = self.list.fill(Rect::new(x + before, r.y + r.h / 5, 3, r.h * 3 / 5), 0x000000);
+        }
+        let _ = self.list.pop_clip();
     }
 
-    /// A text field of several lines: the painters' box, and in it the lines that show, the cursor's among them.
+    /// The bytes `a` to `b` of a field's text, from (x, y): the selected part of it marked over `top..top+high`, a password's characters as dots.
+    #[allow(clippy::too_many_arguments)]
+    fn field_text(&mut self, field: &TextField, (a, b): (usize, usize), x: i32, y: i32, top: i32, high: i32, ink: u32) {
+        let first = field.text[..a].chars().count();
+        let count = field.text[a..b].chars().count();
+        if let Some((from, to)) = field.selection().filter(|_| field.focused) {
+            let (from, to) = (from.clamp(first, first + count), to.clamp(first, first + count));
+            if to > from {
+                let (l, r) = (field.width_of(first, from), field.width_of(first, to));
+                let _ = self.list.fill(Rect::new(x + l, top, r - l, high), SELECTED);
+            }
+        }
+        if field.hidden() {
+            let d = DOT_W / 2;
+            for i in 0..count {
+                let _ = self.list.fill_round(Rect::new(x + i as i32 * DOT_W + d / 2, top + high / 2 - d / 2, d, d), d / 2, ink, 255);
+            }
+        } else if count > 0 {
+            let _ = self.list.label(x, y, FIELD_FACE, ink, 255, &field.text[a..b]);
+        }
+    }
+
+    /// A field of several lines: its lines from the one at the top, which follows the cursor while it is typed in.
     fn text_lines(&mut self, r: Rect, field: &TextField, hint: &str) {
         let focused = field.focused;
         let inner = self.paint(|p, h, s| (p.text_area)(h, s, area(r), focused as u32));
@@ -1039,7 +1098,8 @@ impl Frame {
         let lh = line_step(FIELD_FACE);
         let shown = (inner.h / lh).max(1) as usize;
         let mut top = field.top.get().min(lines.len().saturating_sub(shown));
-        if focused {
+        // (a finger dragging the text chooses what shows; typing or a tap brings the cursor back)
+        if focused && !field.scrolled {
             top = top.clamp((at + 1).saturating_sub(shown), at);
         }
         field.top.set(top);
@@ -1047,11 +1107,13 @@ impl Frame {
         if field.text.is_empty() {
             let _ = self.list.label(inner.x, inner.y, FIELD_FACE, faint, 255, hint);
         }
-        for (i, &(a, b)) in lines.iter().enumerate().skip(top).take(shown + 1) {
-            let _ = self.list.label(inner.x, inner.y + (i - top) as i32 * lh, FIELD_FACE, ink, 255, &field.text[a..b]);
+        for (i, &line) in lines.iter().enumerate().skip(top).take(shown + 1) {
+            let y = inner.y + (i - top) as i32 * lh;
+            self.field_text(field, line, inner.x, y, y, lh - 6, ink);
         }
-        if focused {
-            let x = inner.x + measure(FIELD_FACE, &field.text[lines[at].0..field.byte_at(field.cursor)]).0;
+        if focused && field.selection().is_none() && (top..=top + shown).contains(&at) {
+            let from = field.text[..lines[at].0].chars().count();
+            let x = inner.x + field.width_of(from, field.cursor);
             let _ = self.list.fill(Rect::new(x, inner.y + (at - top) as i32 * lh, 3, lh - 6), 0x000000);
         }
         let _ = self.list.pop_clip();
@@ -1059,6 +1121,12 @@ impl Frame {
 
     /// Whether a text field drawn into this frame is being typed in.
     pub fn wants_input(&self) -> bool {
+        self.input.is_some()
+    }
+
+    /// The keyboard wanted: which kind ([`InputKind`]) and how often a finger has put the cursor somewhere in its field (the keyboard forgets the word it was
+    /// following then).
+    pub fn input_wanted(&self) -> Option<(InputKind, u16)> {
         self.input
     }
 
@@ -1109,8 +1177,14 @@ pub mod keymap {
         (51, ',', '<'), (52, '.', '>'), (53, '/', '?'),
     ];
 
+    /// A key code with this set types the character in its other bits: how the on-screen keyboard sends what no key has (accented letters, emoji).
+    pub const CHAR: u32 = 0x0100_0000;
+
     /// The character a key types (`mods` with [`SHIFT`] or not).
     pub fn char_of(code: u32, mods: u32) -> Option<char> {
+        if code & CHAR != 0 {
+            return char::from_u32(code & !CHAR).filter(|c| !c.is_control());
+        }
         if code == SPACE {
             return Some(' ');
         }
@@ -1122,7 +1196,7 @@ pub mod keymap {
         if c == ' ' {
             return Some((SPACE, 0));
         }
-        KEYS.iter().find_map(|k| if k.1 == c { Some((k.0, 0)) } else if k.2 == c { Some((k.0, SHIFT)) } else { None })
+        KEYS.iter().find_map(|k| if k.1 == c { Some((k.0, 0)) } else if k.2 == c { Some((k.0, SHIFT)) } else { None }).or_else(|| (!c.is_control()).then_some((CHAR | c as u32, 0)))
     }
 }
 
@@ -1138,6 +1212,14 @@ pub enum Edit {
     /// Escape or back: typing is over (the field let go; draw again, the keyboard goes).
     Done,
 }
+
+/// What is typed into a field: which keyboard comes up for it.
+pub use metallium_window_proto::InputKind;
+
+/// What a selected part of a text is marked with.
+const SELECTED: u32 = 0xA9C4E8;
+/// How wide each character of a hidden password is, as a dot.
+const DOT_W: i32 = 36;
 
 /// One line of text the user types (a name, a search, a note). Draw it with [`Frame::text_field`]; give it the taps ([`TextField::tap`]) and the keys
 /// ([`TextField::key`]) of the view; while it is being typed in the keyboard shows.
@@ -1158,6 +1240,18 @@ pub struct TextField {
     /// Shared by clones: a view that draws a copy of its field still keeps what the drawing found.
     top: Rc<Cell<usize>>,
     width: Rc<Cell<i32>>,
+    /// The other end of what is selected (in characters), from the cursor.
+    anchor: Option<usize>,
+    /// What is typed in it: which keyboard comes up, and whether it shows.
+    kind: InputKind,
+    /// A password is shown as it is.
+    revealed: bool,
+    /// How often a finger has put the cursor somewhere.
+    moved: u16,
+    /// A finger in it: where it went down, the line that was at the top, and whether it is dragging.
+    finger: Option<(u8, i32, i32, usize, bool)>,
+    /// A finger dragged a long text: it stays where it was put until something is typed or tapped.
+    scrolled: bool,
 }
 
 impl TextField {
@@ -1176,13 +1270,104 @@ impl TextField {
     pub fn text(&self) -> &str {
         &self.text
     }
+    /// A field for a password of at most `max` characters: shown as dots ([`reveal`](TextField::reveal) shows it), never copied.
+    pub fn password(max: usize) -> TextField {
+        TextField { max, kind: InputKind::Password, ..TextField::default() }
+    }
+    /// A field for a number: a number pad comes up, and only what a number is made of is taken.
+    pub fn number(max: usize) -> TextField {
+        TextField { max, kind: InputKind::Number, ..TextField::default() }
+    }
+    /// A field for an email address: the keyboard has `@` at hand.
+    pub fn email(max: usize) -> TextField {
+        TextField { max, kind: InputKind::Email, ..TextField::default() }
+    }
+    pub fn kind(&self) -> InputKind {
+        self.kind
+    }
+    /// Show a password as it is, or as dots again.
+    pub fn reveal(&mut self, on: bool) {
+        self.revealed = on;
+    }
+    pub fn is_revealed(&self) -> bool {
+        self.revealed
+    }
+    fn hidden(&self) -> bool {
+        self.kind == InputKind::Password && !self.revealed
+    }
+    /// Whether it takes this character.
+    fn takes(&self, c: char) -> bool {
+        match self.kind {
+            InputKind::Number => c.is_ascii_digit() || ".,-+".contains(c),
+            InputKind::Email => !c.is_whitespace(),
+            _ => true,
+        }
+    }
+    /// How wide the characters from `a` to `b` are drawn.
+    fn width_of(&self, a: usize, b: usize) -> i32 {
+        if self.hidden() {
+            return b.saturating_sub(a) as i32 * DOT_W;
+        }
+        measure(FIELD_FACE, &self.text[self.byte_at(a)..self.byte_at(b.max(a))]).0
+    }
+
     /// New text, the cursor at its end.
     pub fn set_text(&mut self, s: &str) {
         self.text = String::from(s);
         self.cursor = self.text.chars().count();
+        self.anchor = None;
+    }
+
+    /// What is selected: its first character and the one after its last.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        (a != self.cursor).then(|| (a.min(self.cursor), a.max(self.cursor)))
+    }
+    /// The selected text (empty: nothing is).
+    pub fn selected_text(&self) -> &str {
+        self.selection().map_or("", |(a, b)| &self.text[self.byte_at(a)..self.byte_at(b)])
+    }
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.text.chars().count();
+    }
+    /// Select the word at character `at` (or the run of what is not a word there). A password is selected whole.
+    pub fn select_word(&mut self, at: usize) {
+        let chars: Vec<char> = self.text.chars().collect();
+        if chars.is_empty() {
+            return;
+        }
+        if self.kind == InputKind::Password {
+            self.select_all();
+            return;
+        }
+        let at = at.min(chars.len() - 1);
+        let word = |c: char| c.is_alphanumeric() || c == '\'';
+        let same = |c: char| c != '\n' && word(c) == word(chars[at]) && c.is_whitespace() == chars[at].is_whitespace();
+        let (mut a, mut b) = (at, at + 1);
+        while a > 0 && same(chars[a - 1]) {
+            a -= 1;
+        }
+        while b < chars.len() && same(chars[b]) {
+            b += 1;
+        }
+        self.anchor = Some(a);
+        self.cursor = b;
+    }
+    /// Take the selected part out. True: there was one.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((a, b)) = self.selection() else { return false };
+        let (x, y) = (self.byte_at(a), self.byte_at(b));
+        self.text.replace_range(x..y, "");
+        self.cursor = a;
+        self.anchor = None;
+        true
     }
     /// Insert `s` at the cursor (a paste): line breaks and other control characters become spaces, and what does not fit under `max` is left out.
     pub fn insert_str(&mut self, s: &str) {
+        self.delete_selection();
+        self.anchor = None;
+        self.scrolled = false;
         for c in s.chars() {
             if self.max != 0 && self.text.chars().count() >= self.max {
                 break;
@@ -1191,6 +1376,9 @@ impl TextField {
                 continue;
             }
             let c = if c.is_control() && !(c == '\n' && self.multiline) { ' ' } else { c };
+            if c != '\n' && !self.takes(c) {
+                continue;
+            }
             let b = self.byte_at(self.cursor);
             self.text.insert(b, c);
             self.cursor += 1;
@@ -1215,6 +1403,7 @@ impl TextField {
     pub fn blur(&mut self) {
         self.focused = false;
         self.keyboard = false;
+        self.anchor = None;
     }
     /// Whether the system's keyboard is up for it (it was tapped and is still typed in).
     pub fn wants_keyboard(&self) -> bool {
@@ -1235,15 +1424,29 @@ impl TextField {
 
     /// The place (in characters) in the line from byte `a` to `b` nearest to `x` pixels from its start.
     fn nearest(&self, (a, b): (usize, usize), x: i32) -> usize {
-        let line = &self.text[a..b];
-        let mut best = (0, i32::MAX);
-        for (n, i) in line.char_indices().map(|c| c.0).chain([line.len()]).enumerate() {
-            let d = (measure(FIELD_FACE, &line[..i]).0 - x).abs();
+        let first = self.text[..a].chars().count();
+        let n = self.text[a..b].chars().count();
+        let mut best = (first, i32::MAX);
+        for i in first..=first + n {
+            let d = (self.width_of(first, i) - x).abs();
             if d < best.1 {
-                best = (n, d);
+                best = (i, d);
             }
         }
-        self.text[..a].chars().count() + best.0
+        best.0
+    }
+
+    /// The place (in characters) nearest to (x, y), the field drawn at `r`.
+    pub fn index_at(&self, r: Rect, x: i32, y: i32) -> usize {
+        if self.multiline {
+            let pad = paint::TEXT_AREA_PAD;
+            let (lines, _) = self.lines(r.w - 2 * pad - 4);
+            let line = (self.top.get() as i32 + (y - r.y - pad).div_euclid(line_step(FIELD_FACE))).clamp(0, lines.len() as i32 - 1);
+            return self.nearest(lines[line as usize], x - r.x - pad);
+        }
+        let pad = (r.h / 4).max(12);
+        let shift = if self.focused { (self.width_of(0, self.cursor) - (r.w - 2 * pad).max(0) + 8).max(0) } else { 0 };
+        self.nearest((0, self.text.len()), x - (r.x + pad) + shift)
     }
 
     /// A tap in a field of several lines at `r`.
@@ -1252,23 +1455,24 @@ impl TextField {
         let (lines, _) = self.lines(r.w - 2 * pad - 4);
         let lh = line_step(FIELD_FACE);
         let shown = ((r.h - 2 * pad) / lh).max(1) as usize;
-        let top = if self.focused { self.top.get() } else { self.top.get().min(lines.len().saturating_sub(1)) };
+        let mut top = self.top.get().min(lines.len().saturating_sub(1));
         let line = (top + ((y - r.y - pad).max(0) / lh) as usize).min(lines.len() - 1);
         self.cursor = self.nearest(lines[line], x - r.x - pad);
         // (the first or last line that shows: one more comes into sight, so that all of it can be reached)
         if line == top && top > 0 {
-            self.top.set(top - 1);
+            top -= 1;
         } else if line + 1 == top + shown && line + 1 < lines.len() {
-            self.top.set(top + 1);
+            top += 1;
         }
+        self.top.set(top);
     }
 
     /// Move the cursor `by` lines, as near as can be under where it is.
     fn move_line(&mut self, by: isize) {
         let (lines, line) = self.lines(self.width.get().max(1));
         let Some(to) = line.checked_add_signed(by).filter(|&l| l < lines.len()) else { return };
-        let at = self.byte_at(self.cursor);
-        let x = measure(FIELD_FACE, &self.text[lines[line].0..at]).0;
+        let first = self.text[..lines[line].0].chars().count();
+        let x = self.width_of(first, self.cursor);
         self.cursor = self.nearest(lines[to], x);
     }
 
@@ -1277,31 +1481,99 @@ impl TextField {
     pub fn tap(&mut self, r: Rect, x: i32, y: i32) -> bool {
         if !r.contains(x, y) {
             let was = self.focused;
-            self.focused = false;
-            self.keyboard = false;
+            self.blur();
             return was;
         }
+        self.anchor = None;
+        self.scrolled = false;
+        self.moved = self.moved.wrapping_add(1);
         if self.multiline {
             self.tap_lines(r, x, y);
-            self.focused = true;
-            self.keyboard = true;
-            return true;
-        }
-        let pad = (r.h / 3).max(12);
-        let inner_w = (r.w - 2 * pad).max(0);
-        let shift = if self.focused { (measure(FIELD_FACE, &self.text[..self.byte_at(self.cursor)]).0 - inner_w + 8).max(0) } else { 0 };
-        let want = x - (r.x + pad) + shift;
-        let n = self.text.chars().count();
-        let mut best = (0, i32::MAX);
-        for i in 0..=n {
-            let d = (measure(FIELD_FACE, &self.text[..self.byte_at(i)]).0 - want).abs();
-            if d < best.1 {
-                best = (i, d);
-            }
+        } else {
+            self.cursor = self.index_at(r, x, y);
         }
         self.focused = true;
         self.keyboard = true;
-        self.cursor = best.0;
+        true
+    }
+
+    /// Whether a finger that goes down in the field at `r` drags something of the field's own (what is selected, or text that does not all show), so that the
+    /// page under it is not to scroll.
+    pub fn takes_drags(&self, r: Rect) -> bool {
+        if self.focused && self.selection().is_some() {
+            return true;
+        }
+        let pad = paint::TEXT_AREA_PAD;
+        self.multiline && self.lines((r.w - 2 * pad - 4).max(1)).0.len() as i32 > (r.h - 2 * pad) / line_step(FIELD_FACE)
+    }
+
+    /// A finger on the field drawn at `r`, in place of [`tap`](TextField::tap) for one that also drags: a drag moves the nearer end of what is selected, or
+    /// scrolls a long text; a finger that lifts where it went down is a tap. True: draw again.
+    pub fn pointer(&mut self, r: Rect, id: u8, phase: Phase, x: i32, y: i32) -> bool {
+        const SLOP: i32 = 20;
+        match phase {
+            Phase::Down if r.contains(x, y) => {
+                self.finger = Some((id, x, y, self.top.get(), false));
+                false
+            }
+            Phase::Move => {
+                let Some((_, x0, y0, top, dragging)) = self.finger.filter(|f| f.0 == id) else { return false };
+                if !dragging && (x - x0).abs() <= SLOP && (y - y0).abs() <= SLOP {
+                    return false;
+                }
+                self.finger = Some((id, x0, y0, top, true));
+                if let Some((a, b)) = self.selection().filter(|_| self.focused) {
+                    let at = self.index_at(r, x, y);
+                    if !dragging {
+                        // (the end nearer to where the finger went down is the one that moves)
+                        let from = self.index_at(r, x0, y0);
+                        let (other, near) = if from.abs_diff(a) < from.abs_diff(b) { (b, a) } else { (a, b) };
+                        (self.anchor, self.cursor) = (Some(other), near);
+                    }
+                    if Some(at) != self.anchor {
+                        self.cursor = at;
+                    }
+                    true
+                } else if self.multiline {
+                    let (lines, _) = self.lines(r.w - 2 * paint::TEXT_AREA_PAD - 4);
+                    let shown = ((r.h - 2 * paint::TEXT_AREA_PAD) / line_step(FIELD_FACE)).max(1) as usize;
+                    let to = (top as i32 + (y0 - y) / line_step(FIELD_FACE)).clamp(0, lines.len().saturating_sub(shown) as i32) as usize;
+                    let moved = to != self.top.get();
+                    self.top.set(to);
+                    self.scrolled = true;
+                    moved
+                } else {
+                    false
+                }
+            }
+            Phase::Up => {
+                let Some(f) = self.finger.take().filter(|f| f.0 == id) else { return false };
+                if f.4 {
+                    true
+                } else {
+                    self.tap(r, x, y)
+                }
+            }
+            Phase::Cancel => {
+                self.finger = None;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// A long press at (x, y), the field drawn at `r`: typing starts and the word there is selected. Show the field's menu after it
+    /// ([`crate::os::app::field_menu`]). The keyboard comes up.
+    pub fn select_at(&mut self, r: Rect, x: i32, y: i32) -> bool {
+        if !r.contains(x, y) {
+            return false;
+        }
+        let at = self.index_at(r, x, y);
+        self.finger = None;
+        self.focused = true;
+        self.keyboard = true;
+        self.moved = self.moved.wrapping_add(1);
+        self.select_word(at);
         true
     }
 
@@ -1312,12 +1584,28 @@ impl TextField {
             return Edit::Ignored;
         }
         let n = self.text.chars().count();
+        // (a dragged view of a long text gives way to the cursor again)
+        self.scrolled = false;
         match code {
             ESC => {
-                self.focused = false;
-                self.keyboard = false;
+                self.blur();
                 Edit::Done
             }
+            BACKSPACE | DELETE if self.delete_selection() => Edit::Changed,
+            LEFT | RIGHT | HOME | END | UP | DOWN if mods & SHIFT != 0 => {
+                // (with Shift, the selection grows from where it began)
+                let from = self.anchor.unwrap_or(self.cursor);
+                self.key(code, down, mods & !SHIFT);
+                self.anchor = Some(from);
+                Edit::Changed
+            }
+            LEFT | RIGHT if self.selection().is_some() => {
+                let (a, b) = self.selection().unwrap_or_default();
+                self.cursor = if code == LEFT { a } else { b };
+                self.anchor = None;
+                Edit::Changed
+            }
+            HOME | END | UP | DOWN if self.anchor.take().is_some() => self.key(code, down, mods),
             ENTER if !self.multiline => Edit::Submit,
             ENTER => {
                 self.insert_str("\n");
@@ -1360,7 +1648,11 @@ impl TextField {
             }
             BACKSPACE | DELETE | LEFT | RIGHT => Edit::Changed,
             _ => match char_of(code, mods) {
+                Some(c) if !self.takes(c) => Edit::Changed,
+                // (typing over what is selected replaces it)
+                Some(_) if self.delete_selection() => self.key(code, down, mods),
                 Some(c) if self.max == 0 || n < self.max => {
+                    self.anchor = None;
                     let b = self.byte_at(self.cursor);
                     self.text.insert(b, c);
                     self.cursor += 1;

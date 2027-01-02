@@ -186,6 +186,10 @@ pub struct Painter {
     pub stepper: extern "C" fn(&Host, &Style, Area, label: Str, value: Str, pressed: u32),
     /// The box of a text field of several lines; where its text goes.
     pub text_area: extern "C" fn(&Host, &Style, Area, focused: u32) -> Area,
+    /// One tab of a row of tabs.
+    pub tab: extern "C" fn(&Host, &Style, Area, label: Str, chosen: u32),
+    /// Dots going round: work of unknown length, at step `phase`.
+    pub spinner: extern "C" fn(&Host, &Style, Area, phase: u32),
 }
 
 /// The painters as built into this program.
@@ -223,6 +227,8 @@ pub const BUILT_IN: Painter = Painter {
     dropdown,
     stepper,
     text_area,
+    tab,
+    spinner,
 };
 
 static CURRENT: AtomicPtr<Painter> = AtomicPtr::new(core::ptr::null_mut());
@@ -590,6 +596,43 @@ pub extern "C" fn metric(h: &Host, s: &Style, which: u32) -> i32 {
     }
 }
 
+/// `s` in `face`, or as much of it as fits in `w` with "..." after it (written into `buf`).
+fn cut(h: &Host, face: u32, s: Str, w: i32, buf: &mut [u8; 256]) -> Str {
+    if s.len == 0 || h.measure(face, s).w <= w {
+        return s;
+    }
+    let all = s.get();
+    // (the longest beginning that fits with the dots: halved down to it, a long text being measured only a few times)
+    let mut ends = [0usize; 250];
+    let mut n = 0;
+    for (i, c) in all.char_indices() {
+        let end = i + c.len_utf8();
+        if n == ends.len() || end + 3 > buf.len() {
+            break;
+        }
+        ends[n] = end;
+        n += 1;
+    }
+    let (mut low, mut high) = (0, n);
+    let put = |k: usize, buf: &mut [u8; 256]| {
+        let head = all[..if k == 0 { 0 } else { ends[k - 1] }].trim_end();
+        buf[..head.len()].copy_from_slice(head.as_bytes());
+        buf[head.len()..head.len() + 3].copy_from_slice(b"...");
+        head.len() + 3
+    };
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let len = put(mid, buf);
+        if h.measure(face, Str { ptr: buf.as_ptr(), len }).w <= w {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let len = put(low, buf);
+    Str { ptr: buf.as_ptr(), len }
+}
+
 /// A row of a settings list: the title, under it the summary if there is one; at its right the value or a switch. Lit while pressed.
 pub extern "C" fn row(h: &Host, s: &Style, r: Area, title: Str, summary: Str, value: Str, toggle: u32, enabled: u32, pressed: u32) {
     let pad = (r.h / 5).max(12);
@@ -613,10 +656,12 @@ pub extern "C" fn row(h: &Host, s: &Style, r: Area, title: Str, summary: Str, va
     let right = r.x + r.w - pad;
     // (the title and the summary end before the value or the switch: cut there, not drawn over it)
     let vw = if value.len != 0 { h.measure(BODY, value).w + pad } else if toggle != 0 { at.w + pad } else { 0 };
+    let room = (right - vw - r.x - pad).max(0);
+    let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
     h.push_clip(area(r.x, r.y, (right - vw - r.x).max(0), r.h));
-    h.label(r.x + pad, y, TITLE, s.ink, s.ink_alpha[PRIMARY], title);
+    h.label(r.x + pad, y, TITLE, s.ink, s.ink_alpha[PRIMARY], cut(h, TITLE, title, room, &mut a));
     if summary.len != 0 {
-        h.label(r.x + pad, y + th + gap, BODY, s.ink, s.ink_alpha[DIM], summary);
+        h.label(r.x + pad, y + th + gap, BODY, s.ink, s.ink_alpha[DIM], cut(h, BODY, summary, room, &mut b));
     }
     h.pop_clip();
     if value.len != 0 {
@@ -651,6 +696,28 @@ pub extern "C" fn section(h: &Host, s: &Style, x: i32, y: i32, text: Str) -> i32
 const FIELD: u32 = 0x000000;
 const FIELD_BORDER: u32 = 0x7A7A7A;
 const FIELD_FOCUSED: u32 = 0xFFFFFF;
+
+/// One tab: its name in the middle, bright over a bar of Magic when it is the one that shows (what is chosen is Magic), dim when not.
+pub extern "C" fn tab(h: &Host, s: &Style, r: Area, label: Str, chosen: u32) {
+    let m = h.measure(LARGE, label);
+    // (a name alone, as the pivot of Windows Phone has it: where it stands says which page shows)
+    h.label(r.x - m.x, r.y + (r.h - h.height(LARGE)) / 2, LARGE, s.ink, s.ink_alpha[if chosen != 0 { PRIMARY } else { DIM }], label);
+}
+
+/// Eight dots round a circle, the one at `phase` brightest and the ones behind it fading.
+pub extern "C" fn spinner(h: &Host, s: &Style, r: Area, phase: u32) {
+    // (cos and sin of 0, 45, .. 315 degrees, of 1024)
+    const ROUND: [(i32, i32); 8] = [(1024, 0), (724, 724), (0, 1024), (-724, 724), (-1024, 0), (-724, -724), (0, -1024), (724, -724)];
+    let side = r.w.min(r.h);
+    let d = (side / 6).max(4);
+    let reach = (side - d) / 2;
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    for (i, &(c, sn)) in ROUND.iter().enumerate() {
+        let behind = (phase as usize % 8 + 8 - i) % 8;
+        let color = mix(PAGE, s.ink, 255 - behind as u32 * 30);
+        h.fill(area(cx + reach * c / 1024 - d / 2, cy + reach * sn / 1024 - d / 2, d, d), d / 2, color, 255);
+    }
+}
 
 /// The room inside a text field of several lines, all round its text.
 pub const TEXT_AREA_PAD: i32 = 24;
@@ -811,6 +878,7 @@ pub const ICON_SHARE: u32 = 22;
 pub const ICON_EDIT: u32 = 23;
 pub const ICON_CLOSE: u32 = 24;
 pub const ICON_PLAY: u32 = 25;
+pub const ICON_DRAG: u32 = 26;
 
 /// The flags of [`list_row`]: an arrow at the right (the row opens something); dimmed (not to be used); a thin line under it; the symbol as it is, with no square under it.
 pub const ROW_CHEVRON: u32 = 1;
@@ -1066,6 +1134,12 @@ pub extern "C" fn icon(h: &Host, _s: &Style, r: Area, which: u32, color: u32) {
             p.stroke(g(6), g(6), g(18), g(18), t);
             p.stroke(g(18), g(6), g(6), g(18), t);
         }
+        ICON_DRAG => {
+            let (x, w, t) = (r.x + (r.w - side) / 2 + side / 8, side * 3 / 4, (side / 10).max(3));
+            for k in [1, 2, 3] {
+                h.fill(area(x, r.y + (r.h - side) / 2 + side * k / 4 - t / 2, w, t), 0, color, 255);
+            }
+        }
         ICON_PLAY => p.poly(&[p.at(g(7), g(4)), p.at(g(20), g(12)), p.at(g(7), g(20))]),
         ICON_RECORD => {
             p.ring(g(12), g(12), g(8), g(10), 0, 48);
@@ -1144,10 +1218,12 @@ pub extern "C" fn list_row(h: &Host, s: &Style, r: Area, icon_id: u32, title: St
         right -= c + pad / 2;
     }
     let vw = if value.len != 0 { h.measure(BODY, value).w + pad } else { 0 };
-    h.push_clip(area(x, r.y, (right - vw - x).max(0), r.h));
-    h.label(x, y, TITLE, s.ink, strength(PRIMARY), title);
+    let room = (right - vw - x).max(0);
+    let (mut a, mut b) = ([0u8; 256], [0u8; 256]);
+    h.push_clip(area(x, r.y, room, r.h));
+    h.label(x, y, TITLE, s.ink, strength(PRIMARY), cut(h, TITLE, title, room, &mut a));
     if summary.len != 0 {
-        h.label(x, y + th + gap, BODY, s.ink, strength(DIM), summary);
+        h.label(x, y + th + gap, BODY, s.ink, strength(DIM), cut(h, BODY, summary, room, &mut b));
     }
     h.pop_clip();
     if value.len != 0 {

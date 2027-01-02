@@ -1247,7 +1247,7 @@ fn an_app_asks_for_the_keyboard_the_shell_types_into_it_and_the_app_makes_room()
     t.compose();
     t.events(1);
     t.events(3);
-    let input = |t: &mut T| t.events(3).into_iter().filter_map(|e| if let Event::Input { on } = e { Some(on) } else { None }).last();
+    let input = |t: &mut T| t.events(3).into_iter().filter_map(|e| if let Event::Input { on, .. } = e { Some(on) } else { None }).last();
     let bottom = |t: &mut T| t.events(1).into_iter().filter_map(|e| if let Event::Configure { window: 0, state, .. } = e { Some(app_insets(state).1) } else { None }).last();
     // nobody types yet: no keys from the keyboard
     assert_eq!(t.req(3, op::TYPE, 0, 0, 30, 1)[0], E_INVAL);

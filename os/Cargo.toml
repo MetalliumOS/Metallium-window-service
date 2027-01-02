@@ -19,6 +19,11 @@ metallium-draw-soft = { git = "https://github.com/MetalliumOS/Metallium-graphics
 metallium-camera = { git = "https://github.com/MetalliumOS/Metallium-camera", rev = "f2c6ac7" }
 metallium-wifi = { git = "https://github.com/MetalliumOS/Metallium-networking", rev = "3a6a3a1" }
 
+# (the graphics repository's copies, next to this one, as the other workspaces have them)
+[patch."https://github.com/MetalliumOS/Metallium-graphics"]
+metallium-draw = { path = "../../Metallium-graphics/crates/metallium-draw" }
+metallium-draw-soft = { path = "../../Metallium-graphics/crates/metallium-draw-soft" }
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

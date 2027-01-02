@@ -1,7 +1,9 @@
 //! A dialog box: a panel that comes down from the top over the app's page, which darkens, with a title, a message and one or two buttons
 //! ([`crate::os::app::AppWindow::dialog`], [`crate::os::app::View::answered`]). Nothing in it is chosen, so nothing in it is Magic: its buttons are grey.
-use crate::ui::{self, Frame, Ink, Theme, Tone};
+use crate::lang::tr;
+use crate::ui::{self, Frame, Icon, Ink, Theme, Tone};
 use alloc::string::String;
+use alloc::vec::Vec;
 use metallium_draw::{CommandList, FaceId, Rect};
 
 /// What a dialog says and asks.
@@ -27,7 +29,7 @@ const SCRIM: u32 = 170;
 impl Dialog {
     /// One that asks: "OK" and "Cancel".
     pub fn new(title: &str, message: &str) -> Dialog {
-        Dialog { title: String::from(title), message: String::from(message), ok: String::from("OK"), cancel: Some(String::from("Cancel")) }
+        Dialog { title: String::from(title), message: String::from(message), ok: String::from(tr("OK")), cancel: Some(String::from(tr("Cancel"))) }
     }
 
     /// The word on the button that says yes ("Delete").
@@ -99,8 +101,115 @@ impl Dialog {
     }
 }
 
+/// A panel that slides up from the bottom with things to do, each a row with an optional symbol ([`crate::os::app::AppWindow::sheet`],
+/// [`crate::os::app::View::sheet_chosen`]). A tap above it, or back, closes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sheet {
+    pub title: String,
+    items: Vec<(Option<Icon>, String)>,
+}
+
+/// How high a sheet's rows are.
+const SHEET_ITEM: i32 = 132;
+
+impl Sheet {
+    /// One with `title` at its top (empty: none).
+    pub fn new(title: &str) -> Sheet {
+        Sheet { title: String::from(title), items: Vec::new() }
+    }
+    pub fn item(mut self, label: &str) -> Sheet {
+        self.items.push((None, String::from(label)));
+        self
+    }
+    pub fn icon_item(mut self, icon: Icon, label: &str) -> Sheet {
+        self.items.push((Some(icon), String::from(label)));
+        self
+    }
+
+    /// The panel, and its rows (as many as fit).
+    pub fn layout(&self, size: (i32, i32), insets: (i32, i32)) -> (Rect, Vec<Rect>) {
+        let m = (size.0 / 24).max(16);
+        let head = if self.title.is_empty() { m / 2 } else { ui::line_step(FaceId::Large) + m };
+        let room = size.1 - insets.0 - insets.1 - head - 2 * m;
+        let n = self.items.len().min((room / SHEET_ITEM).max(0) as usize) as i32;
+        let top = size.1 - insets.1 - head - n * SHEET_ITEM - m / 2;
+        let rows = (0..n).map(|i| Rect::new(0, top + head + i * SHEET_ITEM, size.0, SHEET_ITEM)).collect();
+        (Rect::new(0, top, size.0, size.1 - top), rows)
+    }
+
+    /// The row at (x, y).
+    pub fn item_at(&self, size: (i32, i32), insets: (i32, i32), x: i32, y: i32) -> Option<usize> {
+        self.layout(size, insets).1.iter().position(|r| r.contains(x, y))
+    }
+
+    /// The picture of its window (the whole of the app's), `t` (of 1000) of the way up.
+    pub fn list(&self, theme: &Theme, size: (i32, i32), insets: (i32, i32), pressed: Option<usize>, t: i32) -> CommandList {
+        let t = t.clamp(0, 1000);
+        let (panel, rows) = self.layout(size, insets);
+        let dy = panel.h * (1000 - t) / 1000;
+        let down = |r: Rect| Rect::new(r.x, r.y + dy, r.w, r.h);
+        let mut f = Frame::new((size.0 as u32, size.1 as u32), (insets.0 as u32, insets.1 as u32), *theme);
+        let _ = f.list().fill_round(Rect::new(0, 0, size.0, size.1), 0, 0x000000, SCRIM * t as u32 / 1000);
+        let _ = f.list().fill(down(panel), ui::CHROME);
+        let m = (size.0 / 24).max(16);
+        if !self.title.is_empty() {
+            f.text_fit(m, panel.y + dy + m / 2, size.0 - 2 * m, FaceId::Large, Ink::Primary, &self.title);
+        }
+        for (i, (r, (icon, label))) in rows.iter().zip(&self.items).enumerate() {
+            let r = down(*r);
+            if pressed == Some(i) {
+                let _ = f.list().fill(r, ui::CONTROL);
+            }
+            let side = r.h * 2 / 5;
+            let mut x = m;
+            if let Some(icon) = icon {
+                f.icon(Rect::new(x, r.y + (r.h - side) / 2, side, side), *icon, Ink::Primary);
+                x += side + m;
+            }
+            f.text_fit(x, r.y + (r.h - ui::line_step(FaceId::Title)) / 2, size.0 - x - m, FaceId::Title, Ink::Primary, label);
+        }
+        f.into_list()
+    }
+}
+
+/// Where a short notice of `text` goes: a strip above the bottom of the safe part.
+pub fn notice_rect(size: (i32, i32), insets: (i32, i32), text: &str) -> Rect {
+    let m = (size.0 / 24).max(16);
+    let w = size.0 - 2 * m;
+    let h = ui::wrap(FaceId::Body, text, w - 2 * m).len().min(4) as i32 * ui::line_step(FaceId::Body) + 2 * m;
+    Rect::new(m, size.1 - insets.1 - h - m, w, h)
+}
+
+/// The picture of a notice's own window, of `size`, `t` (of 1000) of the way in: it rises into its place.
+pub fn notice_list(theme: &Theme, size: (i32, i32), text: &str, t: i32) -> CommandList {
+    let t = t.clamp(0, 1000);
+    let m = size.0 / 22;
+    let dy = size.1 * (1000 - t) / 1000;
+    let mut f = Frame::new((size.0 as u32, size.1 as u32), (0, 0), *theme);
+    let _ = f.list().fill(Rect::new(0, dy, size.0, size.1), ui::CONTROL);
+    f.paragraph(m, m + dy, size.0 - 2 * m, FaceId::Body, Ink::Primary, text);
+    f.into_list()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sheet_stands_on_the_bottom_and_a_notice_above_it() {
+        use super::*;
+        let (size, insets) = ((1080, 2340), (80, 120));
+        let s = Sheet::new("Photo").icon_item(Icon::Share, "Share").item("Rename").item("Delete");
+        let (panel, rows) = s.layout(size, insets);
+        assert_eq!(panel.y + panel.h, 2340);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[2].y + rows[2].h <= 2340 - 120);
+        assert_eq!(s.item_at(size, insets, 500, rows[1].y + 5), Some(1));
+        assert_eq!(s.item_at(size, insets, 500, panel.y - 10), None);
+        let many = (0..40).fold(Sheet::new(""), |s, _| s.item("x"));
+        assert!(many.layout(size, insets).0.y >= insets.0, "never taller than the screen");
+        let n = notice_rect(size, insets, "Saved");
+        assert!(n.y + n.h <= 2340 - 120 && n.w < 1080);
+    }
+
     use super::*;
 
     #[test]
@@ -128,7 +237,7 @@ mod tests {
         use crate::ui::{keymap::*, Edit, TextField};
         let r = Rect::new(0, 0, 600, 300);
         let mut f = TextField::multiline(200);
-        let mut frame = |f: &TextField| {
+        let frame = |f: &TextField| {
             let mut fr = Frame::new((1080, 2340), (0, 0), Theme::default());
             fr.text_field(r, f, "Note");
             fr.wants_input()

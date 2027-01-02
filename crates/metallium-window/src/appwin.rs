@@ -32,7 +32,9 @@ use crate::gesture;
 use crate::pieces::{self, Part};
 pub use crate::gesture::Swipe;
 use crate::ui::{self, Frame, Menu, Theme};
-pub use crate::dialog::Dialog;
+pub use crate::dialog::{Dialog, Sheet};
+use crate::dialog;
+use crate::lang::tr;
 pub use crate::pick::{Pick, Picked};
 use crate::pick::{Outcome, Picker};
 use crate::Window;
@@ -82,6 +84,13 @@ pub trait View {
     }
     /// The dialog `tag` ([`AppWindow::dialog`]) was answered: `ok` true for the button that says yes; false for the other, and for back.
     fn answered(&mut self, _tag: u32, _ok: bool) {}
+    /// Row `item` of the sheet `tag` ([`AppWindow::sheet`]) was chosen. It is gone and the view is drawn again.
+    fn sheet_chosen(&mut self, _tag: u32, _item: usize) {}
+    /// A finger held still at (x, y), before any menu: true, the view used it (it starts choosing several things, say): the finger's touch ends with
+    /// `Phase::Cancel` and the view is drawn again.
+    fn long_press(&mut self, _x: i32, _y: i32) -> bool {
+        false
+    }
     /// The user chose in the picker `tag` ([`AppWindow::pick`]). It is gone and the view is drawn again. (Cancelled, nothing is said.)
     fn picked(&mut self, _tag: u32, _value: Picked) {}
     /// Something of the view moves on its own at tick `now` (a list scrolling after a flick: [`ui::Scroll::moving`]): it is drawn again every tick while it does.
@@ -90,27 +99,40 @@ pub trait View {
     }
 }
 
-/// The context menu of a text field (a long press on it): copy its text to the clipboard, paste the clipboard at the cursor, clear it. `tag` is the view's own name for it;
-/// when the item is chosen the view passes it to [`field_menu_chosen`].
+/// The context menu of a text field (a long press on it): cut or copy what is selected (all of it when nothing is), paste at the cursor, select all, clear.
+/// `tag` is the view's own name for it; when the item is chosen the view passes it to [`field_menu_chosen`]. A password is neither cut nor copied.
 pub fn field_menu(tag: u32, field: &ui::TextField) -> Menu {
     let pasteable = metallium_programs::shared::clipboard::get().ok().flatten().is_some();
-    Menu::new(tag).item_if("Copy", !field.text().is_empty()).item_if("Paste", pasteable).item_if("Clear", !field.text().is_empty())
+    let some = !field.text().is_empty();
+    let open = some && field.kind() != ui::InputKind::Password;
+    Menu::new(tag).item_if(tr("Cut"), open).item_if(tr("Copy"), open).item_if(tr("Paste"), pasteable).item_if(tr("Select all"), some).item_if(tr("Clear"), some)
 }
 
 /// Carry out item `item` of a [`field_menu`] on `field`. True: the field changed (draw again).
 pub fn field_menu_chosen(field: &mut ui::TextField, item: usize) -> bool {
     use metallium_programs::shared::clipboard;
     match item {
-        0 => {
-            let _ = clipboard::set(field.text());
+        0 | 1 => {
+            let text = if field.selection().is_some() { field.selected_text() } else { field.text() };
+            let _ = clipboard::set(text);
+            if item == 0 {
+                if !field.delete_selection() {
+                    field.clear();
+                }
+                return true;
+            }
             false
         }
-        1 => {
+        2 => {
             if let Ok(Some(t)) = clipboard::get() {
                 field.insert_str(&t);
                 return true;
             }
             false
+        }
+        3 => {
+            field.select_all();
+            true
         }
         _ => {
             field.clear();
@@ -135,8 +157,36 @@ pub struct AppWindow {
     sys: Rc<Cell<Option<Windows>>>,
     /// A picker asked for.
     asked_pick: Rc<RefCell<Option<(u32, Pick)>>>,
-    /// A dialog asked for.
-    asked_dialog: Rc<RefCell<Option<(u32, Dialog)>>>,
+    /// A dialog or a sheet asked for.
+    asked_dialog: Rc<RefCell<Option<(u32, Modal)>>>,
+    /// A short notice asked for.
+    asked_notice: Rc<RefCell<Option<String>>>,
+}
+
+/// What lies over the page until it is answered.
+enum Modal {
+    Dialog(Dialog),
+    Sheet(Sheet),
+}
+
+impl Modal {
+    /// What is at (x, y): a dialog's button (1 the one that says yes, 0 the other) or a sheet's row.
+    fn at(&self, size: (i32, i32), insets: (i32, i32), x: i32, y: i32) -> Option<usize> {
+        match self {
+            Modal::Dialog(d) => d.button_at(size, insets, x, y).map(usize::from),
+            Modal::Sheet(s) => s.item_at(size, insets, x, y),
+        }
+    }
+    /// Whether (x, y) is off the panel: a touch there closes a sheet.
+    fn outside(&self, size: (i32, i32), insets: (i32, i32), x: i32, y: i32) -> bool {
+        matches!(self, Modal::Sheet(s) if !s.layout(size, insets).0.contains(x, y))
+    }
+    fn list(&self, theme: &ui::Theme, size: (i32, i32), insets: (i32, i32), pressed: Option<usize>, t: i32) -> metallium_draw::CommandList {
+        match self {
+            Modal::Dialog(d) => d.list(theme, size, insets, pressed.map(|p| p == 1), t),
+            Modal::Sheet(s) => s.list(theme, size, insets, pressed, t),
+        }
+    }
 }
 
 /// How a new page comes in ([`AppWindow::transition`]). The window service moves it: a view draws its pages as ever and writes no animation.
@@ -166,7 +216,17 @@ impl AppWindow {
 
     /// Show a dialog box over the app's page; the view is told the answer ([`View::answered`], with `tag`). The page is not drawn again until it is gone.
     pub fn dialog(&self, tag: u32, dialog: Dialog) {
-        *self.asked_dialog.borrow_mut() = Some((tag, dialog));
+        *self.asked_dialog.borrow_mut() = Some((tag, Modal::Dialog(dialog)));
+    }
+    /// Slide a panel of things to do up from the bottom; the one chosen comes back as [`View::sheet_chosen`] with `tag`.
+    pub fn sheet(&self, tag: u32, sheet: Sheet) {
+        *self.asked_dialog.borrow_mut() = Some((tag, Modal::Sheet(sheet)));
+        self.dirty.set(true);
+    }
+    /// Say something short at the bottom of the app for a few seconds ("Saved"). Nothing is to be answered.
+    pub fn notice(&self, text: &str) {
+        *self.asked_notice.borrow_mut() = Some(String::from(text));
+        self.dirty.set(true);
     }
 
     pub fn transition(&self, how: Transition) {
@@ -225,7 +285,7 @@ impl AppWindow {
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)), sys: Rc::new(Cell::new(None)), asked_pick: Rc::new(RefCell::new(None)), asked_dialog: Rc::new(RefCell::new(None)) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)), sys: Rc::new(Cell::new(None)), asked_pick: Rc::new(RefCell::new(None)), asked_dialog: Rc::new(RefCell::new(None)), asked_notice: Rc::new(RefCell::new(None)) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
@@ -237,6 +297,8 @@ const HOLD_TICKS: u64 = 50;
 const HOLD_SLOP: i32 = 24;
 const OPEN_TICKS: u64 = 24;
 const CLOSE_TICKS: u64 = 18;
+/// How long a short notice is there.
+const NOTICE_TICKS: u64 = 250;
 
 /// A finger down that may turn out to be a gesture: its id, where and when it went down, and whether a pull down from there refreshes.
 struct Gesture {
@@ -277,15 +339,24 @@ struct OpenMenu {
 }
 
 /// A dialog box on screen: a window of its own over the app's whole window.
+/// A short notice, on its way in, there, or on its way out.
+struct OpenNotice {
+    win: Window,
+    text: String,
+    r: Rect,
+    t0: u64,
+    drawn: i32,
+}
+
 struct OpenDialog {
     tag: u32,
-    dialog: Dialog,
+    what: Modal,
     win: Window,
     /// When it started to come, or to go.
     t0: u64,
     closing: bool,
-    /// The button a finger is on.
-    pressed: Option<bool>,
+    /// The button or row a finger is on.
+    pressed: Option<usize>,
     /// The last step drawn (of 1000; -1: none).
     drawn: i32,
 }
@@ -312,7 +383,7 @@ struct State<V: View> {
     /// A finger whose touches the view no longer gets (it opened a menu, or closed one).
     swallow: Option<u8>,
     /// A text field of the view is being typed in (as last drawn, and as the window service was told).
-    input: bool,
+    input: Option<(ui::InputKind, u16)>,
     /// The view's parts that scroll, each a window of its own over the app window: a layer the window service keeps and moves ([`ui::Frame::scrolled`]).
     parts: Vec<Part<Window>>,
     /// The places the view left see-through in its last frame (the page is cut out there; a change is drawn again at once).
@@ -323,6 +394,8 @@ struct State<V: View> {
     page_sent: Vec<u8>,
     /// The picker over the view's page, while one is asked for.
     picker: Option<Picker>,
+    /// A short notice at its bottom.
+    notice: Option<OpenNotice>,
     /// The dialog box over it.
     dialog: Option<OpenDialog>,
 }
@@ -380,11 +453,11 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     if let Ok(z) = win.time_zone(None) {
         crate::clock::set_zone(z);
     }
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, dialog: None };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: None, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, dialog: None, notice: None };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.picker.as_ref().map_or_else(|| s.view.animating(ticks()), |p| p.animating(ticks()));
-        let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) || s.dialog.as_ref().is_some_and(|d| d.closing || d.drawn != 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
+        let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) || s.dialog.as_ref().is_some_and(|d| d.closing || d.drawn != 1000) || s.notice.as_ref().is_some_and(|n| n.drawn != 1000) { 1 } else if s.hold.is_some() || s.notice.is_some() { 5 } else { 10 };
         if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
             let mut configured = matches!(e, Event::Configure { .. });
             s.handle(e);
@@ -422,6 +495,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             // (the app left the screen: its menu goes at once, a held finger is forgotten)
             s.drop_menu();
             s.drop_bar();
+            s.drop_notice();
             s.hold = None;
             s.gesture = None;
         }
@@ -455,7 +529,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
                 frame = s.picture(size, insets, now);
             }
             // (the keyboard is up while a text field drawn is being typed in)
-            let input = frame.wants_input();
+            let input = frame.input_wanted();
             s.scrolled_down = frame.scrolled_down().to_vec();
             s.gives = frame.gives();
             s.page_top = frame.body();
@@ -479,11 +553,14 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             }
             if input != s.input {
                 s.input = input;
-                let _ = s.win.input(s.w, input);
+                let (kind, serial) = input.unwrap_or_default();
+                let _ = s.win.input_as(s.w, input.is_some(), kind, serial);
             }
         }
         s.open_dialog();
         s.step_dialog();
+        s.open_notice();
+        s.step_notice();
     }
 }
 
@@ -504,14 +581,14 @@ impl<V: View> State<V> {
         if !self.h.shown.get() {
             return;
         }
-        let Some((tag, dialog)) = self.h.asked_dialog.borrow_mut().take() else { return };
+        let Some((tag, what)) = self.h.asked_dialog.borrow_mut().take() else { return };
         self.drop_menu();
         self.drop_dialog();
         self.hold = None;
         self.gesture = None;
         let size = self.win.size(self.w);
         let Ok(win) = self.win.create(Kind::Popup, size, Some(self.w)) else { return };
-        self.dialog = Some(OpenDialog { tag, dialog, win, t0: ticks(), closing: false, pressed: None, drawn: -1 });
+        self.dialog = Some(OpenDialog { tag, what, win, t0: ticks(), closing: false, pressed: None, drawn: -1 });
         // (its first step is given whole before it has a place)
         self.step_dialog();
         let _ = self.win.set_rect(win, 0, 0, size.0, size.1);
@@ -523,30 +600,39 @@ impl<V: View> State<V> {
         }
     }
 
-    /// Answer the dialog and send it away.
-    fn answer_dialog(&mut self, ok: bool) {
+    /// Send the dialog or sheet away, `chosen` being the button or row that answered it (`None`: none did).
+    fn answer_dialog(&mut self, chosen: Option<usize>) {
         let Some(d) = self.dialog.as_mut().filter(|d| !d.closing) else { return };
         d.closing = true;
         d.pressed = None;
         d.drawn = -1;
         d.t0 = ticks();
         let tag = d.tag;
-        self.view.answered(tag, ok);
+        match (&d.what, chosen) {
+            (Modal::Dialog(_), c) => self.view.answered(tag, c == Some(1)),
+            (Modal::Sheet(_), Some(i)) => self.view.sheet_chosen(tag, i),
+            (Modal::Sheet(_), None) => {}
+        }
         self.h.dirty.set(true);
     }
 
     fn dialog_pointer(&mut self, phase: Phase, x: i32, y: i32) {
         let size = self.win.size(self.w);
         let insets = self.win.insets(self.w);
+        let (size, insets) = ((size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32));
         let Some(d) = self.dialog.as_mut().filter(|d| !d.closing) else { return };
-        let on = d.dialog.button_at((size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32), x, y);
+        let on = d.what.at(size, insets, x, y);
         match phase {
+            Phase::Down if d.what.outside(size, insets, x, y) => {
+                self.answer_dialog(None);
+                return;
+            }
             Phase::Down => d.pressed = on,
             Phase::Move if d.pressed != on => d.pressed = None,
             Phase::Move => return,
             Phase::Up => {
-                if let Some(ok) = d.pressed.filter(|&p| on == Some(p)) {
-                    self.answer_dialog(ok);
+                if let Some(at) = d.pressed.filter(|&p| on == Some(p)) {
+                    self.answer_dialog(Some(at));
                     return;
                 }
                 d.pressed = None;
@@ -554,6 +640,48 @@ impl<V: View> State<V> {
             _ => d.pressed = None,
         }
         d.drawn = -1;
+    }
+
+    /// Show the notice the view asked for.
+    fn open_notice(&mut self) {
+        if !self.h.shown.get() {
+            return;
+        }
+        let Some(text) = self.h.asked_notice.borrow_mut().take() else { return };
+        self.drop_notice();
+        let (size, insets) = (self.win.size(self.w), self.win.insets(self.w));
+        let r = dialog::notice_rect((size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32), &text);
+        let Ok(win) = self.win.create(Kind::Popup, (r.w as u32, r.h as u32), Some(self.w)) else { return };
+        self.notice = Some(OpenNotice { win, text, r, t0: ticks(), drawn: -1 });
+        self.step_notice();
+        let _ = self.win.set_rect(win, r.x, r.y, r.w as u32, r.h as u32);
+    }
+
+    fn drop_notice(&mut self) {
+        if let Some(n) = self.notice.take() {
+            self.win.destroy(n.win);
+        }
+    }
+
+    /// The notice's next step: in, staying, out.
+    fn step_notice(&mut self) {
+        let Some(n) = self.notice.as_mut() else { return };
+        let dt = ticks().saturating_sub(n.t0);
+        let t = if dt < OPEN_TICKS {
+            ui::ease_out((dt * 1000 / OPEN_TICKS) as i32)
+        } else if dt < NOTICE_TICKS {
+            1000
+        } else if dt < NOTICE_TICKS + CLOSE_TICKS {
+            1000 - ui::ease_out(((dt - NOTICE_TICKS) * 1000 / CLOSE_TICKS) as i32)
+        } else {
+            self.drop_notice();
+            return;
+        };
+        if t != n.drawn {
+            n.drawn = t;
+            let list = dialog::notice_list(&self.theme, (n.r.w, n.r.h), &n.text, t);
+            let _ = self.win.draw(n.win, &list, false);
+        }
     }
 
     /// The dialog's next step: how far in it is, drawn.
@@ -577,7 +705,7 @@ impl<V: View> State<V> {
             return;
         }
         d.drawn = t;
-        let list = d.dialog.list(&self.theme, (size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32), d.pressed, t);
+        let list = d.what.list(&self.theme, (size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32), d.pressed, t);
         let _ = self.win.draw(d.win, &list, false);
     }
 
@@ -644,10 +772,10 @@ impl<V: View> State<V> {
             Event::Pointer { window, phase, x, y, .. } if self.dialog.as_ref().is_some_and(|d| d.win.0 == window) => self.dialog_pointer(phase, x, y),
             Event::Key { window, code, down, .. } if self.dialog.as_ref().is_some_and(|d| !d.closing && (window == w.0 || window == d.win.0)) => {
                 if code == ui::keymap::ESC && down {
-                    self.answer_dialog(false);
+                    self.answer_dialog(None);
                 }
             }
-            Event::Close { window } if self.dialog.as_ref().is_some_and(|d| !d.closing && (window == w.0 || window == d.win.0)) => self.answer_dialog(false),
+            Event::Close { window } if self.dialog.as_ref().is_some_and(|d| !d.closing && (window == w.0 || window == d.win.0)) => self.answer_dialog(None),
             Event::Pointer { window, id, phase, x, y } if window == w.0 && self.picker.is_some() => {
                 if let Some(p) = self.picker.as_mut() {
                     let outcome = p.pointer(id, phase, x, y, ticks());
@@ -705,7 +833,7 @@ impl<V: View> State<V> {
             Event::Close { window } if window == w.0 || Some(window) == menu_win => {
                 if self.menu.as_ref().is_some_and(|m| m.closing.is_none()) {
                     self.close_menu();
-                } else if self.input {
+                } else if self.input.is_some() {
                     // (back while typing: typing is over (the field hears Escape), the keyboard goes; the app stays)
                     let a = self.view.key(ui::keymap::ESC, true, 0);
                     let b = self.view.key(ui::keymap::ESC, false, 0);
@@ -731,7 +859,7 @@ impl<V: View> State<V> {
         match phase {
             Phase::Down => {
                 // (a first finger only, and not while typing or over a part that would scroll up)
-                let pull = self.view.can_refresh() && !self.h.full.get().0 && !self.input && !self.scrolled_down.iter().any(|r| r.contains(x, y));
+                let pull = self.view.can_refresh() && !self.h.full.get().0 && self.input.is_none() && !self.scrolled_down.iter().any(|r| r.contains(x, y));
                 self.gesture = match self.gesture {
                     None => Some(Gesture { id, x, y, t0: ticks(), pull, taken: false }),
                     // (two fingers: neither is a gesture)
@@ -850,6 +978,16 @@ impl<V: View> State<V> {
             return;
         }
         self.hold = None;
+        if self.view.long_press(x, y) {
+            // (the view's touch ends here)
+            self.view.pointer(id, Phase::Cancel, x, y);
+            self.swallow = Some(id);
+            self.gesture = None;
+            self.drop_bar();
+            let _ = self.win.vibrate(20, 60);
+            self.h.dirty.set(true);
+            return;
+        }
         if let Some(m) = self.view.context_menu(x, y) {
             // (the view's touch ends here: the finger is the menu's)
             if self.view.pointer(id, Phase::Cancel, x, y) {

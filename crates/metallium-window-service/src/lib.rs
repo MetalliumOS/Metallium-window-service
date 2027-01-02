@@ -327,7 +327,9 @@ pub struct WindowService<P: Pages> {
     online: Option<u32>,
     /// The window with a text field being typed in (`op::INPUT`), and what the shell was last told about the keyboard.
     input: Option<u32>,
-    input_told: bool,
+    input_told: Option<(InputKind, u16)>,
+    /// Which keyboard the window that types wants, and its count of cursor moves.
+    input_kind: (InputKind, u16),
     /// Recents' cards (`op::SHOW_APP`): a program (its task), where its app window shows, the corners, and how far its text has faded.
     cards: Vec<(u32, Rect, u8, u8)>,
     /// Programs whose card was swiped away (let go of while wholly above or below the screen): not shown until brought to the front again. They are closing, and are
@@ -335,6 +337,8 @@ pub struct WindowService<P: Pages> {
     dismissed: Vec<u32>,
     /// The system's look (`op::THEME`), and the first half of a new one the shell is sending (`op::SET_THEME`).
     theme: Theme,
+    /// The same, as chosen: with high contrast `theme` is what that makes of it.
+    look: Theme,
     theme_half: Option<[u64; 2]>,
     /// The session is locked: set when the lock screen locks (its window given a size), cleared only by a passphrase the session service accepted ([`Self::unlock`]).
     /// Kept here, not by the lock screen: a lock screen that stops (a crash, an update) does not unlock the session. While it is locked and no lock window shows,
@@ -534,10 +538,11 @@ impl<P: Pages> WindowService<P> {
             front: None,
             insets: (0, 0), limits: 0, online: None,
             input: None,
-            input_told: false,
+            input_told: None,
+            input_kind: (InputKind::Text, 0),
             cards: Vec::new(),
             dismissed: Vec::new(),
-            theme: Theme::default(),
+            theme: Theme::default(), look: Theme::default(),
             theme_half: None,
             session_locked: false,
         }
@@ -790,7 +795,7 @@ impl<P: Pages> WindowService<P> {
     /// A brightness a shell client set since the last call (percent): the machine passes it to the display (the latest only: a slider's drag sends many).
     /// The system's look as `Theme::pack`'s words (what the session service keeps for the login screen).
     pub fn theme_words(&self) -> [u64; 4] {
-        self.theme.pack()
+        self.look.pack()
     }
 
     /// A change of the "USB control" switch the Settings app asked for, for the machine to make.
@@ -852,9 +857,16 @@ impl<P: Pages> WindowService<P> {
         self.usb = on.map_or(op::USB_NONE, |v| v as u8);
     }
 
+    /// `new` is the system's look: kept as chosen (what programs are told), drawn as it takes effect, its text size this program's too.
+    fn use_theme(&mut self, new: Theme) {
+        self.look = new;
+        self.theme = new.effective();
+        metallium_draw_soft::set_text_scale(new.text_percent());
+    }
+
     /// A new look from the shell or Settings.
     fn set_look(&mut self, new: Theme) {
-        self.theme = new;
+        self.use_theme(new);
         // (every window is told again: the apps draw with the new look; their glass follows in `relayout`)
         for x in &mut self.wins {
             x.told = None;
@@ -897,7 +909,7 @@ impl<P: Pages> WindowService<P> {
 
     /// Take a look kept from before (the login screen shows it before anybody has set one).
     pub fn load_theme(&mut self, w: [u64; 4]) {
-        self.theme = Theme::unpack(w);
+        self.use_theme(Theme::unpack(w));
         for x in &mut self.wins {
             x.told = None;
         }
@@ -1163,8 +1175,7 @@ impl<P: Pages> WindowService<P> {
             return [0, 0, 0];
         }
         if op == op::THEME {
-            let theme = self.theme;
-            let w4 = theme.pack();
+            let w4 = self.look.pack();
             return match arg {
                 0 => [0, w4[0], w4[1]],
                 1 => [0, w4[2], w4[3]],
@@ -1828,6 +1839,7 @@ impl<P: Pages> WindowService<P> {
                 let id = self.wins[wi].id;
                 if arg & 1 != 0 {
                     self.input = Some(id);
+                    self.input_kind = (InputKind::from_u8((arg >> 8) as u8), (arg >> 16) as u16);
                 } else if self.input == Some(id) {
                     self.input = None;
                 }
@@ -2210,7 +2222,7 @@ impl<P: Pages> WindowService<P> {
             .wins
             .iter()
             .filter(|w| w.kind == Kind::Keyboard && w.asked.is_some_and(|a| !a.intersect(&screen).is_empty()) && self.is_shown(w))
-            .map(|w| w.want.1.min(sh * 2 / 3))
+            .map(|w| w.asked.map_or(w.want.1, |a| a.h).min(sh * 2 / 3))
             .max()
             .unwrap_or(0);
         let app_insets = (self.insets.0, self.insets.1.max(kb));
@@ -2296,10 +2308,13 @@ impl<P: Pages> WindowService<P> {
         }
         // the shell hears whether the keyboard is wanted
         let want = self.input_window().is_some();
-        if want != self.input_told {
-            self.input_told = want;
+        // (told again when another kind of field is typed in, or its cursor was put somewhere)
+        let now = want.then_some(self.input_kind);
+        if now != self.input_told {
+            self.input_told = now;
+            let (kind, serial) = now.unwrap_or_default();
             for c in self.clients.iter().filter(|c| c.shell).map(|c| c.id).collect::<Vec<_>>() {
-                tell.push((c, Event::Input { on: want }));
+                tell.push((c, Event::Input { on: want, kind, serial }));
             }
         }
         for (c, e) in tell {

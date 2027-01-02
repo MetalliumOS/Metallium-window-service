@@ -29,9 +29,11 @@ pub mod dialog;
 mod clockfont;
 pub mod gesture;
 pub mod keyboard;
+pub mod lang;
 pub mod paint;
 pub mod photo;
 pub mod pick;
+pub mod suggest;
 mod pieces;
 pub mod scroll;
 pub mod ui;
@@ -356,7 +358,13 @@ impl Connection {
 
     /// `w` has a text field being typed in (or not any more): the shell shows the keyboard (see `op::INPUT`).
     pub fn input(&mut self, t: &mut dyn Transport, w: Window, on: bool) -> Result<(), Error> {
-        check(t.call([word0(op::INPUT, w.0, on as u64), 0, 0])).map(|_| ())
+        self.input_as(t, w, on, Default::default(), 0)
+    }
+
+    /// [`input`](Self::input) saying which keyboard suits it, and how often a finger has put the cursor somewhere (`serial`).
+    pub fn input_as(&mut self, t: &mut dyn Transport, w: Window, on: bool, kind: crate::proto::InputKind, serial: u16) -> Result<(), Error> {
+        let arg = on as u64 | (kind as u64) << 8 | (serial as u64) << 16;
+        check(t.call([word0(op::INPUT, w.0, arg), 0, 0])).map(|_| ())
     }
 
     /// The on-screen keyboard's key for the window typed into (shell clients only; see `op::TYPE`).

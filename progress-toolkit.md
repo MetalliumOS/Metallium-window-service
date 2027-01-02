@@ -27,12 +27,33 @@ Last checked against the code: 2027-01-02.
 - [x] Wrapped paragraphs (`paragraph`, `wrap`)
 - [x] "..." for text too long for its line (`text_fit`, `elide`)
 - [x] Margins, row height, safe area (`margin`, `row_height`, `safe`, `content`)
+- [x] List rows cut their own long text with "..." (`row`, `list_row`)
+
+### Lists and pictures
+- [x] Swipe a row for actions (`SwipeRow`, `row_actions`, `action_at`)
+- [x] Select several items, from a long press (`Selection`, `View::long_press`)
+- [x] Drag to reorder (`Reorder`, `drag_handle`)
+- [x] Grid (`Grid`)
+- [x] Sideways scrolling strip (`HScroll`, `strip`, `DragAxis`)
+- [x] Picture with pinch to zoom, move and double tap (`Zoom`, `zoomed_picture`)
+
+### Getting around
+- [x] Tabs as Windows Phone's pivot: names over the pages, chosen one first; the page follows the finger and goes round (`Tabs`, `tabs`, `pivot`)
+- [x] Search box (`search_box`, `search_parts`, `matches`)
 
 ### Text input
 - [x] Single-line text field with cursor and hint (`TextField`, `text_field`)
 - [x] Field of several lines: wraps, Enter breaks the line, tap places the cursor (`TextField::multiline`)
-- [x] Copy, paste and clear from a long-press menu, on the whole field (`field_menu`)
-- [x] On-screen keyboard: English QWERTY and two symbol layers, shift, repeating backspace, haptics
+- [x] Selecting part of a text (long press a word, drag the ends), cut, copy, paste, select all and clear (`select_at`, `field_menu`)
+- [x] Dragging to scroll inside a long field (`takes_drags`, `pointer`)
+- [x] Password field with Show (`TextField::password`, `reveal`)
+- [x] Number and email fields (`TextField::number`, `email`)
+- [x] On-screen keyboard: two symbol layers, shift, repeating backspace, haptics
+- [x] Keyboard layouts English, German, French, Spanish; accented letters on a held key
+- [x] Emoji page, 30 colour emoji
+- [x] Word suggestions and fixes for one slipped letter, tapped to accept (English text fields; never passwords). No automatic autocorrect, on purpose
+- [x] Number pad and email keyboard, asked for by the field
+- [x] The lock screen's keyboard is unchanged: one layout, no suggestions
 - [x] Hardware keys (`keymap`)
 
 ### Pickers (`AppWindow::pick`, `View::picked`)
@@ -43,6 +64,9 @@ Last checked against the code: 2027-01-02.
 
 ### Messages
 - [x] Dialog box, one or two buttons (`AppWindow::dialog`, `View::answered`)
+- [x] Short pop-up notice inside an app (`AppWindow::notice`)
+- [x] Panel that slides up from the bottom (`AppWindow::sheet`, `View::sheet_chosen`)
+- [x] Spinner for work of unknown length (`spinner`)
 
 ### Menus and touch
 - [x] Long-press context menu (`Menu`, `View::context_menu`)
@@ -70,51 +94,20 @@ Last checked against the code: 2027-01-02.
 - [x] Time zones with summer time, local time and date (`clock::local`, `civil`, `date_text`)
 - [x] Large time figures (`clock::figures`)
 
+### Accessibility and languages (Settings > Accessibility & language)
+- [x] Larger text (118 %)
+- [x] High contrast
+- [x] Western European letters, the euro sign, emoji in text
+- [x] Translations of the system's own words into German, French, Spanish, Dutch, and tables for an app's own (`lang`)
+
 ## Not implemented
 
-### Text
-- [ ] Selecting part of a text
-- [ ] Dragging to scroll inside a long text field (a tap on its top or bottom line moves it)
-- [ ] Password field (the lock screen draws its own)
-- [ ] List rows that cut their own long text
-
-### Messages
-- [ ] Short pop-up notice inside an app
-- [ ] Panel that slides up from the bottom
-- [ ] Spinner for work of unknown length
-
-### Getting around
-- [ ] Tabs (swipe between pages)
-- [ ] Bottom action bar
-- [ ] Search box
-
-### Lists and pictures
-- [ ] Swipe a row for actions
-- [ ] Select several items
-- [ ] Drag to reorder
-- [ ] Grid
-- [ ] Sideways scrolling
-- [ ] Picture viewer with pinch to zoom
-
-### Keyboard
-- [ ] Other layouts and accented letters
-- [ ] Emoji
-- [ ] Suggestions and autocorrect
-- [ ] Number pad and email keyboard on request
-
-### Accessibility and languages
-- [ ] Larger text
-- [ ] Screen reader
-- [ ] High contrast
-- [ ] Translations
-- [ ] Right-to-left languages
-- [ ] Sideways (landscape) screen
-
-## Suggested order
-1. Tabs and a bottom action bar
-2. Search box
-3. Number pad and email keyboard, password field
-4. Spinner and short pop-up notice
+- [ ] Screen reader: the system has no speech voice yet
+- [ ] Right-to-left languages: the fonts have no Hebrew or Arabic, and there is no text shaping
+- [ ] Sideways (landscape) screen: the window service and touch would have to turn with it
+- [ ] Translations of the apps' own texts (only the system's words are translated)
+- [ ] Automatic autocorrect, suggestions in other languages than English
+- [ ] Emoji beyond the 30 on the keyboard
 
 ## Where Magic goes
 Magic shows what is chosen or on: the row in a picker, the radio dot, the stepper's number, a picker's headline, switches, checkboxes, sliders. What is pressed to act (buttons, Done, Cancel, minus, plus, the dropdown's box) is grey.

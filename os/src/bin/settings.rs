@@ -16,6 +16,7 @@ use metallium_programs::app::*;
 use metallium_programs::time::SystemTime;
 use metallium_programs::*;
 use metallium_window::proto::child;
+use metallium_window::proto::Lang;
 use metallium_window::proto::Battery;
 use metallium_window::os::app::{self, AppWindow, View};
 use metallium_window::os::{connect, Windows};
@@ -39,6 +40,8 @@ enum Page {
     Display,
     /// The system's look.
     Look,
+    /// Larger text, high contrast and the language of the system's words.
+    Access,
     Sound,
     Bluetooth,
     Battery,
@@ -72,6 +75,7 @@ impl Page {
             Page::Wifi => "Wi-Fi",
             Page::Display => "Display",
             Page::Look => "Look & feel",
+            Page::Access => "Accessibility & language",
             Page::Sound => "Sound",
             Page::Bluetooth => "Bluetooth",
             Page::Battery => "Battery",
@@ -100,6 +104,7 @@ impl Page {
             Page::Wifi | Page::WifiJoin => Icon::Wifi(0),
             Page::Display => Icon::Display,
             Page::Look | Page::Wallpaper | Page::Particles => Icon::Look,
+            Page::Access => Icon::User,
             Page::Sound => Icon::Sound,
             Page::Bluetooth => Icon::Bluetooth,
             Page::Battery => Icon::Battery,
@@ -114,7 +119,7 @@ impl Page {
 }
 
 /// The main page's groups of sections.
-const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Apps, Page::Children]), ("System", &[Page::Time, Page::About, Page::Developer])];
+const GROUPS: [(&str, &[Page]); 4] = [("Network", &[Page::Wifi, Page::Bluetooth]), ("Device", &[Page::Display, Page::Sound, Page::Battery, Page::Storage]), ("Personal", &[Page::Look, Page::Access, Page::Apps, Page::Children]), ("System", &[Page::Time, Page::About, Page::Developer])];
 
 /// How strong a network is heard, as the Wi-Fi symbol shows it (1 to 3).
 fn signal_level(dbm: i32) -> u8 {
@@ -126,7 +131,7 @@ fn signal_level(dbm: i32) -> u8 {
 }
 
 /// The main page's sections, in order.
-const SECTIONS: [Page; 13] = [Page::Children, Page::Wifi, Page::Display, Page::Look, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About, Page::Developer];
+const SECTIONS: [Page; 14] = [Page::Children, Page::Wifi, Page::Display, Page::Look, Page::Access, Page::Sound, Page::Bluetooth, Page::Battery, Page::Storage, Page::Apps, Page::Users, Page::Time, Page::About, Page::Developer];
 
 /// What a child's switches are for, in the order they show.
 const LIMITS: [(u64, &str); 5] = [(child::DEVELOPER, "Developer options"), (child::STORAGE_INSTALL, "Install apps from storage"), (child::USB_INSTALL, "Install apps over USB"), (child::USB_FILES, "Computer access to files"), (child::UNINSTALL, "Uninstall apps")];
@@ -292,6 +297,10 @@ enum Target {
     Reset,
     /// Particles page: particles on Magic.
     Particles,
+    /// Accessibility & language.
+    LargeText,
+    Contrast,
+    Language(Lang),
     /// Apps: the page of packages in internal storage; one of them; and installing it.
     InstallStorage,
     Package(u8),
@@ -700,7 +709,7 @@ impl SettingsView {
     fn reset_look(&mut self) {
         let Some(s) = self.sys else { return };
         let now = s.theme().unwrap_or_default();
-        if s.set_theme(&Theme { flags: now.flags, ..Theme::default() }).is_err() {
+        if s.set_theme(&Theme { flags: now.flags, lang: now.lang, ..Theme::default() }).is_err() {
             self.said = String::from("The look could not be changed");
         } else {
             println!("[settings] the look is back to the system's own");
@@ -767,6 +776,7 @@ impl SettingsView {
             },
             Page::Display => format!("Brightness {} %", self.bright),
             Page::Look => String::from("Wallpaper, particles"),
+            Page::Access => String::from("Larger text, contrast, language"),
             Page::Sound => format!("Volume {} %", self.volume),
             Page::Bluetooth => String::from(NOT_YET),
             Page::Battery => (*self.battery.borrow()).map_or(String::from("Not available"), |b| format!("{} %, {}", b.percent, charge_state(&b).to_lowercase())),
@@ -1176,6 +1186,23 @@ impl View for SettingsView {
                     slide(f, &mut y, &mut hits, "Smoothness", &format!("{} %", shown.wall_smooth), shown.wall_smooth, Target::Smooth);
                     let speed = if shown.wall_speed == 0 { String::from("Still") } else { format!("{} %", shown.wall_speed) };
                     slide(f, &mut y, &mut hits, "Speed", &speed, (shown.wall_speed as u32 * 100 / Theme::WALL_SPEED_MAX as u32) as u8, Target::Drift);
+                }
+                Page::Access => {
+                    for (title, summary, flag, target) in [("Larger text", "Bigger words everywhere", Theme::LARGE_TEXT, Target::LargeText), ("High contrast", "Full white text, one strong colour, nothing moving", Theme::HIGH_CONTRAST, Target::Contrast)] {
+                        let r = Rect::new(x, y, w, row_h);
+                        f.switch_row(at(r), title, summary, th.flags & flag != 0, true, pressed == Some(target));
+                        hits.push((r, target));
+                        y += r.h;
+                    }
+                    group(f, &mut y, "Language");
+                    for lang in Lang::ALL {
+                        let r = Rect::new(x, y, w, line);
+                        f.radio(at(r), lang.name(), th.lang == lang as u8, true, pressed == Some(Target::Language(lang)));
+                        hits.push((r, Target::Language(lang)));
+                        y += r.h;
+                    }
+                    f.text(x + pad, top + y + m / 2, FaceId::Caption, Ink::Dim, "The keyboard, questions, menus and dates. Apps are in English.");
+                    y += th_h + m;
                 }
                 Page::Particles => {
                     let shown = dragged(th, drag);
@@ -1602,7 +1629,7 @@ impl View for SettingsView {
         }
         match self.scroll.pointer(self.area, id, phase, x, y, ticks()) {
             Touch::Down(cx, cy) => {
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Zone(_) | Target::TimeAuto | Target::SetDate | Target::SetClock | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset ));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Open(_) | Target::Zone(_) | Target::TimeAuto | Target::SetDate | Target::SetClock | Target::Account | Target::App(_) | Target::InstallStorage | Target::Package(_) | Target::Install | Target::Perm(_) | Target::Network(_) | Target::Scan | Target::Disconnect | Target::WifiSwitch | Target::UsbControl | Target::UsbFiles | Target::Logs | Target::BootLoader | Target::Restart | Target::ShutDown | Target::DeleteAccount | Target::AddChild | Target::DeleteChild(_) | Target::Child(_) | Target::Limit(_) | Target::ChildApp(_) | Target::SwitchAccount | Target::Connect | Target::Particles | Target::Reset | Target::LargeText | Target::Contrast | Target::Language(_) ));
                 self.pressed.is_some()
             }
             // (the page follows the finger: drawn again on every move, a lit row going dark)
@@ -1655,6 +1682,20 @@ impl View for SettingsView {
                             let now = s.theme().unwrap_or_default();
                             if s.set_theme(&Theme { flags: now.flags ^ Theme::NO_PARTICLES, ..now }).is_err() {
                                 self.said = String::from("The particles could not be changed");
+                            }
+                        }
+                    }
+                    Some(t @ (Target::LargeText | Target::Contrast | Target::Language(_))) => {
+                        if let Some(s) = self.sys {
+                            let now = s.theme().unwrap_or_default();
+                            let new = match t {
+                                Target::LargeText => Theme { flags: now.flags ^ Theme::LARGE_TEXT, ..now },
+                                Target::Contrast => Theme { flags: now.flags ^ Theme::HIGH_CONTRAST, ..now },
+                                Target::Language(l) => Theme { lang: l as u8, ..now },
+                                _ => now,
+                            };
+                            if s.set_theme(&new).is_err() {
+                                self.said = String::from("It could not be changed");
                             }
                         }
                     }

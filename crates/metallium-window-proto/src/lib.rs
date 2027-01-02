@@ -149,7 +149,8 @@ pub mod op {
     /// From the shell or the Settings app: a new look. `arg` = which half, `w1`, `w2` its words (as `THEME`); half 1 puts the whole in use: app windows' glass follows at once, and every
     /// app window is sent a CONFIGURE (an app draws again with the new look).
     pub const SET_THEME: u8 = 29;
-    /// Any client, for one of its windows: `arg` bit 0 set, the window has a text field being typed in (it wants the keyboard); clear, not any more. The shell is told
+    /// Any client, for one of its windows: `arg` bit 0 set, the window has a text field being typed in (it wants the keyboard); clear, not any more. Bits 8..16
+    /// say which keyboard ([`InputKind`](crate::InputKind)), bits 16..32 count how often a finger has put the cursor somewhere. The shell is told
     /// whether the keyboard is wanted ([`Event::Input`]): only while that window shows and its program is in front (never in recents).
     pub const INPUT: u8 = 30;
     /// From the shell only (the on-screen keyboard): a key for the window that wants the keyboard, as a hardware key would be (`Event::Key`): `w1` the key code, `w2` bit 0
@@ -413,6 +414,28 @@ pub fn unpack_rect(v: u64) -> (i32, i32, i32, i32) {
     (f(0), f(16), f(32), f(48))
 }
 
+/// The languages of the system's own words (`metallium_window::lang`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Lang {
+    #[default]
+    En = 0,
+    De = 1,
+    Fr = 2,
+    Es = 3,
+    Nl = 4,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 5] = [Lang::En, Lang::De, Lang::Fr, Lang::Es, Lang::Nl];
+    pub fn from_u8(v: u8) -> Lang {
+        Lang::ALL.get(v as usize).copied().unwrap_or_default()
+    }
+    /// Its own name.
+    pub fn name(self) -> &'static str {
+        ["English", "Deutsch", "Français", "Español", "Nederlands"][self as usize]
+    }
+}
+
 /// The system's look, which the window service keeps and every app draws with (`metallium_window::ui`): the glass under every app window (the window service puts
 /// it there; an app cannot take it away), text on it, and the controls' colours. The default is MetalliumOS's design.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -451,11 +474,13 @@ pub struct Theme {
     pub wall_smooth: u8,
     /// How fast the pools drift (percent; 0: they stand still), in steps of 10 up to [`Theme::WALL_SPEED_MAX`].
     pub wall_speed: u16,
+    /// The language of the system's words ([`Lang`]).
+    pub lang: u8,
 }
 
 impl Default for Theme {
     fn default() -> Theme {
-        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, color_a: Theme::COLOR_A, color_b: Theme::COLOR_B, wall_smooth: Theme::WALL_SMOOTH, wall_speed: Theme::WALL_SPEED }
+        Theme { blur: 50, tint: 0x0B1020, tint_alpha: 70, edge: 1, ink: 0xFFFFFF, ink_alpha: [255, 210, 170, 110], control: 0x3B4660, card: 0x2E3850, pressed: 40, card_radius: 28, flags: 0, particle_direction: Theme::PARTICLE_DIRECTION, particle_speed: Theme::PARTICLE_SPEED, particle_opacity: Theme::PARTICLE_OPACITY, particle_blur: Theme::PARTICLE_BLUR, particle_size: Theme::PARTICLE_SIZE, color_a: Theme::COLOR_A, color_b: Theme::COLOR_B, wall_smooth: Theme::WALL_SMOOTH, wall_speed: Theme::WALL_SPEED, lang: 0 }
     }
 }
 
@@ -469,7 +494,7 @@ impl Theme {
         let smooth = (self.wall_smooth.min(Self::WALL_SMOOTH_MAX) / 2) as u64 + 1;
         let speed = (self.wall_speed.min(Self::WALL_SPEED_MAX) / 10) as u64 + 1;
         [
-            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 0xF) << 40 | (smooth & 0xF) << 44 | (Self::HAS_COLORS << 48) | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
+            self.blur as u64 | rgb(self.tint) << 8 | (self.tint_alpha as u64) << 32 | (self.edge as u64 & 1) << 40 | (self.lang as u64 & 7) << 41 | (smooth & 0xF) << 44 | (Self::HAS_COLORS << 48) | (size & 0xF) << 52 | (self.particle_opacity as u64) << 56,
             // (the blur one more than it is, so that 0 is a look kept before there was one)
             rgb(self.ink) | (u32::from_le_bytes(self.ink_alpha) as u64) << 24 | (self.particle_blur.min(200) as u64 + 1) << 56,
             rgb(self.control) | (self.color_a as u64) << 24 | (self.color_b as u64) << 40 | (smooth >> 4) << 56 | speed << 58,
@@ -484,7 +509,8 @@ impl Theme {
             blur: w[0] as u8,
             tint: rgb(w[0] >> 8),
             tint_alpha: (w[0] >> 32) as u8,
-            edge: (w[0] >> 40) as u8 & 0xF,
+            edge: (w[0] >> 40) as u8 & 1,
+            lang: (w[0] >> 41) as u8 & 7,
             // (a look kept before the wallpaper was two colours has something else in those bits: the system's own)
             color_a: if (w[0] >> 48) & 0xF == Self::HAS_COLORS { (w[2] >> 24) as u16 } else { Self::COLOR_A },
             color_b: if (w[0] >> 48) & 0xF == Self::HAS_COLORS { (w[2] >> 40) as u16 } else { Self::COLOR_B },
@@ -615,6 +641,33 @@ impl Theme {
     /// Whether the home screen shows its dock.
     pub fn dock(&self) -> bool {
         self.flags & Self::NO_DOCK == 0
+    }
+    /// `flags`: text is larger (for who reads it with difficulty).
+    pub const LARGE_TEXT: u8 = 32;
+    /// The size of text in this look, in percent.
+    pub fn text_percent(&self) -> u32 {
+        if self.flags & Self::LARGE_TEXT != 0 { 118 } else { 100 }
+    }
+    /// `flags`: high contrast ([`Theme::effective`]).
+    pub const HIGH_CONTRAST: u8 = 64;
+    /// The look as it is drawn. With high contrast: white text at full strength, lighter controls, one strong blue behind Magic and nothing drifting in it.
+    /// The choices themselves stay as they are, for when it is off again.
+    pub fn effective(&self) -> Theme {
+        if self.flags & Self::HIGH_CONTRAST == 0 {
+            return *self;
+        }
+        let blue = Self::color(215, 45);
+        Theme {
+            ink: 0xFFFFFF,
+            ink_alpha: [255, 255, 235, 190],
+            control: 0x606060,
+            card: 0x2A2A2A,
+            color_a: blue,
+            color_b: blue,
+            wall_speed: 0,
+            flags: self.flags | Self::NO_PARTICLES,
+            ..*self
+        }
     }
     /// `flags`: no particles drift through Magic.
     pub const NO_PARTICLES: u8 = 16;
@@ -765,6 +818,32 @@ pub mod ev {
     pub const INPUT: u32 = 7;
 }
 
+/// What is being typed, so that the keyboard suits it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum InputKind {
+    /// Ordinary text.
+    #[default]
+    Text = 0,
+    /// A number: a number pad.
+    Number = 1,
+    /// An email address: `@` at hand.
+    Email = 2,
+    /// A secret: nothing is suggested or remembered.
+    Password = 3,
+}
+
+impl InputKind {
+    pub fn from_u8(v: u8) -> InputKind {
+        match v {
+            1 => InputKind::Number,
+            2 => InputKind::Email,
+            3 => InputKind::Password,
+            _ => InputKind::Text,
+        }
+    }
+}
+
 /// Phases of a pointer or finger.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -792,8 +871,8 @@ pub enum Event {
     Close { window: u8 },
     /// The frame committed with `COMMIT_FRAME` has been shown.
     FrameDone { window: u8 },
-    /// To the shell: whether an app wants the keyboard now (`op::INPUT`); not about a window of its own.
-    Input { on: bool },
+    /// To the shell: whether an app wants the keyboard now, which one, and the count of cursor moves (`op::INPUT`); not about a window of its own.
+    Input { on: bool, kind: InputKind, serial: u16 },
 }
 
 impl Event {
@@ -834,8 +913,9 @@ impl Event {
                 w[0] = ev::FRAME_DONE;
                 w[1] = window as u32;
             }
-            Event::Input { on } => {
+            Event::Input { on, kind, serial } => {
                 w[0] = ev::INPUT;
+                w[1] = kind as u32 | (serial as u32) << 8;
                 w[2] = on as u32;
             }
         }
@@ -865,7 +945,7 @@ impl Event {
             ev::FOCUS => Event::Focus { window, gained: w[2] != 0 },
             ev::CLOSE => Event::Close { window },
             ev::FRAME_DONE => Event::FrameDone { window },
-            ev::INPUT => Event::Input { on: w[2] != 0 },
+            ev::INPUT => Event::Input { on: w[2] != 0, kind: InputKind::from_u8(w[1] as u8), serial: (w[1] >> 8) as u16 },
             _ => return None,
         })
     }
@@ -960,10 +1040,21 @@ pub mod ring {
 mod tests {
 
     #[test]
+    fn accessibility_choices_go_with_the_look_and_leave_its_colours_alone() {
+        let t = Theme { flags: Theme::HIGH_CONTRAST | Theme::LARGE_TEXT, lang: Lang::Nl as u8, color_a: Theme::color(10, 20), ..Theme::default() };
+        assert_eq!(Theme::unpack(t.pack()), t);
+        assert_eq!((t.text_percent(), Theme::default().text_percent()), (118, 100));
+        let e = t.effective();
+        assert!(e.color_a == e.color_b && !e.particles() && e.ink_alpha[0] == 255);
+        assert_eq!(t.color_a, Theme::color(10, 20));
+        assert_eq!(Theme::default().effective(), Theme::default());
+    }
+
+    #[test]
     fn a_theme_survives_its_words() {
         let t = Theme::default();
         assert_eq!(Theme::unpack(t.pack()), t);
-        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 9, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, color_a: Theme::color(10, 20), color_b: Theme::color(200, 90), wall_smooth: 76, wall_speed: 330 };
+        let u = Theme { particle_direction: 7, particle_speed: 180, particle_opacity: 90, particle_blur: 200, particle_size: 300, blur: 3, tint: 0xABCDEF, tint_alpha: 200, edge: 1, lang: 3, ink: 0x123456, ink_alpha: [1, 2, 3, 4], control: 0xFEDCBA, card: 0x0A0B0C, pressed: 77, card_radius: 99, flags: Theme::NO_DOCK, color_a: Theme::color(10, 20), color_b: Theme::color(200, 90), wall_smooth: 76, wall_speed: 330 };
         assert_eq!(Theme::unpack(u.pack()), u);
         // a look kept before the wallpaper was two colours gets the system's
         let mut old = u.pack();

@@ -445,12 +445,10 @@ dependencies = [
 [[package]]
 name = "metallium-draw"
 version = "0.1.0"
-source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=4bde614#4bde614de1003ff9f1751582ba5ceb8649f19bba"
 
 [[package]]
 name = "metallium-draw-soft"
 version = "0.1.0"
-source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=4bde614#4bde614de1003ff9f1751582ba5ceb8649f19bba"
 dependencies = [
  "metallium-draw",
  "metallium-gfx",
@@ -471,7 +469,6 @@ version = "0.1.0"
 [[package]]
 name = "metallium-glass"
 version = "0.1.0"
-source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=4bde614#4bde614de1003ff9f1751582ba5ceb8649f19bba"
 
 [[package]]
 name = "metallium-http"
@@ -523,7 +520,6 @@ version = "0.1.0"
 [[package]]
 name = "metallium-surface"
 version = "0.1.0"
-source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=4bde614#4bde614de1003ff9f1751582ba5ceb8649f19bba"
 dependencies = [
  "metallium-swapchain",
 ]
@@ -531,7 +527,6 @@ dependencies = [
 [[package]]
 name = "metallium-swapchain"
 version = "0.1.0"
-source = "git+https://github.com/MetalliumOS/Metallium-graphics?rev=4bde614#4bde614de1003ff9f1751582ba5ceb8649f19bba"
 
 [[package]]
 name = "metallium-tls"
