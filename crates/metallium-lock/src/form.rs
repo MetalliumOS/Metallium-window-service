@@ -214,7 +214,7 @@ impl Lock {
             let text = [&a.name, &a.pass, &a.again][i];
             let mut end = inner.x;
             if text.is_empty() {
-                ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, ui::FIELD_HINT, 255, ["Name", "Passphrase", "Passphrase again"][i]);
+                ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, if on { ink } else { ui::FIELD_HINT }, 255, ["Name", "Passphrase", "Passphrase again"][i]);
             } else if i == 0 {
                 let s = core::str::from_utf8(text).unwrap_or("?");
                 ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, ink, 255, s);

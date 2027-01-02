@@ -899,7 +899,7 @@ impl Lock {
                 ui::field_dot(l, d, ink);
             }
             if text.is_empty() {
-                ui::label_mid(l, inner.x, r, ui::FIELD_FACE, ui::FIELD_HINT, 255, hint);
+                ui::label_mid(l, inner.x, r, ui::FIELD_FACE, if on { ink } else { ui::FIELD_HINT }, 255, hint);
             }
             if on {
                 ui::field_cursor(l, inner.x + shown * step - (step - dot) / 2, r.y + r.h / 5, r.h * 3 / 5, ink);

@@ -38,7 +38,7 @@ pub const PRESSED: u32 = 0x666666;
 pub const FIELD: u32 = 0x000000;
 pub const FIELD_BORDER: u32 = 0x7A7A7A;
 pub const FIELD_FOCUSED: u32 = 0x000000;
-/// What an empty text box says in it. (What is typed is white, and Magic in the box typed in: [`Frame::field_frame`].)
+/// What an empty text box says in it. (It, and what is typed, are Magic in the box typed in: [`Frame::field_frame`].)
 pub const FIELD_HINT: u32 = 0x9A9A9A;
 /// A menu's body (it has no edge).
 pub const MENU: u32 = 0x2B2B2B;
@@ -1053,10 +1053,20 @@ impl Frame {
     }
 
     /// What the painters of a text box are told of `field` (see `paint::field_body`): whether its edge is Magic at all, and how much grey is still on it.
-    fn field_edge(&mut self, field: &TextField) -> u32 {
+    fn field_edge(&mut self, field: &TextField) -> (u32, u64) {
         let (at, moving) = field.lit_at(self.now);
         self.fading |= moving;
-        if at == 0 { 0 } else { 1 | (((1000 - at) * 255 / 1000) as u32) << 8 }
+        (if at == 0 { 0 } else { 1 | (((1000 - at) * 255 / 1000) as u32) << 8 }, at)
+    }
+
+    /// What something in a box whose edge is `at` (0 to 1000) Magic is drawn in, each ink at its strength: `plain` (white for what is typed, grey for the
+    /// placeholder), Magic, or on the way the one fading in over the other (Magic letters cut as strongly as they are drawn).
+    fn letter_inks(&mut self, plain: u32, at: u64) -> Vec<(u32, u32)> {
+        match at {
+            0 => alloc::vec![(plain, 255)],
+            1000.. => alloc::vec![(self.magic_ink(), 255)],
+            _ => alloc::vec![(plain, 255), (self.magic_ink(), (255 * at / 1000) as u32)],
+        }
     }
 
     fn typed_ink(&mut self, focused: bool) -> u32 {
@@ -1074,30 +1084,32 @@ impl Frame {
             return;
         }
         let focused = field.focused;
-        let edge = self.field_edge(field);
+        let (edge, at) = self.field_edge(field);
         let inner = self.paint(|p, h, s| (p.field_body)(h, s, area(r), edge));
         let inner = Rect::new(inner.x, inner.y, inner.w, inner.h);
-        let ink = self.typed_ink(focused);
+        let inks = self.letter_inks(0xFFFFFF, at);
         let high = measure(FIELD_FACE, "Ag").1;
         let y = r.y + (r.h - high) / 2;
         let _ = self.list.push_clip(inner);
         if field.text.is_empty() {
-            let _ = self.list.label(inner.x, y, FIELD_FACE, FIELD_HINT, 255, hint);
+            for (ink, strength) in self.letter_inks(FIELD_HINT, at) {
+                let _ = self.list.label(inner.x, y, FIELD_FACE, ink, strength, hint);
+            }
         }
         let before = field.width_of(0, field.cursor);
         // (longer text than fits scrolls so that the cursor stays in sight)
         let shift = if focused { (before - inner.w + 8).max(0) } else { 0 };
         let x = inner.x - shift;
-        self.field_text(field, (0, field.text.len()), x, y, r.y + r.h / 5, r.h * 3 / 5, ink);
+        self.field_text(field, (0, field.text.len()), x, y, r.y + r.h / 5, r.h * 3 / 5, &inks);
         if focused && field.selection().is_none() {
-            field_cursor(&mut self.list, x + before, r.y + r.h / 5, r.h * 3 / 5, ink);
+            self.cursor_bar(x + before, r.y + r.h / 5, r.h * 3 / 5, &inks);
         }
         let _ = self.list.pop_clip();
     }
 
     /// The bytes `a` to `b` of a field's text, from (x, y): the selected part of it marked over `top..top+high`, a password's characters as dots.
     #[allow(clippy::too_many_arguments)]
-    fn field_text(&mut self, field: &TextField, (a, b): (usize, usize), x: i32, y: i32, top: i32, high: i32, ink: u32) {
+    fn field_text(&mut self, field: &TextField, (a, b): (usize, usize), x: i32, y: i32, top: i32, high: i32, inks: &[(u32, u32)]) {
         let first = field.text[..a].chars().count();
         let count = field.text[a..b].chars().count();
         if let Some((from, to)) = field.selection().filter(|_| field.focused) {
@@ -1107,23 +1119,32 @@ impl Frame {
                 let _ = self.list.fill(Rect::new(x + l, top, r - l, high), SELECTED);
             }
         }
-        if field.hidden() {
-            let d = DOT_W / 2;
-            for i in 0..count {
-                field_dot(&mut self.list, Rect::new(x + i as i32 * DOT_W + d / 2, top + high / 2 - d / 2, d, d), ink);
+        for &(ink, strength) in inks {
+            if field.hidden() {
+                let d = DOT_W / 2;
+                for i in 0..count {
+                    glyph_dot(&mut self.list, x + i as i32 * DOT_W + d, top + high / 2, d / 2, ink, strength);
+                }
+            } else if count > 0 {
+                let _ = self.list.label(x, y, FIELD_FACE, ink, strength, &field.text[a..b]);
             }
-        } else if count > 0 {
-            let _ = self.list.label(x, y, FIELD_FACE, ink, 255, &field.text[a..b]);
+        }
+    }
+
+    /// The cursor of the box typed in, in each of the letters' inks.
+    fn cursor_bar(&mut self, x: i32, y: i32, high: i32, inks: &[(u32, u32)]) {
+        for &(ink, strength) in inks {
+            polygon(&mut self.list, &[(x, y), (x + 4, y), (x + 4, y + high), (x, y + high)], ink, strength);
         }
     }
 
     /// A field of several lines: its lines from the one at the top, which follows the cursor while it is typed in.
     fn text_lines(&mut self, r: Rect, field: &TextField, hint: &str) {
         let focused = field.focused;
-        let edge = self.field_edge(field);
+        let (edge, at_edge) = self.field_edge(field);
         let inner = self.paint(|p, h, s| (p.text_area)(h, s, area(r), edge));
         let inner = Rect::new(inner.x, inner.y, inner.w, inner.h);
-        let ink = self.typed_ink(focused);
+        let inks = self.letter_inks(0xFFFFFF, at_edge);
         let w = inner.w - 4;
         field.width.set(w);
         let (lines, at) = field.lines(w);
@@ -1137,16 +1158,18 @@ impl Frame {
         field.top.set(top);
         let _ = self.list.push_clip(inner);
         if field.text.is_empty() {
-            let _ = self.list.label(inner.x, inner.y, FIELD_FACE, FIELD_HINT, 255, hint);
+            for (ink, strength) in self.letter_inks(FIELD_HINT, at_edge) {
+                let _ = self.list.label(inner.x, inner.y, FIELD_FACE, ink, strength, hint);
+            }
         }
         for (i, &line) in lines.iter().enumerate().skip(top).take(shown + 1) {
             let y = inner.y + (i - top) as i32 * lh;
-            self.field_text(field, line, inner.x, y, y, lh - 6, ink);
+            self.field_text(field, line, inner.x, y, y, lh - 6, &inks);
         }
         if focused && field.selection().is_none() && (top..=top + shown).contains(&at) {
             let from = field.text[..lines[at].0].chars().count();
             let x = inner.x + field.width_of(from, field.cursor);
-            field_cursor(&mut self.list, x, inner.y + (at - top) as i32 * lh, lh - 6, ink);
+            self.cursor_bar(x, inner.y + (at - top) as i32 * lh, lh - 6, &inks);
         }
         let _ = self.list.pop_clip();
     }
@@ -2022,8 +2045,29 @@ mod tests {
         let mut f = TextField::new();
         assert_eq!(f.lit_at(100), (0, false));
         f.focus();
+        f.insert_str("x");
         let (at, moving) = f.lit_at(200);
         assert!(at == 0 && moving, "it starts grey");
+        // half way, the letters are white with Magic coming over them
+        let mut frame = Frame::new((1080, 2340), (0, 0), Theme::default()).at(200 + FIELD_FADE / 2).over_wallpaper();
+        frame.text_field(Rect::new(0, 0, 600, 140), &f, "Name");
+        let letters: Vec<(u32, u32)> = frame.list().commands().iter().filter_map(|c| match *c {
+            metallium_draw::Cmd::Label { color, alpha, .. } => Some((color, alpha)),
+            _ => None,
+        }).collect();
+        assert!(matches!(letters[..], [(0xFFFFFF, 255), (Theme::MAGIC_INK, a)] if a > 60 && a < 200), "{letters:?}");
+        // and so does an empty box's placeholder
+        let mut g = TextField::new();
+        g.lit_at(0);
+        g.focus();
+        g.lit_at(100);
+        let mut frame = Frame::new((1080, 2340), (0, 0), Theme::default()).at(100 + FIELD_FADE / 2).over_wallpaper();
+        frame.text_field(Rect::new(0, 0, 600, 140), &g, "Name");
+        let hint: Vec<u32> = frame.list().commands().iter().filter_map(|c| match *c {
+            metallium_draw::Cmd::Label { color, .. } => Some(color),
+            _ => None,
+        }).collect();
+        assert_eq!(hint, [FIELD_HINT, Theme::MAGIC_INK]);
         assert_eq!(f.lit_at(200 + FIELD_FADE), (1000, false));
         // left half way, it goes back from there
         f.blur();
