@@ -25,12 +25,14 @@ pub mod os;
 pub mod appicon;
 pub mod bars;
 pub mod clock;
+pub mod dialog;
 mod clockfont;
 pub mod gesture;
 pub mod keyboard;
 pub mod paint;
 pub mod photo;
 pub mod pick;
+mod pieces;
 pub mod scroll;
 pub mod ui;
 

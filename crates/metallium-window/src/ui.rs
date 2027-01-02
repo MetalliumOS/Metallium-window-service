@@ -5,6 +5,7 @@
 //! has the look of the moment. When the look changes, the app is told (a CONFIGURE) and draws again with the new one: no app has the design's values in its code. The
 //! bars of the shell lie over the window's top and bottom: [`Frame::safe`] is the rest, and [`Frame::content`] that less the screens' side margin.
 use crate::paint;
+use core::cell::Cell;
 use core::ffi::c_void;
 use metallium_draw::{CommandList, FaceId, Measure};
 /// Rectangles are what every control is placed with; re-exported so an app needs no drawing crate of its own.
@@ -13,6 +14,7 @@ use metallium_draw_soft::SoftMeasure;
 pub use crate::scroll::{Scroll, Touch};
 pub use metallium_window_proto::Theme;
 use metallium_window_proto::{GlassSpec, ShadowSpec};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -240,6 +242,13 @@ pub enum Icon {
     Airplane,
     Record,
     Code,
+    Add,
+    Delete,
+    Search,
+    Share,
+    Edit,
+    Close,
+    Play,
     /// The row's title's first letter (in a [`Frame::list_row`]).
     Letter,
 }
@@ -264,6 +273,13 @@ impl Icon {
             Icon::Airplane => paint::ICON_AIRPLANE,
             Icon::Record => paint::ICON_RECORD,
             Icon::Code => paint::ICON_CODE,
+            Icon::Add => paint::ICON_ADD,
+            Icon::Delete => paint::ICON_DELETE,
+            Icon::Search => paint::ICON_SEARCH,
+            Icon::Share => paint::ICON_SHARE,
+            Icon::Edit => paint::ICON_EDIT,
+            Icon::Close => paint::ICON_CLOSE,
+            Icon::Play => paint::ICON_PLAY,
             Icon::Letter => paint::ICON_LETTER,
         }
     }
@@ -949,6 +965,27 @@ impl Frame {
         self.paint(|p, h, s| (p.icon)(h, s, area(r), icon.number(), color));
     }
 
+    /// A square button with a symbol instead of a word (add, delete, search): grey as every button, lighter while pressed.
+    pub fn icon_button(&mut self, r: Rect, icon: Icon, pressed: bool) {
+        self.button(r, Tone::Control, "", pressed);
+        let side = r.w.min(r.h) / 2;
+        self.icon(Rect::new(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side), icon, Ink::Primary);
+    }
+
+    /// `text` from (x, y) on as many lines as it takes in `w`, broken between words (and where it has line breaks). Returns how high it came out.
+    pub fn paragraph(&mut self, x: i32, y: i32, w: i32, face: FaceId, ink: Ink, text: &str) -> i32 {
+        let (lh, lines) = (line_step(face), wrap(face, text, w));
+        for (i, &(a, b)) in lines.iter().enumerate() {
+            self.text(x, y + i as i32 * lh, face, ink, text[a..b].trim_end());
+        }
+        lines.len() as i32 * lh
+    }
+
+    /// `text` on one line at (x, y), ending in "..." where it is wider than `w`.
+    pub fn text_fit(&mut self, x: i32, y: i32, w: i32, face: FaceId, ink: Ink, text: &str) {
+        self.text(x, y, face, ink, &elide(face, text, w));
+    }
+
     /// A group's heading in a list at (x, y): small, and Magic over the wallpaper; returns its height.
     pub fn heading(&mut self, x: i32, y: i32, s: &str) -> i32 {
         self.paint(|p, h, st| (p.heading)(h, st, x, y, paint::Str::new(s)))
@@ -982,8 +1019,42 @@ impl Frame {
         if field.focused {
             self.input |= field.keyboard;
         }
+        if field.multiline {
+            self.text_lines(r, field, hint);
+            return;
+        }
         let cursor = field.byte_at(field.cursor);
         self.paint(|p, h, s| (p.field)(h, s, area(r), Str::new(&field.text), cursor, field.focused as u32, Str::new(hint)));
+    }
+
+    /// A text field of several lines: the painters' box, and in it the lines that show, the cursor's among them.
+    fn text_lines(&mut self, r: Rect, field: &TextField, hint: &str) {
+        let focused = field.focused;
+        let inner = self.paint(|p, h, s| (p.text_area)(h, s, area(r), focused as u32));
+        let inner = Rect::new(inner.x, inner.y, inner.w, inner.h);
+        let (ink, faint) = if focused { (0x000000, 0x666666) } else { (0xFFFFFF, 0x9A9A9A) };
+        let w = inner.w - 4;
+        field.width.set(w);
+        let (lines, at) = field.lines(w);
+        let lh = line_step(FIELD_FACE);
+        let shown = (inner.h / lh).max(1) as usize;
+        let mut top = field.top.get().min(lines.len().saturating_sub(shown));
+        if focused {
+            top = top.clamp((at + 1).saturating_sub(shown), at);
+        }
+        field.top.set(top);
+        let _ = self.list.push_clip(inner);
+        if field.text.is_empty() {
+            let _ = self.list.label(inner.x, inner.y, FIELD_FACE, faint, 255, hint);
+        }
+        for (i, &(a, b)) in lines.iter().enumerate().skip(top).take(shown + 1) {
+            let _ = self.list.label(inner.x, inner.y + (i - top) as i32 * lh, FIELD_FACE, ink, 255, &field.text[a..b]);
+        }
+        if focused {
+            let x = inner.x + measure(FIELD_FACE, &field.text[lines[at].0..field.byte_at(field.cursor)]).0;
+            let _ = self.list.fill(Rect::new(x, inner.y + (at - top) as i32 * lh, 3, lh - 6), 0x000000);
+        }
+        let _ = self.list.pop_clip();
     }
 
     /// Whether a text field drawn into this frame is being typed in.
@@ -1018,6 +1089,8 @@ pub mod keymap {
     pub const SPACE: u32 = 57;
     pub const HOME: u32 = 102;
     pub const LEFT: u32 = 105;
+    pub const UP: u32 = 103;
+    pub const DOWN: u32 = 108;
     pub const RIGHT: u32 = 106;
     pub const END: u32 = 107;
     pub const DELETE: u32 = 111;
@@ -1079,6 +1152,12 @@ pub struct TextField {
     keyboard: bool,
     /// At most this many characters (0: no limit).
     pub max: usize,
+    /// Several lines ([`TextField::multiline`]): Enter breaks the line, and the text wraps.
+    multiline: bool,
+    /// The first line that shows, and how wide a line was when it was last drawn (for the arrow keys).
+    /// Shared by clones: a view that draws a copy of its field still keeps what the drawing found.
+    top: Rc<Cell<usize>>,
+    width: Rc<Cell<i32>>,
 }
 
 impl TextField {
@@ -1088,6 +1167,11 @@ impl TextField {
     /// A field that takes at most `max` characters.
     pub fn with_max(max: usize) -> TextField {
         TextField { max, ..TextField::default() }
+    }
+    /// A field of several lines (a note, a message) of at most `max` characters (0: no limit), drawn as high as it is given. The text wraps; Enter breaks the
+    /// line; a tap on the first or last line that shows brings the next one in.
+    pub fn multiline(max: usize) -> TextField {
+        TextField { max, multiline: true, ..TextField::default() }
     }
     pub fn text(&self) -> &str {
         &self.text
@@ -1103,7 +1187,10 @@ impl TextField {
             if self.max != 0 && self.text.chars().count() >= self.max {
                 break;
             }
-            let c = if c.is_control() { ' ' } else { c };
+            if c == '\r' {
+                continue;
+            }
+            let c = if c.is_control() && !(c == '\n' && self.multiline) { ' ' } else { c };
             let b = self.byte_at(self.cursor);
             self.text.insert(b, c);
             self.cursor += 1;
@@ -1138,6 +1225,53 @@ impl TextField {
         self.text.char_indices().nth(chars).map(|(b, _)| b).unwrap_or(self.text.len())
     }
 
+    /// The lines of a field of several, and the one the cursor is on.
+    fn lines(&self, w: i32) -> (Vec<(usize, usize)>, usize) {
+        let lines = wrap(FIELD_FACE, &self.text, w);
+        let at = self.byte_at(self.cursor);
+        let line = lines.iter().rposition(|l| l.0 <= at).unwrap_or(0);
+        (lines, line)
+    }
+
+    /// The place (in characters) in the line from byte `a` to `b` nearest to `x` pixels from its start.
+    fn nearest(&self, (a, b): (usize, usize), x: i32) -> usize {
+        let line = &self.text[a..b];
+        let mut best = (0, i32::MAX);
+        for (n, i) in line.char_indices().map(|c| c.0).chain([line.len()]).enumerate() {
+            let d = (measure(FIELD_FACE, &line[..i]).0 - x).abs();
+            if d < best.1 {
+                best = (n, d);
+            }
+        }
+        self.text[..a].chars().count() + best.0
+    }
+
+    /// A tap in a field of several lines at `r`.
+    fn tap_lines(&mut self, r: Rect, x: i32, y: i32) {
+        let pad = paint::TEXT_AREA_PAD;
+        let (lines, _) = self.lines(r.w - 2 * pad - 4);
+        let lh = line_step(FIELD_FACE);
+        let shown = ((r.h - 2 * pad) / lh).max(1) as usize;
+        let top = if self.focused { self.top.get() } else { self.top.get().min(lines.len().saturating_sub(1)) };
+        let line = (top + ((y - r.y - pad).max(0) / lh) as usize).min(lines.len() - 1);
+        self.cursor = self.nearest(lines[line], x - r.x - pad);
+        // (the first or last line that shows: one more comes into sight, so that all of it can be reached)
+        if line == top && top > 0 {
+            self.top.set(top - 1);
+        } else if line + 1 == top + shown && line + 1 < lines.len() {
+            self.top.set(top + 1);
+        }
+    }
+
+    /// Move the cursor `by` lines, as near as can be under where it is.
+    fn move_line(&mut self, by: isize) {
+        let (lines, line) = self.lines(self.width.get().max(1));
+        let Some(to) = line.checked_add_signed(by).filter(|&l| l < lines.len()) else { return };
+        let at = self.byte_at(self.cursor);
+        let x = measure(FIELD_FACE, &self.text[lines[line].0..at]).0;
+        self.cursor = self.nearest(lines[to], x);
+    }
+
     /// A tap at (x, y) of the view, the field being drawn at `r`: on it, typing starts there (the cursor goes to the nearest place between two characters); elsewhere,
     /// typing stops. True: draw again.
     pub fn tap(&mut self, r: Rect, x: i32, y: i32) -> bool {
@@ -1146,6 +1280,12 @@ impl TextField {
             self.focused = false;
             self.keyboard = false;
             return was;
+        }
+        if self.multiline {
+            self.tap_lines(r, x, y);
+            self.focused = true;
+            self.keyboard = true;
+            return true;
         }
         let pad = (r.h / 3).max(12);
         let inner_w = (r.w - 2 * pad).max(0);
@@ -1178,7 +1318,19 @@ impl TextField {
                 self.keyboard = false;
                 Edit::Done
             }
-            ENTER => Edit::Submit,
+            ENTER if !self.multiline => Edit::Submit,
+            ENTER => {
+                self.insert_str("\n");
+                Edit::Changed
+            }
+            UP if self.multiline => {
+                self.move_line(-1);
+                Edit::Changed
+            }
+            DOWN if self.multiline => {
+                self.move_line(1);
+                Edit::Changed
+            }
             BACKSPACE if self.cursor > 0 => {
                 let b = self.byte_at(self.cursor - 1);
                 self.text.remove(b);
@@ -1219,6 +1371,56 @@ impl TextField {
             },
         }
     }
+}
+
+/// How far from one line of `face` to the next.
+pub fn line_step(face: FaceId) -> i32 {
+    measure(face, "Ag").1 + 6
+}
+
+/// `text` broken into lines no wider than `w`: each line's first byte and the byte after its last. Broken at line breaks (which belong to no line) and
+/// between words (a line keeps the spaces after its last word); a word wider than a line is broken where it must be. There is always a line, if an empty one.
+pub fn wrap(face: FaceId, text: &str, w: i32) -> Vec<(usize, usize)> {
+    let fits = |s: &str| measure(face, s.trim_end()).0 <= w;
+    let mut lines = Vec::new();
+    let mut base = 0;
+    for para in text.split('\n') {
+        let mut start = 0;
+        let mut end = 0;
+        for word in para.split_inclusive(' ') {
+            if end > start && !fits(&para[start..end + word.len()]) {
+                lines.push((base + start, base + end));
+                start = end;
+            }
+            end += word.len();
+            // (a word longer than a line)
+            while !fits(&para[start..end]) {
+                let cut = para[start..end].char_indices().map(|c| start + c.0).skip(1).take_while(|&i| fits(&para[start..i])).last();
+                let Some(cut) = cut.or_else(|| para[start..end].char_indices().nth(1).map(|c| start + c.0)) else { break };
+                lines.push((base + start, base + cut));
+                start = cut;
+            }
+        }
+        lines.push((base + start, base + end));
+        base += para.len() + 1;
+    }
+    lines
+}
+
+/// `text` if it is no wider than `w`, else as much of it as fits with "..." after it.
+pub fn elide(face: FaceId, text: &str, w: i32) -> String {
+    if measure(face, text).0 <= w {
+        return String::from(text);
+    }
+    let mut end = text.len();
+    while end > 0 {
+        end = text[..end].char_indices().next_back().map_or(0, |c| c.0);
+        let s = alloc::format!("{}...", text[..end].trim_end());
+        if measure(face, &s).0 <= w {
+            return s;
+        }
+    }
+    String::from("...")
 }
 
 /// A context menu: a short list of actions on a glass panel over the app's window, opened by a long press ([`crate::os::app`]'s `View::context_menu`) or by the app

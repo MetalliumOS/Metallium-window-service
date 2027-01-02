@@ -14,9 +14,9 @@ use metallium_programs::app::*;
 use metallium_programs::time::SystemTime;
 use metallium_programs::*;
 use metallium_window::clock;
-use metallium_window::os::app::{self, AppWindow, Pick, Picked, View};
+use metallium_window::os::app::{self, AppWindow, Dialog, Pick, Picked, View};
 use metallium_window::proto::{Phase, Theme};
-use metallium_window::ui::{self, Edit, Frame, Ink, Menu, Scroll, Stepper, TextField, Tone, Touch};
+use metallium_window::ui::{self, Edit, Frame, Icon, Ink, Menu, Scroll, Stepper, TextField, Tone, Touch};
 
 /// What can be touched on the page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +41,10 @@ enum Target {
     Date,
     Time,
     Color,
+    /// The field of several lines; the buttons that open a dialog (0 asks, 1 only tells); an action icon's button.
+    Area,
+    Ask(u8),
+    Action(u8),
     /// Files: pick a photo (`picker::pick_photo`), share a note (`picker::share`).
     Pick,
     Share,
@@ -57,6 +61,12 @@ const BUTTONS: [(&str, Tone); 4] = [("Control", Tone::Control), ("Strong", Tone:
 const SIZES: [&str; 3] = ["Small", "Medium", "Large"];
 const FRUITS: [&str; 6] = ["Apple", "Banana", "Cherry", "Mango", "Orange", "Pear"];
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+const ACTIONS: [(Icon, &str); 7] = [(Icon::Add, "Add"), (Icon::Delete, "Delete"), (Icon::Search, "Search"), (Icon::Share, "Share"), (Icon::Edit, "Edit"), (Icon::Close, "Close"), (Icon::Play, "Play")];
+
+/// The dialog that asks.
+const ASK_DELETE: u32 = 20;
+const TELL: u32 = 21;
 
 /// The pickers' tags.
 const PICK_FRUIT: u32 = 10;
@@ -95,6 +105,12 @@ const MENU_CARD: u32 = 2;
 
 struct ToolkitView {
     chosen: Choices,
+    /// The field of several lines, and what came of the dialogs and the action buttons.
+    note: TextField,
+    /// How high the page was drawn last (smaller while the keyboard is up).
+    page_h: i32,
+    answered: String,
+    acted: String,
     /// The finger on the number stepper, and where the stepper is (content coordinates).
     stepper: Stepper,
     stepper_at: Rect,
@@ -205,6 +221,7 @@ impl View for ToolkitView {
         let pressed = self.pressed;
         let switches = self.switches;
         let checks = self.checks;
+        let (note, answered, acted) = (self.note.clone(), self.answered.clone(), self.acted.clone());
         // (a stepper held down steps again and again)
         let step = self.stepper.tick(ticks());
         self.step(step);
@@ -216,6 +233,14 @@ impl View for ToolkitView {
         let mut hits = Vec::new();
         let full = self.win.borrow().as_ref().is_some_and(|w| w.is_fullscreen());
         let mut scroll = self.scroll;
+        // (the keyboard came up for the field of several lines, which is low on the page: it is scrolled into sight)
+        if page.h != self.page_h {
+            self.page_h = page.h;
+            if let Some(&(r, _)) = self.hits.iter().find(|(_, t)| *t == Target::Area).filter(|_| self.note.wants_keyboard()) {
+                scroll.set_bounds(page.h, self.end.max(1));
+                scroll.reveal(r.y, r.h);
+            }
+        }
         // (the page's height is the last drawing's: it is drawn the same way each time)
         let mut end = 0;
         f.scrolled(page, &mut scroll, self.end.max(1), |f, top| {
@@ -366,6 +391,38 @@ impl View for ToolkitView {
             }
             y += m * 2;
 
+            // Text
+            y = heading(f, x, top, y, "Text of several lines", m);
+            let r = Rect::new(x, y, w, 320);
+            f.text_field(at(r), &note, "A note: Enter starts a new line");
+            hits.push((r, Target::Area));
+            y += r.h + gap;
+            y += f.paragraph(x, top + y, w, FaceId::Body, Ink::Secondary, "Frame::paragraph wraps a long text between words onto as many lines as it needs, and says how high it came out.") + gap;
+            f.text_fit(x, top + y, w, FaceId::Body, Ink::Dim, "Frame::text_fit keeps to one line and cuts what is too long for it, like this sentence here");
+            y += line_h(FaceId::Body) + m * 2;
+
+            // Dialogs
+            y = heading(f, x, top, y, "Dialog box", m);
+            let half = (w - gap) / 2;
+            for (i, name) in ["Ask something", "Tell something"].iter().enumerate() {
+                let r = Rect::new(x + i as i32 * (half + gap), y, half, 110);
+                f.button(at(r), Tone::Control, name, pressed == Some(Target::Ask(i as u8)));
+                hits.push((r, Target::Ask(i as u8)));
+            }
+            y += 110;
+            y = said(f, x, top, y, &answered) + m * 2;
+
+            // Action icons
+            y = heading(f, x, top, y, "Action icons", m);
+            let iw = (w - 6 * gap / 2) / 7;
+            for (i, (icon, _)) in ACTIONS.iter().enumerate() {
+                let r = Rect::new(x + i as i32 * (iw + gap / 2), y, iw, iw);
+                f.icon_button(at(r), *icon, pressed == Some(Target::Action(i as u8)));
+                hits.push((r, Target::Action(i as u8)));
+            }
+            y += iw;
+            y = said(f, x, top, y, &acted) + m * 2;
+
             // Tones
             y = heading(f, x, top, y, "Tones", m);
             for (row, press) in [false, true].iter().enumerate() {
@@ -482,6 +539,17 @@ impl View for ToolkitView {
         self.scroll.moving(now) || self.stepper.held() != 0
     }
 
+    fn answered(&mut self, tag: u32, ok: bool) {
+        match (tag, ok) {
+            (ASK_DELETE, true) => {
+                self.note.clear();
+                self.answered = String::from("Deleted");
+            }
+            (ASK_DELETE, false) => self.answered = String::from("Kept"),
+            _ => self.answered = String::from("Closed"),
+        }
+    }
+
     fn picked(&mut self, tag: u32, value: Picked) {
         match (tag, value) {
             (PICK_FRUIT, Picked::Item(i)) => self.chosen.fruit = i,
@@ -498,7 +566,7 @@ impl View for ToolkitView {
                 if self.hit(cx, cy) == Some(Target::Stepper) {
                     self.stepper.press(self.stepper_at, cx + self.page.x, cy, ticks());
                 }
-                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Radio(_) | Target::Drop | Target::Stepper | Target::Date | Target::Time | Target::Color | Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share | Target::Switch(_) | Target::Check(_)));
+                self.pressed = self.hit(cx, cy).filter(|t| matches!(t, Target::Ask(_) | Target::Action(_) | Target::Radio(_) | Target::Drop | Target::Stepper | Target::Date | Target::Time | Target::Color | Target::Button(_) | Target::MenuButton | Target::Fullscreen | Target::Pick | Target::Share | Target::Switch(_) | Target::Check(_)));
                 self.pressed.is_some()
             }
             Touch::Scrolling => {
@@ -512,6 +580,8 @@ impl View for ToolkitView {
                 // (a tap on the field starts typing there; anywhere else it stops)
                 let fr = self.field_at();
                 self.field.tap(fr, x, y);
+                let nr = self.hits.iter().find(|(_, t)| *t == Target::Area).map_or(Rect::default(), |&(r, _)| self.on_screen(r));
+                self.note.tap(nr, x, y);
                 let step = self.stepper.release();
                 self.step(step);
                 let c = &self.chosen;
@@ -525,7 +595,14 @@ impl View for ToolkitView {
                 if let (Some((tag, pick)), Some(w)) = (pick, self.win.borrow().as_ref()) {
                     w.pick(tag, pick);
                 }
+                if let (Some(Target::Ask(i)), Some(w)) = (what, self.win.borrow().as_ref()) {
+                    match i {
+                        0 => w.dialog(ASK_DELETE, Dialog::new("Delete the note?", "What is written in the field above is removed. It cannot be brought back.").ok("Delete").cancel("Keep")),
+                        _ => w.dialog(TELL, Dialog::new("Saved", "A notice only tells something, and has one button.").notice()),
+                    }
+                }
                 match what {
+                    Some(Target::Action(i)) => self.acted = format!("Tapped: {}", ACTIONS[i as usize].1),
                     Some(Target::Radio(i)) => self.chosen.size = i,
                     Some(Target::Button(i)) => self.said[1] = format!("Tapped: {}", BUTTONS[i as usize].0),
                     Some(Target::Switch(i)) => self.switches[i as usize] = !self.switches[i as usize],
@@ -569,6 +646,10 @@ impl View for ToolkitView {
     }
 
     fn key(&mut self, code: u32, down: bool, mods: u32) -> bool {
+        // (keys go to the field typed in)
+        if self.note.is_focused() {
+            return self.note.key(code, down, mods) != Edit::Ignored;
+        }
         match self.field.key(code, down, mods) {
             Edit::Ignored => false,
             Edit::Submit => {
@@ -612,6 +693,10 @@ impl UIAbility for Toolkit {
         let view = ToolkitView {
             win: slot.clone(),
             chosen: Choices::new(),
+            note: TextField::multiline(400),
+            page_h: 0,
+            answered: String::new(),
+            acted: String::new(),
             stepper: Stepper::default(),
             stepper_at: Rect::default(),
             field: TextField::with_max(80),

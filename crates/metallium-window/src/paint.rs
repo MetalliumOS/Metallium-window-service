@@ -184,6 +184,8 @@ pub struct Painter {
     pub dropdown: extern "C" fn(&Host, &Style, Area, label: Str, value: Str, enabled: u32, pressed: u32),
     /// A row with a number stepper ([`stepper_parts`]); `pressed`: 0 none, 1 minus, 2 plus.
     pub stepper: extern "C" fn(&Host, &Style, Area, label: Str, value: Str, pressed: u32),
+    /// The box of a text field of several lines; where its text goes.
+    pub text_area: extern "C" fn(&Host, &Style, Area, focused: u32) -> Area,
 }
 
 /// The painters as built into this program.
@@ -220,6 +222,7 @@ pub const BUILT_IN: Painter = Painter {
     radio,
     dropdown,
     stepper,
+    text_area,
 };
 
 static CURRENT: AtomicPtr<Painter> = AtomicPtr::new(core::ptr::null_mut());
@@ -649,6 +652,17 @@ const FIELD: u32 = 0x000000;
 const FIELD_BORDER: u32 = 0x7A7A7A;
 const FIELD_FOCUSED: u32 = 0xFFFFFF;
 
+/// The room inside a text field of several lines, all round its text.
+pub const TEXT_AREA_PAD: i32 = 24;
+
+/// A text field of several lines: as [`field_body`], its border and room not growing with its height.
+pub extern "C" fn text_area(h: &Host, s: &Style, r: Area, focused: u32) -> Area {
+    let focused = focused != 0;
+    h.fill(r, 0, if focused { FIELD_FOCUSED } else { FIELD }, 255);
+    outline(h, r, (r.w / 190).max(3), if focused { s.plain } else { FIELD_BORDER });
+    area(r.x + TEXT_AREA_PAD, r.y + TEXT_AREA_PAD, (r.w - 2 * TEXT_AREA_PAD).max(0), (r.h - 2 * TEXT_AREA_PAD).max(0))
+}
+
 /// A text box: square, dark with a grey border; while typed in, white with a grey edge.
 pub extern "C" fn field_body(h: &Host, s: &Style, r: Area, focused: u32) -> Area {
     let focused = focused != 0;
@@ -789,6 +803,14 @@ pub const ICON_AIRPLANE: u32 = 16;
 pub const ICON_RECORD: u32 = 17;
 /// Two angle brackets and a slash (developer options).
 pub const ICON_CODE: u32 = 18;
+/// The symbols of actions.
+pub const ICON_ADD: u32 = 19;
+pub const ICON_DELETE: u32 = 20;
+pub const ICON_SEARCH: u32 = 21;
+pub const ICON_SHARE: u32 = 22;
+pub const ICON_EDIT: u32 = 23;
+pub const ICON_CLOSE: u32 = 24;
+pub const ICON_PLAY: u32 = 25;
 
 /// The flags of [`list_row`]: an arrow at the right (the row opens something); dimmed (not to be used); a thin line under it; the symbol as it is, with no square under it.
 pub const ROW_CHEVRON: u32 = 1;
@@ -1007,6 +1029,44 @@ pub extern "C" fn icon(h: &Host, _s: &Style, r: Area, which: u32, color: u32) {
             }
             p.stroke(g(14), g(5), g(10), g(19), t);
         }
+        ICON_ADD => {
+            p.stroke(g(12), g(5), g(12), g(19), t);
+            p.stroke(g(5), g(12), g(19), g(12), t);
+        }
+        ICON_DELETE => {
+            // (a bin: its lid with a handle, and the can with two ribs)
+            p.stroke(g(4), g(6), g(20), g(6), t);
+            p.stroke(g(9), g(3), g(15), g(3), t);
+            p.stroke(g(6), g(8), g(7), g(21), t);
+            p.stroke(g(18), g(8), g(17), g(21), t);
+            p.stroke(g(7), g(21), g(17), g(21), t);
+            p.stroke(g(10), g(10), g(10), g(17), t);
+            p.stroke(g(14), g(10), g(14), g(17), t);
+        }
+        ICON_SEARCH => {
+            p.ring(g(10), g(10), g(5), g(7), 0, 48);
+            p.stroke(g(15), g(15), g(21), g(21), t);
+        }
+        ICON_SHARE => {
+            p.stroke(g(6), g(12), g(18), g(5), t);
+            p.stroke(g(6), g(12), g(18), g(19), t);
+            p.disc(g(6), g(12), g(3));
+            p.disc(g(18), g(5), g(3));
+            p.disc(g(18), g(19), g(3));
+        }
+        ICON_EDIT => {
+            // (a pencil from the bottom left to the top right, its point drawn to)
+            p.stroke(g(15), g(4), g(20), g(9), t);
+            p.stroke(g(15), g(4), g(5), g(14), t);
+            p.stroke(g(20), g(9), g(10), g(19), t);
+            p.stroke(g(5), g(14), g(3), g(21), t);
+            p.stroke(g(10), g(19), g(3), g(21), t);
+        }
+        ICON_CLOSE => {
+            p.stroke(g(6), g(6), g(18), g(18), t);
+            p.stroke(g(18), g(6), g(6), g(18), t);
+        }
+        ICON_PLAY => p.poly(&[p.at(g(7), g(4)), p.at(g(20), g(12)), p.at(g(7), g(20))]),
         ICON_RECORD => {
             p.ring(g(12), g(12), g(8), g(10), 0, 48);
             p.disc(g(12), g(12), g(5));

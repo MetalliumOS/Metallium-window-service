@@ -18,15 +18,19 @@ Last checked against the code: 2027-01-02.
 - [x] Colour swatch (`swatch`)
 - [x] Picture choice (`picture_choice`)
 - [x] Tile and card (`tile`, `card`, `magic_tile`)
+- [x] Button with a symbol instead of a word (`icon_button`)
 
 ### Lists and layout
 - [x] List row with icon, second line, value and chevron (`list_row`, `row`)
 - [x] Page title, section heading, group heading, large figure (`title`, `section`, `heading`, `hero`)
 - [x] Single-line text, left, right or centred (`text`, `text_right`, `text_centered`)
+- [x] Wrapped paragraphs (`paragraph`, `wrap`)
+- [x] "..." for text too long for its line (`text_fit`, `elide`)
 - [x] Margins, row height, safe area (`margin`, `row_height`, `safe`, `content`)
 
 ### Text input
 - [x] Single-line text field with cursor and hint (`TextField`, `text_field`)
+- [x] Field of several lines: wraps, Enter breaks the line, tap places the cursor (`TextField::multiline`)
 - [x] Copy, paste and clear from a long-press menu, on the whole field (`field_menu`)
 - [x] On-screen keyboard: English QWERTY and two symbol layers, shift, repeating backspace, haptics
 - [x] Hardware keys (`keymap`)
@@ -36,6 +40,9 @@ Last checked against the code: 2027-01-02.
 - [x] Time, 24 hours (`Pick::Time`)
 - [x] One of a list (`Pick::List`)
 - [x] Full colour: hue, saturation, brightness (`Pick::Color`)
+
+### Messages
+- [x] Dialog box, one or two buttons (`AppWindow::dialog`, `View::answered`)
 
 ### Menus and touch
 - [x] Long-press context menu (`Menu`, `View::context_menu`)
@@ -55,7 +62,7 @@ Last checked against the code: 2027-01-02.
 
 ### Look
 - [x] Follows Look & feel by itself: Magic, wallpaper, particles
-- [x] Icons: Wi-Fi, Bluetooth, display, look, sound, battery, storage, apps, user, time, about, lock, chevron, check, airplane, record, code, letter
+- [x] Icons: Wi-Fi, Bluetooth, display, look, sound, battery, storage, apps, user, time, about, lock, chevron, check, airplane, record, code, letter, add, delete, search, share, edit, close, play
 - [x] An app's own tile icon (`res/icon`)
 
 ### Time
@@ -65,14 +72,12 @@ Last checked against the code: 2027-01-02.
 ## Not implemented
 
 ### Text
-- [ ] Multi-line text field or editor
 - [ ] Selecting part of a text
+- [ ] Dragging to scroll inside a long text field (a tap on its top or bottom line moves it)
 - [ ] Password field (the lock screen draws its own)
-- [ ] Wrapped paragraphs
-- [ ] "…" for text that is too long (apps cut it themselves)
+- [ ] List rows that cut their own long text
 
 ### Messages
-- [ ] Dialog box (OK and Cancel)
 - [ ] Short pop-up notice inside an app
 - [ ] Panel that slides up from the bottom
 - [ ] Spinner for work of unknown length
@@ -104,13 +109,11 @@ Last checked against the code: 2027-01-02.
 - [ ] Right-to-left languages
 - [ ] Sideways (landscape) screen
 
-### Icons
-- [ ] Action icons: add, delete, search, share, edit, close, play
-
 ## Suggested order
-1. Dialog box
-2. Multi-line text and wrapping
-3. Action icons
+1. Tabs and a bottom action bar
+2. Search box
+3. Number pad and email keyboard, password field
+4. Spinner and short pop-up notice
 
 ## Where Magic goes
 Magic shows what is chosen or on: the row in a picker, the radio dot, the stepper's number, a picker's headline, switches, checkboxes, sliders. What is pressed to act (buttons, Done, Cancel, minus, plus, the dropdown's box) is grey.

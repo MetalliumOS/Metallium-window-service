@@ -542,6 +542,21 @@ mod preview {
     use metallium_window_proto::Theme;
     extern crate std;
 
+    /// `more`'s fills and words after `list`'s (the dialog's own window over the page).
+    fn metallium_draw_soft_append(list: &mut metallium_draw::CommandList, more: &metallium_draw::CommandList) {
+        use metallium_draw::Cmd;
+        for &c in more.commands() {
+            let _ = match c {
+                Cmd::PushClip(r) => list.push_clip(r),
+                Cmd::PopClip => list.pop_clip(),
+                Cmd::Fill { r, color } => list.fill(r, color),
+                Cmd::FillRound { r, radius, color, alpha } => list.fill_round(r, radius, color, alpha),
+                Cmd::Label { x, y, face, color, alpha, text } => list.label(x, y, face, color, alpha, more.text_of(text)),
+                _ => Ok(()),
+            };
+        }
+    }
+
     /// Pictures of the pickers and the new controls over a red wallpaper: `PREVIEW=/some/dir cargo test -p metallium-window pick_preview -- --ignored`.
     #[test]
     #[ignore]
@@ -582,6 +597,25 @@ mod preview {
             let rh = f.row_height();
             f.dropdown(Rect::new(c.x, y, c.w, rh), "Fruit", "Apple", true, false);
             f.stepper(Rect::new(c.x, y + rh, c.w, rh), "Number", "3", 0);
+            y += 2 * rh + 20;
+            let mut note = ui::TextField::multiline(0);
+            note.tap(Rect::new(c.x, y, c.w, 320), c.x + 30, y + 30);
+            note.insert_str("A note of several lines, long enough that it has to wrap onto the next one.\nAnd a second paragraph.");
+            f.text_field(Rect::new(c.x, y, c.w, 320), &note, "Note");
+            y += 340;
+            use crate::ui::Icon;
+            let iw = (c.w - 60) / 7;
+            for (i, icon) in [Icon::Add, Icon::Delete, Icon::Search, Icon::Share, Icon::Edit, Icon::Close, Icon::Play].iter().enumerate() {
+                f.icon_button(Rect::new(c.x + i as i32 * (iw + 10), y, iw, iw), *icon, false);
+            }
+        });
+        let dialog = crate::dialog::Dialog::new("Delete the note?", "What is written in the field is removed. It cannot be brought back.").ok("Delete").cancel("Keep");
+        save("dialog", &mut |f| {
+            f.title("Notes");
+            let c = f.content();
+            f.button(Rect::new(c.x, 900, c.w, 140), Tone::Control, "A button on the page", false);
+            let l = dialog.list(&Theme::default(), (1080, 2340), (80, 120), None, 1000);
+            metallium_draw_soft_append(f.list(), &l);
         });
     }
 }

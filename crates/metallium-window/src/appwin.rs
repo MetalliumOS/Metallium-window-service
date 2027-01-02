@@ -29,8 +29,10 @@
 //! come as [`View::key`], as a hardware keyboard's do. Back while typing ends the typing (the view gets Escape) instead of leaving.
 use super::{connect, Windows};
 use crate::gesture;
+use crate::pieces::{self, Part};
 pub use crate::gesture::Swipe;
 use crate::ui::{self, Frame, Menu, Theme};
+pub use crate::dialog::Dialog;
 pub use crate::pick::{Pick, Picked};
 use crate::pick::{Outcome, Picker};
 use crate::Window;
@@ -78,6 +80,8 @@ pub trait View {
     fn menu_chosen(&mut self, _tag: u32, _item: usize) -> bool {
         false
     }
+    /// The dialog `tag` ([`AppWindow::dialog`]) was answered: `ok` true for the button that says yes; false for the other, and for back.
+    fn answered(&mut self, _tag: u32, _ok: bool) {}
     /// The user chose in the picker `tag` ([`AppWindow::pick`]). It is gone and the view is drawn again. (Cancelled, nothing is said.)
     fn picked(&mut self, _tag: u32, _value: Picked) {}
     /// Something of the view moves on its own at tick `now` (a list scrolling after a flick: [`ui::Scroll::moving`]): it is drawn again every tick while it does.
@@ -131,6 +135,8 @@ pub struct AppWindow {
     sys: Rc<Cell<Option<Windows>>>,
     /// A picker asked for.
     asked_pick: Rc<RefCell<Option<(u32, Pick)>>>,
+    /// A dialog asked for.
+    asked_dialog: Rc<RefCell<Option<(u32, Dialog)>>>,
 }
 
 /// How a new page comes in ([`AppWindow::transition`]). The window service moves it: a view draws its pages as ever and writes no animation.
@@ -156,6 +162,11 @@ impl AppWindow {
     /// view the answer ([`View::picked`], with `tag`, the view's own name for it). Back or Cancel: nothing is told.
     pub fn pick(&self, tag: u32, what: Pick) {
         *self.asked_pick.borrow_mut() = Some((tag, what));
+    }
+
+    /// Show a dialog box over the app's page; the view is told the answer ([`View::answered`], with `tag`). The page is not drawn again until it is gone.
+    pub fn dialog(&self, tag: u32, dialog: Dialog) {
+        *self.asked_dialog.borrow_mut() = Some((tag, dialog));
     }
 
     pub fn transition(&self, how: Transition) {
@@ -214,7 +225,7 @@ impl AppWindow {
 /// Open the app's main window with `view` in it. The window and its loop run as a task of the application's executor, from now until the application ends; without the window
 /// service (no `permission = display`, or it is not up yet) it keeps trying, every 300 ms.
 pub fn open<V: View + 'static>(ctx: &AppContext, title: &str, view: V) -> AppWindow {
-    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)), sys: Rc::new(Cell::new(None)), asked_pick: Rc::new(RefCell::new(None)) };
+    let handle = AppWindow { dirty: Rc::new(Cell::new(true)), shown: Rc::new(Cell::new(false)), in_card: Rc::new(Cell::new(false)), menu: Rc::new(RefCell::new(None)), win: Rc::new(Cell::new(None)), full: Rc::new(Cell::new((false, false))), way: Rc::new(Cell::new(0)), sys: Rc::new(Cell::new(None)), asked_pick: Rc::new(RefCell::new(None)), asked_dialog: Rc::new(RefCell::new(None)) };
     let h = handle.clone();
     let title = String::from(title);
     ctx.spawn(async move { run(h, title, view).await });
@@ -265,6 +276,20 @@ struct OpenMenu {
     card: Option<(i32, i32)>,
 }
 
+/// A dialog box on screen: a window of its own over the app's whole window.
+struct OpenDialog {
+    tag: u32,
+    dialog: Dialog,
+    win: Window,
+    /// When it started to come, or to go.
+    t0: u64,
+    closing: bool,
+    /// The button a finger is on.
+    pressed: Option<bool>,
+    /// The last step drawn (of 1000; -1: none).
+    drawn: i32,
+}
+
 struct State<V: View> {
     h: AppWindow,
     view: V,
@@ -289,23 +314,45 @@ struct State<V: View> {
     /// A text field of the view is being typed in (as last drawn, and as the window service was told).
     input: bool,
     /// The view's parts that scroll, each a window of its own over the app window: a layer the window service keeps and moves ([`ui::Frame::scrolled`]).
-    parts: Vec<Part>,
+    parts: Vec<Part<Window>>,
     /// The places the view left see-through in its last frame (the page is cut out there; a change is drawn again at once).
     holes: Vec<Rect>,
     /// And those of the pieces of its parts that scroll, by their keys ([`ui::Frame::remembering`]).
     piece_holes: Vec<(u32, bool, Vec<Rect>)>,
     /// The picker over the view's page, while one is asked for.
     picker: Option<Picker>,
+    /// The dialog box over it.
+    dialog: Option<OpenDialog>,
 }
 
-/// A part that scrolls, as its window was last given it: what it shows (encoded, to send it again only when it changes), its layer's rectangle and where it shows.
-struct Part {
-    win: Window,
-    /// Which piece of which part it shows (`ui::Scrolled::key`).
-    key: u32,
-    sent: Vec<u8>,
-    layer: (i32, i32, u32, u32),
-    at: Rect,
+/// The window service, as [`pieces::place`] uses it: `app` is the app's window.
+struct Screen<'a> {
+    win: &'a Windows,
+    app: Window,
+}
+
+impl pieces::Stage<Window> for Screen<'_> {
+    fn hold(&mut self) -> bool {
+        self.win.hold(self.app, true).is_ok()
+    }
+    fn create(&mut self, size: (u32, u32)) -> Option<Window> {
+        self.win.create(Kind::Popup, size, Some(self.app)).ok()
+    }
+    fn destroy(&mut self, w: Window) {
+        self.win.destroy(w);
+    }
+    fn draw(&mut self, w: Window, list: &metallium_draw::CommandList) {
+        let _ = self.win.draw(w, list, false);
+    }
+    fn set_layer(&mut self, w: Window, layer: pieces::Layer) {
+        let _ = self.win.set_layer_rect(w, layer);
+    }
+    fn move_layers(&mut self, moves: &[(Window, pieces::Layer)]) {
+        let _ = self.win.set_layer_rects(moves);
+    }
+    fn set_rect(&mut self, w: Window, r: Rect) {
+        let _ = self.win.set_rect(w, r.x, r.y, r.w as u32, r.h as u32);
+    }
 }
 
 async fn run<V: View>(h: AppWindow, title: String, view: V) {
@@ -331,11 +378,11 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     if let Ok(z) = win.time_zone(None) {
         crate::clock::set_zone(z);
     }
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), picker: None };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: false, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), picker: None, dialog: None };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && s.picker.as_ref().map_or_else(|| s.view.animating(ticks()), |p| p.animating(ticks()));
-        let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
+        let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) || s.dialog.as_ref().is_some_and(|d| d.closing || d.drawn != 1000) { 1 } else if s.hold.is_some() { 5 } else { 10 };
         if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
             let mut configured = matches!(e, Event::Configure { .. });
             s.handle(e);
@@ -394,7 +441,8 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         }
         s.step_spring();
         let size = s.win.size(s.w);
-        if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 {
+        // (under a dialog the page stays as it is: a part drawn anew would come to lie over it)
+        if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 && s.dialog.as_ref().is_none_or(|d| d.closing) {
             s.h.dirty.set(false);
             let (insets, now) = (s.win.insets(s.w), ticks());
             let mut frame = s.picture(size, insets, now);
@@ -424,6 +472,8 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
                 let _ = s.win.input(s.w, input);
             }
         }
+        s.open_dialog();
+        s.step_dialog();
     }
 }
 
@@ -437,6 +487,88 @@ impl<V: View> State<V> {
             None => self.view.draw(&mut frame),
         }
         frame
+    }
+
+    /// Show the dialog the view asked for (after the page was drawn: it lies over the parts of the page that scroll).
+    fn open_dialog(&mut self) {
+        if !self.h.shown.get() {
+            return;
+        }
+        let Some((tag, dialog)) = self.h.asked_dialog.borrow_mut().take() else { return };
+        self.drop_menu();
+        self.drop_dialog();
+        self.hold = None;
+        self.gesture = None;
+        let size = self.win.size(self.w);
+        let Ok(win) = self.win.create(Kind::Popup, size, Some(self.w)) else { return };
+        self.dialog = Some(OpenDialog { tag, dialog, win, t0: ticks(), closing: false, pressed: None, drawn: -1 });
+        // (its first step is given whole before it has a place)
+        self.step_dialog();
+        let _ = self.win.set_rect(win, 0, 0, size.0, size.1);
+    }
+
+    fn drop_dialog(&mut self) {
+        if let Some(d) = self.dialog.take() {
+            self.win.destroy(d.win);
+        }
+    }
+
+    /// Answer the dialog and send it away.
+    fn answer_dialog(&mut self, ok: bool) {
+        let Some(d) = self.dialog.as_mut().filter(|d| !d.closing) else { return };
+        d.closing = true;
+        d.pressed = None;
+        d.drawn = -1;
+        d.t0 = ticks();
+        let tag = d.tag;
+        self.view.answered(tag, ok);
+        self.h.dirty.set(true);
+    }
+
+    fn dialog_pointer(&mut self, phase: Phase, x: i32, y: i32) {
+        let size = self.win.size(self.w);
+        let insets = self.win.insets(self.w);
+        let Some(d) = self.dialog.as_mut().filter(|d| !d.closing) else { return };
+        let on = d.dialog.button_at((size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32), x, y);
+        match phase {
+            Phase::Down => d.pressed = on,
+            Phase::Move if d.pressed != on => d.pressed = None,
+            Phase::Move => return,
+            Phase::Up => {
+                if let Some(ok) = d.pressed.filter(|&p| on == Some(p)) {
+                    self.answer_dialog(ok);
+                    return;
+                }
+                d.pressed = None;
+            }
+            _ => d.pressed = None,
+        }
+        d.drawn = -1;
+    }
+
+    /// The dialog's next step: how far in it is, drawn.
+    fn step_dialog(&mut self) {
+        let size = self.win.size(self.w);
+        let insets = self.win.insets(self.w);
+        let Some(d) = self.dialog.as_mut() else { return };
+        let dt = ticks().saturating_sub(d.t0);
+        let t = if d.closing {
+            let k = (dt * 1000 / CLOSE_TICKS).min(1000) as i32;
+            if k >= 1000 {
+                self.drop_dialog();
+                self.h.dirty.set(true);
+                return;
+            }
+            1000 - ui::ease_out(k)
+        } else {
+            ui::ease_out((dt * 1000 / OPEN_TICKS).min(1000) as i32)
+        };
+        if t == d.drawn {
+            return;
+        }
+        d.drawn = t;
+        let list = d.dialog.list(&self.theme, (size.0 as i32, size.1 as i32), (insets.0 as i32, insets.1 as i32), d.pressed, t);
+        let _ = self.win.draw(d.win, &list, false);
     }
 
     /// Show the picker the view asked for.
@@ -469,71 +601,13 @@ impl<V: View> State<V> {
         self.h.dirty.set(true);
     }
 
-    /// The pieces of the view's parts that scroll into their windows: a piece's picture is sent only when it changed (a window that had another piece is given
-    /// this one), and otherwise only its layer moves (as far as the content is scrolled), which the window service shows without drawing anything again.
-    /// Returns whether the screen was held (more than one piece's picture changed): the caller releases it when the rest of the frame is sent.
+    /// The pieces of the view's parts that scroll into their windows ([`pieces::place`]). Returns whether the screen was held: the caller releases it when the
+    /// rest of the frame is sent.
     fn place_parts(&mut self, sw: u32, parts: Vec<ui::Scrolled>) -> bool {
-        // (windows whose piece is gone: given to the new pieces, the rest closed)
-        let mut free: Vec<Part> = Vec::new();
-        let mut kept: Vec<Part> = Vec::new();
-        for p in self.parts.drain(..) {
-            if parts.iter().any(|q| q.key == p.key) {
-                kept.push(p);
-            } else {
-                free.push(p);
-            }
-        }
-        // (several pictures changed, a new page: they are not to be seen arriving one by one)
-        let encoded: Vec<Vec<u8>> = parts.iter().map(|p| metallium_draw::wire::encode(&p.list).unwrap_or_default()).collect();
-        let changed = parts.iter().zip(&encoded).filter(|(p, b)| kept.iter().find(|k| k.key == p.key).is_none_or(|k| k.sent != **b)).count();
-        let held = changed > 1 && self.win.hold(self.w, true).is_ok();
-        // (the pieces that only move: sent together at the end)
-        let mut moves = Vec::new();
-        for (p, bytes) in parts.into_iter().zip(encoded) {
-            let i = match kept.iter().position(|k| k.key == p.key) {
-                Some(i) => i,
-                None => {
-                    let part = match free.pop() {
-                        Some(mut f) => {
-                            f.key = p.key;
-                            f.sent.clear();
-                            f
-                        }
-                        None => {
-                            let Ok(win) = self.win.create(Kind::Popup, (sw, ui::PIECE as u32), Some(self.w)) else { continue };
-                            Part { win, key: p.key, sent: Vec::new(), layer: (0, 0, 0, 0), at: Rect::default() }
-                        }
-                    };
-                    kept.push(part);
-                    kept.len() - 1
-                }
-            };
-            let part = &mut kept[i];
-            if bytes != part.sent {
-                let _ = self.win.draw(part.win, &p.list, false);
-                part.sent = bytes;
-            }
-            // (the picture's top left, in the app window's coordinates)
-            let layer = (0, p.top, sw, ui::PIECE as u32);
-            if layer != part.layer {
-                // (a new piece is placed before it is shown anywhere else)
-                if part.layer.2 == 0 {
-                    let _ = self.win.set_layer_rect(part.win, layer);
-                } else {
-                    moves.push((part.win, layer));
-                }
-                part.layer = layer;
-            }
-            if p.at != part.at {
-                let _ = self.win.set_rect(part.win, p.at.x, p.at.y, p.at.w as u32, p.at.h as u32);
-                part.at = p.at;
-            }
-        }
-        let _ = self.win.set_layer_rects(&moves);
-        for f in free {
-            self.win.destroy(f.win);
-        }
-        self.parts = kept;
+        let old = core::mem::take(&mut self.parts);
+        let mut screen = Screen { win: &self.win, app: self.w };
+        let (now, held) = pieces::place(&mut screen, old, sw, parts);
+        self.parts = now;
         held
     }
 
@@ -554,6 +628,13 @@ impl<V: View> State<V> {
             Event::Configure { window, .. } if window == w.0 => h.dirty.set(true),
             Event::Configure { window, state, .. } if Some(window) == menu_win => self.menu_in_card(crate::proto::card_progress(state)),
             Event::Pointer { window, id, phase, x, y } if Some(window) == menu_win => self.menu_pointer(id, phase, x, y),
+            Event::Pointer { window, phase, x, y, .. } if self.dialog.as_ref().is_some_and(|d| d.win.0 == window) => self.dialog_pointer(phase, x, y),
+            Event::Key { window, code, down, .. } if self.dialog.as_ref().is_some_and(|d| !d.closing && (window == w.0 || window == d.win.0)) => {
+                if code == ui::keymap::ESC && down {
+                    self.answer_dialog(false);
+                }
+            }
+            Event::Close { window } if self.dialog.as_ref().is_some_and(|d| !d.closing && (window == w.0 || window == d.win.0)) => self.answer_dialog(false),
             Event::Pointer { window, id, phase, x, y } if window == w.0 && self.picker.is_some() => {
                 if let Some(p) = self.picker.as_mut() {
                     let outcome = p.pointer(id, phase, x, y, ticks());
