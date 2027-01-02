@@ -58,6 +58,15 @@ const REC_FRAMES: usize = 100;
 /// Frame pacing (`render_frame`): the time between presents to aim for, the recent cost of a frame (draw and present), and when the last one was presented (ns).
 const PACE_PERIOD_NS: u64 = 16_000_000;
 static PACE_COST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(8_000_000);
+/// While the screen moves, input is taken this long before the next frame has to start: time for the program it goes to to draw its answer into the same frame.
+const ANSWER_NS: u64 = 5_000_000;
+
+/// When the next frame has to start, while the screen is moving (the last was presented less than 60 ms ago): so that its presenting comes about a refresh after it.
+fn frame_due(now: u64) -> Option<u64> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let end = PACE_LAST_END.load(Relaxed);
+    (now.saturating_sub(end) < 60_000_000).then(|| end.saturating_add(PACE_PERIOD_NS).saturating_sub(PACE_COST.load(Relaxed)))
+}
 static PACE_LAST_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Where the screen task's capabilities are (the desktop contract's arguments).
@@ -1291,28 +1300,17 @@ impl Os {
     pub fn step(&mut self) -> bool {
         let mut busy = false;
         self.keep_theme();
-        // (a program changes several windows for one frame with a request each, every one waiting for its answer: once something came, a moment more is given for the rest
-        // before the frame is drawn, or each of them waited for a frame of its own: the pages of the home screen moved at a quarter of the screen's rate)
-        let (mut last, start) = (0u64, svc(CLOCK, 0, 0, 0, 0, 0)[0]);
-        // (before a session there is no display endpoint: slot 0 is the screen task's own, the conductor's messages to it are not ours)
-        while self.cfg.display != 0 {
-            let r = svc(IPC_RECV, self.cfg.display, 1, 0, 0, 0);
-            let st = r[0] as i64;
-            if st == E_AGAIN || st < 0 {
-                let now = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-                if st == E_AGAIN && last != 0 && now.saturating_sub(last) < 400_000 && now.saturating_sub(start) < 3_000_000 {
-                    core::hint::spin_loop();
-                    continue;
-                }
-                break;
-            }
-            last = svc(CLOCK, 0, 0, 0, 0, 0)[0];
-            busy = true;
-            let reply = self.handle(r[1] as u32, [r[2], r[3], r[4]]);
-            if r[5] != 0 {
-                svc(IPC_REPLY, reply[0], reply[1], reply[2], 0, 0);
+        // (the screen moving: the frame's own time is waited for here, before the input, not after it, so that what is drawn shows where the finger is now, and
+        // what a program answers to it. Waiting after, every scroll was a frame behind the finger)
+        let due = frame_due(svc(CLOCK, 0, 0, 0, 0, 0)[0]);
+        if let Some(due) = due {
+            let now = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+            let at = due.saturating_sub(ANSWER_NS);
+            if now < at {
+                svc(SLEEP_US, (at - now) / 1000, 0, 0, 0, 0);
             }
         }
+        let mut touched = false;
         let mut held = core::mem::take(&mut self.waiting);
         // (input is taken for at most 2 ms before a frame is drawn: with a finger down the input driver reads the touchscreen again at every ask, so there is always
         // something new, and waiting until there was nothing drew no frame at all until the finger was lifted)
@@ -1328,8 +1326,38 @@ impl Os {
                 break;
             }
             busy = true;
+            touched = true;
             for e in rep[1..1 + n.min(2)].iter() {
                 self.input(*e);
+            }
+        }
+        // (a program changes several windows for one frame with a request each, every one waiting for its answer: once something came, a moment more is given for the rest
+        // before the frame is drawn, or each of them waited for a frame of its own: the pages of the home screen moved at a quarter of the screen's rate)
+        let (mut last, start) = (0u64, svc(CLOCK, 0, 0, 0, 0, 0)[0]);
+        // (input just went to a program: its answer is waited for, until the frame has to start, so that it is in this frame)
+        let until = if touched { due.unwrap_or(0).max(start + 3_000_000).min(start + ANSWER_NS) } else { 0 };
+        // (before a session there is no display endpoint: slot 0 is the screen task's own, the conductor's messages to it are not ours)
+        while self.cfg.display != 0 {
+            let r = svc(IPC_RECV, self.cfg.display, 1, 0, 0, 0);
+            let st = r[0] as i64;
+            if st == E_AGAIN || st < 0 {
+                let now = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+                if st == E_AGAIN && last != 0 && now.saturating_sub(last) < 400_000 && now.saturating_sub(start) < 3_000_000 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                // (nothing yet, or a program between two of its requests)
+                if st == E_AGAIN && now < until && (last == 0 || now.saturating_sub(last) < 1_500_000) {
+                    svc(SLEEP_US, 200, 0, 0, 0, 0);
+                    continue;
+                }
+                break;
+            }
+            last = svc(CLOCK, 0, 0, 0, 0, 0)[0];
+            busy = true;
+            let reply = self.handle(r[1] as u32, [r[2], r[3], r[4]]);
+            if r[5] != 0 {
+                svc(IPC_REPLY, reply[0], reply[1], reply[2], 0, 0);
             }
         }
         // programs that ended: their windows go (every 20 ms)

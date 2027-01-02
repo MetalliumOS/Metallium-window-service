@@ -484,11 +484,21 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         crate::clock::set_zone(z);
     }
     let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: None, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, fading: false, drop: None, drops: Vec::new(), touched: (0, 0), dialog: None, notice: None };
+    // (sending the last picture took long: the window service was waited for)
+    let mut paced = false;
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
         let moving = s.h.shown.get() && (s.fading || s.picker.as_ref().map_or_else(|| s.view.animating(ticks()), |p| p.animating(ticks())));
         let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) || s.dialog.as_ref().is_some_and(|d| d.closing || d.drawn != 1000) || s.drop.as_ref().is_some_and(|d| d.closing.is_some() || d.drawn != 1000 || d.list.animating(ticks())) || s.notice.as_ref().is_some_and(|n| n.drawn != 1000) { 1 } else if s.hold.is_some() || s.notice.is_some() { 5 } else { 10 };
-        if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
+        // (while something moves, and sending the last picture waited for the window service: that wait is the screen's beat, and the next picture is drawn at
+        // once. A timer's ticks of 10 ms on top of it drew the pictures unevenly, and some too late for the screen's)
+        let event = if moving && core::mem::take(&mut paced) {
+            async_rt::yield_now().await;
+            s.win.poll_event()
+        } else {
+            async_rt::timeout(wait, s.win.next_event()).await.ok()
+        };
+        if let Some(e) = event {
             let mut configured = matches!(e, Event::Configure { .. });
             s.handle(e);
             while let Some(e) = s.win.poll_event() {
@@ -580,16 +590,19 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
                 // (what moves in is the picture that comes after: it is sent, the same or not)
                 s.page_sent.clear();
             }
+            // (made ready before anything is sent: a frame's requests follow one another at once, and the window service does not draw the screen between two)
+            let page = metallium_draw::wire::encode(&list).unwrap_or_default();
+            let sending = metallium_programs::time::Instant::now();
             let held = s.place_parts(size.0, parts);
             // (the page itself, behind what scrolls, is the same from frame to frame while a page scrolls: sending it again would only wait for the window
             // service to finish its frame, and hold the next move back by that long)
-            let page = metallium_draw::wire::encode(&list).unwrap_or_default();
             if page != s.page_sent && s.win.draw(s.w, &list, false).is_ok() {
                 s.page_sent = page;
             }
             if held {
                 let _ = s.win.hold(s.w, false);
             }
+            paced = sending.elapsed().as_micros() >= 3000;
         }
         s.open_dropdown();
         s.step_dropdown();

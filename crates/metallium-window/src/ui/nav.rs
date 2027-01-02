@@ -8,7 +8,7 @@
 //! tabs where those are. Anywhere else on the page, and on the names, a sideways drag turns the page.
 use super::*;
 use alloc::rc::Rc;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use metallium_window_proto::Phase;
 
 /// How long a page takes to settle (ticks of 10 ms), how far a finger goes before its drag is a page's, and how quick a flick is.
@@ -23,6 +23,8 @@ struct Drawn {
     held: RefCell<Vec<Rect>>,
     /// The row of names, and each name's place with its tab's number.
     names: RefCell<(Rect, Vec<(Rect, usize)>)>,
+    /// The tabs whose pages the last drawing had (a bit each): shown or drawn ahead.
+    there: Cell<u32>,
 }
 
 /// The most pieces a frame may have with the pages beside drawn ahead (an app has [`metallium_window_proto::MAX_WINDOWS`] windows, menus and dialogs among them).
@@ -41,6 +43,9 @@ pub struct Tabs {
     finger: Option<(u8, i32, i32, u64, bool)>,
     /// Let go of: how far from its place the page was, and when.
     slide: Option<(i32, u64)>,
+    /// When the slide began, by the machine's fine clock.
+    #[cfg(feature = "os")]
+    began: Option<metallium_programs::time::Instant>,
     /// How far apart the pages are (the window's width).
     width: i32,
     drawn: Rc<Drawn>,
@@ -65,9 +70,33 @@ impl Tabs {
     /// How far the page is from its place at tick `now`.
     pub fn offset(&self, now: u64) -> i32 {
         match self.slide {
-            Some((from, t0)) => from - (from as i64 * ease_out((now.saturating_sub(t0) * 1000 / SETTLE_TICKS).min(1000) as i32) as i64 / 1000) as i32,
+            Some((from, t0)) => from - (from as i64 * ease_out(self.settled(now, t0)) as i64 / 1000) as i32,
             None => self.off,
         }
+    }
+
+    /// How far along a slide begun at tick `t0` is, of 1000. By the fine clock: counted in ticks of 10 ms, a screen that shows 60 pictures a second saw the
+    /// page go one step in one picture and two in the next, a stutter.
+    fn settled(&self, now: u64, t0: u64) -> i32 {
+        #[cfg(feature = "os")]
+        if let Some(began) = self.began {
+            return (began.elapsed().as_micros() as u64 / (SETTLE_TICKS * 10)).min(1000) as i32;
+        }
+        (now.saturating_sub(t0) * 1000 / SETTLE_TICKS).min(1000) as i32
+    }
+
+    /// Send the page that is `from` away to its place, from tick `now` on.
+    fn set_off(&mut self, from: i32, now: u64) {
+        self.slide = (from != 0).then_some((from, now));
+        #[cfg(feature = "os")]
+        {
+            self.began = self.slide.map(|_| metallium_programs::time::Instant::now());
+        }
+    }
+
+    /// Whether something of the tabs moves at tick `now`: a finger drags a page, or one is on its way.
+    fn moving(&self, now: u64) -> bool {
+        self.finger.is_some_and(|f| f.4) || self.slide.is_some_and(|(_, t0)| now < t0 + SETTLE_TICKS)
     }
 
     /// Whether a page is on its way to its place (`View::animating`).
@@ -93,7 +122,7 @@ impl Tabs {
         self.index = to;
         self.finger = None;
         self.off = 0;
-        self.slide = (self.width > 0).then_some((side * self.width, now));
+        self.set_off(if self.width > 0 { side * self.width } else { 0 }, now);
         true
     }
 
@@ -163,7 +192,7 @@ impl Tabs {
                     left += side * self.width;
                     turned = true;
                 }
-                self.slide = Some((left, now));
+                self.set_off(left, now);
                 if turned { TabTouch::Changed } else { TabTouch::Drag }
             }
             _ => TabTouch::None,
@@ -258,11 +287,14 @@ impl Frame {
             used = used.max(self.parts_seen.max(part + 1));
         }
         self.slide = None;
+        // (none that is not there yet while something moves: drawing it would take time from the moving pictures; it comes when the page has settled)
+        let (moving, before) = (tabs.moving(now), tabs.drawn.there.get());
+        let mut there = tabs.showing(now).fold(0u32, |m, (t, _)| m | 1 << t.min(31));
         // the pages on both sides are drawn ahead, off the screen, so that a swipe only has to move them (drawing one as the finger sets off froze the swipe
         // for a sixth of a second)
         if self.layered && tabs.count > 1 {
             for (tab, side) in [((tabs.index + 1) % tabs.count, 1), ((tabs.index + tabs.count - 1) % tabs.count, -1)] {
-                if tabs.showing(now).any(|(t, _)| t == tab) || (side < 0 && tabs.count == 2) {
+                if tabs.showing(now).any(|(t, _)| t == tab) || (side < 0 && tabs.count == 2) || (moving && before & 1 << tab.min(31) == 0) {
                     continue;
                 }
                 // (in a frame of its own, of which only the pieces are kept: nothing of it is drawn on the page, touched or typed in)
@@ -276,9 +308,11 @@ impl Frame {
                 // (an app has only so many windows: a page that would take the last of them is drawn when it comes)
                 if self.subs.len() + next.subs.len() <= AHEAD_PARTS {
                     self.subs.append(&mut next.subs);
+                    there |= 1 << tab.min(31);
                 }
             }
         }
+        tabs.drawn.there.set(there);
         self.parts_seen = used.max(base + tabs.count as u32);
     }
 

@@ -14,8 +14,8 @@ const FRICTION: i32 = 975;
 /// left: quick flicks one after another go further each time.
 const FLING: i32 = 1300;
 const STOP: i32 = 8;
-/// How much of the way to the finger the content goes each tick while it drags (of 1000).
-const FOLLOW: i32 = 550;
+/// How much of the way to the finger the content goes each tick while it drags, and at least once each time it is drawn (of 1000).
+const FOLLOW: i32 = 700;
 const SPRING_TICKS: u64 = 22;
 const BAR_TICKS: u64 = 60;
 /// How far the content may be pulled beyond an end: what the finger moves past it, times this (of 1000), at most a fifth of the view.
@@ -245,7 +245,8 @@ impl Scroll {
             return;
         }
         if let Some(mut d) = self.drag.get().filter(|d| d.moved) {
-            for _ in 0..steps {
+            // (a step even within the same tick: a drawing right after the finger moved, with no step to take, showed the place it had left)
+            for _ in 0..steps.max(1) {
                 let diff = d.aim - self.offset;
                 if diff.abs() <= 2 {
                     self.offset = d.aim;

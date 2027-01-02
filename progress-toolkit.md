@@ -38,7 +38,7 @@ Last checked against the code: 2027-01-02.
 - [x] Picture with pinch to zoom, move and double tap (`Zoom`, `zoomed_picture`)
 
 ### Getting around
-- [x] Tabs as Windows Phone's pivot: names over the pages, chosen one first; the page follows the finger and goes round; the names drag too; sliders, strips, swipe rows, zoomed pictures and selected text keep their fingers by themselves; the pages on both sides are drawn ahead, so a swipe starts at once (`Tabs`, `tabs`, `pivot`)
+- [x] Tabs as Windows Phone's pivot: names over the pages, chosen one first; the page follows the finger and goes round; the names drag too; sliders, strips, swipe rows, zoomed pictures and selected text keep their fingers by themselves; the pages on both sides are drawn ahead, so a swipe starts at once; the slide goes by a fine clock and the app draws in step with the screen (`Tabs`, `tabs`, `pivot`)
 - [x] Search box (`search_box`, `search_parts`, `matches`)
 
 ### Text input
