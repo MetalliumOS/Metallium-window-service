@@ -418,6 +418,8 @@ struct State<V: View> {
     page_sent: Vec<u8>,
     /// The picker over the view's page, while one is asked for.
     picker: Option<Picker>,
+    /// The page last drawn is still on its way to how it looks (`Frame::is_fading`).
+    fading: bool,
     /// The dropdown that is open, the rows of the dropdowns the page has, and where a finger last was on the window.
     drop: Option<OpenDrop>,
     drops: Vec<Rect>,
@@ -481,10 +483,10 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
     if let Ok(z) = win.time_zone(None) {
         crate::clock::set_zone(z);
     }
-    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: None, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, drop: None, drops: Vec::new(), touched: (0, 0), dialog: None, notice: None };
+    let mut s = State { h, view, win, w, theme, menu: None, hold: None, gesture: None, bar: None, scrolled_down: Vec::new(), gives: false, page_top: 0, stretch: 0, spring: None, swallow: None, input: None, parts: Vec::new(), holes: Vec::new(), piece_holes: Vec::new(), page_sent: Vec::new(), picker: None, fading: false, drop: None, drops: Vec::new(), touched: (0, 0), dialog: None, notice: None };
     loop {
         // (while a menu moves, every tick; while a finger may be held, often enough to open the menu on time)
-        let moving = s.h.shown.get() && s.picker.as_ref().map_or_else(|| s.view.animating(ticks()), |p| p.animating(ticks()));
+        let moving = s.h.shown.get() && (s.fading || s.picker.as_ref().map_or_else(|| s.view.animating(ticks()), |p| p.animating(ticks())));
         let wait = if moving || s.spring.is_some() || s.menu.as_ref().is_some_and(|m| m.closing.is_some() || m.drawn < 1000) || s.dialog.as_ref().is_some_and(|d| d.closing || d.drawn != 1000) || s.drop.as_ref().is_some_and(|d| d.closing.is_some() || d.drawn != 1000 || d.list.animating(ticks())) || s.notice.as_ref().is_some_and(|n| n.drawn != 1000) { 1 } else if s.hold.is_some() || s.notice.is_some() { 5 } else { 10 };
         if let Ok(e) = async_rt::timeout(wait, s.win.next_event()).await {
             let mut configured = matches!(e, Event::Configure { .. });
@@ -558,11 +560,18 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
                 frame = s.picture(size, insets, now);
             }
             // (the keyboard is up while a text field drawn is being typed in)
+            // (asked for before the page is sent: sending waits for the window service, and the keyboard would start that much later)
             let input = frame.input_wanted();
+            if input != s.input {
+                s.input = input;
+                let (kind, serial) = input.unwrap_or_default();
+                let _ = s.win.input_as(s.w, input.is_some(), kind, serial);
+            }
             s.scrolled_down = frame.scrolled_down().to_vec();
             s.gives = frame.gives();
             s.page_top = frame.body();
             s.drops = frame.dropdowns().to_vec();
+            s.fading = frame.is_fading();
             let (list, parts) = frame.into_parts();
             s.piece_holes = parts.iter().map(|p| (p.key, p.paged, p.holes.clone())).collect();
             let way = s.h.way.replace(0);
@@ -580,11 +589,6 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
             }
             if held {
                 let _ = s.win.hold(s.w, false);
-            }
-            if input != s.input {
-                s.input = input;
-                let (kind, serial) = input.unwrap_or_default();
-                let _ = s.win.input_as(s.w, input.is_some(), kind, serial);
             }
         }
         s.open_dropdown();

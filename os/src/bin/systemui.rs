@@ -709,8 +709,8 @@ const KEY_BUZZ: (u32, u8) = kbd::KEY_BUZZ;
 const NAV_BUZZ: (u32, u8) = (20, 70);
 /// The keyboard's fade: ticks to come in (eased out: quick, then settling) and to go (eased in: it leaves faster than it came), and how far it travels while it
 /// fades, in percent of its height (it does not slide the whole way: mostly a fade, with a short rise).
-const KB_IN_TICKS: u64 = 24;
-const KB_OUT_TICKS: u64 = 18;
+const KB_IN_TICKS: u64 = 13;
+const KB_OUT_TICKS: u64 = 10;
 const KB_RISE_PCT: i32 = 33;
 impl Ui {
     /// How high the keyboard's window is: its keys, and the handle's strip under them.
@@ -2674,7 +2674,8 @@ impl UIAbility for SystemUi {
                 ui.step_hold();
                 ui.step_leave();
                 ui.step();
-                if !moving {
+                // (not as the keyboard is wanted: it comes first)
+                if !moving && !ui.kb_moving() {
                     ui.warm_shade();
                 }
                 ui.rec_poll();

@@ -37,14 +37,9 @@ pub const PRESSED: u32 = 0x666666;
 /// A text box: dark with a grey border and white text at rest; while typed in, white with a grey edge and black text.
 pub const FIELD: u32 = 0x000000;
 pub const FIELD_BORDER: u32 = 0x7A7A7A;
-pub const FIELD_FOCUSED: u32 = 0xFFFFFF;
-/// The colour of a text box's text, and of its hint, by whether it is typed in.
-pub fn field_ink(focused: bool) -> u32 {
-    if focused { 0x000000 } else { 0xFFFFFF }
-}
-pub fn field_hint(focused: bool) -> u32 {
-    if focused { 0x666666 } else { 0x9A9A9A }
-}
+pub const FIELD_FOCUSED: u32 = 0x000000;
+/// What an empty text box says in it. (What is typed is white, and Magic in the box typed in: [`Frame::field_frame`].)
+pub const FIELD_HINT: u32 = 0x9A9A9A;
 /// A menu's body (it has no edge).
 pub const MENU: u32 = 0x2B2B2B;
 
@@ -197,17 +192,14 @@ pub fn measure(face: FaceId, s: &str) -> (i32, i32) {
     (b.w, b.h)
 }
 
-/// The body of a text field in `r` drawn into `l` as [`Frame::text_field`] draws it (a control's body; while `focused` with its edge): the rectangle its text goes in. Also
-/// what the lock screen's fields are drawn with, so that every text field of the system looks alike.
-pub fn field_body(l: &mut CommandList, t: &Theme, r: Rect, focused: bool) -> Rect {
-    let style = style(t, (r.w, r.h), false);
-    let inner = painted(l, &mut Vec::new(), r, |p, h| (p.field_body)(h, &style, area(r), focused as u32));
-    Rect::new(inner.x, inner.y, inner.w, inner.h)
+/// A dot for a character of a hidden text, in the square `d`: drawn as a symbol, so that in Magic it shows the wallpaper as letters do.
+pub fn field_dot(l: &mut CommandList, d: Rect, ink: u32) {
+    glyph_dot(l, d.x + d.w / 2, d.y + d.h / 2, d.w / 2, ink, 255);
 }
 
-/// The cursor of a focused text field in `r`, at `x`.
-pub fn field_cursor(l: &mut CommandList, _t: &Theme, r: Rect, x: i32) {
-    let _ = l.fill_round(Rect::new(x, r.y + r.h / 5, 3, r.h * 3 / 5), 0, field_ink(true), 255);
+/// A text box's cursor, `high` from (x, y), in the text's `ink`.
+pub fn field_cursor(l: &mut CommandList, x: i32, y: i32, high: i32, ink: u32) {
+    polygon(l, &[(x, y), (x + 4, y), (x + 4, y + high), (x, y + high)], ink, 255);
 }
 
 /// The look as the painters take it, for a window of `size`.
@@ -375,6 +367,8 @@ pub struct Frame {
     slide: Option<(Rect, i32)>,
     /// The rows of the dropdowns drawn, on the window: a list asked for drops from the one that was tapped.
     drops: Vec<Rect>,
+    /// Something drawn is on its way to how it looks (a text box's edge): draw again next tick.
+    fading: bool,
     /// While a part that scrolls is drawn: what of the frame is drawn ([`visible`](Self::visible)).
     visible: Option<Rect>,
     /// Places the page is not to cover ([`see_through`](Self::see_through)).
@@ -554,7 +548,7 @@ impl Frame {
         crate::lang::set(crate::lang::Lang::from_u8(theme.lang));
         metallium_draw_soft::set_text_scale(theme.text_percent());
         let theme = theme.effective();
-        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, drops: Vec::new(), visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
+        Frame { list: CommandList::new(), size: (size.0 as i32, size.1 as i32), insets: (insets.0 as i32, insets.1 as i32), theme, input: None, now: 0, layered: false, subs: Vec::new(), parts_seen: 0, slide: None, drops: Vec::new(), fading: false, visible: None, holes: Vec::new(), scrolled_down: Vec::new(), shows: false, body: None, wallpaper: false, known: Vec::new() }
     }
 
     /// Leave `r` (window coordinates) uncovered by the page: a surface shown there (a viewfinder, a video) is seen through it. Nothing may be drawn there.
@@ -584,6 +578,11 @@ impl Frame {
     }
 
     /// The places marked with [`see_through`](Self::see_through) so far.
+    /// Whether something drawn is still on its way to how it looks: draw again next tick (`os::app` does).
+    pub fn is_fading(&self) -> bool {
+        self.fading
+    }
+
     /// The rows of the dropdowns drawn, where they are on the window.
     pub fn dropdowns(&self) -> &[Rect] {
         &self.drops
@@ -691,6 +690,7 @@ impl Frame {
             }
             for (k, sub) in pieces {
                 self.input = self.input.or(sub.input);
+                self.fading |= sub.fading;
                 // (a piece's own coordinates start where its window does)
                 let dy = r.y + k * PIECE - off;
                 self.drops.extend(sub.drops.iter().map(|d| Rect::new(d.x, d.y + dy, d.w, d.h)).filter(|d| d.y + d.h > r.y && d.y < r.y + r.h));
@@ -1045,6 +1045,24 @@ impl Frame {
         self.paint(|p, h, st| (p.section)(h, st, x, y, paint::Str::new(s)))
     }
 
+    /// The body of a text box in `r`, as [`text_field`](Self::text_field) draws it, and what the text goes in: the rectangle, and its ink (white; in the box
+    /// typed in, Magic). For what draws a box's text itself (the lock screen): every text box of the system looks alike.
+    pub fn field_frame(&mut self, r: Rect, focused: bool) -> (Rect, u32) {
+        let inner = self.paint(|p, h, s| (p.field_body)(h, s, area(r), focused as u32));
+        (Rect::new(inner.x, inner.y, inner.w, inner.h), self.typed_ink(focused))
+    }
+
+    /// What the painters of a text box are told of `field` (see `paint::field_body`): whether its edge is Magic at all, and how much grey is still on it.
+    fn field_edge(&mut self, field: &TextField) -> u32 {
+        let (at, moving) = field.lit_at(self.now);
+        self.fading |= moving;
+        if at == 0 { 0 } else { 1 | (((1000 - at) * 255 / 1000) as u32) << 8 }
+    }
+
+    fn typed_ink(&mut self, focused: bool) -> u32 {
+        if focused { self.magic_ink() } else { 0xFFFFFF }
+    }
+
     /// A text field in `r`: its text (or `hint`, dimmed, while it is empty) on a control's body; while it is being typed in, an edge and the cursor, and the
     /// keyboard comes up for it. Longer text than fits scrolls so that the cursor stays in sight. What of it is selected is marked; a password shows as dots.
     pub fn text_field(&mut self, r: Rect, field: &TextField, hint: &str) {
@@ -1056,14 +1074,15 @@ impl Frame {
             return;
         }
         let focused = field.focused;
-        let inner = self.paint(|p, h, s| (p.field_body)(h, s, area(r), focused as u32));
+        let edge = self.field_edge(field);
+        let inner = self.paint(|p, h, s| (p.field_body)(h, s, area(r), edge));
         let inner = Rect::new(inner.x, inner.y, inner.w, inner.h);
-        let (ink, faint) = if focused { (0x000000, 0x666666) } else { (0xFFFFFF, 0x9A9A9A) };
+        let ink = self.typed_ink(focused);
         let high = measure(FIELD_FACE, "Ag").1;
         let y = r.y + (r.h - high) / 2;
         let _ = self.list.push_clip(inner);
         if field.text.is_empty() {
-            let _ = self.list.label(inner.x, y, FIELD_FACE, faint, 255, hint);
+            let _ = self.list.label(inner.x, y, FIELD_FACE, FIELD_HINT, 255, hint);
         }
         let before = field.width_of(0, field.cursor);
         // (longer text than fits scrolls so that the cursor stays in sight)
@@ -1071,7 +1090,7 @@ impl Frame {
         let x = inner.x - shift;
         self.field_text(field, (0, field.text.len()), x, y, r.y + r.h / 5, r.h * 3 / 5, ink);
         if focused && field.selection().is_none() {
-            let _ = self.list.fill(Rect::new(x + before, r.y + r.h / 5, 3, r.h * 3 / 5), 0x000000);
+            field_cursor(&mut self.list, x + before, r.y + r.h / 5, r.h * 3 / 5, ink);
         }
         let _ = self.list.pop_clip();
     }
@@ -1091,7 +1110,7 @@ impl Frame {
         if field.hidden() {
             let d = DOT_W / 2;
             for i in 0..count {
-                let _ = self.list.fill_round(Rect::new(x + i as i32 * DOT_W + d / 2, top + high / 2 - d / 2, d, d), d / 2, ink, 255);
+                field_dot(&mut self.list, Rect::new(x + i as i32 * DOT_W + d / 2, top + high / 2 - d / 2, d, d), ink);
             }
         } else if count > 0 {
             let _ = self.list.label(x, y, FIELD_FACE, ink, 255, &field.text[a..b]);
@@ -1101,9 +1120,10 @@ impl Frame {
     /// A field of several lines: its lines from the one at the top, which follows the cursor while it is typed in.
     fn text_lines(&mut self, r: Rect, field: &TextField, hint: &str) {
         let focused = field.focused;
-        let inner = self.paint(|p, h, s| (p.text_area)(h, s, area(r), focused as u32));
+        let edge = self.field_edge(field);
+        let inner = self.paint(|p, h, s| (p.text_area)(h, s, area(r), edge));
         let inner = Rect::new(inner.x, inner.y, inner.w, inner.h);
-        let (ink, faint) = if focused { (0x000000, 0x666666) } else { (0xFFFFFF, 0x9A9A9A) };
+        let ink = self.typed_ink(focused);
         let w = inner.w - 4;
         field.width.set(w);
         let (lines, at) = field.lines(w);
@@ -1117,7 +1137,7 @@ impl Frame {
         field.top.set(top);
         let _ = self.list.push_clip(inner);
         if field.text.is_empty() {
-            let _ = self.list.label(inner.x, inner.y, FIELD_FACE, faint, 255, hint);
+            let _ = self.list.label(inner.x, inner.y, FIELD_FACE, FIELD_HINT, 255, hint);
         }
         for (i, &line) in lines.iter().enumerate().skip(top).take(shown + 1) {
             let y = inner.y + (i - top) as i32 * lh;
@@ -1126,7 +1146,7 @@ impl Frame {
         if focused && field.selection().is_none() && (top..=top + shown).contains(&at) {
             let from = field.text[..lines[at].0].chars().count();
             let x = inner.x + field.width_of(from, field.cursor);
-            let _ = self.list.fill(Rect::new(x, inner.y + (at - top) as i32 * lh, 3, lh - 6), 0x000000);
+            field_cursor(&mut self.list, x, inner.y + (at - top) as i32 * lh, lh - 6, ink);
         }
         let _ = self.list.pop_clip();
     }
@@ -1229,7 +1249,7 @@ pub enum Edit {
 pub use metallium_window_proto::InputKind;
 
 /// What a selected part of a text is marked with.
-const SELECTED: u32 = 0xA9C4E8;
+const SELECTED: u32 = 0x555555;
 /// How wide each character of a hidden password is, as a dot.
 const DOT_W: i32 = 36;
 
@@ -1264,12 +1284,39 @@ pub struct TextField {
     finger: Option<(u8, i32, i32, usize, bool)>,
     /// A finger dragged a long text: it stays where it was put until something is typed or tapped.
     scrolled: bool,
+    /// Whether it was last drawn as typed in, and since which tick: its edge fades from grey to Magic, and back (shared by clones, as `top`).
+    lit: Rc<Cell<Option<(bool, u64)>>>,
 }
+
+/// How long a text box's edge takes from grey to Magic (ticks of 10 ms).
+const FIELD_FADE: u64 = 15;
 
 impl TextField {
     pub fn new() -> TextField {
         TextField::default()
     }
+    /// How far its edge is Magic at tick `now` (0 grey to 1000), and whether that is still changing.
+    fn lit_at(&self, now: u64) -> (u64, bool) {
+        let level = |on: bool, since: u64| {
+            let k = (now.saturating_sub(since) * 1000 / FIELD_FADE).min(1000);
+            if on { k } else { 1000 - k }
+        };
+        let (on, since) = match self.lit.get() {
+            // (never drawn: it is as it is)
+            None => (self.focused, now.saturating_sub(FIELD_FADE)),
+            // (turned round: on from as far as it had come)
+            Some((on, since)) if on != self.focused => {
+                let at = level(on, since);
+                let done = if self.focused { at } else { 1000 - at };
+                (self.focused, now.saturating_sub(done * FIELD_FADE / 1000))
+            }
+            Some(as_it_was) => as_it_was,
+        };
+        self.lit.set(Some((on, since)));
+        let at = level(on, since);
+        (at, at != if on { 1000 } else { 0 })
+    }
+
     /// A field that takes at most `max` characters.
     pub fn with_max(max: usize) -> TextField {
         TextField { max, ..TextField::default() }
@@ -1968,6 +2015,22 @@ mod tests {
         assert_eq!((s1, g1, sh1.alpha), (r, t.glass(MENU_RADIUS), panel_shadow().alpha));
         assert_eq!((ease_out(0), ease_out(1000)), (0, 1000));
         assert!(ease_out(500) > 500);
+    }
+
+    #[test]
+    fn a_field_fades_to_magic_and_back() {
+        let mut f = TextField::new();
+        assert_eq!(f.lit_at(100), (0, false));
+        f.focus();
+        let (at, moving) = f.lit_at(200);
+        assert!(at == 0 && moving, "it starts grey");
+        assert_eq!(f.lit_at(200 + FIELD_FADE), (1000, false));
+        // left half way, it goes back from there
+        f.blur();
+        f.lit_at(300);
+        f.focus();
+        let (half, _) = f.lit_at(300 + FIELD_FADE / 2);
+        assert!(half > 400 && half < 1000, "{half}");
     }
 
     #[test]

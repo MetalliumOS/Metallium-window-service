@@ -695,7 +695,7 @@ pub extern "C" fn section(h: &Host, s: &Style, x: i32, y: i32, text: Str) -> i32
 
 const FIELD: u32 = 0x000000;
 const FIELD_BORDER: u32 = 0x7A7A7A;
-const FIELD_FOCUSED: u32 = 0xFFFFFF;
+const FIELD_FOCUSED: u32 = 0x000000;
 
 /// One tab: its name in the middle, bright over a bar of Magic when it is the one that shows (what is chosen is Magic), dim when not.
 pub extern "C" fn tab(h: &Host, s: &Style, r: Area, label: Str, chosen: u32) {
@@ -722,19 +722,42 @@ pub extern "C" fn spinner(h: &Host, s: &Style, r: Area, phase: u32) {
 /// The room inside a text field of several lines, all round its text.
 pub const TEXT_AREA_PAD: i32 = 24;
 
+/// A text box's body and edge (`w` thick while it is not typed in). Typed in it stays black, and its edge is Magic: the wallpaper, as round a switch that
+/// is off. `focused`: bit 0, the edge is Magic; bits 8..16, how much of the grey is still over it (0 to 255: the edge fades from one to the other).
+fn field_look(h: &Host, s: &Style, r: Area, focused: u32, w: i32) {
+    let (on, grey) = (focused & 1 != 0, (focused >> 8).min(255));
+    if !on {
+        h.fill(r, 0, FIELD, 255);
+        outline(h, r, w, FIELD_BORDER);
+    } else if s.wallpaper == 0 {
+        h.fill(r, 0, FIELD_FOCUSED, 255);
+        outline(h, r, w, mix(s.ink, FIELD_BORDER, grey));
+    } else {
+        // (the Magic edge is a little thicker than the grey one: what it has more fades from black)
+        let e = w.max(7);
+        h.hole(r);
+        h.fill(r, 0, s.plain, s.magic);
+        h.fill(area(r.x + e, r.y + e, (r.w - 2 * e).max(0), (r.h - 2 * e).max(0)), 0, FIELD_FOCUSED, 255);
+        if grey != 0 {
+            for (inset, thick, color) in [(0, w, FIELD_BORDER), (w, e - w, FIELD)] {
+                let a = area(r.x + inset, r.y + inset, r.w - 2 * inset, r.h - 2 * inset);
+                for side in [area(a.x, a.y, a.w, thick), area(a.x, a.y + a.h - thick, a.w, thick), area(a.x, a.y + thick, thick, (a.h - 2 * thick).max(0)), area(a.x + a.w - thick, a.y + thick, thick, (a.h - 2 * thick).max(0))] {
+                    h.fill(side, 0, color, grey);
+                }
+            }
+        }
+    }
+}
+
 /// A text field of several lines: as [`field_body`], its border and room not growing with its height.
 pub extern "C" fn text_area(h: &Host, s: &Style, r: Area, focused: u32) -> Area {
-    let focused = focused != 0;
-    h.fill(r, 0, if focused { FIELD_FOCUSED } else { FIELD }, 255);
-    outline(h, r, (r.w / 190).max(3), if focused { s.plain } else { FIELD_BORDER });
+    field_look(h, s, r, focused, (r.w / 190).max(3));
     area(r.x + TEXT_AREA_PAD, r.y + TEXT_AREA_PAD, (r.w - 2 * TEXT_AREA_PAD).max(0), (r.h - 2 * TEXT_AREA_PAD).max(0))
 }
 
-/// A text box: square, dark with a grey border; while typed in, white with a grey edge.
+/// A text box: square and black, with a grey border; while typed in, a Magic one.
 pub extern "C" fn field_body(h: &Host, s: &Style, r: Area, focused: u32) -> Area {
-    let focused = focused != 0;
-    h.fill(r, 0, if focused { FIELD_FOCUSED } else { FIELD }, 255);
-    outline(h, r, (r.w.max(r.h * 4) / 190).max(3), if focused { s.plain } else { FIELD_BORDER });
+    field_look(h, s, r, focused, (r.w.max(r.h * 4) / 190).max(3));
     let pad = (r.h / 4).max(12);
     area(r.x + pad, r.y, (r.w - 2 * pad).max(0), r.h)
 }
@@ -742,7 +765,7 @@ pub extern "C" fn field_body(h: &Host, s: &Style, r: Area, focused: u32) -> Area
 pub extern "C" fn field(h: &Host, s: &Style, r: Area, text: Str, cursor: usize, focused: u32, hint: Str) {
     let inner = field_body(h, s, r, focused);
     let typing = focused != 0;
-    let (ink, faint) = if typing { (0x000000, 0x666666) } else { (0xFFFFFF, 0x9A9A9A) };
+    let (ink, faint) = (if typing && s.wallpaper != 0 { Theme::MAGIC_INK } else { s.ink }, 0x9A9A9A);
     let y = r.y + (r.h - h.height(BODY)) / 2;
     h.push_clip(inner);
     if text.len == 0 {
@@ -756,7 +779,7 @@ pub extern "C" fn field(h: &Host, s: &Style, r: Area, text: Str, cursor: usize, 
         h.label(inner.x - shift, y, BODY, ink, 255, text);
     }
     if typing {
-        h.fill(area(inner.x - shift + before, r.y + r.h / 5, 3, r.h * 3 / 5), 0, 0x000000, 255);
+        h.fill(area(inner.x - shift + before, r.y + r.h / 5, 3, r.h * 3 / 5), 0, s.ink, 255);
     }
     h.pop_clip();
 }

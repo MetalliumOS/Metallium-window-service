@@ -887,22 +887,22 @@ impl Lock {
         let again_text = self.login.as_ref().map_or(&empty, |lg| &lg.again);
         for (r, text, on, hint) in [(Some(field), &self.text, !on_again, "Passphrase"), (again, again_text, on_again, "Passphrase again")] {
             let Some(r) = r else { continue };
-            let l = f.list();
             // (drawn as every text field of the system is: the toolkit's body, edge and cursor; a dot for each character, as many as fit, the last ones)
-            let inner = ui::field_body(l, &th, r, on);
+            let (inner, ink) = f.field_frame(r, on);
+            let l = f.list();
             let dot = (r.h / 4).clamp(14, 26);
             let (step, cap) = (dot * 17 / 10, (inner.w / (dot * 17 / 10)).max(1));
             let n = text.len() as i32;
             let shown = n.min(cap);
             for i in 0..shown {
                 let d = Rect::new(inner.x + i * step, r.y + (r.h - dot) / 2, dot, dot);
-                let _ = l.fill_round(d, dot / 2, ui::field_ink(on), 255);
+                ui::field_dot(l, d, ink);
             }
             if text.is_empty() {
-                ui::label_mid(l, inner.x, r, ui::FIELD_FACE, ui::field_hint(on), 255, hint);
+                ui::label_mid(l, inner.x, r, ui::FIELD_FACE, ui::FIELD_HINT, 255, hint);
             }
             if on {
-                ui::field_cursor(l, &th, r, inner.x + shown * step - (step - dot) / 2);
+                ui::field_cursor(l, inner.x + shown * step - (step - dot) / 2, r.y + r.h / 5, r.h * 3 / 5, ink);
             }
         }
         if let Some(b) = self.other_rect() {

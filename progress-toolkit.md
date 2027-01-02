@@ -43,6 +43,7 @@ Last checked against the code: 2027-01-02.
 
 ### Text input
 - [x] Single-line text field with cursor and hint (`TextField`, `text_field`)
+- [x] The box typed in is black with a Magic edge; text, dots and cursor are Magic; the edge fades from grey to Magic and back, by itself (`Frame::field_frame`, as the lock screen draws its boxes)
 - [x] Field of several lines: wraps, Enter breaks the line, tap places the cursor (`TextField::multiline`)
 - [x] Selecting part of a text (long press a word, drag the ends), cut, copy, paste, select all and clear (`select_at`, `field_menu`)
 - [x] Dragging to scroll inside a long field (`takes_drags`, `pointer`)

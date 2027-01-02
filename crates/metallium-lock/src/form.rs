@@ -208,16 +208,16 @@ impl Lock {
         }
         for (i, r) in f.iter().enumerate() {
             // (as every text field of the system: the toolkit's body, a grey edge on the one typed in, and the cursor)
-            let l = ui_f.list();
             let on = a.field == i;
-            let inner = ui::field_body(l, &th, *r, on);
+            let (inner, ink) = ui_f.field_frame(*r, on);
+            let l = ui_f.list();
             let text = [&a.name, &a.pass, &a.again][i];
             let mut end = inner.x;
             if text.is_empty() {
-                ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, ui::field_hint(on), 255, ["Name", "Passphrase", "Passphrase again"][i]);
+                ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, ui::FIELD_HINT, 255, ["Name", "Passphrase", "Passphrase again"][i]);
             } else if i == 0 {
                 let s = core::str::from_utf8(text).unwrap_or("?");
-                ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, ui::field_ink(on), 255, s);
+                ui::label_mid(l, inner.x, *r, ui::FIELD_FACE, ink, 255, s);
                 end = inner.x + ui::measure(ui::FIELD_FACE, s).0;
             } else {
                 let dot = (r.h / 4).clamp(14, 26);
@@ -225,12 +225,12 @@ impl Lock {
                 let shown = (text.len() as i32).min((inner.w / step).max(1));
                 for j in 0..shown {
                     let d = Rect::new(inner.x + j * step, r.y + (r.h - dot) / 2, dot, dot);
-                    let _ = l.fill_round(d, dot / 2, ui::field_ink(on), 255);
+                    ui::field_dot(l, d, ink);
                 }
                 end = inner.x + shown * step - (step - dot) / 2;
             }
             if on {
-                ui::field_cursor(l, &th, *r, end);
+                ui::field_cursor(l, end, r.y + r.h / 5, r.h * 3 / 5, ink);
             }
         }
         ui_f.button(cancel, Tone::Control, "Cancel", false);
