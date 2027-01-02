@@ -139,6 +139,14 @@ impl Scroll {
     }
 
     pub fn offset(&self) -> i32 {
+        // (a flick and the spring back go on between the ticks: at the screen's 60 pictures a second, whole ticks alone are one step, then two)
+        if let Some(Spring(from, t0)) = self.spring.get() {
+            let k = crate::anim::progress(self.last, t0, SPRING_TICKS);
+            return from + (from.clamp(0, self.max()) - from) * crate::ui::ease_out(k) / 1000;
+        }
+        if self.v != 0 && self.drag.is_none() {
+            return (self.offset + self.v / 16 * crate::anim::past(self.last) / 1000).clamp(0, self.max());
+        }
         self.offset
     }
 
@@ -288,6 +296,10 @@ impl Scroll {
             Phase::Cancel => 3,
             _ => return Touch::None,
         };
+        // (a finger that stops a flick finds the content where it is seen)
+        if phase == 0 && self.v != 0 {
+            self.offset = self.offset();
+        }
         let at = crate::paint::Area { x: r.x, y: r.y, w: r.w, h: r.h };
         let t = (crate::paint::current().scroll_pointer)(self, at, id as u32, phase, x, y, now);
         match t.kind {

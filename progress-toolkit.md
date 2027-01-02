@@ -83,7 +83,7 @@ Last checked against the code: 2027-01-02.
 - [x] Full screen (`set_fullscreen`)
 - [x] Surfaces for a viewfinder or video (`surface`, `see_through`)
 - [x] Vibration (`vibrate`)
-- [x] Animation (`View::animating`)
+- [x] Animation (`View::animating`), timed between the clock's ticks so that it does not stutter at 60 pictures a second (`Frame::animation`; the toolkit's own movement too)
 - [x] Own drawing with the command list (`list`, `polygon`)
 
 ### Look

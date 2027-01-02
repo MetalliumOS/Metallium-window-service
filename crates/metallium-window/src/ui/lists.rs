@@ -38,7 +38,7 @@ impl SwipeRow {
     /// How far row `row`, `h` high with `actions` actions, is pushed left at tick `now`.
     pub fn offset(&self, row: usize, h: i32, actions: usize, now: u64) -> i32 {
         let full = h * actions as i32;
-        let t = ease_out((now.saturating_sub(self.t0) * 1000 / SLIDE_TICKS).min(1000) as i32);
+        let t = ease_out(crate::anim::progress(now, self.t0, SLIDE_TICKS));
         if self.row == Some(row) {
             full * t / 1000
         } else if self.was == Some(row) {

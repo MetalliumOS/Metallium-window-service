@@ -641,6 +641,12 @@ impl Frame {
         self.now
     }
 
+    /// How far along (0 to 1000) an animation begun at tick `since` and `ticks` long (each 10 ms) is, in this frame. Animate by this, not by counting ticks:
+    /// it goes on between them, which at the screen's 60 pictures a second is the difference between smooth and stuttering.
+    pub fn animation(&self, since: u64, ticks: u64) -> i32 {
+        crate::anim::progress(self.now, since, ticks)
+    }
+
     /// A scrolling part at `r`, its content `content_h` high: `draw` draws the content with its top at the `y` it is given, clipped to `r` (no scroll bar is drawn).
     /// Draw only what is inside [`visible`](Self::visible) (the rest is cut off anyway), and keep where things are in the content's own coordinates
     /// (what `Scroll::pointer` gives back): where the content is on the screen is not the `y` given.
@@ -1347,7 +1353,7 @@ impl TextField {
     /// How far its edge is Magic at tick `now` (0 grey to 1000), and whether that is still changing.
     fn lit_at(&self, now: u64) -> (u64, bool) {
         let level = |on: bool, since: u64| {
-            let k = (now.saturating_sub(since) * 1000 / FIELD_FADE).min(1000);
+            let k = crate::anim::progress(now, since, FIELD_FADE) as u64;
             if on { k } else { 1000 - k }
         };
         let (on, since) = match self.lit.get() {

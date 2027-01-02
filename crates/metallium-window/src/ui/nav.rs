@@ -43,9 +43,6 @@ pub struct Tabs {
     finger: Option<(u8, i32, i32, u64, bool)>,
     /// Let go of: how far from its place the page was, and when.
     slide: Option<(i32, u64)>,
-    /// When the slide began, by the machine's fine clock.
-    #[cfg(feature = "os")]
-    began: Option<metallium_programs::time::Instant>,
     /// How far apart the pages are (the window's width).
     width: i32,
     drawn: Rc<Drawn>,
@@ -70,28 +67,14 @@ impl Tabs {
     /// How far the page is from its place at tick `now`.
     pub fn offset(&self, now: u64) -> i32 {
         match self.slide {
-            Some((from, t0)) => from - (from as i64 * ease_out(self.settled(now, t0)) as i64 / 1000) as i32,
+            Some((from, t0)) => from - (from as i64 * ease_out(crate::anim::progress(now, t0, SETTLE_TICKS)) as i64 / 1000) as i32,
             None => self.off,
         }
-    }
-
-    /// How far along a slide begun at tick `t0` is, of 1000. By the fine clock: counted in ticks of 10 ms, a screen that shows 60 pictures a second saw the
-    /// page go one step in one picture and two in the next, a stutter.
-    fn settled(&self, now: u64, t0: u64) -> i32 {
-        #[cfg(feature = "os")]
-        if let Some(began) = self.began {
-            return (began.elapsed().as_micros() as u64 / (SETTLE_TICKS * 10)).min(1000) as i32;
-        }
-        (now.saturating_sub(t0) * 1000 / SETTLE_TICKS).min(1000) as i32
     }
 
     /// Send the page that is `from` away to its place, from tick `now` on.
     fn set_off(&mut self, from: i32, now: u64) {
         self.slide = (from != 0).then_some((from, now));
-        #[cfg(feature = "os")]
-        {
-            self.began = self.slide.map(|_| metallium_programs::time::Instant::now());
-        }
     }
 
     /// Whether something of the tabs moves at tick `now`: a finger drags a page, or one is on its way.

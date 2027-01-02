@@ -563,6 +563,7 @@ async fn run<V: View>(h: AppWindow, title: String, view: V) {
         if shown && s.h.dirty.get() && size.0 > 0 && size.1 > 0 && s.dialog.as_ref().is_none_or(|d| d.closing) && s.drop.as_ref().is_none_or(|d| d.closing.is_some()) {
             s.h.dirty.set(false);
             let (insets, now) = (s.win.insets(s.w), ticks());
+            crate::anim::frame();
             let mut frame = s.picture(size, insets, now);
             // (the page goes first and is cut where the view left holes last time: if they are elsewhere now, it is drawn again before anything is shown)
             if frame.holes() != s.holes.as_slice() {
@@ -752,11 +753,12 @@ impl<V: View> State<V> {
     /// The dropdown's next step: how much of it shows, and its items where they are now.
     fn step_dropdown(&mut self) {
         let Some(d) = self.drop.as_mut() else { return };
-        let (now, dt) = (ticks(), ticks().saturating_sub(d.t0));
+        let now = ticks();
+        crate::anim::frame();
         let t = match d.closing {
-            None => ui::ease_out((dt * 1000 / DROP_IN_TICKS).min(1000) as i32),
+            None => ui::ease_out(crate::anim::progress(now, d.t0, DROP_IN_TICKS)),
             Some(from) => {
-                let k = (dt * 1000 / DROP_OUT_TICKS).min(1000) as i32;
+                let k = crate::anim::progress(now, d.t0, DROP_OUT_TICKS);
                 if k >= 1000 {
                     self.drop_dropdown();
                     return;
@@ -803,13 +805,15 @@ impl<V: View> State<V> {
     /// The notice's next step: in, staying, out.
     fn step_notice(&mut self) {
         let Some(n) = self.notice.as_mut() else { return };
-        let dt = ticks().saturating_sub(n.t0);
+        let now = ticks();
+        crate::anim::frame();
+        let dt = now.saturating_sub(n.t0);
         let t = if dt < OPEN_TICKS {
-            ui::ease_out((dt * 1000 / OPEN_TICKS) as i32)
+            ui::ease_out(crate::anim::progress(now, n.t0, OPEN_TICKS))
         } else if dt < NOTICE_TICKS {
             1000
         } else if dt < NOTICE_TICKS + CLOSE_TICKS {
-            1000 - ui::ease_out(((dt - NOTICE_TICKS) * 1000 / CLOSE_TICKS) as i32)
+            1000 - ui::ease_out(crate::anim::progress(now, n.t0 + NOTICE_TICKS, CLOSE_TICKS))
         } else {
             self.drop_notice();
             return;
@@ -825,9 +829,10 @@ impl<V: View> State<V> {
     fn step_dialog(&mut self) {
         let (size, insets) = self.room();
         let Some(d) = self.dialog.as_mut() else { return };
-        let dt = ticks().saturating_sub(d.t0);
+        let now = ticks();
+        crate::anim::frame();
         let t = if d.closing {
-            let k = (dt * 1000 / CARD_OUT_TICKS).min(1000) as i32;
+            let k = crate::anim::progress(now, d.t0, CARD_OUT_TICKS);
             if k >= 1000 {
                 self.drop_dialog();
                 self.h.dirty.set(true);
@@ -835,7 +840,7 @@ impl<V: View> State<V> {
             }
             1000 - ui::ease_out(k)
         } else {
-            ui::ease_out((dt * 1000 / CARD_IN_TICKS).min(1000) as i32)
+            ui::ease_out(crate::anim::progress(now, d.t0, CARD_IN_TICKS))
         };
         if d.stale {
             d.stale = false;
@@ -1092,7 +1097,9 @@ impl<V: View> State<V> {
 
     fn step_spring(&mut self) {
         let Some((from, t0)) = self.spring else { return };
-        let k = (ticks().saturating_sub(t0) * 1000 / SPRING_TICKS).min(1000) as i32;
+        let now = ticks();
+        crate::anim::frame();
+        let k = crate::anim::progress(now, t0, SPRING_TICKS);
         self.stretch = from - from * ui::ease_out(k) / 1000;
         if k >= 1000 {
             (self.stretch, self.spring) = (0, None);
@@ -1252,7 +1259,8 @@ impl<V: View> State<V> {
     /// The menu's next step: its place, glass, shadow and picture for how far open it is now.
     fn step_menu(&mut self) {
         let Some(m) = self.menu.as_mut() else { return };
-        let dt = ticks().saturating_sub(m.t0);
+        let now = ticks();
+        crate::anim::frame();
         let t = if let Some((k, from)) = m.card {
             if k >= 1000 {
                 self.drop_menu();
@@ -1261,9 +1269,9 @@ impl<V: View> State<V> {
             from * (1000 - k) / 1000
         } else {
             match m.closing {
-                None => ui::ease_out((dt * 1000 / OPEN_TICKS).min(1000) as i32),
+                None => ui::ease_out(crate::anim::progress(now, m.t0, OPEN_TICKS)),
                 Some(from) => {
-                    let k = (dt * 1000 / CLOSE_TICKS).min(1000) as i32;
+                    let k = crate::anim::progress(now, m.t0, CLOSE_TICKS);
                     if k >= 1000 {
                         self.drop_menu();
                         return;
